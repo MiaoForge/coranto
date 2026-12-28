@@ -86,25 +86,33 @@ fn sample_feedback() -> Vec<AuthorFeedbackSelectionDto> {
 #[tokio::test]
 async fn mailing_list_iteration_verifies_bumps_v3_to_v4_and_generates_changelog() {
     let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
-    // Simulate an in-worktree edit performed by the coding agent.
-    fs::write(wt_path.join("main.c"), "int main(void) { return -1; }\n").expect("edit file");
-
     let verify_script = wt_path.join("verify.sh");
     write_executable(&verify_script, "#!/bin/sh\necho 'build ok'\nexit 0\n");
+    run_git(&wt_path, &["add", "verify.sh"]);
+    run_git(&wt_path, &["commit", "-m", "add verify script"]);
 
-    let transport = MockAcpTransport::new("sess-ml-1").with_steps(vec![
-        MockPromptStep::RequestPermission {
-            request_id: "perm-1".to_owned(),
-            tool_call_id: "tc-1".to_owned(),
-            title: "Run local build".to_owned(),
-            command: "cargo check".to_owned(),
-            paths: vec![wt_path.join("main.c").display().to_string()],
-        },
-        MockPromptStep::TextChunk {
-            text: "Updated error path in main.c to return -1.".to_owned(),
-            is_thought: false,
-        },
-    ]);
+    let wt_for_edit = wt_path.clone();
+    let transport = MockAcpTransport::new("sess-ml-1")
+        .with_on_prompt(Arc::new(move || {
+            fs::write(
+                wt_for_edit.join("main.c"),
+                "int main(void) { return -1; }\n",
+            )
+            .expect("edit file");
+        }))
+        .with_steps(vec![
+            MockPromptStep::RequestPermission {
+                request_id: "perm-1".to_owned(),
+                tool_call_id: "tc-1".to_owned(),
+                title: "Run local build".to_owned(),
+                command: "cargo check".to_owned(),
+                paths: vec![wt_path.join("main.c").display().to_string()],
+            },
+            MockPromptStep::TextChunk {
+                text: "Updated error path in main.c to return -1.".to_owned(),
+                is_thought: false,
+            },
+        ]);
 
     let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
     let (mut client, _handle) = AcpClient::from_mock(
@@ -171,11 +179,16 @@ async fn mailing_list_iteration_verifies_bumps_v3_to_v4_and_generates_changelog(
 #[tokio::test]
 async fn github_pr_iteration_bumps_commit_index_and_records_head_sha() {
     let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
-    // Leave an uncommitted agent edit in the detached worktree after a prior commit.
-    fs::write(wt_path.join("main.c"), "int main(void) { return 42; }\n").expect("edit");
-
-    let transport =
-        MockAcpTransport::new("sess-pr-1").with_steps(vec![MockPromptStep::TextChunk {
+    let wt_for_edit = wt_path.clone();
+    let transport = MockAcpTransport::new("sess-pr-1")
+        .with_on_prompt(Arc::new(move || {
+            fs::write(
+                wt_for_edit.join("main.c"),
+                "int main(void) { return 42; }\n",
+            )
+            .expect("edit");
+        }))
+        .with_steps(vec![MockPromptStep::TextChunk {
             text: "Fixed bounds check per review.".to_owned(),
             is_thought: false,
         }]);
@@ -291,24 +304,22 @@ async fn rejects_git_push_commit_sign_and_path_escape_fail_closed() {
 #[tokio::test]
 async fn rejects_agent_written_signed_off_by_and_tested_by_trailers() {
     let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
-    // Simulate agent adding a fabricated Signed-off-by trailer inside edited file.
-    fs::write(
-        wt_path.join("main.c"),
-        "int main(void) { return 0; }\n// Signed-off-by: Fake Agent <agent@bot>\n",
-    )
-    .expect("write");
     assert!(scan_diff_for_forbidden_trailers("+Signed-off-by: Agent <a@b>").is_err());
     assert!(scan_diff_for_forbidden_trailers("+Tested-by: Agent <a@b>").is_err());
 
-    fs::write(
-        wt_path.join("main.c"),
-        "int main(void) { return 0; }\nSigned-off-by: Fake Agent <agent@bot>\n",
-    )
-    .expect("write");
-    let transport = MockAcpTransport::new("sess-sob").with_steps(vec![MockPromptStep::TextChunk {
-        text: "Done.".to_owned(),
-        is_thought: false,
-    }]);
+    let wt_for_sob = wt_path.clone();
+    let transport = MockAcpTransport::new("sess-sob")
+        .with_on_prompt(Arc::new(move || {
+            fs::write(
+                wt_for_sob.join("main.c"),
+                "int main(void) { return 0; }\nSigned-off-by: Fake Agent <agent@bot>\n",
+            )
+            .expect("write");
+        }))
+        .with_steps(vec![MockPromptStep::TextChunk {
+            text: "Done.".to_owned(),
+            is_thought: false,
+        }]);
     let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
     let (mut client, _handle) = AcpClient::from_mock(
         transport,
@@ -652,7 +663,7 @@ Reviewed-by: Real Reviewer <real@example.org>" >/dev/null
     )
     .await
     .expect_err("must reject dirty worktree");
-    assert!(matches!(err, AuthorError::DirtyWorktree));
+    assert!(matches!(err, AuthorError::DirtyWorktree { .. }));
 
     fs::remove_file(wt_path.join("dirty.txt")).expect("clean");
     let spec = coranto_author::build_sanitized_cli_spec(&mock_b4, &wt_path, Duration::from_secs(5));
@@ -749,18 +760,21 @@ fn round2_micro_fixes_block_exec_ansic_execpath_config_rebase_and_trailers() {
 #[tokio::test]
 async fn rejects_forbidden_trailer_hidden_in_binary_tracked_file_diff() {
     let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
-    // Write NUL byte + forbidden trailer into tracked file so plain `git diff` without `--text`
-    // would emit `Binary files differ` and miss it!
-    fs::write(
-        wt_path.join("main.c"),
-        b"int main(void) { return 0; }\n\0\nSigned-off-by: Binary Bot <bot@example.org>\n",
-    )
-    .expect("write binary tracked file");
-
-    let transport = MockAcpTransport::new("sess-bin").with_steps(vec![MockPromptStep::TextChunk {
-        text: "Updated main.c.".to_owned(),
-        is_thought: false,
-    }]);
+    let wt_for_bin = wt_path.clone();
+    // Write NUL byte + forbidden trailer during `session/prompt` so plain `git diff` without
+    // `--text` would emit `Binary files differ` and miss it.
+    let transport = MockAcpTransport::new("sess-bin")
+        .with_on_prompt(Arc::new(move || {
+            fs::write(
+                wt_for_bin.join("main.c"),
+                b"int main(void) { return 0; }\n\0\nSigned-off-by: Binary Bot <bot@example.org>\n",
+            )
+            .expect("write binary tracked file");
+        }))
+        .with_steps(vec![MockPromptStep::TextChunk {
+            text: "Updated main.c.".to_owned(),
+            is_thought: false,
+        }]);
     let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
     let (mut client, _handle) = AcpClient::from_mock(
         transport,
@@ -889,6 +903,8 @@ exit 0
             outside = outside_target.display()
         ),
     );
+    run_git(&wt_path, &["add", "check-confinement.sh"]);
+    run_git(&wt_path, &["commit", "-m", "add confinement script"]);
 
     let transport =
         MockAcpTransport::new("sess-sbx-on").with_steps(vec![MockPromptStep::TextChunk {
@@ -944,5 +960,98 @@ exit 0
     assert!(
         !outside_target.exists(),
         "outside write must be blocked by sandbox"
+    );
+}
+
+#[tokio::test]
+async fn author_iteration_rejects_dirty_worktree_without_invoking_agent_or_losing_edits() {
+    let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+    let human_edit = "int main(void) { return 99; /* human uncommitted edit */ }\n";
+    fs::write(wt_path.join("main.c"), human_edit).expect("human edit");
+
+    let invoked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let invoked_cb = Arc::clone(&invoked);
+    let transport = MockAcpTransport::new("sess-dirty-tracked")
+        .with_on_prompt(Arc::new(move || {
+            invoked_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        }))
+        .with_steps(vec![MockPromptStep::TextChunk {
+            text: "Should never run.".to_owned(),
+            is_thought: false,
+        }]);
+    let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+    let (mut client, _handle) = AcpClient::from_mock(
+        transport,
+        Arc::new(guard.clone()),
+        AcpClientConfig::default(),
+    );
+    let input = AuthorIterationInput {
+        item_id: "ml-dirty-1".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        current_revision: "v1".to_owned(),
+        current_commit_index: None,
+        worktree_id: "wt-dirty-1".to_owned(),
+        worktree_root: wt_root.clone(),
+        worktree_path: wt_path.clone(),
+        selected_feedback: sample_feedback(),
+        extra_instruction: None,
+        git_bin: "git".into(),
+        verify_hook: VerifyHook::None,
+        sandbox: SandboxConfig::default(),
+        cli_timeout: Duration::from_secs(10),
+    };
+
+    let err = run_author_iteration(
+        &input,
+        &mut client,
+        &guard,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("must reject dirty tracked worktree");
+    assert!(matches!(err, AuthorError::DirtyWorktree { .. }));
+    assert!(!invoked.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        fs::read_to_string(wt_path.join("main.c")).expect("read main.c"),
+        human_edit
+    );
+
+    // Also verify untracked files trigger DirtyWorktree without running the agent.
+    run_git(&wt_path, &["checkout", "--", "main.c"]);
+    let untracked = wt_path.join("notes.txt");
+    fs::write(&untracked, "human scratch notes\n").expect("untracked");
+    let invoked2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let invoked2_cb = Arc::clone(&invoked2);
+    let transport2 = MockAcpTransport::new("sess-dirty-untracked")
+        .with_on_prompt(Arc::new(move || {
+            invoked2_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+        }))
+        .with_steps(vec![MockPromptStep::TextChunk {
+            text: "Should never run.".to_owned(),
+            is_thought: false,
+        }]);
+    let guard2 = AuthorPermissionGuard::new(&wt_path).expect("guard2");
+    let (mut client2, _handle2) = AcpClient::from_mock(
+        transport2,
+        Arc::new(guard2.clone()),
+        AcpClientConfig::default(),
+    );
+    let err2 = run_author_iteration(
+        &input,
+        &mut client2,
+        &guard2,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("must reject untracked file in worktree");
+    assert!(matches!(err2, AuthorError::DirtyWorktree { .. }));
+    assert!(!invoked2.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        fs::read_to_string(&untracked).expect("read notes.txt"),
+        "human scratch notes\n"
     );
 }

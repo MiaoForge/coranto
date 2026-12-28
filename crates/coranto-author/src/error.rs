@@ -13,8 +13,8 @@ pub enum AuthorError {
     InvalidWorktree { path: PathBuf, reason: String },
     #[error("sandbox confinement unavailable: {reason}")]
     SandboxUnavailable { reason: String },
-    #[error("worktree is dirty; commit or stash local changes before running `b4 trailers -u`")]
-    DirtyWorktree,
+    #[error("worktree `{path}` has uncommitted or untracked changes; commit or clean before running this operation")]
+    DirtyWorktree { path: PathBuf },
     #[error("worktree error: {0}")]
     Worktree(#[from] WorktreeError),
     #[error("ACP execution error: {0}")]

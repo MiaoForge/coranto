@@ -77,9 +77,12 @@ fn map_author_err(err: AuthorError) -> HttpError {
         AuthorError::SandboxUnavailable { reason } => {
             HttpError::service_unavailable("sandbox_unavailable", reason)
         }
-        AuthorError::DirtyWorktree => HttpError::conflict(
+        AuthorError::DirtyWorktree { path } => HttpError::conflict(
             "dirty_worktree",
-            "worktree has uncommitted changes; clean or commit before running `b4 trailers -u`",
+            format!(
+                "worktree `{}` has uncommitted or untracked changes; commit or clean before running this operation",
+                path.display()
+            ),
         ),
         AuthorError::GateBlocked { reasons } => HttpError::forbidden(
             "author_gate_blocked",

@@ -44,10 +44,14 @@ impl AuthorAgentFactory for ScriptedAuthorAgentFactory {
         worktree_path: &Path,
         guard: AuthorPermissionGuard,
     ) -> Result<AcpClient, AuthorError> {
+        let mut transport = MockAcpTransport::new("author-sess").with_steps(self.steps.clone());
         if let Some(ref edit) = self.pre_edit {
-            edit(worktree_path);
+            let wt = worktree_path.to_path_buf();
+            let edit = Arc::clone(edit);
+            transport = transport.with_on_prompt(Arc::new(move || {
+                edit(&wt);
+            }));
         }
-        let transport = MockAcpTransport::new("author-sess").with_steps(self.steps.clone());
         let (client, handle) =
             AcpClient::from_mock(transport, Arc::new(guard), AcpClientConfig::default());
         self.handles
@@ -399,6 +403,9 @@ echo "Tested-by: Community Lab <lab@linux.org>"
     .expect("seed human draft");
     tx.commit().await.expect("commit human draft");
 
+    // Clean worktree before the second iteration (dirty worktrees are rejected fail-closed).
+    run_git(&wt_path, &["checkout", "--", "driver.c"]);
+
     let (status_merge, body_merge, _) = send_http(
         handle.addr(),
         "POST",
@@ -540,6 +547,33 @@ async fn author_iterate_blocks_non_authored_without_confirm_and_rejects_git_push
     .await;
     assert_eq!(status2, 403, "expected 403 for git push: {body2}");
     assert!(body2.contains("author_gate_blocked"));
+
+    // Dirty worktree must be rejected with 409 dirty_worktree without touching human edits.
+    let human_edit = "int probe(void) { return 123; /* human wip */ }\n";
+    fs::write(wt_path.join("driver.c"), human_edit).expect("human dirty edit");
+    let (dirty_status, dirty_body, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &confirmed_req,
+    )
+    .await;
+    assert_eq!(
+        dirty_status, 409,
+        "expected 409 for dirty worktree: {dirty_body}"
+    );
+    assert!(dirty_body.contains("dirty_worktree"));
+    assert_eq!(
+        fs::read_to_string(wt_path.join("driver.c")).expect("read driver.c"),
+        human_edit,
+        "pre-existing human edit must remain intact"
+    );
+    run_git(&wt_path, &["checkout", "--", "driver.c"]);
 
     // Confirm blocked attempt is recorded in audit_log!
     let logs = handle.db().list_audit_logs().await.expect("audit logs");

@@ -148,8 +148,33 @@ pub async fn run_author_iteration(
         });
     }
 
-    // Hold WorktreeLease across agent edits, diff scanning, rollback, verification, and commit inspection.
+    // Hold WorktreeLease across cleanliness check, agent edits, diff scanning,
+    // rollback, verification, and commit inspection.
     let _lease = leases.acquire(&input.worktree_id, &canon_wt)?;
+
+    // Reject dirty worktrees BEFORE invoking the agent so rollback (`git reset --hard`)
+    // can never discard pre-existing human edits.
+    let pre_status = run_git_checked(
+        &input.git_bin,
+        &canon_wt,
+        &[
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+        ],
+        input.cli_timeout,
+        runner,
+        cancel.clone(),
+        "git status cleanliness check",
+    )
+    .await?;
+    if !pre_status.stdout.is_empty() {
+        return Err(AuthorError::DirtyWorktree { path: canon_wt });
+    }
 
     // Fail closed if `git rev-parse` errors for any reason other than an unborn initial branch.
     let pre_head = git_head_sha_checked(

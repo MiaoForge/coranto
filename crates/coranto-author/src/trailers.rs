@@ -197,7 +197,7 @@ pub async fn collect_b4_trailers(
         )));
     }
     if !status_out.stdout.is_empty() {
-        return Err(AuthorError::DirtyWorktree);
+        return Err(AuthorError::DirtyWorktree { path: canon_wt });
     }
 
     let mut b4_spec = build_sanitized_cli_spec(&config.b4_bin, &canon_wt, config.timeout);
