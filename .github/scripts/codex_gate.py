@@ -78,6 +78,8 @@ def summary_state(comments, sha):
 
     if isinstance(review, dict) and review.get("commit_sha") != sha:
         return "pending", "Waiting for Codex to review this commit", "stop"
+    if isinstance(review, dict) and review.get("status") in ("queued", "running", "in_progress", "pending"):
+        return "pending", "Waiting for Codex to complete review", "stop"
     review_done = (
         isinstance(review, dict)
         and review.get("commit_sha") == sha

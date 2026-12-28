@@ -52,6 +52,13 @@ class ReviewGateTest(unittest.TestCase):
             self.assertNotEqual(evaluate(comments, "head")[0], "success")
         self.assertEqual(evaluate([comment], "new")[0], "pending")
 
+    def test_active_review_waits_without_reporting_failure(self):
+        for state in ("queued", "running", "in_progress", "pending"):
+            self.review.update(status=state, has_any_findings=None, has_unresolved_findings=None)
+            self.assertEqual(summary_state([self.summary()], "head")[0], "pending")
+        self.review["status"] = "failed"
+        self.assertEqual(summary_state([self.summary()], "head")[0], "failure")
+
     def test_incomplete_or_unclean(self):
         for key, value in (("status", "running"), ("has_any_findings", True),
                            ("has_unresolved_findings", True), ("has_any_findings", None)):
