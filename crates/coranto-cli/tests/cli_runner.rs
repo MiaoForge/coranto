@@ -8,9 +8,9 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 struct ReadyPipe {
     rx: tokio::io::BufReader<tokio::net::unix::pipe::Receiver>,
-    // Keep a dummy writer open so `read_line` waits cleanly until a real writer
-    // sends a line or the timeout expires instead of observing immediate EOF.
-    _keepalive_tx: tokio::net::unix::pipe::Sender,
+    // Keep a writer open so `read_line` waits cleanly until a real writer sends
+    // a line or the timeout expires, and so tests can also send gate signals.
+    tx: tokio::net::unix::pipe::Sender,
 }
 
 #[cfg(unix)]
@@ -29,14 +29,23 @@ impl ReadyPipe {
         let rx = tokio::net::unix::pipe::OpenOptions::new()
             .open_receiver(path)
             .expect("open non-blocking fifo receiver");
-        let keepalive_tx = tokio::net::unix::pipe::OpenOptions::new()
+        let tx = tokio::net::unix::pipe::OpenOptions::new()
             .open_sender(path)
             .expect("open non-blocking fifo keepalive sender");
 
         Self {
             rx: tokio::io::BufReader::new(rx),
-            _keepalive_tx: keepalive_tx,
+            tx,
         }
+    }
+
+    async fn signal(&mut self) {
+        use tokio::io::AsyncWriteExt;
+
+        self.tx
+            .write_all(b"go\n")
+            .await
+            .expect("write gate signal to async FIFO");
     }
 
     async fn read_pid_timeout(&mut self, limit: Duration) -> Result<i32, &'static str> {
@@ -395,10 +404,15 @@ async fn leader_exit_with_grandchild_holding_stdout_cleans_up_and_blocks_shutdow
     let dir = tempfile::tempdir().expect("tempdir");
     let ready_fifo = dir.path().join("ready.fifo");
     let mut ready = ReadyPipe::create(&ready_fifo);
+    let go_fifo = dir.path().join("go.fifo");
+    let mut go = ReadyPipe::create(&go_fifo);
 
+    // Leader stays alive on `go_fifo` until the test has observed the grandchild PID,
+    // preventing post-exit cleanup from racing grandchild startup on loaded runners.
     let script = format!(
-        "printf 'leader-out'; sh -c \"trap '' TERM; printf '%s\\n' \\$\\$ > '{}'; exec sleep 60\" & exit 0",
-        ready_fifo.display()
+        "printf 'leader-out'; sh -c \"trap '' TERM; printf '%s\\n' \\$\\$ > '{}'; exec sleep 60\" & read _ < '{}'; exit 0",
+        ready_fifo.display(),
+        go_fifo.display()
     );
 
     let runner = CliRunner::new();
@@ -413,6 +427,8 @@ async fn leader_exit_with_grandchild_holding_stdout_cleans_up_and_blocks_shutdow
     };
 
     let gpid = ready.read_pid().await;
+    go.signal().await;
+
     let out = tokio::time::timeout(Duration::from_secs(3), run_task)
         .await
         .expect("run must not hang forever waiting on grandchild stdout EOF")
@@ -434,9 +450,12 @@ async fn leader_exit_with_grandchild_holding_stdout_cleans_up_and_blocks_shutdow
     // Variant 2: shutdown during post-exit drain waits until grandchild is terminated.
     let ready_fifo2 = dir.path().join("ready2.fifo");
     let mut ready2 = ReadyPipe::create(&ready_fifo2);
+    let go_fifo2 = dir.path().join("go2.fifo");
+    let mut go2 = ReadyPipe::create(&go_fifo2);
     let script2 = format!(
-        "sh -c \"trap '' TERM; printf '%s\\n' \\$\\$ > '{}'; exec sleep 60\" & exit 0",
-        ready_fifo2.display()
+        "sh -c \"trap '' TERM; printf '%s\\n' \\$\\$ > '{}'; exec sleep 60\" & read _ < '{}'; exit 0",
+        ready_fifo2.display(),
+        go_fifo2.display()
     );
     let runner2 = CliRunner::new();
     let spec2 = CliSpec::new("sh")
@@ -448,6 +467,7 @@ async fn leader_exit_with_grandchild_holding_stdout_cleans_up_and_blocks_shutdow
         tokio::spawn(async move { runner2.run(&spec2).await })
     };
     let gpid2 = ready2.read_pid().await;
+    go2.signal().await;
     runner2.shutdown().await;
     assert!(
         !is_pid_alive(gpid2),
