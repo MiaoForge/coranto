@@ -170,6 +170,28 @@ async fn refuses_non_loopback_bind_without_opt_in() {
 }
 
 #[tokio::test]
+async fn refuses_wildcard_bind_even_with_non_loopback_opt_in() {
+    for addr in [
+        SocketAddr::from(([0, 0, 0, 0], 0)),
+        SocketAddr::from(([0u16; 8], 0)),
+    ] {
+        let config = DaemonConfig {
+            bind_addr: addr,
+            allow_non_loopback: true,
+            ..DaemonConfig::default()
+        };
+        let err = match start_server(config).await {
+            Ok(_) => panic!("wildcard bind `{addr}` must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, DaemonError::InvalidConfig(ref msg) if msg.contains("wildcard")),
+            "expected InvalidConfig for `{addr}`, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn enforces_same_origin_by_default_and_supports_explicit_trusted_origins() {
     let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
     let handle = start_test_daemon(missing_dir.clone()).await;
@@ -621,11 +643,12 @@ async fn websocket_typed_ping_pong_and_graceful_shutdown() {
         .expect("shutdown ok");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn websocket_closes_when_session_ttl_expires() {
     let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
-    // Use generous TTL margin so local auth + WS handshake complete reliably even on slow CI.
-    let handle = start_test_daemon_with(missing_dir, Vec::new(), Duration::from_millis(600)).await;
+    // Clock is paused; the session stays valid through handshake and ping until advanced.
+    let ttl = Duration::from_secs(60);
+    let handle = start_test_daemon_with(missing_dir, Vec::new(), ttl).await;
     let addr = handle.addr();
     let host = addr.to_string();
     let origin = format!("http://{host}");
@@ -649,7 +672,7 @@ async fn websocket_closes_when_session_ttl_expires() {
     let ready = ws.next().await.expect("ready msg").expect("ws ok");
     assert!(matches!(ready, WsMessage::Text(_)));
 
-    // Confirm WS works before expiry.
+    // Confirm WS works before expiry under the paused clock.
     let ping = serde_json::to_string(&WsClientMessage::Ping {
         nonce: Some("pre-expiry".to_owned()),
     })
@@ -668,6 +691,9 @@ async fn websocket_closes_when_session_ttl_expires() {
             nonce: Some("pre-expiry".to_owned())
         }
     );
+
+    // Deterministically advance the paused clock past the session TTL.
+    tokio::time::advance(ttl + Duration::from_secs(1)).await;
 
     let closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
         .await

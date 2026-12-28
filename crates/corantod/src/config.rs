@@ -48,6 +48,12 @@ impl DaemonConfig {
         if !self.bind_addr.ip().is_loopback() && !self.allow_non_loopback {
             return Err(DaemonError::NonLoopbackBindRefused(self.bind_addr));
         }
+        if self.bind_addr.ip().is_unspecified() {
+            return Err(DaemonError::InvalidConfig(format!(
+                "wildcard bind address `{}` is not supported; specify a concrete loopback or interface IP",
+                self.bind_addr
+            )));
+        }
         if let Some(secret) = &self.bootstrap_secret {
             if secret.trim().is_empty() {
                 return Err(DaemonError::InvalidConfig(
