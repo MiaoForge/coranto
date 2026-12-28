@@ -14,6 +14,9 @@ pub const DEFAULT_STATIC_DIR: &str = "frontend/dist";
 /// Default lifetime of an authenticated local browser session.
 pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 
+/// Default maximum wait for in-flight HTTP connections to drain on shutdown.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
 /// Runtime configuration for starting `corantod`.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -22,6 +25,7 @@ pub struct DaemonConfig {
     pub static_dir: PathBuf,
     pub bootstrap_secret: Option<String>,
     pub session_ttl: Duration,
+    pub shutdown_grace: Duration,
     /// Additional explicitly trusted origins (e.g., Vite dev proxy rewriting
     /// `Host`, or Tauri shell origins such as `tauri://localhost`).
     /// By default empty: requests with an `Origin` header must match the
@@ -37,6 +41,7 @@ impl Default for DaemonConfig {
             static_dir: PathBuf::from(DEFAULT_STATIC_DIR),
             bootstrap_secret: None,
             session_ttl: DEFAULT_SESSION_TTL,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             trusted_origins: Vec::new(),
         }
     }

@@ -361,11 +361,10 @@ async fn drop_during_sigterm_grace_still_kills_sigterm_ignoring_grandchild() {
 
     let runner = CliRunner::new();
     let cancel = CancellationToken::new();
-    // Generous SIGTERM grace window ensures polling enters grace reliably on slow CI.
-    let spec = CliSpec::new("sh")
-        .arg("-c")
-        .arg(script)
-        .kill_grace(Duration::from_millis(800));
+    // Large kill grace combined with a paused clock guarantees the grace window
+    // cannot expire before the future is dropped on loaded CI runners.
+    let grace = Duration::from_secs(600);
+    let spec = CliSpec::new("sh").arg("-c").arg(script).kill_grace(grace);
 
     let mut fut = Box::pin(runner.run_with_cancel(&spec, cancel.clone()));
     let gpid = tokio::select! {
@@ -373,6 +372,7 @@ async fn drop_during_sigterm_grace_still_kills_sigterm_ignoring_grandchild() {
         pid = ready.read_pid() => pid,
     };
 
+    tokio::time::pause();
     cancel.cancel();
     let entered_grace = tokio::time::timeout(Duration::from_millis(50), &mut fut).await;
     assert!(
@@ -389,6 +389,9 @@ async fn drop_during_sigterm_grace_still_kills_sigterm_ignoring_grandchild() {
         runner.active_count() >= 1,
         "active tracking must stay held until detached cleanup completes"
     );
+
+    tokio::time::advance(grace + Duration::from_secs(1)).await;
+    tokio::time::resume();
 
     runner.shutdown().await;
     assert!(

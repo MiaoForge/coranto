@@ -119,6 +119,7 @@ async fn start_test_daemon_with(
         bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
         session_ttl,
         trusted_origins,
+        ..DaemonConfig::default()
     };
     start_server(config).await.expect("start test daemon")
 }
@@ -852,4 +853,55 @@ fn write_secret_file_replaces_0644_with_0600_and_rejects_symlink() {
         std::fs::read_to_string(&victim).expect("read victim"),
         "untouched"
     );
+}
+
+#[tokio::test]
+async fn shutdown_returns_despite_incomplete_http_request_body() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        allow_non_loopback: false,
+        static_dir: missing_dir,
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
+        session_ttl: Duration::from_secs(300),
+        shutdown_grace: Duration::from_secs(10),
+        trusted_origins: Vec::new(),
+    };
+    let handle = start_server(config).await.expect("start daemon");
+    let addr = handle.addr();
+
+    // Open a raw TCP connection and send headers with a nonzero Content-Length but no body.
+    let mut stalled = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "POST /api/v1/auth/session HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n"
+    );
+    stalled
+        .write_all(req.as_bytes())
+        .await
+        .expect("write partial request");
+    stalled.flush().await.expect("flush partial request");
+
+    // Confirm the server is actively serving and has accepted the stalled socket.
+    let health = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", &addr.to_string())],
+        None,
+    )
+    .await;
+    assert_eq!(health.status, 200);
+
+    // Pause clock, trigger shutdown, and deterministically advance past `shutdown_grace`.
+    tokio::time::pause();
+    let shutdown_task = tokio::spawn(async move { handle.shutdown().await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+
+    shutdown_task
+        .await
+        .expect("shutdown task join")
+        .expect("shutdown must return once shutdown_grace elapses");
+    drop(stalled);
 }

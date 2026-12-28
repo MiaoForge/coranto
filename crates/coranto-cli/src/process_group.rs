@@ -1,9 +1,10 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const POST_SIGKILL_POLL_LIMIT: Duration = Duration::from_millis(200);
@@ -280,9 +281,7 @@ async fn terminate_group_and_reap(
 
     let deadline = Instant::now() + kill_grace;
     let mut leader_reaped = match child.as_mut() {
-        Some(c) => tokio::time::timeout_at(deadline.into(), c.wait())
-            .await
-            .is_ok(),
+        Some(c) => tokio::time::timeout_at(deadline, c.wait()).await.is_ok(),
         None => true,
     };
 

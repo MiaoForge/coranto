@@ -54,6 +54,7 @@ pub struct DaemonHandle {
     static_assets_available: bool,
     bootstrap_secret: String,
     shutdown: CancellationToken,
+    shutdown_grace: Duration,
     cli_runner: CliRunner,
     server_task: JoinHandle<Result<(), std::io::Error>>,
 }
@@ -82,14 +83,20 @@ impl DaemonHandle {
     }
 
     /// Initiates graceful shutdown for HTTP connections, open WebSockets, and any
-    /// active child process groups managed by `CliRunner`.
-    pub async fn shutdown(self) -> Result<(), DaemonError> {
+    /// active child process groups managed by `CliRunner`. Stalled HTTP connections
+    /// (such as incomplete request bodies) are aborted once `shutdown_grace` elapses.
+    pub async fn shutdown(mut self) -> Result<(), DaemonError> {
         self.shutdown.cancel();
         self.cli_runner.shutdown().await;
-        match self.server_task.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(DaemonError::Io(err)),
-            Err(join_err) => Err(DaemonError::ServerJoin(join_err)),
+        match tokio::time::timeout(self.shutdown_grace, &mut self.server_task).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => Err(DaemonError::Io(err)),
+            Ok(Err(join_err)) => Err(DaemonError::ServerJoin(join_err)),
+            Err(_) => {
+                self.server_task.abort();
+                let _ = self.server_task.await;
+                Ok(())
+            }
         }
     }
 }
@@ -154,6 +161,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         static_assets_available,
         bootstrap_secret,
         shutdown,
+        shutdown_grace: config.shutdown_grace,
         cli_runner,
         server_task,
     })
