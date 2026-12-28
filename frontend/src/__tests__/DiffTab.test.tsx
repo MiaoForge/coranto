@@ -15,6 +15,7 @@ import type {
   ItemDiffResponse,
   ItemDiscussionResponse,
 } from "../generated";
+import { useMarginStore } from "../store/marginStore";
 import { useUiStore } from "../store/uiStore";
 import { buildFileDirectoryTree, buildSplitRows, flattenDiffRows } from "../utils/diffLayout";
 import { detectShikiLanguage } from "../utils/shiki";
@@ -226,6 +227,7 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     MockWebSocket.instances = [];
     vi.stubGlobal("WebSocket", MockWebSocket);
     apiClient.setCsrfToken(null);
+    useMarginStore.getState().resetAll();
     useUiStore.setState({
       selectedView: "all",
       triageFilter: "active",
