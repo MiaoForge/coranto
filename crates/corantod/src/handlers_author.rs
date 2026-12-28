@@ -1,0 +1,620 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::extract::{Path as AxumPath, State};
+use axum::http::HeaderMap;
+use axum::Json;
+use coranto_acp::AcpClient;
+use coranto_author::{
+    collect_b4_trailers, run_author_iteration, AuthorError, AuthorIterationInput,
+    AuthorPermissionGuard, B4TrailersConfig, VerifyHook,
+};
+use coranto_core::{
+    AuditEventKind, AuthorFeedbackSelectionDto, AuthorIterationRequest, AuthorIterationResultDto,
+    B4TrailersUpdateRequest, B4TrailersUpdateResponse, ItemRole, ProtocolKind, TrailerProvenance,
+};
+use coranto_db::inbox::get_inbox_item_summary_tx;
+use coranto_db::store::{append_audit_log_tx, get_draft_tx, upsert_draft_tx};
+use coranto_db::{DbError, DraftRecord, MailMessageRecord, NewAuditLogEntry};
+use serde_json::json;
+
+use crate::error::HttpError;
+use crate::handlers::{build_author_checklist, require_mutation_auth};
+use crate::server::AppState;
+use crate::session::unix_secs_now;
+
+/// Injectable factory supplying an ACP client for author iteration runs.
+///
+/// The default daemon implementation fails closed with `503 Service Unavailable`
+/// rather than ever spawning an unsandboxed live agent. Offline tests and future
+/// live provider wiring supply an [`AcpClient`] bound to the item's
+/// [`AuthorPermissionGuard`] and detached worktree.
+pub trait AuthorAgentFactory: Send + Sync {
+    fn open_client(
+        &self,
+        worktree_path: &Path,
+        guard: AuthorPermissionGuard,
+    ) -> Result<AcpClient, AuthorError>;
+}
+
+/// Fail-closed default factory used when no sandboxed author provider is configured.
+#[derive(Debug, Default)]
+pub struct UnavailableAuthorAgentFactory;
+
+impl AuthorAgentFactory for UnavailableAuthorAgentFactory {
+    fn open_client(
+        &self,
+        _worktree_path: &Path,
+        _guard: AuthorPermissionGuard,
+    ) -> Result<AcpClient, AuthorError> {
+        Err(AuthorError::InvalidConfig(
+            "no sandboxed coding agent provider is configured for author iteration".to_owned(),
+        ))
+    }
+}
+
+pub fn default_author_agent_factory() -> Arc<dyn AuthorAgentFactory> {
+    Arc::new(UnavailableAuthorAgentFactory)
+}
+
+fn now_i64() -> i64 {
+    i64::try_from(unix_secs_now()).unwrap_or(i64::MAX)
+}
+
+fn map_db_err(err: DbError) -> HttpError {
+    HttpError::internal("db_error", err.to_string())
+}
+
+fn map_author_err(err: AuthorError) -> HttpError {
+    match err {
+        AuthorError::InvalidConfig(msg) => {
+            HttpError::service_unavailable("author_agent_unavailable", msg)
+        }
+        AuthorError::InvalidWorktree { reason, .. } => {
+            HttpError::bad_request("invalid_worktree", reason)
+        }
+        AuthorError::DirtyWorktree => HttpError::conflict(
+            "dirty_worktree",
+            "worktree has uncommitted changes; clean or commit before running `b4 trailers -u`",
+        ),
+        AuthorError::GateBlocked { reasons } => HttpError::forbidden(
+            "author_gate_blocked",
+            format!(
+                "author guardrail blocked forbidden action(s): {}",
+                reasons.join("; ")
+            ),
+        ),
+        AuthorError::ForbiddenTrailerDetected {
+            trailer,
+            context,
+            line,
+        } => HttpError::forbidden(
+            "forbidden_trailer_detected",
+            format!("blocked agent-written trailer `{trailer}` in {context}: {line}"),
+        ),
+        AuthorError::B4TrailersFailed { exit_code, detail } => HttpError::internal(
+            "b4_trailers_failed",
+            format!("b4 trailers -u failed (exit_code={exit_code:?}): {detail}"),
+        ),
+        AuthorError::Worktree(w) => HttpError::conflict("worktree_error", w.to_string()),
+        AuthorError::Cancelled => HttpError::conflict("cancelled", "author operation cancelled"),
+        AuthorError::Acp(e) => HttpError::internal("acp_error", e.to_string()),
+        AuthorError::Cli(e) => HttpError::internal("cli_error", e.to_string()),
+        AuthorError::GitFailed(e) => HttpError::internal("git_error", e),
+        AuthorError::Io(e) => HttpError::internal("io_error", e.to_string()),
+    }
+}
+
+fn derive_mail_series_patch_count(messages: &[MailMessageRecord], revision: &str) -> u32 {
+    let target_ver = revision
+        .strip_prefix('v')
+        .or_else(|| revision.strip_prefix('V'))
+        .and_then(|d| d.parse::<i64>().ok());
+
+    let mut max_total: Option<i64> = None;
+    let mut patch_indices = std::collections::HashSet::new();
+    for msg in messages {
+        if let Some(tv) = target_ver {
+            if msg.series_version.is_some() && msg.series_version != Some(tv) {
+                continue;
+            }
+        }
+        if let Some(total) = msg.patch_total.filter(|t| *t >= 1) {
+            max_total = Some(max_total.map_or(total, |cur| cur.max(total)));
+        }
+        if let Some(idx) = msg.patch_index.filter(|i| *i >= 1) {
+            patch_indices.insert(idx);
+        }
+    }
+    let count = max_total
+        .or_else(|| i64::try_from(patch_indices.len()).ok().filter(|n| *n >= 1))
+        .unwrap_or(1);
+    u32::try_from(count).unwrap_or(1).max(1)
+}
+
+async fn audit_author_block(state: &AppState, item_id: &str, err: &AuthorError) {
+    let (reason_kind, detail) = match err {
+        AuthorError::GateBlocked { reasons } => ("gate_blocked", json!({ "reasons": reasons })),
+        AuthorError::ForbiddenTrailerDetected {
+            trailer,
+            context,
+            line,
+        } => (
+            "forbidden_trailer_detected",
+            json!({ "trailer": trailer, "context": context, "line": line }),
+        ),
+        _ => return,
+    };
+
+    let payload = json!({
+        "kind": reason_kind,
+        "item_id": item_id,
+        "outcome": "blocked",
+        "detail": detail,
+    });
+    if let Ok(mut tx) = state.db.begin().await {
+        let _ = append_audit_log_tx(
+            &mut tx,
+            &NewAuditLogEntry {
+                created_at: now_i64(),
+                actor: "daemon_guardrail".to_owned(),
+                event_type: AuditEventKind::AuthorIterationRun,
+                item_id: Some(item_id.to_owned()),
+                payload_json: payload.to_string(),
+            },
+        )
+        .await;
+        let _ = tx.commit().await;
+    }
+}
+
+fn merge_changelog_into_body(existing_body: &str, next_revision: &str, changelog: &str) -> String {
+    let trimmed_existing = existing_body.trim_end();
+    if trimmed_existing.is_empty() {
+        return changelog.to_owned();
+    }
+    format!("{trimmed_existing}\n\n--- Author iteration ({next_revision}) ---\n{changelog}")
+}
+
+/// `POST /api/v1/items/:item_id/author/iterate`
+///
+/// Runs the local author iteration loop strictly inside the item's prepared
+/// detached worktree (holding a `WorktreeLease`), enforces Gate 1 & Gate 2
+/// guardrails, executes the daemon-configured local verification hook, computes
+/// the version bump (`vN -> v(N+1)` or `Commit #N -> #(N+1)`), and merges the
+/// generated changelog non-destructively into SQLite `drafts` + `audit_log`
+/// without ever pushing or sending.
+pub async fn author_iterate_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(item_id): AxumPath<String>,
+    Json(req): Json<AuthorIterationRequest>,
+) -> Result<Json<AuthorIterationResultDto>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+
+    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let item = get_inbox_item_summary_tx(&mut tx, &item_id)
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| {
+            HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
+        })?;
+    tx.commit()
+        .await
+        .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
+
+    if item.role != ItemRole::Authored && !req.explicit_confirm {
+        return Err(HttpError::forbidden(
+            "authored_role_required",
+            "item is not marked as authored; set explicit_confirm=true to run author iteration",
+        ));
+    }
+
+    let wt = state
+        .db
+        .get_worktree_by_item(&item.id)
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| {
+            HttpError::conflict(
+                "worktree_not_prepared",
+                format!(
+                    "prepare an isolated worktree for item `{}` before iterating",
+                    item.id
+                ),
+            )
+        })?;
+
+    let checklist = build_author_checklist(&state, &item).await?;
+    let entry_map: HashMap<&str, _> = checklist
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e))
+        .collect();
+
+    let mut selected_feedback = Vec::with_capacity(req.selected_feedback_ids.len());
+    for id in &req.selected_feedback_ids {
+        let Some(entry) = entry_map.get(id.as_str()) else {
+            return Err(HttpError::bad_request(
+                "unknown_feedback_id",
+                format!(
+                    "checklist feedback id `{id}` does not exist on item `{}`",
+                    item.id
+                ),
+            ));
+        };
+        selected_feedback.push(AuthorFeedbackSelectionDto {
+            id: entry.id.clone(),
+            kind: entry.kind,
+            title: entry.title.clone(),
+            author: entry.author.clone(),
+            body: if entry.body.is_empty() {
+                None
+            } else {
+                Some(entry.body.clone())
+            },
+            file_path: entry.file_path.clone(),
+            start_line: entry.start_line,
+            end_line: entry.end_line,
+        });
+    }
+
+    let has_extra = req
+        .extra_instruction
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if selected_feedback.is_empty() && !has_extra {
+        return Err(HttpError::bad_request(
+            "empty_feedback_selection",
+            "select at least one checklist item or provide an extra_instruction",
+        ));
+    }
+
+    let current_commit_index = match item.protocol {
+        ProtocolKind::GithubPr => {
+            let commits = state
+                .db
+                .list_pr_commits(&item.id)
+                .await
+                .map_err(map_db_err)?;
+            u32::try_from(commits.len()).ok().filter(|n| *n >= 1)
+        }
+        ProtocolKind::MailingList => None,
+    };
+
+    let mail_patch_count = match item.protocol {
+        ProtocolKind::MailingList => {
+            let msgs = state
+                .db
+                .list_mail_messages(&item.id)
+                .await
+                .map_err(map_db_err)?;
+            derive_mail_series_patch_count(&msgs, &item.latest_revision)
+        }
+        ProtocolKind::GithubPr => 1,
+    };
+
+    let wt_path = PathBuf::from(&wt.path);
+    let guard = AuthorPermissionGuard::new(&wt_path).map_err(map_author_err)?;
+    let mut client = state
+        .author_agent_factory
+        .open_client(&wt_path, guard.clone())
+        .map_err(map_author_err)?;
+
+    let verify_hook: VerifyHook = state.author_verify_hook.clone();
+    let input = AuthorIterationInput {
+        item_id: item.id.clone(),
+        protocol: item.protocol,
+        current_revision: item.latest_revision.clone(),
+        current_commit_index,
+        worktree_id: wt.id.clone(),
+        worktree_root: state.worktrees.root().to_path_buf(),
+        worktree_path: wt_path,
+        selected_feedback,
+        extra_instruction: req.extra_instruction,
+        git_bin: state.git_bin.clone(),
+        verify_hook,
+        cli_timeout: state.cli_timeout,
+    };
+
+    let output = match run_author_iteration(
+        &input,
+        &mut client,
+        &guard,
+        state.worktrees.leases(),
+        &state.cli_runner,
+        state.shutdown.child_token(),
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) => {
+            audit_author_block(&state, &item.id, &err).await;
+            return Err(map_author_err(err));
+        }
+    };
+
+    let now = now_i64();
+    let draft_id = format!("draft-author-{}", item.id);
+    let default_subject = match item.protocol {
+        ProtocolKind::MailingList => {
+            if mail_patch_count > 1 {
+                Some(format!(
+                    "[PATCH {} 0/{}] {}",
+                    output.version_bump.next_revision, mail_patch_count, item.title
+                ))
+            } else {
+                Some(format!(
+                    "[PATCH {}] {}",
+                    output.version_bump.next_revision, item.title
+                ))
+            }
+        }
+        ProtocolKind::GithubPr => Some(format!(
+            "{} ({})",
+            item.title, output.version_bump.next_revision
+        )),
+    };
+
+    let ai_payload = json!({
+        "kind": "author_iteration_ai_suggestion",
+        "item_id": item.id,
+        "protocol": item.protocol,
+        "version_bump": output.version_bump,
+        "modified_files": output.modified_files,
+        "verification": output.verification,
+        "agent_summary": output.agent_summary,
+        "changelog_text": output.changelog_text,
+        "never_pushed_or_sent": true,
+    });
+    let run_payload = json!({
+        "kind": "author_iteration_draft_prefill",
+        "draft_id": draft_id,
+        "item_id": item.id,
+        "target_revision": output.version_bump.next_revision,
+        "addressed_feedback_count": output.addressed_feedback_count,
+        "outcome": "succeeded",
+        "never_pushed_or_sent": true,
+    });
+
+    // Non-destructive draft merge inside a single SQLite transaction.
+    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let existing = get_draft_tx(&mut tx, &draft_id).await.map_err(map_db_err)?;
+    let draft = match existing {
+        Some(prev) => DraftRecord {
+            id: prev.id,
+            item_id: prev.item_id,
+            protocol: prev.protocol,
+            target_revision: Some(output.version_bump.next_revision.clone()),
+            target_message_id: prev.target_message_id,
+            reply_to_addr: prev.reply_to_addr,
+            subject: prev
+                .subject
+                .filter(|s| !s.trim().is_empty())
+                .or(default_subject),
+            to_json: prev.to_json,
+            cc_json: prev.cc_json,
+            review_decision: prev.review_decision,
+            body_text: merge_changelog_into_body(
+                &prev.body_text,
+                &output.version_bump.next_revision,
+                &output.changelog_text,
+            ),
+            inline_comments_json: prev.inline_comments_json,
+            trim_context: prev.trim_context,
+            trailers_json: prev.trailers_json,
+            updated_at: now,
+        },
+        None => DraftRecord {
+            id: draft_id.clone(),
+            item_id: item.id.clone(),
+            protocol: item.protocol,
+            target_revision: Some(output.version_bump.next_revision.clone()),
+            target_message_id: None,
+            reply_to_addr: None,
+            subject: default_subject,
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            review_decision: None,
+            body_text: output.changelog_text.clone(),
+            inline_comments_json: "[]".to_owned(),
+            trim_context: false,
+            trailers_json: "[]".to_owned(),
+            updated_at: now,
+        },
+    };
+    upsert_draft_tx(&mut tx, &draft).await.map_err(map_db_err)?;
+    let ai_suggestion_audit_id = append_audit_log_tx(
+        &mut tx,
+        &NewAuditLogEntry {
+            created_at: now,
+            actor: "author_agent".to_owned(),
+            event_type: AuditEventKind::AiSuggestion,
+            item_id: Some(item.id.clone()),
+            payload_json: ai_payload.to_string(),
+        },
+    )
+    .await
+    .map_err(map_db_err)?;
+    let run_audit_id = append_audit_log_tx(
+        &mut tx,
+        &NewAuditLogEntry {
+            created_at: now,
+            actor: "daemon".to_owned(),
+            event_type: AuditEventKind::AuthorIterationRun,
+            item_id: Some(item.id.clone()),
+            payload_json: run_payload.to_string(),
+        },
+    )
+    .await
+    .map_err(map_db_err)?;
+    tx.commit()
+        .await
+        .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
+
+    Ok(Json(AuthorIterationResultDto {
+        item_id: output.item_id,
+        protocol: output.protocol,
+        version_bump: output.version_bump,
+        changelog_text: output.changelog_text,
+        draft_id,
+        human_edit_audit_id: run_audit_id,
+        ai_suggestion_audit_id,
+        worktree_path: output.worktree_path.display().to_string(),
+        modified_files: output.modified_files,
+        verification: output.verification,
+        agent_summary: output.agent_summary,
+        addressed_feedback_count: output.addressed_feedback_count,
+        rejected_actions: output.rejected_actions,
+        trailers: Vec::new(),
+        never_pushed_or_sent: true,
+    }))
+}
+
+/// `POST /api/v1/items/:item_id/author/trailers/update`
+///
+/// Runs the Rust-configured `b4 trailers -u` inside the item's isolated detached
+/// worktree with credentials and git config overrides stripped, preserving strict
+/// `CommunityCollectedViaB4` provenance distinct from `LocalDaemonVerified`.
+pub async fn b4_trailers_update_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(item_id): AxumPath<String>,
+    Json(req): Json<B4TrailersUpdateRequest>,
+) -> Result<Json<B4TrailersUpdateResponse>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+
+    let item = state
+        .db
+        .get_item(&item_id)
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| {
+            HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
+        })?;
+
+    if item.protocol != ProtocolKind::MailingList {
+        return Err(HttpError::bad_request(
+            "protocol_not_supported",
+            "`b4 trailers -u` is only supported for mailing list patch series",
+        ));
+    }
+
+    if item.role != ItemRole::Authored && !req.explicit_confirm {
+        return Err(HttpError::forbidden(
+            "authored_role_required",
+            "item is not marked as authored; set explicit_confirm=true to run `b4 trailers -u`",
+        ));
+    }
+
+    let wt = state
+        .db
+        .get_worktree_by_item(&item.id)
+        .await
+        .map_err(map_db_err)?
+        .ok_or_else(|| {
+            HttpError::conflict(
+                "worktree_not_prepared",
+                format!(
+                    "prepare an isolated worktree for item `{}` before collecting trailers",
+                    item.id
+                ),
+            )
+        })?;
+
+    let messages = state
+        .db
+        .list_mail_messages(&item.id)
+        .await
+        .map_err(map_db_err)?;
+    let series_commit_count = derive_mail_series_patch_count(&messages, &item.latest_revision);
+
+    let cfg = B4TrailersConfig::new(
+        state.b4_bin.clone(),
+        state.git_bin.clone(),
+        state.cli_timeout,
+    );
+    let wt_path = PathBuf::from(&wt.path);
+    let collection = collect_b4_trailers(
+        &cfg,
+        &state.cli_runner,
+        state.worktrees.leases(),
+        &wt.id,
+        state.worktrees.root(),
+        &wt_path,
+        req.since_commit.as_deref(),
+        Some(series_commit_count),
+        state.shutdown.child_token(),
+    )
+    .await
+    .map_err(map_author_err)?;
+
+    let community_count = u32::try_from(
+        collection
+            .trailers
+            .iter()
+            .filter(|t| t.provenance == TrailerProvenance::CommunityCollectedViaB4)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let local_verified_count = u32::try_from(
+        collection
+            .trailers
+            .iter()
+            .filter(|t| t.provenance == TrailerProvenance::LocalDaemonVerified)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let human_manual_count = u32::try_from(
+        collection
+            .trailers
+            .iter()
+            .filter(|t| t.provenance == TrailerProvenance::HumanManual)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+
+    let now = now_i64();
+    let audit_payload = json!({
+        "kind": "b4_trailers_update",
+        "item_id": item.id,
+        "worktree_path": collection.worktree_path.display().to_string(),
+        "since_commit": req.since_commit,
+        "series_commit_count": series_commit_count,
+        "trailers": collection.trailers,
+        "community_count": community_count,
+        "local_verified_count": local_verified_count,
+        "human_manual_count": human_manual_count,
+    });
+
+    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let audit_id = append_audit_log_tx(
+        &mut tx,
+        &NewAuditLogEntry {
+            created_at: now,
+            actor: "b4_trailers".to_owned(),
+            event_type: AuditEventKind::B4TrailersCollected,
+            item_id: Some(item.id.clone()),
+            payload_json: audit_payload.to_string(),
+        },
+    )
+    .await
+    .map_err(map_db_err)?;
+    tx.commit()
+        .await
+        .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
+
+    Ok(Json(B4TrailersUpdateResponse {
+        item_id: item.id,
+        worktree_path: collection.worktree_path.display().to_string(),
+        trailers: collection.trailers,
+        community_count,
+        local_verified_count,
+        human_manual_count,
+        raw_output_summary: collection.raw_output_summary,
+        audit_id,
+        updated_at: now,
+    }))
+}

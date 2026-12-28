@@ -1,6 +1,10 @@
 import type {
   AgentRunDto,
   AgentSuggestionsResponse,
+  AuthorIterationRequest,
+  AuthorIterationResultDto,
+  B4TrailersUpdateRequest,
+  B4TrailersUpdateResponse,
   BuildRecipeDto,
   BuildRunListResponse,
   CancelEnsembleRunResponse,
@@ -69,6 +73,8 @@ import type {
 import {
   decodeAgentRun,
   decodeAgentSuggestionsResponse,
+  decodeAuthorIterationResult,
+  decodeB4TrailersUpdateResponse,
   decodeBuildRecipe,
   decodeBuildRecipeList,
   decodeBuildRunListResponse,
@@ -726,6 +732,30 @@ export class CorantoApiClient {
       "POST",
       `/items/${encodeURIComponent(itemId)}/builds`,
       decodeVerificationRun,
+      payload,
+    );
+  }
+
+  iterateAuthor(
+    itemId: string,
+    payload: AuthorIterationRequest,
+  ): Promise<AuthorIterationResultDto> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/author/iterate`,
+      decodeAuthorIterationResult,
+      payload,
+    );
+  }
+
+  syncB4Trailers(
+    itemId: string,
+    payload: B4TrailersUpdateRequest = { explicit_confirm: false },
+  ): Promise<B4TrailersUpdateResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/author/trailers/update`,
+      decodeB4TrailersUpdateResponse,
       payload,
     );
   }

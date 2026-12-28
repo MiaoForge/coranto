@@ -1219,6 +1219,25 @@ pub async fn upsert_draft_tx(
     Ok(())
 }
 
+pub async fn get_draft_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    draft_id: &str,
+) -> Result<Option<DraftRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+               subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
+               trim_context, trailers_json, updated_at
+        FROM drafts
+        WHERE id = ?1
+        "#,
+    )
+    .bind(draft_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(draft_from_row).transpose()
+}
+
 pub async fn get_draft(pool: &SqlitePool, draft_id: &str) -> Result<Option<DraftRecord>, DbError> {
     let row = sqlx::query(
         r#"
@@ -1232,31 +1251,29 @@ pub async fn get_draft(pool: &SqlitePool, draft_id: &str) -> Result<Option<Draft
     .bind(draft_id)
     .fetch_optional(pool)
     .await?;
+    row.map(draft_from_row).transpose()
+}
 
-    match row {
-        Some(row) => {
-            let protocol_raw: String = row.try_get("protocol")?;
-            let trim_context: i64 = row.try_get("trim_context")?;
-            Ok(Some(DraftRecord {
-                id: row.try_get("id")?,
-                item_id: row.try_get("item_id")?,
-                protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
-                target_revision: row.try_get("target_revision")?,
-                target_message_id: row.try_get("target_message_id")?,
-                reply_to_addr: row.try_get("reply_to_addr")?,
-                subject: row.try_get("subject")?,
-                to_json: row.try_get("to_json")?,
-                cc_json: row.try_get("cc_json")?,
-                review_decision: row.try_get("review_decision")?,
-                body_text: row.try_get("body_text")?,
-                inline_comments_json: row.try_get("inline_comments_json")?,
-                trim_context: trim_context != 0,
-                trailers_json: row.try_get("trailers_json")?,
-                updated_at: row.try_get("updated_at")?,
-            }))
-        }
-        None => Ok(None),
-    }
+fn draft_from_row(row: sqlx::sqlite::SqliteRow) -> Result<DraftRecord, DbError> {
+    let protocol_raw: String = row.try_get("protocol")?;
+    let trim_context: i64 = row.try_get("trim_context")?;
+    Ok(DraftRecord {
+        id: row.try_get("id")?,
+        item_id: row.try_get("item_id")?,
+        protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+        target_revision: row.try_get("target_revision")?,
+        target_message_id: row.try_get("target_message_id")?,
+        reply_to_addr: row.try_get("reply_to_addr")?,
+        subject: row.try_get("subject")?,
+        to_json: row.try_get("to_json")?,
+        cc_json: row.try_get("cc_json")?,
+        review_decision: row.try_get("review_decision")?,
+        body_text: row.try_get("body_text")?,
+        inline_comments_json: row.try_get("inline_comments_json")?,
+        trim_context: trim_context != 0,
+        trailers_json: row.try_get("trailers_json")?,
+        updated_at: row.try_get("updated_at")?,
+    })
 }
 
 pub async fn set_file_viewed_tx(

@@ -1,0 +1,569 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use coranto_acp::{AcpClient, AcpClientConfig, MockAcpTransport, MockPromptStep};
+use coranto_author::{AuthorError, AuthorPermissionGuard, VerifyHook};
+use coranto_core::{
+    AuditEventKind, AuthorIterationRequest, AuthorIterationResultDto, B4TrailersUpdateRequest,
+    B4TrailersUpdateResponse, CreateSessionRequest, ItemRole, ProtocolKind, TrailerProvenance,
+    TriageState, WorktreeStatus,
+};
+use coranto_db::store::{upsert_item_tx, upsert_mail_message_tx, upsert_repository_tx};
+use coranto_db::worktree::upsert_worktree_tx;
+use coranto_db::{ItemRecord, MailMessageRecord, RepositoryRecord, WorktreeRecord};
+use corantod::handlers_author::AuthorAgentFactory;
+use corantod::{start_server, DaemonConfig, DaemonHandle};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+type PreEditHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+struct ScriptedAuthorAgentFactory {
+    steps: Vec<MockPromptStep>,
+    pre_edit: Option<PreEditHook>,
+    handles: Mutex<Vec<coranto_acp::MockAcpHandle>>,
+}
+
+impl ScriptedAuthorAgentFactory {
+    fn new(steps: Vec<MockPromptStep>, pre_edit: Option<PreEditHook>) -> Self {
+        Self {
+            steps,
+            pre_edit,
+            handles: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl AuthorAgentFactory for ScriptedAuthorAgentFactory {
+    fn open_client(
+        &self,
+        worktree_path: &Path,
+        guard: AuthorPermissionGuard,
+    ) -> Result<AcpClient, AuthorError> {
+        if let Some(ref edit) = self.pre_edit {
+            edit(worktree_path);
+        }
+        let transport = MockAcpTransport::new("author-sess").with_steps(self.steps.clone());
+        let (client, handle) =
+            AcpClient::from_mock(transport, Arc::new(guard), AcpClientConfig::default());
+        self.handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle);
+        Ok(client)
+    }
+}
+
+fn run_git(cwd: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .current_dir(cwd)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .expect("spawn git");
+    assert!(status.success(), "git {args:?} failed");
+}
+
+fn write_executable(path: &Path, content: &str) {
+    fs::write(path, content).expect("write script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).expect("chmod");
+    }
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, String, Vec<(String, String)>) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+        addr.port()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+
+    stream.write_all(req.as_bytes()).await.expect("write");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n").expect("http response split");
+    let mut lines = head.lines();
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("parse status");
+    let resp_headers = lines
+        .filter_map(|l| {
+            l.split_once(':')
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        })
+        .collect();
+    (status, resp_body.to_owned(), resp_headers)
+}
+
+async fn authenticate(handle: &DaemonHandle) -> (String, String) {
+    let addr = handle.addr();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let body = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: handle.bootstrap_secret().to_owned(),
+    })
+    .expect("json");
+    let (status, resp_body, headers) = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Origin", &origin)],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200, "auth failed: {resp_body}");
+    let cookie = headers
+        .iter()
+        .find(|(k, _)| k == "set-cookie")
+        .map(|(_, v)| v.split(';').next().unwrap_or(v).to_owned())
+        .expect("session cookie");
+    let json: serde_json::Value = serde_json::from_str(&resp_body).expect("parse session");
+    let csrf = json["csrf_token"].as_str().expect("csrf").to_owned();
+    (cookie, csrf)
+}
+
+fn setup_repo_and_worktree(
+    tmp: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let repo_dir = tmp.join("repo");
+    let wt_root = tmp.join("wt");
+    let wt_path = wt_root.join("linux").join("ml-authored-1");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    fs::create_dir_all(wt_path.parent().expect("parent")).expect("wt parent");
+
+    run_git(&repo_dir, &["init"]);
+    run_git(&repo_dir, &["config", "user.name", "Test Author"]);
+    run_git(&repo_dir, &["config", "user.email", "author@example.org"]);
+    run_git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    fs::write(repo_dir.join("driver.c"), "int probe(void) { return 0; }\n").expect("write");
+    run_git(&repo_dir, &["add", "driver.c"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_path.to_str().expect("utf8"),
+            "HEAD",
+        ],
+    );
+    (repo_dir, wt_root, wt_path)
+}
+
+async fn seed_authored_ml_item(
+    handle: &DaemonHandle,
+    repo_dir: &Path,
+    wt_path: &Path,
+    role: ItemRole,
+) {
+    let mut tx = handle.db().begin().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-linux".to_owned(),
+            slug: "linux".to_owned(),
+            display_name: "Linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: Some(0),
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        },
+    )
+    .await
+    .expect("repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "ml-authored-1".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "series-1".to_owned(),
+            role,
+            title: "riscv: fix probe return code".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: Some("ada@example.org".to_owned()),
+            latest_revision: "v3".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_100,
+        },
+    )
+    .await
+    .expect("item");
+    upsert_mail_message_tx(
+        &mut tx,
+        &MailMessageRecord {
+            id: "m1".to_owned(),
+            item_id: "ml-authored-1".to_owned(),
+            message_id: "reply-1@example.org".to_owned(),
+            in_reply_to: None,
+            references_json: "[]".to_owned(),
+            series_version: Some(3),
+            patch_index: None,
+            patch_total: None,
+            from_name: "Palmer Dabbelt".to_owned(),
+            from_addr: "palmer@dabbelt.com".to_owned(),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            subject: "Re: [PATCH v3 1/1] riscv: fix probe return code".to_owned(),
+            body_text: "Please return -EINVAL on error in driver.c:1.".to_owned(),
+            raw_headers_json: r#"{"is_reply":true}"#.to_owned(),
+            sent_at: 1_700_000_050,
+            created_at: 1_700_000_050,
+        },
+    )
+    .await
+    .expect("mail");
+    upsert_worktree_tx(
+        &mut tx,
+        &WorktreeRecord {
+            id: "wt-1".to_owned(),
+            item_id: "ml-authored-1".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            path: wt_path.display().to_string(),
+            base_commit: "deadbeef".to_owned(),
+            applied_revision: "v3".to_owned(),
+            status: WorktreeStatus::Ready,
+            disk_bytes: 1024,
+            last_used_at: 1_700_000_100,
+            created_at: 1_700_000_100,
+            updated_at: 1_700_000_100,
+        },
+    )
+    .await
+    .expect("wt");
+    tx.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn author_iterate_persists_draft_audit_and_b4_trailers_preserves_provenance() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (repo_dir, wt_root, wt_path) = setup_repo_and_worktree(dir.path());
+
+    let verify_script = dir.path().join("verify.sh");
+    write_executable(
+        &verify_script,
+        "#!/bin/sh\necho 'unit tests passed'\nexit 0\n",
+    );
+
+    let mock_b4 = dir.path().join("mock-b4");
+    write_executable(
+        &mock_b4,
+        r#"#!/bin/sh
+echo "Reviewed-by: Palmer Dabbelt <palmer@dabbelt.com>"
+echo "Acked-by: Guo Ren <guoren@kernel.org>"
+echo "Tested-by: Community Lab <lab@linux.org>"
+"#,
+    );
+
+    let factory = Arc::new(ScriptedAuthorAgentFactory::new(
+        vec![MockPromptStep::TextChunk {
+            text: "Updated driver.c to return -EINVAL on invalid input.".to_owned(),
+            is_thought: false,
+        }],
+        Some(Arc::new(|wt: &Path| {
+            fs::write(wt.join("driver.c"), "int probe(void) { return -22; }\n")
+                .expect("agent edit");
+        })),
+    ));
+
+    let cfg = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        db_path: Some(dir.path().join("coranto.db")),
+        worktree_root: Some(wt_root),
+        b4_bin: mock_b4,
+        author_verify_hook: VerifyHook::Command {
+            program: verify_script,
+            args: Vec::new(),
+            label: "kernel self-test".to_owned(),
+            timeout: Duration::from_secs(10),
+        },
+        author_agent_factory: Some(factory),
+        ..DaemonConfig::default()
+    };
+
+    let handle = start_server(cfg).await.expect("start server");
+    seed_authored_ml_item(&handle, &repo_dir, &wt_path, ItemRole::Authored).await;
+    let (cookie, csrf) = authenticate(&handle).await;
+    let origin = format!("http://127.0.0.1:{}", handle.addr().port());
+
+    let iter_req = serde_json::to_string(&AuthorIterationRequest {
+        selected_feedback_ids: vec!["mail:m1".to_owned()],
+        extra_instruction: None,
+        explicit_confirm: false,
+    })
+    .expect("req json");
+
+    let (status, body, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &iter_req,
+    )
+    .await;
+    assert_eq!(status, 200, "iterate failed: {body}");
+    let res: AuthorIterationResultDto = serde_json::from_str(&body).expect("decode result");
+    assert_eq!(res.version_bump.previous_revision, "v3");
+    assert_eq!(res.version_bump.next_revision, "v4");
+    assert!(res.changelog_text.contains("Changes since v3:"));
+    assert!(res.changelog_text.contains("Palmer Dabbelt"));
+    assert!(res.never_pushed_or_sent);
+    assert_eq!(
+        res.verification.as_ref().map(|v| v.provenance),
+        Some(TrailerProvenance::LocalDaemonVerified)
+    );
+
+    // Verify SQLite draft and audit_log entries exist.
+    let draft = handle
+        .db()
+        .get_draft(&res.draft_id)
+        .await
+        .expect("get draft")
+        .expect("draft exists");
+    assert_eq!(draft.target_revision.as_deref(), Some("v4"));
+    assert!(draft.body_text.contains("Changes since v3:"));
+
+    let logs = handle.db().list_audit_logs().await.expect("audit logs");
+    assert!(logs
+        .iter()
+        .any(|l| l.event_type == AuditEventKind::AiSuggestion.as_str()));
+    assert!(logs.iter().any(
+        |l| l.event_type == AuditEventKind::AuthorIterationRun.as_str() && l.actor == "daemon"
+    ));
+    // Automated prefill must NOT forge a HumanDraftEdit with actor "human".
+    assert!(!logs
+        .iter()
+        .any(|l| l.event_type == AuditEventKind::HumanDraftEdit.as_str()));
+
+    // Trigger second iteration and verify non-destructive draft merge preserves prior human edits!
+    let mut tx = handle.db().begin().await.expect("begin draft edit");
+    coranto_db::store::upsert_draft_tx(
+        &mut tx,
+        &coranto_db::DraftRecord {
+            id: res.draft_id.clone(),
+            item_id: "ml-authored-1".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            target_revision: Some("v4".to_owned()),
+            target_message_id: Some("root@example.org".to_owned()),
+            reply_to_addr: Some("list@example.org".to_owned()),
+            subject: Some("Custom human subject".to_owned()),
+            to_json: r#"["maintainer@example.org"]"#.to_owned(),
+            cc_json: r#"["list@example.org"]"#.to_owned(),
+            review_decision: None,
+            body_text: "My hand-written intro paragraph.".to_owned(),
+            inline_comments_json: r#"[{"line":1}]"#.to_owned(),
+            trim_context: true,
+            trailers_json: r#"["Acked-by: Human"]"#.to_owned(),
+            updated_at: 1_700_000_200,
+        },
+    )
+    .await
+    .expect("seed human draft");
+    tx.commit().await.expect("commit human draft");
+
+    let (status_merge, body_merge, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &iter_req,
+    )
+    .await;
+    assert_eq!(status_merge, 200, "second iterate failed: {body_merge}");
+    let merged_draft = handle
+        .db()
+        .get_draft(&res.draft_id)
+        .await
+        .expect("get merged")
+        .expect("exists");
+    assert_eq!(
+        merged_draft.subject.as_deref(),
+        Some("Custom human subject")
+    );
+    assert_eq!(merged_draft.to_json, r#"["maintainer@example.org"]"#);
+    assert_eq!(merged_draft.cc_json, r#"["list@example.org"]"#);
+    assert_eq!(merged_draft.inline_comments_json, r#"[{"line":1}]"#);
+    assert_eq!(merged_draft.trailers_json, r#"["Acked-by: Human"]"#);
+    assert!(merged_draft.trim_context);
+    assert!(merged_draft
+        .body_text
+        .contains("My hand-written intro paragraph."));
+    assert!(merged_draft.body_text.contains("Changes since v3:"));
+
+    // Reset modified driver.c so b4 trailers -u runs on a clean worktree.
+    run_git(&wt_path, &["checkout", "--", "driver.c"]);
+
+    // Trigger b4 trailers -u update.
+    let b4_req = serde_json::to_string(&B4TrailersUpdateRequest::default()).expect("b4 req");
+    let (b4_status, b4_body, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/trailers/update",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &b4_req,
+    )
+    .await;
+    assert_eq!(b4_status, 200, "b4 failed: {b4_body}");
+    let b4_res: B4TrailersUpdateResponse = serde_json::from_str(&b4_body).expect("decode b4");
+    assert_eq!(b4_res.community_count, 3);
+    assert_eq!(b4_res.local_verified_count, 0);
+    assert!(b4_res
+        .trailers
+        .iter()
+        .all(|t| t.provenance == TrailerProvenance::CommunityCollectedViaB4));
+
+    let logs_after = handle
+        .db()
+        .list_audit_logs()
+        .await
+        .expect("audit logs after");
+    assert!(logs_after
+        .iter()
+        .any(|l| l.event_type == AuditEventKind::B4TrailersCollected.as_str()));
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn author_iterate_blocks_non_authored_without_confirm_and_rejects_git_push() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (repo_dir, wt_root, wt_path) = setup_repo_and_worktree(dir.path());
+
+    let factory = Arc::new(ScriptedAuthorAgentFactory::new(
+        vec![MockPromptStep::RequestPermission {
+            request_id: "p-push".to_owned(),
+            tool_call_id: "tc-push".to_owned(),
+            title: "Push branch".to_owned(),
+            command: "git push origin HEAD".to_owned(),
+            paths: Vec::new(),
+        }],
+        None,
+    ));
+
+    let cfg = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        db_path: Some(dir.path().join("coranto.db")),
+        worktree_root: Some(wt_root),
+        author_agent_factory: Some(factory),
+        ..DaemonConfig::default()
+    };
+
+    let handle = start_server(cfg).await.expect("start server");
+    seed_authored_ml_item(&handle, &repo_dir, &wt_path, ItemRole::ToReview).await;
+    let (cookie, csrf) = authenticate(&handle).await;
+    let origin = format!("http://127.0.0.1:{}", handle.addr().port());
+
+    let unconfirmed_req = serde_json::to_string(&AuthorIterationRequest {
+        selected_feedback_ids: Vec::new(),
+        extra_instruction: Some("Try fixing".to_owned()),
+        explicit_confirm: false,
+    })
+    .expect("json");
+    let (status1, body1, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &unconfirmed_req,
+    )
+    .await;
+    assert_eq!(status1, 403, "expected 403 for unconfirmed role: {body1}");
+    assert!(body1.contains("authored_role_required"));
+
+    let confirmed_req = serde_json::to_string(&AuthorIterationRequest {
+        selected_feedback_ids: Vec::new(),
+        extra_instruction: Some("Try fixing".to_owned()),
+        explicit_confirm: true,
+    })
+    .expect("json");
+    let (status2, body2, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &confirmed_req,
+    )
+    .await;
+    assert_eq!(status2, 403, "expected 403 for git push: {body2}");
+    assert!(body2.contains("author_gate_blocked"));
+
+    // Confirm blocked attempt is recorded in audit_log!
+    let logs = handle.db().list_audit_logs().await.expect("audit logs");
+    assert!(logs.iter().any(|l| {
+        l.event_type == AuditEventKind::AuthorIterationRun.as_str()
+            && l.payload_json.contains("gate_blocked")
+    }));
+
+    // b4 trailers -u also requires authored role or explicit_confirm=true.
+    let b4_unconfirmed = serde_json::to_string(&B4TrailersUpdateRequest::default()).expect("json");
+    let (status3, body3, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/trailers/update",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &b4_unconfirmed,
+    )
+    .await;
+    assert_eq!(status3, 403, "expected 403 for unconfirmed b4: {body3}");
+    assert!(body3.contains("authored_role_required"));
+
+    handle.shutdown().await.expect("shutdown");
+}

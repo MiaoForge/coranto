@@ -320,6 +320,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "coranto-author"
+version = "0.1.0"
+dependencies = [
+ "coranto-acp",
+ "coranto-cli",
+ "coranto-core",
+ "coranto-sandbox",
+ "coranto-worktree",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "coranto-build"
 version = "0.1.0"
 dependencies = [
@@ -519,6 +538,7 @@ dependencies = [
  "clap",
  "coranto-acp",
  "coranto-approval",
+ "coranto-author",
  "coranto-build",
  "coranto-cli",
  "coranto-core",

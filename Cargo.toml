@@ -13,6 +13,7 @@ members = [
   "crates/coranto-pty",
   "crates/coranto-worktree",
   "crates/coranto-approval",
+  "crates/coranto-author",
   "crates/coranto-build",
   "crates/coranto-outbound-github",
   "crates/coranto-series",

@@ -453,7 +453,7 @@ fn is_failing_conclusion(conclusion: Option<&str>) -> bool {
     )
 }
 
-async fn build_author_checklist(
+pub(crate) async fn build_author_checklist(
     state: &AppState,
     item: &InboxItemRow,
 ) -> Result<AuthorFeedbackChecklistDto, HttpError> {

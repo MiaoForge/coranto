@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod api;
+pub mod author;
 pub mod build;
 pub mod diff;
 pub mod domain;
@@ -23,6 +24,11 @@ pub use acp::{
 pub use api::{
     ApiErrorBody, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo,
     SessionInfo, API_VERSION,
+};
+pub use author::{
+    AuthorFeedbackSelectionDto, AuthorIterationRequest, AuthorIterationResultDto,
+    AuthorVerificationOutcomeDto, AuthorVersionBumpDto, B4TrailersUpdateRequest,
+    B4TrailersUpdateResponse, CollectedTrailerDto, TrailerProvenance,
 };
 pub use build::{
     evaluate_tested_by_eligibility, format_recipe_command_summary, is_credential_env_key,
