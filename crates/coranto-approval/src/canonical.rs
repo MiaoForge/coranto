@@ -52,6 +52,9 @@ pub fn canonical_payload_sha256(payload: &OutboundPayloadDto) -> String {
             cc,
             trailers,
             target_revision,
+            total_patches,
+            in_reply_to,
+            references,
         } => {
             write_tag(&mut hasher, b"mailing_list_series");
             write_field(&mut hasher, b"item_id", |h| write_str(h, item_id));
@@ -64,6 +67,15 @@ pub fn canonical_payload_sha256(payload: &OutboundPayloadDto) -> String {
             write_field(&mut hasher, b"trailers", |h| write_trailers(h, trailers));
             write_field(&mut hasher, b"target_revision", |h| {
                 write_opt_str(h, target_revision.as_deref())
+            });
+            write_field(&mut hasher, b"total_patches", |h| {
+                write_opt_u32(h, *total_patches)
+            });
+            write_field(&mut hasher, b"in_reply_to", |h| {
+                write_opt_str(h, in_reply_to.as_deref())
+            });
+            write_field(&mut hasher, b"references", |h| {
+                write_str_slice(h, references)
             });
         }
         OutboundPayloadDto::GithubPrReview {

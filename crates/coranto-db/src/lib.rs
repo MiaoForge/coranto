@@ -11,6 +11,7 @@ pub mod error;
 pub mod github_review;
 pub mod inbox;
 pub mod models;
+pub mod outbound_mail;
 pub mod search;
 pub mod store;
 pub mod worktree;
@@ -23,6 +24,7 @@ pub use models::{
     PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord, RepositoryRecord, SearchHit,
     SubscriptionRecord, VerificationRunRecord, VerificationRunStepRecord, WorktreeRecord,
 };
+pub use outbound_mail::{OutboundMailDeliveryMessageRecord, OutboundMailDeliveryRecord};
 pub use search::sanitize_fts_query;
 pub use store::{sha256_bytes_hex, sha256_hex};
 
@@ -293,6 +295,19 @@ impl Database {
 
     pub async fn list_audit_logs(&self) -> Result<Vec<AuditLogRecord>, DbError> {
         store::list_audit_logs(&self.pool).await
+    }
+
+    pub async fn list_outbound_mail_deliveries_for_item(
+        &self,
+        item_id: &str,
+    ) -> Result<
+        Vec<(
+            OutboundMailDeliveryRecord,
+            Vec<OutboundMailDeliveryMessageRecord>,
+        )>,
+        DbError,
+    > {
+        outbound_mail::list_deliveries_for_item(&self.pool, item_id).await
     }
 
     pub async fn list_worktrees(&self) -> Result<Vec<WorktreeRecord>, DbError> {

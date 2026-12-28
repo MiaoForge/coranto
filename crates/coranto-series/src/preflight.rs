@@ -91,6 +91,9 @@ pub fn build_series_payload(
         cc: cover_letter.cc.clone(),
         trailers: cover_letter.trailers.clone(),
         target_revision,
+        total_patches: None,
+        in_reply_to: None,
+        references: Vec::new(),
     })
 }
 

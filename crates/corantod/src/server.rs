@@ -20,6 +20,7 @@ use coranto_core::{
 use coranto_db::{default_db_path, Database};
 use coranto_mcp::{AgentSessionCoordinator, McpServer};
 use coranto_outbound_github::{GithubReviewSubmitConfig, GithubReviewSubmitter};
+use coranto_outbound_mail::{OutboundMailConfig, OutboundMailSender};
 use coranto_pty::{PtyConfig, PtyManager};
 use coranto_worktree::{
     default_worktree_root, ActiveWorktreeLeases, WorktreeConfig, WorktreeManager,
@@ -71,6 +72,9 @@ use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handle
 use crate::handlers_outbound_github::{
     list_github_review_submissions_handler, submit_github_pr_review_handler,
 };
+use crate::handlers_outbound_mail::{
+    list_item_outbound_mail_deliveries_handler, send_outbound_mail_handler,
+};
 use crate::handlers_reply::{
     delete_reply_draft_handler, dry_run_reply_draft_handler, get_reply_draft_handler,
     put_reply_draft_handler,
@@ -110,6 +114,7 @@ pub struct AppState {
     pub author_agent_factory: Arc<dyn AuthorAgentFactory>,
     pub db: Database,
     pub approval_tokens: ApprovalTokenStore,
+    pub outbound_mail: OutboundMailSender,
     pub events: EventBus,
     pub sync: SyncManager,
     pub worktrees: WorktreeManager,
@@ -286,6 +291,15 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         },
         cli_runner.clone(),
     );
+    let outbound_mail = OutboundMailSender::new(
+        db.clone(),
+        cli_runner.clone(),
+        OutboundMailConfig {
+            git_bin: config.git_bin.clone(),
+            b4_bin: config.b4_bin.clone(),
+            timeout: config.cli_timeout,
+        },
+    );
 
     let worktree_root = match config.worktree_root {
         Some(path) => path,
@@ -334,6 +348,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             .unwrap_or_else(default_author_agent_factory),
         db: db.clone(),
         approval_tokens: ApprovalTokenStore::new(db.clone()),
+        outbound_mail,
         events,
         sync,
         worktrees: worktrees.clone(),
@@ -577,6 +592,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/items/:item_id/outbound/github/submissions",
             get(list_github_review_submissions_handler),
+        )
+        .route("/outbound/mail/send", post(send_outbound_mail_handler))
+        .route(
+            "/items/:item_id/outbound/mail/deliveries",
+            get(list_item_outbound_mail_deliveries_handler),
         )
         .route("/export", get(export_state_handler))
         .route("/pty/ws", get(pty_ws_handler))

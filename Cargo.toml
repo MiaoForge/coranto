@@ -16,6 +16,7 @@ members = [
   "crates/coranto-author",
   "crates/coranto-build",
   "crates/coranto-outbound-github",
+  "crates/coranto-outbound-mail",
   "crates/coranto-series",
   "crates/corantod",
 ]

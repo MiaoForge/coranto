@@ -37,6 +37,10 @@ fn map_approval_error(err: ApprovalError) -> HttpError {
         ApprovalError::PayloadMismatch => {
             HttpError::conflict("payload_sha256_mismatch", err.to_string())
         }
+        ApprovalError::ItemMismatch => HttpError::conflict("token_item_mismatch", err.to_string()),
+        ApprovalError::ActionMismatch => {
+            HttpError::conflict("token_action_mismatch", err.to_string())
+        }
         other => HttpError::internal("approval_error", other.to_string()),
     }
 }

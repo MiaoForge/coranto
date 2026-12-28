@@ -130,6 +130,9 @@ fn sample_ml_series() -> OutboundPayloadDto {
             value: "Maintainer <m@example.org>".to_owned(),
         }],
         target_revision: Some("v3".to_owned()),
+        total_patches: None,
+        in_reply_to: None,
+        references: vec![],
     }
 }
 
