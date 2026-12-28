@@ -12,7 +12,7 @@ CREATE TABLE outbound_mail_deliveries (
   payload_sha256 TEXT NOT NULL,
   approval_token_id TEXT NOT NULL UNIQUE REFERENCES approval_tokens(id) ON DELETE RESTRICT,
   status TEXT NOT NULL
-    CHECK (status IN ('in_progress', 'sent', 'partial_failure', 'failed')),
+    CHECK (status IN ('in_progress', 'sent', 'partial_failure', 'indeterminate', 'failed')),
   total_messages INTEGER NOT NULL CHECK (total_messages >= 1),
   sent_count INTEGER NOT NULL DEFAULT 0,
   failed_count INTEGER NOT NULL DEFAULT 0,
@@ -30,7 +30,7 @@ CREATE TABLE outbound_mail_delivery_messages (
   subject TEXT NOT NULL,
   recipients_json TEXT NOT NULL,
   status TEXT NOT NULL
-    CHECK (status IN ('pending', 'sent', 'failed', 'skipped_after_failure')),
+    CHECK (status IN ('pending', 'sent', 'indeterminate', 'failed', 'skipped_after_failure')),
   transport_output TEXT,
   error_message TEXT,
   sent_at INTEGER,
@@ -45,4 +45,4 @@ CREATE INDEX idx_outbound_mail_deliveries_payload_status
 
 CREATE UNIQUE INDEX idx_outbound_mail_deliveries_active_payload
   ON outbound_mail_deliveries (payload_sha256)
-  WHERE status IN ('in_progress', 'sent', 'partial_failure');
+  WHERE status IN ('in_progress', 'sent', 'partial_failure', 'indeterminate');

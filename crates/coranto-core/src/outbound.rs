@@ -490,6 +490,7 @@ pub enum OutboundMailDeliveryStatus {
     InProgress,
     Sent,
     PartialFailure,
+    Indeterminate,
     Failed,
 }
 
@@ -499,6 +500,7 @@ impl OutboundMailDeliveryStatus {
             Self::InProgress => "in_progress",
             Self::Sent => "sent",
             Self::PartialFailure => "partial_failure",
+            Self::Indeterminate => "indeterminate",
             Self::Failed => "failed",
         }
     }
@@ -518,6 +520,7 @@ impl FromStr for OutboundMailDeliveryStatus {
             "in_progress" => Ok(Self::InProgress),
             "sent" => Ok(Self::Sent),
             "partial_failure" => Ok(Self::PartialFailure),
+            "indeterminate" => Ok(Self::Indeterminate),
             "failed" => Ok(Self::Failed),
             other => Err(format!("unknown outbound mail delivery status `{other}`")),
         }
@@ -530,6 +533,7 @@ impl FromStr for OutboundMailDeliveryStatus {
 pub enum OutboundMailMessageStatus {
     Pending,
     Sent,
+    Indeterminate,
     Failed,
     SkippedAfterFailure,
 }
@@ -539,6 +543,7 @@ impl OutboundMailMessageStatus {
         match self {
             Self::Pending => "pending",
             Self::Sent => "sent",
+            Self::Indeterminate => "indeterminate",
             Self::Failed => "failed",
             Self::SkippedAfterFailure => "skipped_after_failure",
         }
@@ -558,6 +563,7 @@ impl FromStr for OutboundMailMessageStatus {
         match s {
             "pending" => Ok(Self::Pending),
             "sent" => Ok(Self::Sent),
+            "indeterminate" => Ok(Self::Indeterminate),
             "failed" => Ok(Self::Failed),
             "skipped_after_failure" => Ok(Self::SkippedAfterFailure),
             other => Err(format!("unknown outbound mail message status `{other}`")),

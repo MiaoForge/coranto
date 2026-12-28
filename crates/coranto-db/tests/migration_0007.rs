@@ -467,5 +467,59 @@ async fn merge_items_tx_reparents_outbound_mail_deliveries_without_data_loss() {
     assert_eq!(primary_deliveries[0].1.len(), 1);
     assert_eq!(primary_deliveries[0].1[0].id, "dlv-merge-m0");
 
+    // Verify `indeterminate` is accepted in both tables and blocks duplicate
+    // active payload_sha256 rows via idx_outbound_mail_deliveries_active_payload.
+    sqlx::query(
+        r#"
+        INSERT INTO approval_tokens (
+          id, token_hash, item_id, protocol, action_kind, payload_sha256,
+          created_at, expires_at, consumed_at, created_by_session_id
+        ) VALUES
+          ('atok-ind-1', 'hash-ind-1', 'item-cover', 'mailing_list', 'mailing_list_reply', 'sha-ind', 400, 999, 410, 'sess'),
+          ('atok-ind-2', 'hash-ind-2', 'item-cover', 'mailing_list', 'mailing_list_reply', 'sha-ind', 400, 999, 420, 'sess')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed indeterminate tokens");
+
+    sqlx::query(
+        r#"
+        INSERT INTO outbound_mail_deliveries (
+          id, item_id, action_kind, transport, payload_sha256, approval_token_id,
+          status, total_messages, sent_count, failed_count, created_at, updated_at
+        ) VALUES ('dlv-ind-1', 'item-cover', 'mailing_list_reply', 'git_send_email', 'sha-ind', 'atok-ind-1', 'indeterminate', 1, 0, 0, 410, 410)
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("insert indeterminate delivery");
+
+    sqlx::query(
+        r#"
+        INSERT INTO outbound_mail_delivery_messages (
+          id, delivery_id, sequence_index, label, subject, recipients_json, status
+        ) VALUES ('dlv-ind-1-m0', 'dlv-ind-1', 0, 'reply', 'Re: ambig', '["a@example.org"]', 'indeterminate')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("insert indeterminate message");
+
+    let dup_ind = sqlx::query(
+        r#"
+        INSERT INTO outbound_mail_deliveries (
+          id, item_id, action_kind, transport, payload_sha256, approval_token_id,
+          status, total_messages, created_at, updated_at
+        ) VALUES ('dlv-ind-2', 'item-cover', 'mailing_list_reply', 'git_send_email', 'sha-ind', 'atok-ind-2', 'in_progress', 1, 420, 420)
+        "#,
+    )
+    .execute(db.pool())
+    .await;
+    assert!(
+        dup_ind.is_err(),
+        "indeterminate delivery must block duplicate active payload_sha256"
+    );
+
     db.close().await;
 }

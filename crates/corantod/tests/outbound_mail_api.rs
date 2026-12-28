@@ -860,3 +860,157 @@ async fn outbound_mail_http_blocks_mutations_injections_and_unverified_tested_by
     assert!(!calls_log.exists(), "mock binary must never be called");
     handle.shutdown().await.expect("shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outbound_mail_http_timeout_marks_indeterminate_and_blocks_retry() {
+    let script_dir = tempfile::tempdir().expect("script tempdir");
+    let calls_log = script_dir.path().join("calls.log");
+    let mock_git = write_mock_script(
+        script_dir.path(),
+        "mock-git-hang",
+        &format!(
+            r#"
+echo "invoked" >> "{0}"
+exec sleep 5
+"#,
+            calls_log.display()
+        ),
+    );
+    let mock_b4 = write_mock_script(script_dir.path(), "mock-b4-unused", "exit 99");
+
+    let dir = tempfile::tempdir().expect("daemon tempdir");
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        allow_non_loopback: false,
+        static_dir: dir.path().join("missing-static"),
+        bootstrap_secret: Some("test-timeout-secret".to_owned()),
+        session_ttl: Duration::from_secs(300),
+        db_path: Some(dir.path().join("coranto.db")),
+        worktree_root: Some(dir.path().join("wt")),
+        trusted_origins: Vec::new(),
+        git_bin: mock_git,
+        b4_bin: mock_b4,
+        cli_timeout: Duration::from_millis(150),
+        ..DaemonConfig::default()
+    };
+    let handle = start_server(config).await.expect("start server");
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux RISC-V".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: Some(0),
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    )
+    .await
+    .expect("upsert repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-ml-1".to_owned(),
+            repo_id: "repo-ml".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "ml:1".to_owned(),
+            role: ItemRole::ToReview,
+            title: "riscv: fix trap".to_owned(),
+            author_name: "Alice".to_owned(),
+            author_email: Some("alice@example.org".to_owned()),
+            latest_revision: "v1".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    )
+    .await
+    .expect("upsert item");
+    tx.commit().await.expect("commit");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(addr, handle.bootstrap_secret()).await;
+    let reply = OutboundPayloadDto::MailingListReply {
+        item_id: "item-ml-1".to_owned(),
+        subject: "Re: [PATCH] riscv: fix trap".to_owned(),
+        in_reply_to: Some("<orig@example.org>".to_owned()),
+        references: vec![],
+        to: vec!["alice@example.org".to_owned()],
+        cc: vec![],
+        body_72col: "Looks good.".to_owned(),
+        trailers: vec![],
+        target_revision: Some("v1".to_owned()),
+    };
+
+    let tok_1 = dry_run_and_approve(addr, &origin, &cookie, &csrf, &reply).await;
+    let body_1 = serde_json::to_string(&SendOutboundMailRequest {
+        approval_token: tok_1.approval_token,
+        transport: OutboundMailTransport::GitSendEmail,
+        payload: reply.clone(),
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("serialize");
+    let resp_1 = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/send",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&body_1),
+    )
+    .await;
+    assert_eq!(resp_1.status, 200, "timeout response: {}", resp_1.body);
+    let parsed_1: SendOutboundMailResponse = serde_json::from_str(&resp_1.body).expect("json");
+    assert_eq!(
+        parsed_1.delivery.status,
+        OutboundMailDeliveryStatus::Indeterminate
+    );
+    assert_eq!(
+        parsed_1.delivery.messages[0].status,
+        OutboundMailMessageStatus::Indeterminate
+    );
+
+    // Subsequent retry with a fresh token MUST return 409 duplicate_or_partial_delivery_blocked.
+    let tok_2 = dry_run_and_approve(addr, &origin, &cookie, &csrf, &reply).await;
+    let body_2 = serde_json::to_string(&SendOutboundMailRequest {
+        approval_token: tok_2.approval_token,
+        transport: OutboundMailTransport::GitSendEmail,
+        payload: reply,
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("serialize");
+    let resp_2 = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/send",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&body_2),
+    )
+    .await;
+    assert_eq!(resp_2.status, 409, "retry must 409: {}", resp_2.body);
+    let retry_json: serde_json::Value = serde_json::from_str(&resp_2.body).expect("json");
+    assert_eq!(retry_json["code"], "duplicate_or_partial_delivery_blocked");
+    assert_eq!(retry_json["existing_delivery"]["status"], "indeterminate");
+    assert_eq!(
+        fs::read_to_string(&calls_log)
+            .expect("calls")
+            .lines()
+            .count(),
+        1
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}

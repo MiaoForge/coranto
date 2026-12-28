@@ -3,4 +3,4 @@
 /**
  * Aggregate lifecycle status of an outbound mailing list delivery.
  */
-export type OutboundMailDeliveryStatus = "in_progress" | "sent" | "partial_failure" | "failed";
+export type OutboundMailDeliveryStatus = "in_progress" | "sent" | "partial_failure" | "indeterminate" | "failed";

@@ -1207,3 +1207,133 @@ async fn rejects_mutations_replays_expiry_protocol_mismatch_and_header_injection
 
     db.close().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn timeout_persists_indeterminate_blocks_retry_and_refuses_resume() {
+    let (dir, db) = setup_db_and_item().await;
+    let calls = dir.path().join("calls.log");
+    let mock_git = write_mock_script(
+        dir.path(),
+        "mock-git-timeout",
+        &format!(
+            r#"
+echo "invoked" >> "{0}"
+exec sleep 5
+"#,
+            calls.display()
+        ),
+    );
+
+    let sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: mock_git,
+            b4_bin: PathBuf::from("/nonexistent-b4"),
+            timeout: Duration::from_millis(120),
+        },
+    );
+    let store = ApprovalTokenStore::new(db.clone());
+
+    // 1. Single reply timeout -> Indeterminate delivery & message, blocks retry.
+    let reply = sample_reply("item-1");
+    let tok_1 = issue_token(&store, &reply, 7000, 300).await;
+    let outcome = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_1,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &reply,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 7000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("timeout returns indeterminate outcome");
+    assert_eq!(
+        outcome.delivery.status,
+        OutboundMailDeliveryStatus::Indeterminate
+    );
+    assert_eq!(outcome.delivery.sent_count, 0);
+    assert_eq!(outcome.delivery.failed_count, 0);
+    assert_eq!(
+        outcome.messages[0].status,
+        OutboundMailMessageStatus::Indeterminate
+    );
+
+    // Retry with a brand-new token MUST be blocked without launching mock_git again.
+    let tok_2 = issue_token(&store, &reply, 7001, 300).await;
+    let retry_err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_2,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &reply,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 7001,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("retry after indeterminate must be blocked");
+    assert!(matches!(
+        retry_err,
+        OutboundMailError::DuplicateOrPartialDelivery { .. }
+    ));
+    assert_eq!(
+        fs::read_to_string(&calls).expect("calls").lines().count(),
+        1,
+        "mock binary must not be launched again after indeterminate reply"
+    );
+
+    // 2. First message of a series timing out -> Indeterminate, remaining skipped,
+    //    blind retry blocked, and resume_unsent_payload refuses to include it.
+    let series = sample_series("item-1");
+    let tok_s1 = issue_token(&store, &series, 7002, 300).await;
+    let s_outcome = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_s1,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &series,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 7002,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("series timeout returns indeterminate outcome");
+    assert_eq!(
+        s_outcome.delivery.status,
+        OutboundMailDeliveryStatus::Indeterminate
+    );
+    assert_eq!(
+        s_outcome.messages[0].status,
+        OutboundMailMessageStatus::Indeterminate
+    );
+    assert_eq!(
+        s_outcome.messages[1].status,
+        OutboundMailMessageStatus::SkippedAfterFailure
+    );
+    assert_eq!(
+        s_outcome.messages[2].status,
+        OutboundMailMessageStatus::SkippedAfterFailure
+    );
+
+    assert!(matches!(
+        resume_unsent_payload(&series, &s_outcome.messages),
+        Err(OutboundMailError::ResumeMismatch(ref msg)) if msg.contains("indeterminate")
+    ));
+
+    let logs = db.list_audit_logs().await.expect("audit logs");
+    assert!(logs
+        .iter()
+        .any(|l| l.event_type == AuditEventKind::OutboundDeliveryIndeterminate.as_str()));
+
+    db.close().await;
+}

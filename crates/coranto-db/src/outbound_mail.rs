@@ -43,7 +43,8 @@ pub struct OutboundMailDeliveryMessageRecord {
 }
 
 /// Finds the most recent delivery for `payload_sha256` whose status blocks a
-/// blind whole-batch retry (`in_progress`, `sent`, or `partial_failure`).
+/// blind whole-batch retry (`in_progress`, `sent`, `partial_failure`, or
+/// `indeterminate`).
 pub async fn find_blocking_delivery_by_payload_tx(
     tx: &mut Transaction<'_, Sqlite>,
     payload_sha256: &str,
@@ -55,7 +56,7 @@ pub async fn find_blocking_delivery_by_payload_tx(
                created_at, updated_at
         FROM outbound_mail_deliveries
         WHERE payload_sha256 = ?1
-          AND status IN ('in_progress', 'sent', 'partial_failure')
+          AND status IN ('in_progress', 'sent', 'partial_failure', 'indeterminate')
         ORDER BY created_at DESC, rowid DESC
         LIMIT 1
         "#,

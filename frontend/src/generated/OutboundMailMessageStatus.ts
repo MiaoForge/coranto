@@ -3,4 +3,4 @@
 /**
  * Per-message delivery status inside an outbound mailing list delivery.
  */
-export type OutboundMailMessageStatus = "pending" | "sent" | "failed" | "skipped_after_failure";
+export type OutboundMailMessageStatus = "pending" | "sent" | "indeterminate" | "failed" | "skipped_after_failure";

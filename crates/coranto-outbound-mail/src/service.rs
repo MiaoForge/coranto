@@ -423,6 +423,7 @@ impl OutboundMailSender {
         // 6. Execute transport delivery.
         let mut sent_count: u32 = 0;
         let mut failed_count: u32 = 0;
+        let mut has_indeterminate = false;
         let mut error_summary: Option<String> = None;
 
         match input.transport {
@@ -443,6 +444,7 @@ impl OutboundMailSender {
                             &delivery_id,
                             &mut message_records,
                             0,
+                            OutboundMailMessageStatus::Failed,
                             None,
                             err_msg,
                             &mut failed_count,
@@ -503,6 +505,7 @@ impl OutboundMailSender {
                                 &delivery_id,
                                 &mut message_records,
                                 0,
+                                OutboundMailMessageStatus::Failed,
                                 out_opt,
                                 err_msg,
                                 &mut failed_count,
@@ -511,11 +514,18 @@ impl OutboundMailSender {
                             .await;
                         }
                         Err(cli_err) => {
-                            let (out_opt, err_msg) = classify_cli_error(&cli_err);
+                            let (out_opt, err_msg, is_indeterminate) = classify_cli_error(&cli_err);
+                            let msg_status = if is_indeterminate {
+                                has_indeterminate = true;
+                                OutboundMailMessageStatus::Indeterminate
+                            } else {
+                                OutboundMailMessageStatus::Failed
+                            };
                             self.record_failure_and_skip_rest(
                                 &delivery_id,
                                 &mut message_records,
                                 0,
+                                msg_status,
                                 out_opt,
                                 err_msg,
                                 &mut failed_count,
@@ -576,6 +586,7 @@ impl OutboundMailSender {
                             &delivery_id,
                             &mut message_records,
                             idx,
+                            OutboundMailMessageStatus::Failed,
                             None,
                             reason,
                             &mut failed_count,
@@ -598,6 +609,7 @@ impl OutboundMailSender {
                                 &delivery_id,
                                 &mut message_records,
                                 idx,
+                                OutboundMailMessageStatus::Failed,
                                 None,
                                 reason,
                                 &mut failed_count,
@@ -670,6 +682,7 @@ impl OutboundMailSender {
                                 &delivery_id,
                                 &mut message_records,
                                 idx,
+                                OutboundMailMessageStatus::Failed,
                                 out_opt,
                                 err_msg,
                                 &mut failed_count,
@@ -679,11 +692,18 @@ impl OutboundMailSender {
                             break;
                         }
                         Err(cli_err) => {
-                            let (out_opt, err_msg) = classify_cli_error(&cli_err);
+                            let (out_opt, err_msg, is_indeterminate) = classify_cli_error(&cli_err);
+                            let msg_status = if is_indeterminate {
+                                has_indeterminate = true;
+                                OutboundMailMessageStatus::Indeterminate
+                            } else {
+                                OutboundMailMessageStatus::Failed
+                            };
                             self.record_failure_and_skip_rest(
                                 &delivery_id,
                                 &mut message_records,
                                 idx,
+                                msg_status,
                                 out_opt,
                                 err_msg,
                                 &mut failed_count,
@@ -708,7 +728,12 @@ impl OutboundMailSender {
         let b4_ambiguous_multi_failure = input.transport == OutboundMailTransport::B4Send
             && failed_count > 0
             && total_messages > 1;
-        let (final_status, audit_kind) = if failed_count == 0 && sent_count == total_messages {
+        let (final_status, audit_kind) = if has_indeterminate {
+            (
+                OutboundMailDeliveryStatus::Indeterminate,
+                AuditEventKind::OutboundDeliveryIndeterminate,
+            )
+        } else if failed_count == 0 && sent_count == total_messages {
             if error_summary.is_some() {
                 (
                     OutboundMailDeliveryStatus::PartialFailure,
@@ -773,6 +798,7 @@ impl OutboundMailSender {
         delivery_id: &str,
         message_records: &mut [OutboundMailDeliveryMessageRecord],
         idx: usize,
+        msg_status: OutboundMailMessageStatus,
         out_opt: Option<String>,
         err_msg: String,
         failed_count: &mut u32,
@@ -782,16 +808,23 @@ impl OutboundMailSender {
         let seq_index = message_records[idx].sequence_index;
         let msg_row_id = message_records[idx].id.clone();
 
-        message_records[idx].status = OutboundMailMessageStatus::Failed;
+        message_records[idx].status = msg_status;
         message_records[idx].transport_output = out_opt.clone();
         message_records[idx].error_message = Some(err_msg.clone());
-        *failed_count += 1;
+        if msg_status == OutboundMailMessageStatus::Failed {
+            *failed_count += 1;
+        }
 
-        let mut summary = format!("message {label} failed: {err_msg}");
+        let verb = if msg_status == OutboundMailMessageStatus::Indeterminate {
+            "indeterminate"
+        } else {
+            "failed"
+        };
+        let mut summary = format!("message {label} {verb}: {err_msg}");
         if let Err(db_err) = update_delivery_message_outcome(
             self.db.pool(),
             &msg_row_id,
-            OutboundMailMessageStatus::Failed,
+            msg_status,
             out_opt.as_deref(),
             Some(&err_msg),
             None,
@@ -939,6 +972,16 @@ pub fn resume_unsent_payload(
         )));
     }
 
+    if let Some(ambig) = previous_messages
+        .iter()
+        .find(|m| m.status == OutboundMailMessageStatus::Indeterminate)
+    {
+        return Err(OutboundMailError::ResumeMismatch(format!(
+            "cannot resume delivery containing indeterminate message {} (`{}`); reconcile manually before retrying",
+            ambig.label, ambig.subject
+        )));
+    }
+
     let mut ordered: Vec<&OutboundMailDeliveryMessageRecord> = previous_messages.iter().collect();
     ordered.sort_by_key(|m| m.sequence_index);
 
@@ -1052,7 +1095,7 @@ fn combine_sanitized_output(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
-fn classify_cli_error(err: &CliError) -> (Option<String>, String) {
+fn classify_cli_error(err: &CliError) -> (Option<String>, String, bool) {
     match err {
         CliError::Timeout {
             stdout,
@@ -1064,13 +1107,18 @@ fn classify_cli_error(err: &CliError) -> (Option<String>, String) {
             let out_opt = (!combined.is_empty()).then_some(combined);
             (
                 out_opt,
-                format!("transport command timed out after {timeout:?}"),
+                format!("transport command timed out after {timeout:?} (delivery outcome indeterminate)"),
+                true,
             )
         }
         CliError::Cancelled { stdout, stderr, .. } => {
             let combined = combine_sanitized_output(stdout, stderr);
             let out_opt = (!combined.is_empty()).then_some(combined);
-            (out_opt, "transport command was cancelled".to_owned())
+            (
+                out_opt,
+                "transport command was cancelled (delivery outcome indeterminate)".to_owned(),
+                true,
+            )
         }
         CliError::NonZeroExit {
             exit_code,
@@ -1084,11 +1132,13 @@ fn classify_cli_error(err: &CliError) -> (Option<String>, String) {
             (
                 out_opt,
                 format!("transport exited with code {exit_code:?}, signal {signal:?}"),
+                false,
             )
         }
         other => (
             None,
             sanitize_transport_output(other.to_string().as_bytes()),
+            false,
         ),
     }
 }
