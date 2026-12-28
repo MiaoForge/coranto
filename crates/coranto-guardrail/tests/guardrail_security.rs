@@ -231,6 +231,9 @@ fn gate1_blocks_direct_and_obfuscated_forbidden_commands() {
         "bash --rcfile /dev/null -c \"cargo test\"",
         "foo /etc/passwd",
         "foo .git",
+        "GIT_DIR=/outside git status",
+        "GIT_WORK_TREE=/outside git status",
+        "GIT_COMMON_DIR=/outside git status",
         "git send-email *.patch",
         "git push",
         "git push origin main",
@@ -329,9 +332,6 @@ fn gate1_blocks_direct_and_obfuscated_forbidden_commands() {
         format!("sudo --chdir={} git status", outside.display()),
         format!("b4 -C{} status", outside.display()),
         format!("b4 --chdir={} status", outside.display()),
-        format!("GIT_DIR={} git status", outside.display()),
-        format!("GIT_WORK_TREE={} git status", outside.display()),
-        format!("GIT_COMMON_DIR={} git status", outside.display()),
     ];
     for cmd in dir_escapes {
         assert!(
@@ -798,7 +798,8 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
 
     // Round 2 blocking & hardening regression cases.
     let r2_forbidden = [
-        // #1: env -S trailing argv & inner env flag re-parsing
+        // Split-string mode is rejected before interpreting its arguments.
+        "env -S \"-C /outside git status\"",
         "env -S \"git\" push origin main",
         "env -S \"b4\" send",
         "env -S \"-i git push origin main\"",
@@ -999,7 +1000,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
     }
 
     let r2_path_escapes = [
-        "env -S \"-C /outside git status\"".to_owned(),
         format!("sudo -R {} git status", outside.display()),
         format!("sudo --chroot={} git status", outside.display()),
         format!("git config -f{} --get user.name", outside.display()),
@@ -2631,6 +2631,89 @@ fn gate1_build_modes_in_shell_and_argv() {
         ] {
             let decision = engine.evaluate(&PermissionRequest::Command(invocation));
             assert_eq!(decision.is_allowed(), allowed, "{command}: {decision:?}");
+        }
+    }
+}
+
+#[test]
+fn gate1_only_accepts_display_environment_in_shell_and_argv() {
+    let (_tmp, wt, _) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    for (command, allowed) in [
+        ("env PATH=. cat", false),
+        ("env -uPATH cat", false),
+        ("exec -c cat", false),
+        ("sudo -E cat", false),
+        ("sudo PATH=. cat", false),
+        ("export RUST_LOG=debug", true),
+        ("unset NO_COLOR", true),
+        ("env RUST_LOG=unknown cat", false),
+        ("env CARGO_TERM_COLOR=never cargo test", true),
+        ("env RUST_BACKTRACE=1 cargo check", true),
+        ("env BASH_FUNC_name%%=x cat", false),
+        ("env HOME=. cat", false),
+        ("env GIT_CONFIG_COUNT=0 cat", false),
+        ("PATH=. cat", false),
+        ("export PATH=.", false),
+        ("declare -x PATH=.", false),
+        ("typeset PATH=.", false),
+        ("readonly PATH=.", false),
+        ("unset PATH", false),
+        ("env -u PATH cat", false),
+        ("env --unset=PATH cat", false),
+        ("env -i cat", false),
+        ("env --ignore-environment cat", false),
+        ("env -S cat", false),
+        ("env --split-string=cat", false),
+        ("env -C src PATH=. cat", false),
+        ("env --chdir=src PATH=. cat", false),
+        ("env -- PATH=. cat", false),
+        ("env NO_COLOR=1 PATH=. cat", false),
+        ("env RUSTC_WRAPPER=sh cargo check", false),
+        (
+            "env CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=sh cargo test",
+            false,
+        ),
+        ("env CC=sh make", false),
+        ("env PAGER=sh git log", false),
+        ("env NODE_OPTIONS=extra node --version", false),
+        ("env MAKEFLAGS=x make", false),
+        ("env GCONV_PATH=. cat", false),
+        ("env UNKNOWN=1 cat", false),
+        ("env GIT_DIR=. git status", false),
+        ("env GIT_WORK_TREE=. git status", false),
+        ("env GIT_COMMON_DIR=. git status", false),
+        ("env RUST_LOG=debug env PATH=. cat", false),
+        ("env --unknown cat", false),
+        ("RUST_LOG=debug cargo test", true),
+        ("LANG=C sort input", true),
+        ("env NO_COLOR=1 cargo check", true),
+        ("env --chdir=src NO_COLOR=1 cat lib.rs", true),
+        ("env -u NO_COLOR git status", true),
+        ("env --unset=NO_COLOR git status", true),
+        ("env NO_COLOR=1 git push", false),
+    ] {
+        for invocation in [
+            CommandInvocation::from_shell(command, wt.clone()),
+            CommandInvocation::from_argv(
+                command.split_whitespace().map(str::to_owned).collect(),
+                wt.clone(),
+            ),
+        ] {
+            let decision = engine.evaluate(&PermissionRequest::Command(invocation));
+            if allowed {
+                assert!(decision.is_allowed(), "{command}: {decision:?}");
+            } else {
+                assert!(
+                    matches!(
+                        decision,
+                        PermissionDecision::Deny {
+                            violation: GuardrailViolation::ForbiddenCommand { .. }
+                        }
+                    ),
+                    "{command}: {decision:?}"
+                );
+            }
         }
     }
 }

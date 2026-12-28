@@ -1,6 +1,5 @@
 mod build;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::GuardrailViolation;
@@ -24,7 +23,6 @@ pub fn check_command(
         if !args.is_empty() {
             inspect_argv(
                 args,
-                &[],
                 false,
                 false,
                 raw_command_display,
@@ -38,7 +36,6 @@ pub fn check_command(
         if !cmd.trim().is_empty() {
             inspect_shell_string(
                 cmd,
-                &[],
                 raw_command_display,
                 canonical_worktree,
                 resolved_cwd,
@@ -51,7 +48,6 @@ pub fn check_command(
 
 fn inspect_shell_string(
     input: &str,
-    inherited_env: &[(String, String)],
     raw_display: &str,
     canonical_worktree: &Path,
     resolved_cwd: &Path,
@@ -69,7 +65,6 @@ fn inspect_shell_string(
         reason,
     })?;
 
-    let mut shell_env = inherited_env.to_vec();
     let mut reachable_cwds: Vec<PathBuf> = vec![resolved_cwd.to_path_buf()];
 
     // A later sequence, pipeline or alternative can run even after failure.
@@ -85,24 +80,17 @@ fn inspect_shell_string(
             validate_redirections(&seg.redirections, raw_display, canonical_worktree, cwd)?;
         }
 
-        // Validate substitutions owned by this segment under every reachable cwd
-        // (before any `cd` in this segment updates `reachable_cwds`).
-        let mut seg_env = shell_env.clone();
-        seg_env.extend(seg.env_vars.iter().cloned());
+        for (key, value) in &seg.env_vars {
+            check_environment(key, Some(value), raw_display)?;
+        }
+        // Substitutions run before a segment can change the working directory.
         for sub in &seg.substitutions {
             for cwd in &reachable_cwds {
-                inspect_shell_string(
-                    sub,
-                    &seg_env,
-                    raw_display,
-                    canonical_worktree,
-                    cwd,
-                    depth + 1,
-                )?;
+                inspect_shell_string(sub, raw_display, canonical_worktree, cwd, depth + 1)?;
             }
         }
 
-        if seg.words.is_empty() && seg.env_vars.is_empty() {
+        if seg.words.is_empty() {
             continue;
         }
 
@@ -110,62 +98,38 @@ fn inspect_shell_string(
         // command positions (e.g. `$CMD push`, `git $(printf push)`, `git $action`).
         validate_segment_expansions(seg, raw_display, canonical_worktree)?;
 
-        // Propagate `export KEY=VALUE` assignments across chained segments.
-        if let Some(first) = seg.words.first() {
-            if first == "export" {
-                let mut combined = shell_env.clone();
-                combined.extend(seg.env_vars.iter().cloned());
-                for arg in &seg.words[1..] {
-                    if arg == "--" || arg.starts_with('-') {
-                        continue;
-                    }
-                    if let Some((k, v)) = split_env_assignment(arg) {
-                        shell_env.push((k.to_owned(), v.to_owned()));
-                        combined.push((k.to_owned(), v.to_owned()));
-                    }
+        if seg.words.first().is_some_and(|first| first == "cd") {
+            let mut next_targets: Vec<PathBuf> = Vec::new();
+            for cwd in &reachable_cwds {
+                let target = inspect_cd(&seg.words[1..], raw_display, canonical_worktree, cwd)?;
+                if !next_targets.contains(&target) {
+                    next_targets.push(target);
                 }
-                for cwd in &reachable_cwds {
-                    check_dangerous_env(&combined, raw_display, canonical_worktree, cwd)?;
-                }
-                continue;
             }
-            if first == "cd" {
-                let mut combined = shell_env.clone();
-                combined.extend(seg.env_vars.iter().cloned());
-                let mut next_targets: Vec<PathBuf> = Vec::new();
-                for cwd in &reachable_cwds {
-                    check_dangerous_env(&combined, raw_display, canonical_worktree, cwd)?;
-                    let target = inspect_cd(&seg.words[1..], raw_display, canonical_worktree, cwd)?;
-                    if !next_targets.contains(&target) {
-                        next_targets.push(target);
+            // Failure keeps the old cwd, even for an existing directory. Only
+            // drop it when every remaining segment depends on success.
+            if seg.preceded_by_conditional || index < success_suffix {
+                for target in next_targets {
+                    if !reachable_cwds.contains(&target) {
+                        reachable_cwds.push(target);
                     }
                 }
-                // Failure keeps the old cwd, even for an existing directory. Only
-                // drop it when every remaining segment depends on success.
-                if seg.preceded_by_conditional || index < success_suffix {
-                    for target in next_targets {
-                        if !reachable_cwds.contains(&target) {
-                            reachable_cwds.push(target);
-                        }
-                    }
-                } else {
-                    reachable_cwds = next_targets;
-                }
-                if reachable_cwds.len() > MAX_REACHABLE_CWDS {
-                    return Err(GuardrailViolation::InvalidCommand {
-                        command: raw_display.to_owned(),
-                        reason: "shell command exceeded maximum reachable working-directory states"
-                            .to_owned(),
-                    });
-                }
-                continue;
+            } else {
+                reachable_cwds = next_targets;
             }
+            if reachable_cwds.len() > MAX_REACHABLE_CWDS {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: "shell command exceeded maximum reachable working-directory states"
+                        .to_owned(),
+                });
+            }
+            continue;
         }
 
         for cwd in &reachable_cwds {
             inspect_argv(
                 &seg.words,
-                &seg_env,
                 seg.piped_in,
                 seg.has_stdin_redir,
                 raw_display,
@@ -331,10 +295,8 @@ fn inspect_cd(
     Ok(resolved)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inspect_argv(
     argv: &[String],
-    inherited_env: &[(String, String)],
     piped_in: bool,
     has_stdin_redir: bool,
     raw_display: &str,
@@ -349,21 +311,11 @@ fn inspect_argv(
         });
     }
 
-    let mut env_pairs: Vec<(String, String)> = inherited_env.to_vec();
-    let mut idx = 0usize;
-
-    // Consume any inline `KEY=VALUE` assignments that appear before the executable.
-    while idx < argv.len() {
-        if let Some((k, v)) = split_env_assignment(&argv[idx]) {
-            env_pairs.push((k.to_owned(), v.to_owned()));
-            idx += 1;
-        } else {
-            break;
-        }
+    let mut idx = 0;
+    while let Some((key, value)) = argv.get(idx).and_then(|arg| split_env_assignment(arg)) {
+        check_environment(key, Some(value), raw_display)?;
+        idx += 1;
     }
-
-    // Validate dangerous git config/path/exec env vars BEFORE dispatching ANY wrapper.
-    check_dangerous_env(&env_pairs, raw_display, canonical_worktree, resolved_cwd)?;
 
     if idx >= argv.len() {
         return Ok(());
@@ -412,7 +364,6 @@ fn inspect_argv(
             }
             return inspect_argv(
                 rest,
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -425,7 +376,6 @@ fn inspect_argv(
             return inspect_shell_wrapper(
                 &cmd_name,
                 rest,
-                &env_pairs,
                 piped_in || has_stdin_redir,
                 raw_display,
                 canonical_worktree,
@@ -437,7 +387,6 @@ fn inspect_argv(
             if !rest.is_empty() {
                 return inspect_argv(
                     rest,
-                    &env_pairs,
                     piped_in,
                     has_stdin_redir,
                     raw_display,
@@ -451,7 +400,6 @@ fn inspect_argv(
         "env" => {
             return inspect_env_wrapper(
                 rest,
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -460,7 +408,27 @@ fn inspect_argv(
                 depth,
             );
         }
-        "eval" | "source" | "." => {
+        "export" | "unset" => {
+            if rest.is_empty() {
+                return Err(forbidden(
+                    raw_display,
+                    &cmd_name,
+                    "expected an explicit environment name",
+                ));
+            }
+            for arg in rest {
+                if cmd_name == "export" {
+                    let (key, value) = split_env_assignment(arg).ok_or_else(|| {
+                        forbidden(raw_display, "export", "expected a literal assignment")
+                    })?;
+                    check_environment(key, Some(value), raw_display)?;
+                } else {
+                    check_environment(arg, None, raw_display)?;
+                }
+            }
+            return Ok(());
+        }
+        "declare" | "typeset" | "readonly" | "eval" | "source" | "." => {
             return Err(forbidden(
                 raw_display,
                 &cmd_name,
@@ -497,7 +465,6 @@ fn inspect_argv(
             }
             return inspect_argv(
                 &rest[j..],
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -509,7 +476,6 @@ fn inspect_argv(
         "exec" => {
             return inspect_exec_wrapper(
                 rest,
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -534,7 +500,6 @@ fn inspect_argv(
             }
             return inspect_argv(
                 &rest[j..],
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -567,7 +532,6 @@ fn inspect_argv(
             }
             return inspect_argv(
                 &rest[j..],
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -609,7 +573,6 @@ fn inspect_argv(
             }
             return inspect_argv(
                 &rest[j..],
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -642,7 +605,6 @@ fn inspect_argv(
             }
             return inspect_argv(
                 &rest[j..],
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -654,7 +616,6 @@ fn inspect_argv(
         "sudo" => {
             return inspect_sudo_wrapper(
                 rest,
-                &env_pairs,
                 piped_in,
                 has_stdin_redir,
                 raw_display,
@@ -3370,11 +3331,9 @@ fn looks_like_git_entry(val: &str) -> bool {
     val == ".git" || val.starts_with(".git/") || val.ends_with("/.git") || val.contains("/.git/")
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inspect_shell_wrapper(
     shell: &str,
     args: &[String],
-    inherited_env: &[(String, String)],
     stdin_supplied: bool,
     raw_display: &str,
     canonical_worktree: &Path,
@@ -3425,7 +3384,6 @@ fn inspect_shell_wrapper(
     }
     inspect_shell_string(
         script,
-        inherited_env,
         raw_display,
         canonical_worktree,
         resolved_cwd,
@@ -3433,10 +3391,8 @@ fn inspect_shell_wrapper(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inspect_env_wrapper(
     args: &[String],
-    inherited_env: &[(String, String)],
     piped_in: bool,
     has_stdin_redir: bool,
     raw_display: &str,
@@ -3444,240 +3400,64 @@ fn inspect_env_wrapper(
     resolved_cwd: &Path,
     depth: usize,
 ) -> Result<(), GuardrailViolation> {
-    let mut env_pairs = inherited_env.to_vec();
-    let mut effective_cwd = resolved_cwd.to_path_buf();
-    let mut i = 0usize;
-
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            i += 1;
+    // Do not clear the launch environment or re-tokenize a second command
+    // language. Only explicit removals and one confined directory are supported.
+    let reject = || forbidden(raw_display, "env", "unsupported environment operation");
+    let mut cwd = None;
+    let mut rest = args;
+    while let Some((arg, tail)) = rest.split_first() {
+        if !arg.starts_with('-') {
             break;
         }
-        if arg == "-S" || arg == "--split-string" {
-            let Some(split_str) = args.get(i + 1) else {
-                return Err(GuardrailViolation::InvalidCommand {
-                    command: raw_display.to_owned(),
-                    reason: "env -S/--split-string requires a command string".to_owned(),
-                });
-            };
-            return inspect_env_split_string(
-                split_str,
-                &args[i + 2..],
-                &env_pairs,
-                piped_in,
-                has_stdin_redir,
-                raw_display,
-                canonical_worktree,
-                &effective_cwd,
-                depth,
-            );
+        rest = tail;
+        if arg == "--" {
+            break;
         }
-        if let Some(split_str) = arg.strip_prefix("--split-string=") {
-            return inspect_env_split_string(
-                split_str,
-                &args[i + 1..],
-                &env_pairs,
-                piped_in,
-                has_stdin_redir,
-                raw_display,
-                canonical_worktree,
-                &effective_cwd,
-                depth,
-            );
-        }
-        if arg == "-C" || arg == "--chdir" {
-            if let Some(dir) = args.get(i + 1) {
-                effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "env -C")?;
-                i += 2;
-                continue;
+        let (option, value) = match arg.as_str() {
+            "-u" | "--unset" | "-C" | "--chdir" => {
+                let (value, tail) = rest.split_first().ok_or_else(reject)?;
+                rest = tail;
+                (arg.as_str(), value.as_str())
             }
-            return Err(GuardrailViolation::InvalidCommand {
-                command: raw_display.to_owned(),
-                reason: "env -C requires a directory argument".to_owned(),
-            });
-        }
-        if let Some(dir) = arg
-            .strip_prefix("--chdir=")
-            .or_else(|| arg.strip_prefix("-C"))
-        {
-            if !dir.is_empty() {
-                effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "env -C")?;
-                i += 1;
-                continue;
+            _ if arg.starts_with("--") => arg.split_once('=').ok_or_else(reject)?,
+            _ if arg.starts_with("-C") || arg.starts_with("-u") => arg.split_at(2),
+            _ => return Err(reject()),
+        };
+        match option {
+            "-u" | "--unset" => check_environment(value, None, raw_display)?,
+            "-C" | "--chdir" if cwd.is_none() && !value.is_empty() => {
+                cwd = Some(check_flag_dir(
+                    canonical_worktree,
+                    resolved_cwd,
+                    value,
+                    "env -C",
+                )?);
             }
+            _ => return Err(reject()),
         }
-        if matches!(arg.as_str(), "-u" | "--unset" | "-a" | "--argv0") {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            let mut k = 0usize;
-            while k < chars.len() {
-                match chars[k] {
-                    'S' => {
-                        let rest_inline: String = chars[k + 1..].iter().collect();
-                        let (split_str, tail) = if !rest_inline.is_empty() {
-                            (Some(rest_inline.as_str()), &args[i + 1..])
-                        } else {
-                            let tail = if i + 2 <= args.len() {
-                                &args[i + 2..]
-                            } else {
-                                &[]
-                            };
-                            (args.get(i + 1).map(String::as_str), tail)
-                        };
-                        let Some(s) = split_str else {
-                            return Err(GuardrailViolation::InvalidCommand {
-                                command: raw_display.to_owned(),
-                                reason: "env -S requires a command string".to_owned(),
-                            });
-                        };
-                        return inspect_env_split_string(
-                            s,
-                            tail,
-                            &env_pairs,
-                            piped_in,
-                            has_stdin_redir,
-                            raw_display,
-                            canonical_worktree,
-                            &effective_cwd,
-                            depth,
-                        );
-                    }
-                    'C' => {
-                        let rest_inline: String = chars[k + 1..].iter().collect();
-                        let dir_opt = if !rest_inline.is_empty() {
-                            Some(rest_inline.as_str())
-                        } else {
-                            i += 1;
-                            args.get(i).map(String::as_str)
-                        };
-                        let Some(dir) = dir_opt else {
-                            return Err(GuardrailViolation::InvalidCommand {
-                                command: raw_display.to_owned(),
-                                reason: "env -C requires a directory argument".to_owned(),
-                            });
-                        };
-                        effective_cwd =
-                            check_flag_dir(canonical_worktree, &effective_cwd, dir, "env -C")?;
-                        break;
-                    }
-                    'u' | 'a' => {
-                        if k + 1 == chars.len() {
-                            i += 1;
-                        }
-                        break;
-                    }
-                    _ => {
-                        k += 1;
-                    }
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            i += 1;
-            continue;
-        }
-        if let Some((k, v)) = split_env_assignment(arg) {
-            env_pairs.push((k.to_owned(), v.to_owned()));
-            i += 1;
-            continue;
-        }
-        break;
     }
-
+    // env accepts names outside shell identifier syntax. Never fall back to
+    // treating an unrecognized assignment as an executable.
+    while let Some((key, value)) = rest.first().and_then(|s| s.split_once('=')) {
+        check_environment(key, Some(value), raw_display)?;
+        rest = &rest[1..];
+    }
+    if rest.is_empty() {
+        return Err(reject());
+    }
     inspect_argv(
-        &args[i..],
-        &env_pairs,
+        rest,
         piped_in,
         has_stdin_redir,
         raw_display,
         canonical_worktree,
-        &effective_cwd,
+        cwd.as_deref().unwrap_or(resolved_cwd),
         depth + 1,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn inspect_env_split_string(
-    split_str: &str,
-    trailing_args: &[String],
-    inherited_env: &[(String, String)],
-    piped_in: bool,
-    has_stdin_redir: bool,
-    raw_display: &str,
-    canonical_worktree: &Path,
-    effective_cwd: &Path,
-    depth: usize,
-) -> Result<(), GuardrailViolation> {
-    if depth > MAX_WRAP_DEPTH {
-        return Err(GuardrailViolation::InvalidCommand {
-            command: raw_display.to_owned(),
-            reason: "env -S nesting exceeded maximum recursion depth".to_owned(),
-        });
-    }
-    let parsed =
-        tokenize_shell(split_str).map_err(|reason| GuardrailViolation::InvalidCommand {
-            command: raw_display.to_owned(),
-            reason,
-        })?;
-    let mut combined_env = inherited_env.to_vec();
-    let mut combined_argv: Vec<String> = Vec::new();
-    for seg in &parsed.segments {
-        for sub in &seg.substitutions {
-            inspect_shell_string(
-                sub,
-                inherited_env,
-                raw_display,
-                canonical_worktree,
-                effective_cwd,
-                depth + 1,
-            )?;
-        }
-        validate_redirections(
-            &seg.redirections,
-            raw_display,
-            canonical_worktree,
-            effective_cwd,
-        )?;
-        if !seg.words.is_empty() {
-            validate_segment_expansions(seg, raw_display, canonical_worktree)?;
-        }
-        if seg.word_has_expansion.iter().any(|&flag| flag)
-            || seg.word_has_glob.iter().any(|&flag| flag)
-            || seg.word_has_unquoted_tilde.iter().any(|&flag| flag)
-        {
-            return Err(forbidden(
-                raw_display,
-                "unresolved shell expansion",
-                "unresolved shell expansion, glob, or tilde inside `env -S` cannot be verified safely",
-            ));
-        }
-        combined_env.extend(seg.env_vars.iter().cloned());
-        combined_argv.extend(seg.words.iter().cloned());
-    }
-    combined_argv.extend(trailing_args.iter().cloned());
-
-    inspect_env_wrapper(
-        &combined_argv,
-        &combined_env,
-        piped_in,
-        has_stdin_redir,
-        raw_display,
-        canonical_worktree,
-        effective_cwd,
-        depth + 1,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn inspect_exec_wrapper(
     args: &[String],
-    inherited_env: &[(String, String)],
     piped_in: bool,
     has_stdin_redir: bool,
     raw_display: &str,
@@ -3685,33 +3465,20 @@ fn inspect_exec_wrapper(
     resolved_cwd: &Path,
     depth: usize,
 ) -> Result<(), GuardrailViolation> {
-    let mut j = 0usize;
-    while j < args.len() {
-        let arg = &args[j];
-        if arg == "--" {
-            j += 1;
-            break;
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            let mut k = 0usize;
-            while k < chars.len() {
-                if chars[k] == 'a' {
-                    if k + 1 == chars.len() {
-                        j += 1;
-                    }
-                    break;
-                }
-                k += 1;
-            }
-            j += 1;
-            continue;
-        }
-        break;
+    let rest = if args.first().is_some_and(|arg| arg == "--") {
+        &args[1..]
+    } else {
+        args
+    };
+    if rest.first().is_none_or(|arg| arg.starts_with('-')) {
+        return Err(forbidden(
+            raw_display,
+            "exec",
+            "expected a command without execution overrides",
+        ));
     }
     inspect_argv(
-        &args[j..],
-        inherited_env,
+        rest,
         piped_in,
         has_stdin_redir,
         raw_display,
@@ -3721,10 +3488,8 @@ fn inspect_exec_wrapper(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn inspect_sudo_wrapper(
     args: &[String],
-    inherited_env: &[(String, String)],
     piped_in: bool,
     has_stdin_redir: bool,
     raw_display: &str,
@@ -3732,7 +3497,6 @@ fn inspect_sudo_wrapper(
     resolved_cwd: &Path,
     depth: usize,
 ) -> Result<(), GuardrailViolation> {
-    let mut env_pairs = inherited_env.to_vec();
     let mut effective_cwd = resolved_cwd.to_path_buf();
     let mut j = 0usize;
 
@@ -3784,78 +3548,11 @@ fn inspect_sudo_wrapper(
                 continue;
             }
         }
-        if matches!(
-            arg.as_str(),
-            "-u" | "--user"
-                | "-g"
-                | "--group"
-                | "-C"
-                | "--close-from"
-                | "-p"
-                | "--prompt"
-                | "-r"
-                | "--role"
-                | "-t"
-                | "--type"
-                | "-T"
-                | "--command-timeout"
-                | "-U"
-                | "--other-user"
-                | "-h"
-                | "--host"
-        ) {
-            j += 2;
-            continue;
-        }
-        if arg.starts_with("--") {
-            j += 1;
-            continue;
-        }
-        if arg.starts_with('-') && arg.len() > 1 {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            let mut k = 0usize;
-            while k < chars.len() {
-                match chars[k] {
-                    'D' | 'R' => {
-                        let flag_name = if chars[k] == 'D' {
-                            "sudo -D"
-                        } else {
-                            "sudo -R"
-                        };
-                        let rest_inline: String = chars[k + 1..].iter().collect();
-                        let dir_opt = if !rest_inline.is_empty() {
-                            Some(rest_inline.as_str())
-                        } else {
-                            j += 1;
-                            args.get(j).map(String::as_str)
-                        };
-                        let Some(dir) = dir_opt else {
-                            return Err(GuardrailViolation::InvalidCommand {
-                                command: raw_display.to_owned(),
-                                reason: format!("{flag_name} requires a directory argument"),
-                            });
-                        };
-                        let resolved_dir =
-                            check_flag_dir(canonical_worktree, &effective_cwd, dir, flag_name)?;
-                        if chars[k] == 'D' {
-                            effective_cwd = resolved_dir;
-                        }
-                        break;
-                    }
-                    'u' | 'g' | 'C' | 'p' | 'r' | 't' | 'T' | 'U' | 'h' => {
-                        if k + 1 == chars.len() {
-                            j += 1;
-                        }
-                        break;
-                    }
-                    _ => k += 1,
-                }
-            }
-            j += 1;
-            continue;
+        if arg.starts_with('-') {
+            return Err(forbidden(raw_display, "sudo", "unsupported sudo option"));
         }
         if let Some((k, v)) = split_env_assignment(arg) {
-            env_pairs.push((k.to_owned(), v.to_owned()));
+            check_environment(k, Some(v), raw_display)?;
             j += 1;
             continue;
         }
@@ -3864,7 +3561,6 @@ fn inspect_sudo_wrapper(
 
     inspect_argv(
         &args[j..],
-        &env_pairs,
         piped_in,
         has_stdin_redir,
         raw_display,
@@ -4045,85 +3741,33 @@ fn is_python_binary(name: &str) -> bool {
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
-fn check_dangerous_env(
-    env_pairs: &[(String, String)],
-    raw_display: &str,
-    canonical_worktree: &Path,
-    resolved_cwd: &Path,
-) -> Result<(), GuardrailViolation> {
-    let mut indexed_keys: HashMap<usize, String> = HashMap::new();
-    let mut indexed_vals: HashMap<usize, String> = HashMap::new();
-
-    for (key, value) in env_pairs {
-        match key.as_str() {
-            "GIT_CONFIG" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_EXEC_PATH"
-            | "GIT_SSH" | "GIT_SSH_COMMAND" | "GIT_ASKPASS" | "SSH_ASKPASS" | "GIT_PAGER"
-            | "PAGER" | "GIT_EDITOR" | "EDITOR" | "VISUAL" | "LESSOPEN" | "LESSCLOSE"
-            | "CDPATH" => {
-                return Err(forbidden(
-                    raw_display,
-                    key,
-                    &format!("overriding {key} in agent commands is forbidden"),
-                ));
-            }
-            "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" => {
-                let _ = check_flag_dir(canonical_worktree, resolved_cwd, value, key)?;
-            }
-            "GIT_CONFIG_PARAMETERS" => {
-                let lower = value.to_ascii_lowercase();
-                for token in value.split([' ', '\t', '\'']) {
-                    let trimmed = token.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let (ck, cv_opt) = match trimmed.split_once('=') {
-                        Some((k, v)) => (k.trim(), Some(v.trim())),
-                        None => (trimmed, None),
-                    };
-                    if !is_allowed_git_config_override(ck, cv_opt) {
-                        return Err(forbidden(
-                            raw_display,
-                            "GIT_CONFIG_PARAMETERS",
-                            &format!(
-                                "overriding git config `{ck}` via GIT_CONFIG_PARAMETERS is forbidden"
-                            ),
-                        ));
-                    }
-                }
-                if lower.contains("alias.") {
-                    return Err(forbidden(
-                        raw_display,
-                        "git alias override",
-                        "defining git aliases via GIT_CONFIG_PARAMETERS is forbidden for agents",
-                    ));
-                }
-            }
-            _ => {
-                if let Some(idx_str) = key.strip_prefix("GIT_CONFIG_KEY_") {
-                    if let Ok(idx) = idx_str.parse::<usize>() {
-                        indexed_keys.insert(idx, value.clone());
-                    }
-                } else if let Some(idx_str) = key.strip_prefix("GIT_CONFIG_VALUE_") {
-                    if let Ok(idx) = idx_str.parse::<usize>() {
-                        indexed_vals.insert(idx, value.clone());
-                    }
-                }
-            }
+// Validate every mutation where it enters the parser. No later assignment
+// can make an earlier denied mutation safe. None denotes removal.
+fn check_environment(key: &str, value: Option<&str>, raw: &str) -> Result<(), GuardrailViolation> {
+    let allowed = match key {
+        "RUST_LOG" => matches!(
+            value,
+            None | Some("off" | "error" | "warn" | "info" | "debug" | "trace")
+        ),
+        "RUST_BACKTRACE" => matches!(value, None | Some("0" | "1" | "full")),
+        "CARGO_TERM_COLOR" => matches!(value, None | Some("auto" | "always" | "never")),
+        "NO_COLOR" | "CLICOLOR" | "CLICOLOR_FORCE" | "FORCE_COLOR" => {
+            matches!(value, None | Some("" | "0" | "1"))
         }
+        "LANG" | "LC_ALL" | "LC_CTYPE" | "LC_COLLATE" | "LC_MESSAGES" | "LC_NUMERIC"
+        | "LC_TIME" => matches!(
+            value,
+            None | Some("C" | "POSIX" | "C.UTF-8" | "en_US.UTF-8")
+        ),
+        _ => false,
+    };
+    if !allowed {
+        return Err(forbidden(
+            raw,
+            "environment",
+            "unsupported environment variable or value",
+        ));
     }
-
-    for (idx, cfg_key) in indexed_keys {
-        let trimmed = cfg_key.trim();
-        let cfg_val = indexed_vals.get(&idx).map(String::as_str);
-        if !is_allowed_git_config_override(trimmed, cfg_val) {
-            return Err(forbidden(
-                raw_display,
-                "GIT_CONFIG_*",
-                &format!("overriding git config `{trimmed}` via GIT_CONFIG_* is forbidden"),
-            ));
-        }
-    }
-
     Ok(())
 }
 
