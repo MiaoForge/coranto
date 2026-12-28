@@ -112,14 +112,15 @@ def evaluate_findings(threads, sha, unresolved_reported):
         root = nodes[0]
         if (root["author"] or {}).get("databaseId") != BOT_ID:
             continue
-        if FINDING_MARKER not in (root.get("body") or ""):
-            continue
         original = (root.get("originalCommit") or {}).get("oid")
         commit = (root.get("commit") or {}).get("oid")
         if thread.get("isOutdated") and original != sha and commit != sha:
             continue
+        # Validate edits before trusting mutable body content such as FINDING_MARKER.
         if root.get("lastEditedAt") and (root.get("editor") or {}).get("databaseId") != BOT_ID:
             return "failure", "Codex finding edited by another account"
+        if FINDING_MARKER not in (root.get("body") or ""):
+            continue
         severity = finding_severity(root.get("body"))
         if severity is None:
             return "failure", "Unrecognized Codex finding severity"

@@ -178,9 +178,12 @@ class SeverityFilterTest(unittest.TestCase):
 
     def test_tampered_unknown_or_missing_findings_fail_closed(self):
         tampered = finding_thread("P2", "yellow", edited_at="today", editor_id=1)
+        marker_stripped = finding_thread(edited_at="today", editor_id=1, body="Edited without marker")
+        ordinary_p2 = finding_thread("P2", "yellow")
         unknown = finding_thread(body="No badge\n<!-- codex-code-review-finding:v1 -->")
         human = finding_thread("P2", "yellow", author_id=2)
         self.assertEqual(evaluate_findings([tampered], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([marker_stripped, ordinary_p2], "head", True)[0], "failure")
         self.assertEqual(evaluate_findings([unknown], "head", True)[0], "failure")
         self.assertEqual(evaluate_findings([human], "head", True)[0], "failure")
         self.assertEqual(evaluate_findings([], "head", True)[0], "failure")
