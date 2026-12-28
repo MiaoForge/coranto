@@ -145,6 +145,10 @@ pub enum AuditEventKind {
     ItemIngested,
     TriageChanged,
     RoleChanged,
+    EnsembleRunSummary,
+    EnsembleVoteAdjudicated,
+    EnsembleSuggestionAdopted,
+    EnsembleSuggestionReturned,
 }
 
 impl AuditEventKind {
@@ -155,6 +159,10 @@ impl AuditEventKind {
             Self::ItemIngested => "item_ingested",
             Self::TriageChanged => "triage_changed",
             Self::RoleChanged => "role_changed",
+            Self::EnsembleRunSummary => "ensemble_run_summary",
+            Self::EnsembleVoteAdjudicated => "ensemble_vote_adjudicated",
+            Self::EnsembleSuggestionAdopted => "ensemble_suggestion_adopted",
+            Self::EnsembleSuggestionReturned => "ensemble_suggestion_returned",
         }
     }
 }
@@ -175,6 +183,10 @@ impl FromStr for AuditEventKind {
             "item_ingested" => Ok(Self::ItemIngested),
             "triage_changed" => Ok(Self::TriageChanged),
             "role_changed" => Ok(Self::RoleChanged),
+            "ensemble_run_summary" => Ok(Self::EnsembleRunSummary),
+            "ensemble_vote_adjudicated" => Ok(Self::EnsembleVoteAdjudicated),
+            "ensemble_suggestion_adopted" => Ok(Self::EnsembleSuggestionAdopted),
+            "ensemble_suggestion_returned" => Ok(Self::EnsembleSuggestionReturned),
             other => Err(format!("unknown audit event kind `{other}`")),
         }
     }
