@@ -105,7 +105,7 @@ def evaluate(comments, sha):
 def evaluate_findings(threads, sha, unresolved_reported):
     blocking = 0
     ignored = 0
-    resolved_minor = False
+    resolved_on_head = False
     for thread in threads:
         nodes = thread["comments"]["nodes"]
         if not nodes:
@@ -114,16 +114,16 @@ def evaluate_findings(threads, sha, unresolved_reported):
         if (root["author"] or {}).get("databaseId") != BOT_ID:
             continue
         original = (root.get("originalCommit") or {}).get("oid")
-        if thread.get("isResolved"):
-            # Resolving a thread does not necessarily refresh the bot summary.
-            # Only a trusted minor finding on this head can explain that lag.
-            if original == sha and (not root.get("lastEditedAt") or
-                                    (root.get("editor") or {}).get("databaseId") == BOT_ID):
-                severity = finding_severity(root.get("body"))
-                if severity is not None and severity > MAX_BLOCKING_SEVERITY:
-                    resolved_minor = True
-            continue
         commit = (root.get("commit") or {}).get("oid")
+        if thread.get("isResolved"):
+            # GitHub maps earlier findings to the current head when their lines
+            # survive. Resolving those threads need not update the bot summary.
+            trusted = not root.get("lastEditedAt") or (root.get("editor") or {}).get("databaseId") == BOT_ID
+            if trusted and (original == sha or (commit == sha and not thread.get("isOutdated"))):
+                severity = finding_severity(root.get("body"))
+                if severity is not None and (original == sha or severity <= MAX_BLOCKING_SEVERITY):
+                    resolved_on_head = True
+            continue
         if thread.get("isOutdated") and original != sha and commit != sha:
             continue
         # Validate edits before trusting mutable body content such as FINDING_MARKER.
@@ -142,7 +142,7 @@ def evaluate_findings(threads, sha, unresolved_reported):
         return "failure", f"{blocking} blocking Codex code review finding(s) (P0-P1)"
     if ignored:
         return "success", f"Codex code review passed ({ignored} below-P1 finding(s) ignored)"
-    if unresolved_reported and not resolved_minor:
+    if unresolved_reported and not resolved_on_head:
         return "failure", "Code review reported findings without matching Codex threads"
     return "success", "Codex code review passed without unresolved P0-P1 findings"
 
@@ -258,8 +258,6 @@ def review_status(repo, number, sha):
     status, description, mode = summary_state(
         [c for pr in snapshots for c in pr["comments"]["nodes"]], sha
     )
-    if mode == "clean":
-        return status, description, "clean"
     if mode == "stop":
         return status, description, None
     finding_snapshots = pages(FINDINGS, repo, number)
@@ -269,7 +267,7 @@ def review_status(repo, number, sha):
     status, description = evaluate_findings(
         threads, sha, unresolved_reported=(mode == "check_unresolved")
     )
-    return status, description, "minor"
+    return status, description, "clean" if mode == "clean" else "minor"
 
 
 def reconcile(repo, number, sha):
@@ -303,7 +301,7 @@ def reconcile(repo, number, sha):
     return status, description
 
 
-def main(number):
+def main(number, *, refresh=False):
     repo = os.environ["GITHUB_REPOSITORY"]
     pr = api(f"repos/{repo}/pulls/{number}")
     if pr["state"] != "open" or pr["base"]["ref"] != "main":
@@ -315,9 +313,19 @@ def main(number):
         api(f"repos/{repo}/statuses/{sha}", "-f", "context=Codex Review Gate",
             "-f", f"state={status}", "-f", f"description={description}")
 
+    if refresh:
+        # A human may have reopened a previously resolved thread. Do not
+        # repeat automatic resolutions or churn unchanged commit statuses.
+        status, description, _ = review_status(repo, number, sha)
+        combined = api(f"repos/{repo}/commits/{sha}/status?per_page=100")
+        previous = next((s for s in combined["statuses"] if s["context"] == "Codex Review Gate"), None)
+        if not previous or (previous["state"], previous["description"]) != (status, description):
+            publish(status, description)
+        return
+
     publish("pending", "Checking Codex review summary")
     publish(*reconcile(repo, number, sha))
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]))
+    main(int(sys.argv[1]), refresh=sys.argv[2:] == ["--refresh"])
