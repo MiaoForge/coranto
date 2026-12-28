@@ -760,7 +760,9 @@ fn inspect_file_command_or_fallback(
         "sort" => inspect_sort_operands(args, canonical_worktree, resolved_cwd, raw_display),
 
         // Archive / patch / compression tools: validate targets for write confinement + .git protection.
-        "patch" | "tar" | "unzip" | "gzip" | "gunzip" | "bzip2" | "xz" | "split" => {
+        "tar" => inspect_tar_command(args, canonical_worktree, resolved_cwd, raw_display),
+        "zip" => inspect_zip_command(args, canonical_worktree, resolved_cwd, raw_display),
+        "patch" | "unzip" | "gzip" | "gunzip" | "bzip2" | "xz" | "split" => {
             inspect_archive_command(
                 cmd_name,
                 args,
@@ -961,6 +963,18 @@ fn inspect_copy_move_command(
                     continue;
                 }
             }
+            if cmd_name == "rsync"
+                && (matches!(arg.as_str(), "-e" | "--rsh" | "--rsync-path")
+                    || arg.starts_with("--rsh=")
+                    || arg.starts_with("--rsync-path=")
+                    || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('e')))
+            {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("rsync {arg}"),
+                    "command execution flags (-e/--rsh/--rsync-path) in rsync are forbidden for agents",
+                ));
+            }
             if matches!(
                 arg.as_str(),
                 "-S" | "--suffix" | "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group"
@@ -972,6 +986,13 @@ fn inspect_copy_move_command(
                 i += 1;
                 continue;
             }
+        }
+        if cmd_name == "rsync" && is_remote_transfer_spec(arg) {
+            return Err(forbidden(
+                raw_display,
+                "rsync remote target",
+                "remote rsync targets are forbidden for agents",
+            ));
         }
         positionals.push(arg.as_str());
         i += 1;
@@ -1402,6 +1423,13 @@ fn inspect_sort_operands(
                     continue;
                 }
             }
+            if arg == "--compress-program" || arg.starts_with("--compress-program=") {
+                return Err(forbidden(
+                    raw_display,
+                    "sort --compress-program",
+                    "external command execution via `sort --compress-program` is forbidden for agents",
+                ));
+            }
             if matches!(
                 arg.as_str(),
                 "-k" | "-t" | "-T" | "-S" | "--key" | "--field-separator"
@@ -1420,8 +1448,235 @@ fn inspect_sort_operands(
     Ok(())
 }
 
-fn inspect_archive_command(
-    _cmd_name: &str,
+fn inspect_tar_command(
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let force_local = args.iter().any(|a| a == "--force-local");
+    let mut after_ddash = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash {
+            // Reject command-execution, remote-shell, and absolute-path options unconditionally.
+            if matches!(
+                arg.as_str(),
+                "--checkpoint-action"
+                    | "--to-command"
+                    | "--use-compress-program"
+                    | "--rsh-command"
+                    | "--rmt-command"
+                    | "--new-volume-script"
+                    | "--info-script"
+                    | "--absolute-names"
+            ) || arg.starts_with("--checkpoint-action=")
+                || arg.starts_with("--to-command=")
+                || arg.starts_with("--use-compress-program=")
+                || arg.starts_with("--rsh-command=")
+                || arg.starts_with("--rmt-command=")
+                || arg.starts_with("--new-volume-script=")
+                || arg.starts_with("--info-script=")
+            {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("tar {arg}"),
+                    "command execution or absolute-path tar options are forbidden for agents",
+                ));
+            }
+            if arg == "-C" || arg == "--directory" {
+                if let Some(dir) = args.get(i + 1) {
+                    let _ =
+                        validate_write_path(dir, canonical_worktree, resolved_cwd, raw_display)?;
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(dir) = arg.strip_prefix("--directory=") {
+                let _ = validate_write_path(dir, canonical_worktree, resolved_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "-T" | "--files-from" | "-X" | "--exclude-from"
+            ) {
+                if let Some(path) = args.get(i + 1) {
+                    let _ =
+                        validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(path) = arg
+                .strip_prefix("--files-from=")
+                .or_else(|| arg.strip_prefix("--exclude-from="))
+            {
+                let _ = validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
+            if arg == "-g" || arg == "--listed-incremental" {
+                if let Some(path) = args.get(i + 1) {
+                    let _ =
+                        validate_write_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(path) = arg.strip_prefix("--listed-incremental=") {
+                let _ = validate_write_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
+            if arg == "-f" || arg == "--file" {
+                if let Some(archive) = args.get(i + 1) {
+                    check_tar_archive_path(
+                        archive,
+                        force_local,
+                        canonical_worktree,
+                        resolved_cwd,
+                        raw_display,
+                    )?;
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(archive) = arg.strip_prefix("--file=") {
+                check_tar_archive_path(
+                    archive,
+                    force_local,
+                    canonical_worktree,
+                    resolved_cwd,
+                    raw_display,
+                )?;
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
+                let mut skip_next = 0usize;
+                for (pos, ch) in chars {
+                    if matches!(ch, 'I' | 'F' | 'P') {
+                        return Err(forbidden(
+                            raw_display,
+                            &format!("tar -{ch}"),
+                            "command execution or absolute-path tar options are forbidden for agents",
+                        ));
+                    }
+                    if ch == 'f' {
+                        let inline = &arg[1 + pos + ch.len_utf8()..];
+                        if !inline.is_empty() {
+                            check_tar_archive_path(
+                                inline,
+                                force_local,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                        } else if let Some(archive) = args.get(i + 1 + skip_next) {
+                            check_tar_archive_path(
+                                archive,
+                                force_local,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                            skip_next += 1;
+                        }
+                        break;
+                    }
+                    if ch == 'C' {
+                        let inline = &arg[1 + pos + ch.len_utf8()..];
+                        if !inline.is_empty() {
+                            let _ = validate_write_path(
+                                inline,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                        } else if let Some(dir) = args.get(i + 1 + skip_next) {
+                            let _ = validate_write_path(
+                                dir,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                            skip_next += 1;
+                        }
+                        break;
+                    }
+                    if matches!(ch, 'T' | 'X') {
+                        let inline = &arg[1 + pos + ch.len_utf8()..];
+                        if !inline.is_empty() {
+                            let _ = validate_read_path(
+                                inline,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                        } else if let Some(path) = args.get(i + 1 + skip_next) {
+                            let _ = validate_read_path(
+                                path,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                            skip_next += 1;
+                        }
+                        break;
+                    }
+                }
+                i += 1 + skip_next;
+                continue;
+            }
+            if arg.starts_with("--") {
+                if let Some((_, val)) = arg.split_once('=') {
+                    if looks_like_path_operand(val) {
+                        let _ = validate_write_path(
+                            val,
+                            canonical_worktree,
+                            resolved_cwd,
+                            raw_display,
+                        )?;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_tar_archive_path(
+    archive: &str,
+    force_local: bool,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    if !force_local && is_remote_transfer_spec(archive) {
+        return Err(forbidden(
+            raw_display,
+            "tar remote archive",
+            "remote `host:file` tar archive paths are forbidden for agents",
+        ));
+    }
+    let _ = validate_write_path(archive, canonical_worktree, resolved_cwd, raw_display)?;
+    Ok(())
+}
+
+fn inspect_zip_command(
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
@@ -1435,6 +1690,61 @@ fn inspect_archive_command(
             after_ddash = true;
             i += 1;
             continue;
+        }
+        if !after_ddash
+            && (arg == "-TT"
+                || arg.starts_with("-TT")
+                || arg == "--unzip-command"
+                || arg.starts_with("--unzip-command="))
+        {
+            return Err(forbidden(
+                raw_display,
+                "zip -TT/--unzip-command",
+                "command execution via `zip -TT`/`--unzip-command` is forbidden for agents",
+            ));
+        }
+        if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+fn is_remote_transfer_spec(spec: &str) -> bool {
+    spec.starts_with("rsync://")
+        || spec
+            .split_once(':')
+            .is_some_and(|(host, _)| !host.is_empty() && !host.contains('/') && host != ".")
+}
+
+fn inspect_archive_command(
+    cmd_name: &str,
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash
+            && cmd_name == "split"
+            && (arg == "--filter" || arg.starts_with("--filter="))
+        {
+            return Err(forbidden(
+                raw_display,
+                "split --filter",
+                "external command execution via `split --filter` is forbidden for agents",
+            ));
         }
         if !after_ddash
             && matches!(
@@ -2974,7 +3284,8 @@ fn check_dangerous_env(
     for (key, value) in env_pairs {
         match key.as_str() {
             "GIT_CONFIG" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_EXEC_PATH"
-            | "GIT_SSH" | "GIT_SSH_COMMAND" | "GIT_ASKPASS" | "SSH_ASKPASS" => {
+            | "GIT_SSH" | "GIT_SSH_COMMAND" | "GIT_ASKPASS" | "SSH_ASKPASS" | "GIT_PAGER"
+            | "PAGER" | "GIT_EDITOR" | "EDITOR" | "VISUAL" | "LESSOPEN" | "LESSCLOSE" => {
                 return Err(forbidden(
                     raw_display,
                     key,
