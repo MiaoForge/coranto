@@ -3,4 +3,4 @@
 /**
  * Event kinds recorded in the append-only `audit_log` table.
  */
-export type AuditEventKind = "human_draft_edit" | "dry_run_snapshot" | "approval_token_issued" | "outbound_send_approved" | "item_ingested" | "triage_changed" | "role_changed" | "ensemble_run_summary" | "ensemble_vote_adjudicated" | "ensemble_suggestion_adopted" | "ensemble_suggestion_returned" | "build_recipe_changed" | "build_run_started" | "build_run_completed" | "build_run_cancelled" | "github_review_submitted" | "github_review_failed" | "github_review_rejected";
+export type AuditEventKind = "human_draft_edit" | "dry_run_snapshot" | "approval_token_issued" | "outbound_send_approved" | "item_ingested" | "triage_changed" | "role_changed" | "ensemble_run_summary" | "ensemble_vote_adjudicated" | "ensemble_suggestion_adopted" | "ensemble_suggestion_returned" | "build_recipe_changed" | "build_run_started" | "build_run_completed" | "build_run_cancelled" | "github_review_submitted" | "github_review_failed" | "github_review_rejected" | "ai_suggestion" | "ai_build_note" | "human_edit";

@@ -114,6 +114,10 @@ export interface UiState {
   wsConnected: boolean;
   authenticated: boolean;
   authPromptOpen: boolean;
+  agentLiveProgress: Record<
+    string,
+    { runId: string; revision: string; stage: string; message: string }
+  >;
 
   setSelectedView: (view: InboxView) => void;
   setTriageFilter: (filter: QueueTriageFilter) => void;
@@ -152,6 +156,16 @@ export interface UiState {
   setWsConnected: (connected: boolean) => void;
   setAuthenticated: (authenticated: boolean) => void;
   setAuthPromptOpen: (open: boolean) => void;
+  setAgentLiveProgress: (
+    itemId: string,
+    progress: {
+      runId: string;
+      revision: string;
+      stage: string;
+      message: string;
+    } | null,
+  ) => void;
+  clearAgentLiveProgress: (itemId: string, runId?: string) => void;
   closeAllOverlays: () => void;
 }
 
@@ -184,6 +198,7 @@ export const useUiStore = create<UiState>((set) => ({
   wsConnected: false,
   authenticated: false,
   authPromptOpen: false,
+  agentLiveProgress: {},
 
   setSelectedView: (view) =>
     set({ selectedView: view, triageFilter: "active", showArchived: false }),
@@ -319,6 +334,36 @@ export const useUiStore = create<UiState>((set) => ({
   setAuthenticated: (authenticated) =>
     set({ authenticated, authPromptOpen: !authenticated }),
   setAuthPromptOpen: (open) => set({ authPromptOpen: open }),
+  setAgentLiveProgress: (itemId, progress) =>
+    set((state) => {
+      if (progress === null) {
+        if (!(itemId in state.agentLiveProgress)) {
+          return state;
+        }
+        const next = { ...state.agentLiveProgress };
+        delete next[itemId];
+        return { agentLiveProgress: next };
+      }
+      return {
+        agentLiveProgress: {
+          ...state.agentLiveProgress,
+          [itemId]: progress,
+        },
+      };
+    }),
+  clearAgentLiveProgress: (itemId, runId) =>
+    set((state) => {
+      const existing = state.agentLiveProgress[itemId];
+      if (!existing) {
+        return state;
+      }
+      if (runId !== undefined && existing.runId !== runId) {
+        return state;
+      }
+      const next = { ...state.agentLiveProgress };
+      delete next[itemId];
+      return { agentLiveProgress: next };
+    }),
   closeAllOverlays: () =>
     set({
       commandPaletteOpen: false,

@@ -421,6 +421,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "coranto-mcp"
+version = "0.1.0"
+dependencies = [
+ "coranto-acp",
+ "coranto-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "coranto-outbound-github"
 version = "0.1.0"
 dependencies = [
@@ -485,6 +500,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "coranto-acp",
  "coranto-approval",
  "coranto-build",
  "coranto-cli",
@@ -492,6 +508,7 @@ dependencies = [
  "coranto-db",
  "coranto-github",
  "coranto-mail",
+ "coranto-mcp",
  "coranto-outbound-github",
  "coranto-pty",
  "coranto-worktree",

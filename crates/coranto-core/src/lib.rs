@@ -5,6 +5,7 @@ pub mod diff;
 pub mod domain;
 pub mod ensemble;
 pub mod inbox;
+pub mod mcp;
 pub mod outbound;
 pub mod sandbox;
 pub mod worktree;
@@ -51,6 +52,13 @@ pub use inbox::{
     SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest,
     TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
     UpdateSubscriptionRequest,
+};
+pub use mcp::{
+    AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentReviewCommentDto,
+    AgentReviewSeverity, AgentReviewSide, AgentRunDto, AgentRunStatus, AgentSuggestionDecision,
+    AgentSuggestionStatus, AgentSuggestionsResponse, StartAgentRunRequest, TranslateDraftRequest,
+    TranslateDraftResponse, TranslateTargetKind, UpdateAgentSuggestionRequest,
+    UpdateAgentSuggestionResponse, AGENT_BUILD_NOTE_SOURCE,
 };
 pub use outbound::{
     FakeSendRequest, FakeSendResponse, GithubDiffSide, GithubHeadFreshnessDto,

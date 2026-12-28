@@ -1,4 +1,6 @@
 import type {
+  AgentRunDto,
+  AgentSuggestionsResponse,
   BuildRecipeDto,
   BuildRunListResponse,
   ContextExpandDirection,
@@ -23,12 +25,17 @@ import type {
   SessionInfo,
   SetFileViewedRequest,
   SetFileViewedResponse,
+  StartAgentRunRequest,
   StartBuildRequest,
   StateExportDto,
   SubscriptionDto,
   SyncRunResultDto,
+  TranslateDraftRequest,
+  TranslateDraftResponse,
   TriageActionRequest,
   TriageMutationResponse,
+  UpdateAgentSuggestionRequest,
+  UpdateAgentSuggestionResponse,
   UpdateBuildRecipeRequest,
   UpdateRepositoryRequest,
   UpdateSubscriptionRequest,
@@ -37,6 +44,8 @@ import type {
   WorktreeListResponse,
 } from "../generated";
 import {
+  decodeAgentRun,
+  decodeAgentSuggestionsResponse,
   decodeBuildRecipe,
   decodeBuildRecipeList,
   decodeBuildRunListResponse,
@@ -57,7 +66,9 @@ import {
   decodeSubscription,
   decodeSubscriptionList,
   decodeSyncRunResult,
+  decodeTranslateDraftResponse,
   decodeTriageMutationResponse,
+  decodeUpdateAgentSuggestionResponse,
   decodeVerificationRun,
   decodeWorktree,
   decodeWorktreeListResponse,
@@ -523,6 +534,62 @@ export class CorantoApiClient {
       "POST",
       `/subscriptions/${encodeURIComponent(subscriptionId)}/sync`,
       decodeSyncRunResult,
+    );
+  }
+
+  startAgentRun(
+    itemId: string,
+    payload: StartAgentRunRequest,
+  ): Promise<AgentRunDto> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/agent/runs`,
+      decodeAgentRun,
+      payload,
+    );
+  }
+
+  stopAgentRun(runId: string): Promise<AgentRunDto> {
+    return this.requestJson(
+      "POST",
+      `/agent/runs/${encodeURIComponent(runId)}/stop`,
+      decodeAgentRun,
+    );
+  }
+
+  listAgentSuggestions(
+    itemId: string,
+    revision?: string,
+  ): Promise<AgentSuggestionsResponse> {
+    const query = buildQuery([["revision", revision]]);
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/agent/suggestions${query}`,
+      decodeAgentSuggestionsResponse,
+    );
+  }
+
+  updateAgentSuggestionDecision(
+    suggestionId: string,
+    payload: UpdateAgentSuggestionRequest,
+  ): Promise<UpdateAgentSuggestionResponse> {
+    return this.requestJson(
+      "POST",
+      `/agent/suggestions/${encodeURIComponent(suggestionId)}/decision`,
+      decodeUpdateAgentSuggestionResponse,
+      payload,
+    );
+  }
+
+  translateAgentDraft(
+    itemId: string,
+    payload: TranslateDraftRequest,
+  ): Promise<TranslateDraftResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/agent/translate`,
+      decodeTranslateDraftResponse,
+      payload,
     );
   }
 

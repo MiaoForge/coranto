@@ -108,6 +108,8 @@ export function App() {
   );
   const setToastMessage = useUiStore((s) => s.setToastMessage);
   const setSyncMessage = useUiStore((s) => s.setSyncMessage);
+  const setAgentLiveProgress = useUiStore((s) => s.setAgentLiveProgress);
+  const clearAgentLiveProgress = useUiStore((s) => s.clearAgentLiveProgress);
 
   const [syncIsError, setSyncIsError] = useState(false);
 
@@ -188,6 +190,15 @@ export function App() {
               `同步完成：更新 ${event.payload.items_touched} 条记录`,
             );
           }
+        } else if (event.type === "agent_run_progress") {
+          setAgentLiveProgress(event.payload.item_id, {
+            runId: event.payload.run_id,
+            revision: event.payload.revision,
+            stage: event.payload.stage,
+            message: event.payload.message,
+          });
+        } else if (event.type === "agent_run_completed") {
+          clearAgentLiveProgress(event.payload.item_id, event.payload.run_id);
         }
       },
     });
@@ -200,7 +211,15 @@ export function App() {
         wsRef.current = null;
       }
     };
-  }, [authenticated, queryClient, setAuthenticated, setSyncMessage, setWsConnected]);
+  }, [
+    authenticated,
+    clearAgentLiveProgress,
+    queryClient,
+    setAgentLiveProgress,
+    setAuthenticated,
+    setSyncMessage,
+    setWsConnected,
+  ]);
 
   const pinnedQuery = useQuery({
     queryKey: queryKeys.pinnedRepos,

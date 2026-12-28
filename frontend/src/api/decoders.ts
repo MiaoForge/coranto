@@ -1,4 +1,15 @@
 import type {
+  AgentBuildNoteDto,
+  AgentContextAttachment,
+  AgentProviderChoice,
+  AgentReviewCommentDto,
+  AgentReviewSeverity,
+  AgentReviewSide,
+  AgentRunDto,
+  AgentRunStatus,
+  AgentSuggestionDecision,
+  AgentSuggestionStatus,
+  AgentSuggestionsResponse,
   ApiErrorBody,
   AuthorChecklistEntryDto,
   AuthorFeedbackChecklistDto,
@@ -49,9 +60,12 @@ import type {
   SubscriptionKind,
   SyncRunResultDto,
   SyncStatus,
+  TranslateDraftResponse,
+  TranslateTargetKind,
   TriageMutationResponse,
   TriageState,
   UnavailableReason,
+  UpdateAgentSuggestionResponse,
   VerificationRunDto,
   VerificationRunStatus,
   VerificationRunStepDto,
@@ -1111,6 +1125,255 @@ export function decodeStateExport(value: unknown): StateExportDto {
   };
 }
 
+function decodeAgentContextAttachment(
+  value: unknown,
+  label: string,
+): AgentContextAttachment {
+  if (
+    value === "current_diff" ||
+    value === "worktree_logs" ||
+    value === "inter_version_diff" ||
+    value === "repo_symbol_index"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid AgentContextAttachment at ${label}`);
+}
+
+function decodeAgentProviderChoice(
+  value: unknown,
+  label: string,
+): AgentProviderChoice {
+  if (
+    value === "codex" ||
+    value === "omp" ||
+    value === "agy" ||
+    value === "ensemble"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid AgentProviderChoice at ${label}`);
+}
+
+function decodeAgentRunStatus(value: unknown, label: string): AgentRunStatus {
+  if (
+    value === "pending" ||
+    value === "running" ||
+    value === "completed" ||
+    value === "cancelled" ||
+    value === "failed"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid AgentRunStatus at ${label}`);
+}
+
+function decodeAgentReviewSide(value: unknown, label: string): AgentReviewSide {
+  if (value === "old" || value === "new") {
+    return value;
+  }
+  throw new Error(`Invalid AgentReviewSide at ${label}`);
+}
+
+function decodeAgentReviewSeverity(
+  value: unknown,
+  label: string,
+): AgentReviewSeverity {
+  if (value === "high" || value === "medium" || value === "note") {
+    return value;
+  }
+  throw new Error(`Invalid AgentReviewSeverity at ${label}`);
+}
+
+function decodeAgentSuggestionStatus(
+  value: unknown,
+  label: string,
+): AgentSuggestionStatus {
+  if (value === "open" || value === "adopted" || value === "dismissed") {
+    return value;
+  }
+  throw new Error(`Invalid AgentSuggestionStatus at ${label}`);
+}
+
+function decodeAgentSuggestionDecision(
+  value: unknown,
+  label: string,
+): AgentSuggestionDecision {
+  if (value === "adopt" || value === "dismiss" || value === "restore") {
+    return value;
+  }
+  throw new Error(`Invalid AgentSuggestionDecision at ${label}`);
+}
+
+function decodeTranslateTargetKind(
+  value: unknown,
+  label: string,
+): TranslateTargetKind {
+  if (value === "mailing_list72_col" || value === "github_pr_summary") {
+    return value;
+  }
+  throw new Error(`Invalid TranslateTargetKind at ${label}`);
+}
+
+function decodeAgentReviewComment(
+  value: unknown,
+  label = "AgentReviewCommentDto",
+): AgentReviewCommentDto {
+  const obj = asRecord(value, label);
+  return {
+    suggestion_id: reqString(obj, "suggestion_id", label),
+    session_id: reqString(obj, "session_id", label),
+    item_id: reqString(obj, "item_id", label),
+    revision: reqString(obj, "revision", label),
+    file_path: reqString(obj, "file_path", label),
+    line_start: reqNumber(obj, "line_start", label),
+    line_end: reqNumber(obj, "line_end", label),
+    side: decodeAgentReviewSide(obj.side, `${label}.side`),
+    severity: decodeAgentReviewSeverity(obj.severity, `${label}.severity`),
+    category: reqString(obj, "category", label),
+    title: reqString(obj, "title", label),
+    body: reqString(obj, "body", label),
+    suggested_comment: reqString(obj, "suggested_comment", label),
+    provider: reqString(obj, "provider", label),
+    evidence_snippet: reqString(obj, "evidence_snippet", label),
+    status: decodeAgentSuggestionStatus(obj.status, `${label}.status`),
+    decision_note: optString(obj, "decision_note", label),
+    created_at: reqNumber(obj, "created_at", label),
+  };
+}
+
+function decodeAgentBuildNote(
+  value: unknown,
+  label = "AgentBuildNoteDto",
+): AgentBuildNoteDto {
+  const obj = asRecord(value, label);
+  return {
+    note_id: reqString(obj, "note_id", label),
+    session_id: reqString(obj, "session_id", label),
+    item_id: reqString(obj, "item_id", label),
+    revision: reqString(obj, "revision", label),
+    summary: reqString(obj, "summary", label),
+    command: reqString(obj, "command", label),
+    exit_code: optNumber(obj, "exit_code", label),
+    notes: reqString(obj, "notes", label),
+    provider: reqString(obj, "provider", label),
+    source: reqString(obj, "source", label),
+    // Never allow a malformed payload to self-attest Tested-by eligibility.
+    tested_by_eligible: (() => {
+      const eligible = reqBoolean(obj, "tested_by_eligible", label);
+      if (eligible) {
+        throw new Error(
+          `Expected tested_by_eligible to be false at ${label}.tested_by_eligible`,
+        );
+      }
+      return false;
+    })(),
+    created_at: reqNumber(obj, "created_at", label),
+  };
+}
+
+export function decodeAgentRun(
+  value: unknown,
+  label = "AgentRunDto",
+): AgentRunDto {
+  const obj = asRecord(value, label);
+  return {
+    run_id: reqString(obj, "run_id", label),
+    session_id: reqString(obj, "session_id", label),
+    item_id: reqString(obj, "item_id", label),
+    revision: reqString(obj, "revision", label),
+    provider: decodeAgentProviderChoice(obj.provider, `${label}.provider`),
+    contexts: reqArray(
+      obj.contexts,
+      `${label}.contexts`,
+      decodeAgentContextAttachment,
+    ),
+    prompt: reqString(obj, "prompt", label),
+    status: decodeAgentRunStatus(obj.status, `${label}.status`),
+    stage: reqString(obj, "stage", label),
+    progress_message: reqString(obj, "progress_message", label),
+    worktree_path: optString(obj, "worktree_path", label),
+    error: optString(obj, "error", label),
+    started_at: reqNumber(obj, "started_at", label),
+    completed_at: optNumber(obj, "completed_at", label),
+  };
+}
+
+export function decodeAgentSuggestionsResponse(
+  value: unknown,
+): AgentSuggestionsResponse {
+  const obj = asRecord(value, "AgentSuggestionsResponse");
+  return {
+    item_id: reqString(obj, "item_id", "AgentSuggestionsResponse"),
+    revision: reqString(obj, "revision", "AgentSuggestionsResponse"),
+    comments: reqArray(
+      obj.comments,
+      "AgentSuggestionsResponse.comments",
+      decodeAgentReviewComment,
+    ),
+    build_notes: reqArray(
+      obj.build_notes,
+      "AgentSuggestionsResponse.build_notes",
+      decodeAgentBuildNote,
+    ),
+    active_runs: reqArray(
+      obj.active_runs,
+      "AgentSuggestionsResponse.active_runs",
+      decodeAgentRun,
+    ),
+  };
+}
+
+export function decodeUpdateAgentSuggestionResponse(
+  value: unknown,
+): UpdateAgentSuggestionResponse {
+  const obj = asRecord(value, "UpdateAgentSuggestionResponse");
+  return {
+    suggestion_id: reqString(obj, "suggestion_id", "UpdateAgentSuggestionResponse"),
+    item_id: reqString(obj, "item_id", "UpdateAgentSuggestionResponse"),
+    revision: reqString(obj, "revision", "UpdateAgentSuggestionResponse"),
+    decision: decodeAgentSuggestionDecision(
+      obj.decision,
+      "UpdateAgentSuggestionResponse.decision",
+    ),
+    status: decodeAgentSuggestionStatus(
+      obj.status,
+      "UpdateAgentSuggestionResponse.status",
+    ),
+    audit_id: reqNumber(obj, "audit_id", "UpdateAgentSuggestionResponse"),
+    updated_at: reqNumber(obj, "updated_at", "UpdateAgentSuggestionResponse"),
+  };
+}
+
+export function decodeTranslateDraftResponse(
+  value: unknown,
+): TranslateDraftResponse {
+  const obj = asRecord(value, "TranslateDraftResponse");
+  const warningsRaw = obj.warnings;
+  const warnings =
+    warningsRaw === undefined
+      ? []
+      : reqArray(warningsRaw, "TranslateDraftResponse.warnings", (item, lbl) => {
+          if (typeof item !== "string") {
+            throw new Error(`Expected string at ${lbl}`);
+          }
+          return item;
+        });
+  return {
+    item_id: reqString(obj, "item_id", "TranslateDraftResponse"),
+    target: decodeTranslateTargetKind(obj.target, "TranslateDraftResponse.target"),
+    provider: reqString(obj, "provider", "TranslateDraftResponse"),
+    suggested_text: reqString(obj, "suggested_text", "TranslateDraftResponse"),
+    used_fallback: reqBoolean(obj, "used_fallback", "TranslateDraftResponse"),
+    stripped_forbidden_trailers: reqBoolean(
+      obj,
+      "stripped_forbidden_trailers",
+      "TranslateDraftResponse",
+    ),
+    warnings,
+  };
+}
+
 /**
  * Strictly validates an incoming WebSocket JSON frame against `WsServerEvent`.
  * Returns `null` for malformed or unexpected payloads so invalid frames never
@@ -1289,6 +1552,86 @@ export function decodeWsServerEvent(value: unknown): WsServerEvent | null {
             ),
             chunk: reqString(payload, "chunk", "build_step_log.payload"),
             timestamp: reqNumber(payload, "timestamp", "build_step_log.payload"),
+          },
+        };
+      case "agent_run_progress":
+        return {
+          type,
+          payload: {
+            run_id: reqString(payload, "run_id", "agent_run_progress.payload"),
+            session_id: reqString(
+              payload,
+              "session_id",
+              "agent_run_progress.payload",
+            ),
+            item_id: reqString(payload, "item_id", "agent_run_progress.payload"),
+            revision: reqString(
+              payload,
+              "revision",
+              "agent_run_progress.payload",
+            ),
+            provider: decodeAgentProviderChoice(
+              payload.provider,
+              "agent_run_progress.payload.provider",
+            ),
+            stage: reqString(payload, "stage", "agent_run_progress.payload"),
+            message: reqString(payload, "message", "agent_run_progress.payload"),
+          },
+        };
+      case "agent_review_comment_emitted":
+        return {
+          type,
+          payload: {
+            comment: decodeAgentReviewComment(
+              payload.comment,
+              "agent_review_comment_emitted.payload.comment",
+            ),
+          },
+        };
+      case "agent_build_note_reported":
+        return {
+          type,
+          payload: {
+            note: decodeAgentBuildNote(
+              payload.note,
+              "agent_build_note_reported.payload.note",
+            ),
+          },
+        };
+      case "agent_run_completed":
+        return {
+          type,
+          payload: {
+            run_id: reqString(payload, "run_id", "agent_run_completed.payload"),
+            session_id: reqString(
+              payload,
+              "session_id",
+              "agent_run_completed.payload",
+            ),
+            item_id: reqString(
+              payload,
+              "item_id",
+              "agent_run_completed.payload",
+            ),
+            revision: reqString(
+              payload,
+              "revision",
+              "agent_run_completed.payload",
+            ),
+            provider: decodeAgentProviderChoice(
+              payload.provider,
+              "agent_run_completed.payload.provider",
+            ),
+            status: decodeAgentRunStatus(
+              payload.status,
+              "agent_run_completed.payload.status",
+            ),
+            error: optString(payload, "error", "agent_run_completed.payload"),
+            completed_at: reqNumber(
+              payload,
+              "completed_at",
+              "agent_run_completed.payload",
+            ),
           },
         };
       case "error":
