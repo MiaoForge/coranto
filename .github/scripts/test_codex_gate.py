@@ -193,6 +193,47 @@ class SeverityFilterTest(unittest.TestCase):
             status, _ = gate.reconcile("org/repo", 36, "head")
         return status, resolved
 
+    def test_resolved_prior_blockers_on_head_override_stale_summary(self):
+        threads = {level: finding_thread(level, color, orig="old", resolved=True)
+                   for level, color in (("P0", "red"), ("P1", "orange"))}
+        self.assertEqual(self.reconcile_threads(threads), ("success", []))
+        threads["P1"]["isResolved"] = False
+        self.assertEqual(self.reconcile_threads(threads), ("failure", []))
+
+    def test_clean_review_still_counts_current_and_participated_blockers(self):
+        self.review.update(has_any_findings=False, has_unresolved_findings=False)
+        old = finding_thread("P1", "orange", orig="old")
+        self.assertEqual(self.reconcile_threads(dict(old=old)), ("success", ["old"]))
+        old["isResolved"] = False
+        old["comments"]["nodes"].append(dict(author=None))
+        self.assertEqual(self.reconcile_threads(dict(old=old)), ("failure", []))
+        current = finding_thread("P1", "orange")
+        self.assertEqual(self.reconcile_threads(dict(current=current)), ("failure", []))
+
+    @patch.dict(gate.os.environ, GITHUB_REPOSITORY="org/repo")
+    @patch("codex_gate.api")
+    @patch("codex_gate.pages")
+    def test_refresh_publishes_only_changes_without_resolving_reopened_threads(self, pages, api):
+        pr = dict(headRefOid="head", state="OPEN", baseRefName="main")
+        thread = finding_thread("P1", "orange", orig="old", resolved=True)
+        self.review.update(has_any_findings=False, has_unresolved_findings=False)
+        snapshot = dict(pr, comments=dict(nodes=[self.summary()]), reviewThreads=dict(nodes=[thread]))
+        pages.return_value = [snapshot]
+        current = dict(state="open", base=dict(ref="main"), head=dict(sha="head"))
+        previous = dict(context="Codex Review Gate", state="failure", description="old")
+        api.side_effect = [current, dict(statuses=[previous]), {}]
+        gate.main(56, refresh=True)
+        self.assertIn("state=success", api.call_args.args)
+        previous.update(state="success", description=api.call_args.args[-1].split("=", 1)[1])
+        api.reset_mock()
+        api.side_effect = [current, dict(statuses=[previous])]
+        gate.main(56, refresh=True)
+        self.assertEqual(api.call_count, 2)
+        thread["isResolved"] = False
+        api.side_effect = [current, dict(statuses=[previous]), {}]
+        gate.main(56, refresh=True)
+        self.assertIn("state=failure", api.call_args.args)
+
     def test_two_current_p2_threads_and_unchanged_summary(self):
         threads = dict(first=finding_thread(), second=finding_thread())
         self.assertEqual(self.reconcile_threads(threads), ("success", ["first", "second"]))
