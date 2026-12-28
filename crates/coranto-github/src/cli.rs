@@ -1,0 +1,1158 @@
+use std::path::PathBuf;
+use std::time::Duration;
+
+use coranto_cli::{CliRunner, CliSpec, DEFAULT_KILL_GRACE};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{classify_graphql_error, GithubError, SnapshotMismatchDetails};
+use crate::models::{
+    parse_rfc3339_unix_secs, summarize_checks, FetchedCheck, FetchedIssueComment, FetchedPrCommit,
+    FetchedPullRequest, FetchedReviewComment, FetchedReviewThread, GithubRepoSlug,
+    PullRequestSummary,
+};
+
+const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_PAGES: usize = 20;
+
+const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      title
+      body
+      state
+      isDraft
+      baseRefName
+      baseRefOid
+      headRefName
+      headRefOid
+      mergeable
+      createdAt
+      updatedAt
+      author { login ... on User { name } }
+      commits(first: 100) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          commit {
+            oid
+            messageHeadline
+            messageBody
+            committedDate
+            author { name email }
+          }
+        }
+      }
+      reviewThreads(first: 100) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          path
+          diffSide
+          startLine
+          line
+          isResolved
+          isOutdated
+          comments(first: 100) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              id
+              body
+              createdAt
+              updatedAt
+              author { login }
+              replyTo { id }
+            }
+          }
+        }
+      }
+      comments(first: 100) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          body
+          createdAt
+          updatedAt
+          author { login }
+        }
+      }
+      statusCheckRollup: commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    id
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    completedAt
+                    startedAt
+                  }
+                  ... on StatusContext {
+                    id
+                    context
+                    state
+                    targetUrl
+                    createdAt
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+const PR_COMMITS_PAGE_QUERY: &str = r#"query CorantoPrCommits($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          commit {
+            oid
+            messageHeadline
+            messageBody
+            committedDate
+            author { name email }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+const PR_THREADS_PAGE_QUERY: &str = r#"query CorantoPrThreads($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          path
+          diffSide
+          startLine
+          line
+          isResolved
+          isOutdated
+          comments(first: 100) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              id
+              body
+              createdAt
+              updatedAt
+              author { login }
+              replyTo { id }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+const PR_SNAPSHOT_QUERY: &str = r#"query CorantoPrSnapshot($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      baseRefOid
+      headRefOid
+    }
+  }
+}"#;
+
+const PR_THREAD_COMMENTS_PAGE_QUERY: &str = r#"query CorantoPrThreadComments($threadId: ID!, $cursor: String!) {
+  node(id: $threadId) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          body
+          createdAt
+          updatedAt
+          author { login }
+          replyTo { id }
+        }
+      }
+    }
+  }
+}"#;
+
+const PR_ISSUE_COMMENTS_PAGE_QUERY: &str = r#"query CorantoPrIssueComments($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          body
+          createdAt
+          updatedAt
+          author { login }
+        }
+      }
+    }
+  }
+}"#;
+
+const PR_CHECKS_PAGE_QUERY: &str = r#"query CorantoPrChecks($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      statusCheckRollup: commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100, after: $cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    id
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    completedAt
+                    startedAt
+                  }
+                  ... on StatusContext {
+                    id
+                    context
+                    state
+                    targetUrl
+                    createdAt
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+/// Configuration for the strictly read-only `gh` CLI client.
+#[derive(Debug, Clone)]
+pub struct GhConfig {
+    pub bin: PathBuf,
+    pub timeout: Duration,
+    pub kill_grace: Duration,
+    /// Hard cap on pagination requests per connection to prevent infinite loops.
+    pub max_pages: usize,
+}
+
+impl Default for GhConfig {
+    fn default() -> Self {
+        Self {
+            bin: PathBuf::from("gh"),
+            timeout: DEFAULT_CLI_TIMEOUT,
+            kill_grace: DEFAULT_KILL_GRACE,
+            max_pages: DEFAULT_MAX_PAGES,
+        }
+    }
+}
+
+/// Strictly read-only wrapper around system `gh` CLI (`gh api graphql` queries,
+/// `gh pr diff`, and `gh pr list`). Write/mutation commands are strictly forbidden.
+#[derive(Debug, Clone)]
+pub struct GhClient {
+    runner: CliRunner,
+    config: GhConfig,
+}
+
+impl GhClient {
+    pub fn new(runner: CliRunner, config: GhConfig) -> Self {
+        Self { runner, config }
+    }
+
+    /// Lists pull requests using read-only `gh pr list`.
+    pub async fn list_pull_requests(
+        &self,
+        repo: &GithubRepoSlug,
+        limit: u32,
+        cancel: CancellationToken,
+    ) -> Result<Vec<PullRequestSummary>, GithubError> {
+        let clamped = limit.clamp(1, 100);
+        let spec = CliSpec::new(&self.config.bin)
+            .args([
+                "pr",
+                "list",
+                "-R",
+                &repo.full_name(),
+                "--state",
+                "open",
+                "--limit",
+                &clamped.to_string(),
+                "--json",
+                "number,title,state,isDraft,author,updatedAt",
+            ])
+            .timeout(self.config.timeout)
+            .kill_grace(self.config.kill_grace);
+
+        let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
+        let raw_items: Vec<RawPrListItem> = serde_json::from_slice(&output.stdout)?;
+        let mut out = Vec::with_capacity(raw_items.len());
+        for item in raw_items {
+            out.push(PullRequestSummary {
+                number: item.number,
+                title: item.title,
+                state: item.state,
+                is_draft: item.is_draft,
+                author_login: item
+                    .author
+                    .and_then(|a| a.login)
+                    .unwrap_or_else(|| "ghost".to_owned()),
+                updated_at: parse_rfc3339_unix_secs(&item.updated_at)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Fetches a complete pull request snapshot (metadata, commits, review threads,
+    /// issue comments, CI checks, and unified diff) using strictly read-only `gh` commands.
+    pub async fn fetch_pull_request(
+        &self,
+        repo: &GithubRepoSlug,
+        pr_number: u64,
+        cancel: CancellationToken,
+    ) -> Result<FetchedPullRequest, GithubError> {
+        if pr_number == 0 {
+            return Err(GithubError::InvalidInput(
+                "pull request number must be > 0".to_owned(),
+            ));
+        }
+
+        let core_data = self
+            .run_graphql_query(
+                PR_CORE_QUERY,
+                &[
+                    GqlVar::Str("owner", repo.owner()),
+                    GqlVar::Str("name", repo.repo()),
+                    GqlVar::Int("number", pr_number),
+                ],
+                cancel.clone(),
+            )
+            .await?;
+        let pr_val = core_data
+            .pointer("/repository/pullRequest")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| {
+                GithubError::NotFound(format!("pull request {repo}#{pr_number} not found"))
+            })?;
+        let pr: RawPullRequest = serde_json::from_value(pr_val.clone())
+            .map_err(|err| GithubError::ParseFailed(format!("invalid PR payload: {err}")))?;
+        if pr.number != pr_number {
+            return Err(GithubError::ParseFailed(format!(
+                "expected PR #{pr_number}, got #{}",
+                pr.number
+            )));
+        }
+
+        let mut commits = parse_commits_nodes(pr.commits.nodes)?;
+        let mut commits_page = pr.commits.page_info;
+        self.paginate_connection("commits", &mut commits_page, &mut commits, |cursor| {
+            let cancel = cancel.clone();
+            async move {
+                let data = self
+                    .run_graphql_query(
+                        PR_COMMITS_PAGE_QUERY,
+                        &[
+                            GqlVar::Str("owner", repo.owner()),
+                            GqlVar::Str("name", repo.repo()),
+                            GqlVar::Int("number", pr_number),
+                            GqlVar::Str("cursor", &cursor),
+                        ],
+                        cancel,
+                    )
+                    .await?;
+                let conn: RawConnection<RawCommitNode> =
+                    parse_pointer(&data, "/repository/pullRequest/commits")?;
+                Ok((parse_commits_nodes(conn.nodes)?, conn.page_info))
+            }
+        })
+        .await?;
+
+        let mut raw_threads = pr.review_threads.nodes;
+        let mut threads_page = pr.review_threads.page_info;
+        self.paginate_connection(
+            "reviewThreads",
+            &mut threads_page,
+            &mut raw_threads,
+            |cursor| {
+                let cancel = cancel.clone();
+                async move {
+                    let data = self
+                        .run_graphql_query(
+                            PR_THREADS_PAGE_QUERY,
+                            &[
+                                GqlVar::Str("owner", repo.owner()),
+                                GqlVar::Str("name", repo.repo()),
+                                GqlVar::Int("number", pr_number),
+                                GqlVar::Str("cursor", &cursor),
+                            ],
+                            cancel,
+                        )
+                        .await?;
+                    let conn: RawConnection<RawReviewThread> =
+                        parse_pointer(&data, "/repository/pullRequest/reviewThreads")?;
+                    Ok((conn.nodes, conn.page_info))
+                }
+            },
+        )
+        .await?;
+
+        let mut review_threads = Vec::with_capacity(raw_threads.len());
+        for raw_thread in raw_threads {
+            let mut comments = parse_review_comments(raw_thread.comments.nodes)?;
+            let mut comments_page = raw_thread.comments.page_info;
+            let thread_id = raw_thread.id.clone();
+            self.paginate_connection(
+                "reviewThread.comments",
+                &mut comments_page,
+                &mut comments,
+                |cursor| {
+                    let cancel = cancel.clone();
+                    let tid = thread_id.clone();
+                    async move {
+                        let data = self
+                            .run_graphql_query(
+                                PR_THREAD_COMMENTS_PAGE_QUERY,
+                                &[
+                                    GqlVar::Str("threadId", &tid),
+                                    GqlVar::Str("cursor", &cursor),
+                                ],
+                                cancel,
+                            )
+                            .await?;
+                        let conn: RawConnection<RawReviewComment> =
+                            parse_pointer(&data, "/node/comments")?;
+                        Ok((parse_review_comments(conn.nodes)?, conn.page_info))
+                    }
+                },
+            )
+            .await?;
+
+            review_threads.push(FetchedReviewThread {
+                id: raw_thread.id,
+                path: raw_thread.path,
+                diff_side: raw_thread.diff_side,
+                start_line: raw_thread.start_line,
+                line: raw_thread.line,
+                is_resolved: raw_thread.is_resolved,
+                is_outdated: raw_thread.is_outdated,
+                comments,
+            });
+        }
+
+        let mut issue_comments = parse_issue_comments(pr.comments.nodes)?;
+        let mut issue_page = pr.comments.page_info;
+        self.paginate_connection("comments", &mut issue_page, &mut issue_comments, |cursor| {
+            let cancel = cancel.clone();
+            async move {
+                let data = self
+                    .run_graphql_query(
+                        PR_ISSUE_COMMENTS_PAGE_QUERY,
+                        &[
+                            GqlVar::Str("owner", repo.owner()),
+                            GqlVar::Str("name", repo.repo()),
+                            GqlVar::Int("number", pr_number),
+                            GqlVar::Str("cursor", &cursor),
+                        ],
+                        cancel,
+                    )
+                    .await?;
+                let conn: RawConnection<RawIssueComment> =
+                    parse_pointer(&data, "/repository/pullRequest/comments")?;
+                Ok((parse_issue_comments(conn.nodes)?, conn.page_info))
+            }
+        })
+        .await?;
+
+        let (mut checks, mut checks_page) =
+            extract_checks_rollup(pr.status_check_rollup, !commits.is_empty())?;
+        self.paginate_connection(
+            "statusCheckRollup.contexts",
+            &mut checks_page,
+            &mut checks,
+            |cursor| {
+                let cancel = cancel.clone();
+                async move {
+                    let data = self
+                        .run_graphql_query(
+                            PR_CHECKS_PAGE_QUERY,
+                            &[
+                                GqlVar::Str("owner", repo.owner()),
+                                GqlVar::Str("name", repo.repo()),
+                                GqlVar::Int("number", pr_number),
+                                GqlVar::Str("cursor", &cursor),
+                            ],
+                            cancel,
+                        )
+                        .await?;
+                    let rollup: RawStatusRollupCommits =
+                        parse_pointer(&data, "/repository/pullRequest/statusCheckRollup")?;
+                    extract_checks_rollup(rollup, true)
+                }
+            },
+        )
+        .await?;
+
+        let raw_diff = self.fetch_pr_diff(repo, pr_number, cancel.clone()).await?;
+
+        // Re-verify baseRefOid and headRefOid after fetching paginated pages and
+        // unified diff so a concurrent push cannot mix snapshots under the old SHA.
+        let snapshot_data = self
+            .run_graphql_query(
+                PR_SNAPSHOT_QUERY,
+                &[
+                    GqlVar::Str("owner", repo.owner()),
+                    GqlVar::Str("name", repo.repo()),
+                    GqlVar::Int("number", pr_number),
+                ],
+                cancel,
+            )
+            .await?;
+        let snapshot: RawPrSnapshot = parse_pointer(&snapshot_data, "/repository/pullRequest")?;
+        if snapshot.base_ref_oid != pr.base_ref_oid || snapshot.head_ref_oid != pr.head_ref_oid {
+            return Err(GithubError::SnapshotMismatch(Box::new(
+                SnapshotMismatchDetails {
+                    repo: repo.full_name(),
+                    number: pr_number,
+                    expected_base: pr.base_ref_oid,
+                    expected_head: pr.head_ref_oid,
+                    actual_base: snapshot.base_ref_oid,
+                    actual_head: snapshot.head_ref_oid,
+                },
+            )));
+        }
+
+        let ci_summary = summarize_checks(&checks);
+        let (author_login, author_name) = match pr.author {
+            Some(a) => (a.login.unwrap_or_else(|| "ghost".to_owned()), a.name),
+            None => ("ghost".to_owned(), None),
+        };
+
+        Ok(FetchedPullRequest {
+            repo: repo.clone(),
+            number: pr.number,
+            title: pr.title,
+            body: pr.body,
+            state: pr.state,
+            is_draft: pr.is_draft,
+            author_login,
+            author_name,
+            base_ref: pr.base_ref_name,
+            base_sha: pr.base_ref_oid,
+            head_ref: pr.head_ref_name,
+            head_sha: pr.head_ref_oid,
+            mergeable: pr.mergeable,
+            created_at: parse_rfc3339_unix_secs(&pr.created_at)?,
+            updated_at: parse_rfc3339_unix_secs(&pr.updated_at)?,
+            commits,
+            raw_diff,
+            review_threads,
+            issue_comments,
+            checks,
+            ci_summary,
+        })
+    }
+
+    /// Fetches the raw unified diff via strictly read-only `gh pr diff`.
+    pub async fn fetch_pr_diff(
+        &self,
+        repo: &GithubRepoSlug,
+        pr_number: u64,
+        cancel: CancellationToken,
+    ) -> Result<String, GithubError> {
+        let spec = CliSpec::new(&self.config.bin)
+            .args([
+                "pr",
+                "diff",
+                &pr_number.to_string(),
+                "-R",
+                &repo.full_name(),
+            ])
+            .timeout(self.config.timeout)
+            .kill_grace(self.config.kill_grace);
+
+        let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    async fn run_graphql_query(
+        &self,
+        query: &str,
+        vars: &[GqlVar<'_>],
+        cancel: CancellationToken,
+    ) -> Result<Value, GithubError> {
+        // Hard guard ensuring only read-only GraphQL queries are ever dispatched.
+        if !query.trim_start().starts_with("query ")
+            || query.to_ascii_lowercase().contains("mutation ")
+        {
+            return Err(GithubError::InvalidInput(
+                "only read-only GraphQL queries are permitted".to_owned(),
+            ));
+        }
+
+        let mut spec = CliSpec::new(&self.config.bin)
+            .args(["api", "graphql", "-f", &format!("query={query}")])
+            .timeout(self.config.timeout)
+            .kill_grace(self.config.kill_grace);
+
+        // Use `-f` for all string variables so values like "123", "true", or
+        // "null" are never coerced into non-string GraphQL scalars. Use `-F`
+        // strictly for typed non-string variables such as `$number: Int!`.
+        for var in vars {
+            match *var {
+                GqlVar::Str(key, value) => {
+                    spec = spec.args(["-f", &format!("{key}={value}")]);
+                }
+                GqlVar::Int(key, value) => {
+                    spec = spec.args(["-F", &format!("{key}={value}")]);
+                }
+            }
+        }
+
+        let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
+        let resp: RawGraphQlResponse = serde_json::from_slice(&output.stdout)
+            .map_err(|err| GithubError::ParseFailed(format!("invalid GraphQL JSON: {err}")))?;
+
+        if let Some(errors) = resp.errors {
+            if let Some(first) = errors.into_iter().next() {
+                return Err(classify_graphql_error(
+                    first.kind.as_deref(),
+                    &first.message,
+                ));
+            }
+        }
+
+        resp.data
+            .ok_or_else(|| GithubError::ParseFailed("GraphQL response missing `data`".to_owned()))
+    }
+
+    async fn paginate_connection<T, F, Fut>(
+        &self,
+        resource: &'static str,
+        page_info: &mut PageInfo,
+        items: &mut Vec<T>,
+        mut fetch_next: F,
+    ) -> Result<(), GithubError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<(Vec<T>, PageInfo), GithubError>>,
+    {
+        let mut pages_fetched = 1usize;
+        let mut last_cursor: Option<String> = None;
+
+        while page_info.has_next_page {
+            if pages_fetched >= self.config.max_pages {
+                return Err(GithubError::PaginationLimitExceeded {
+                    resource,
+                    max_pages: self.config.max_pages,
+                });
+            }
+            let Some(cursor) = page_info.end_cursor.clone().filter(|c| !c.is_empty()) else {
+                return Err(GithubError::ParseFailed(format!(
+                    "missing endCursor for paginated `{resource}`"
+                )));
+            };
+            if last_cursor.as_deref() == Some(cursor.as_str()) {
+                return Err(GithubError::PaginationLimitExceeded {
+                    resource,
+                    max_pages: self.config.max_pages,
+                });
+            }
+            last_cursor = Some(cursor.clone());
+            let (more, next_page) = fetch_next(cursor).await?;
+            items.extend(more);
+            *page_info = next_page;
+            pages_fetched += 1;
+        }
+        Ok(())
+    }
+}
+
+fn parse_pointer<T: for<'de> Deserialize<'de>>(
+    data: &Value,
+    pointer: &str,
+) -> Result<T, GithubError> {
+    let val = data
+        .pointer(pointer)
+        .ok_or_else(|| GithubError::ParseFailed(format!("missing GraphQL path `{pointer}`")))?;
+    serde_json::from_value(val.clone())
+        .map_err(|err| GithubError::ParseFailed(format!("invalid `{pointer}` payload: {err}")))
+}
+
+fn parse_commits_nodes(nodes: Vec<RawCommitNode>) -> Result<Vec<FetchedPrCommit>, GithubError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let c = node.commit;
+        let (author_name, author_email) = match c.author {
+            Some(a) => (a.name.unwrap_or_default(), a.email),
+            None => (String::new(), None),
+        };
+        out.push(FetchedPrCommit {
+            oid: c.oid,
+            headline: c.message_headline,
+            body: c.message_body,
+            author_name,
+            author_email,
+            committed_at: parse_rfc3339_unix_secs(&c.committed_date)?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_review_comments(
+    nodes: Vec<RawReviewComment>,
+) -> Result<Vec<FetchedReviewComment>, GithubError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for c in nodes {
+        out.push(FetchedReviewComment {
+            id: c.id,
+            reply_to_id: c.reply_to.map(|r| r.id),
+            author_login: c
+                .author
+                .and_then(|a| a.login)
+                .unwrap_or_else(|| "ghost".to_owned()),
+            body: c.body,
+            created_at: parse_rfc3339_unix_secs(&c.created_at)?,
+            updated_at: parse_rfc3339_unix_secs(&c.updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_issue_comments(
+    nodes: Vec<RawIssueComment>,
+) -> Result<Vec<FetchedIssueComment>, GithubError> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for c in nodes {
+        out.push(FetchedIssueComment {
+            id: c.id,
+            author_login: c
+                .author
+                .and_then(|a| a.login)
+                .unwrap_or_else(|| "ghost".to_owned()),
+            body: c.body,
+            created_at: parse_rfc3339_unix_secs(&c.created_at)?,
+            updated_at: parse_rfc3339_unix_secs(&c.updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GqlVar<'a> {
+    Str(&'a str, &'a str),
+    Int(&'a str, u64),
+}
+
+fn empty_page_info() -> PageInfo {
+    PageInfo {
+        has_next_page: false,
+        end_cursor: None,
+    }
+}
+
+fn extract_checks_rollup(
+    rollup: RawStatusRollupCommits,
+    expect_commit_node: bool,
+) -> Result<(Vec<FetchedCheck>, PageInfo), GithubError> {
+    let Some(node) = rollup.nodes.into_iter().next() else {
+        if expect_commit_node {
+            return Err(GithubError::ParseFailed(
+                "missing commit node in `statusCheckRollup`".to_owned(),
+            ));
+        }
+        return Ok((Vec::new(), empty_page_info()));
+    };
+    let Some(status_rollup) = node.commit.status_check_rollup else {
+        return Ok((Vec::new(), empty_page_info()));
+    };
+    let page_info = status_rollup.contexts.page_info;
+    let mut checks = Vec::with_capacity(status_rollup.contexts.nodes.len());
+    for ctx in status_rollup.contexts.nodes {
+        match ctx.typename.as_str() {
+            "CheckRun" => {
+                let name = ctx.name.unwrap_or_default();
+                let id = ctx.id.unwrap_or_else(|| format!("checkrun:{name}"));
+                let ts_raw = ctx.completed_at.or(ctx.started_at);
+                let updated_at = match ts_raw {
+                    Some(raw) => parse_rfc3339_unix_secs(&raw)?,
+                    None => 0,
+                };
+                checks.push(FetchedCheck {
+                    external_check_id: id,
+                    name,
+                    status: ctx.status.unwrap_or_default().to_ascii_lowercase(),
+                    conclusion: ctx.conclusion.map(|c| c.to_ascii_lowercase()),
+                    details_url: ctx.details_url,
+                    updated_at,
+                });
+            }
+            "StatusContext" => {
+                let name = ctx.context.unwrap_or_default();
+                let id = ctx.id.unwrap_or_else(|| format!("status:{name}"));
+                let state = ctx.state.unwrap_or_default().to_ascii_lowercase();
+                let (status, conclusion) = match state.as_str() {
+                    "success" => ("completed".to_owned(), Some("success".to_owned())),
+                    "failure" => ("completed".to_owned(), Some("failure".to_owned())),
+                    "error" => ("completed".to_owned(), Some("error".to_owned())),
+                    "pending" | "expected" => ("in_progress".to_owned(), None),
+                    other => ("completed".to_owned(), Some(other.to_owned())),
+                };
+                let updated_at = match ctx.created_at {
+                    Some(raw) => parse_rfc3339_unix_secs(&raw)?,
+                    None => 0,
+                };
+                checks.push(FetchedCheck {
+                    external_check_id: id,
+                    name,
+                    status,
+                    conclusion,
+                    details_url: ctx.target_url,
+                    updated_at,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok((checks, page_info))
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGraphQlResponse {
+    data: Option<Value>,
+    errors: Option<Vec<RawGraphQlError>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGraphQlError {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawConnection<T> {
+    page_info: PageInfo,
+    nodes: Vec<T>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPrSnapshot {
+    base_ref_oid: String,
+    head_ref_oid: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawAuthor {
+    login: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitAuthor {
+    name: Option<String>,
+    email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPrListItem {
+    number: u64,
+    title: String,
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    author: Option<RawAuthor>,
+    updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPullRequest {
+    number: u64,
+    title: String,
+    #[serde(default)]
+    body: String,
+    state: String,
+    #[serde(default)]
+    is_draft: bool,
+    base_ref_name: String,
+    base_ref_oid: String,
+    head_ref_name: String,
+    head_ref_oid: String,
+    mergeable: Option<String>,
+    created_at: String,
+    updated_at: String,
+    author: Option<RawAuthor>,
+    commits: RawConnection<RawCommitNode>,
+    review_threads: RawConnection<RawReviewThread>,
+    comments: RawConnection<RawIssueComment>,
+    status_check_rollup: RawStatusRollupCommits,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawCommitNode {
+    commit: RawCommit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCommit {
+    oid: String,
+    #[serde(default)]
+    message_headline: String,
+    #[serde(default)]
+    message_body: String,
+    committed_date: String,
+    author: Option<RawCommitAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReviewThread {
+    id: String,
+    path: Option<String>,
+    diff_side: Option<String>,
+    start_line: Option<i64>,
+    line: Option<i64>,
+    #[serde(default)]
+    is_resolved: bool,
+    #[serde(default)]
+    is_outdated: bool,
+    comments: RawConnection<RawReviewComment>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReplyRef {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReviewComment {
+    id: String,
+    #[serde(default)]
+    body: String,
+    created_at: String,
+    updated_at: String,
+    author: Option<RawAuthor>,
+    reply_to: Option<RawReplyRef>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIssueComment {
+    id: String,
+    #[serde(default)]
+    body: String,
+    created_at: String,
+    updated_at: String,
+    author: Option<RawAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStatusRollupCommits {
+    nodes: Vec<RawStatusRollupCommitNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStatusRollupCommitNode {
+    commit: RawStatusRollupCommit,
+}
+
+#[derive(Debug)]
+struct RawStatusRollupCommit {
+    status_check_rollup: Option<RawStatusRollup>,
+}
+
+impl<'de> Deserialize<'de> for RawStatusRollupCommit {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct CommitVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CommitVisitor {
+            type Value = RawStatusRollupCommit;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a commit object containing `statusCheckRollup`")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut status_check_rollup = None;
+                let mut saw_field = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "statusCheckRollup" {
+                        if saw_field {
+                            return Err(serde::de::Error::duplicate_field("statusCheckRollup"));
+                        }
+                        // Explicit JSON `null` deserializes as `None` (no checks);
+                        // a missing key fails the `saw_field` check below.
+                        status_check_rollup = map.next_value()?;
+                        saw_field = true;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                if !saw_field {
+                    return Err(serde::de::Error::missing_field("statusCheckRollup"));
+                }
+                Ok(RawStatusRollupCommit {
+                    status_check_rollup,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(CommitVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStatusRollup {
+    contexts: RawConnection<RawCheckContext>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCheckContext {
+    #[serde(rename = "__typename")]
+    typename: String,
+    id: Option<String>,
+    name: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    details_url: Option<String>,
+    completed_at: Option<String>,
+    started_at: Option<String>,
+    context: Option<String>,
+    state: Option<String>,
+    target_url: Option<String>,
+    created_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn extract_declared_vars(query: &str) -> BTreeSet<String> {
+        let start = query.find('(').expect("query must declare variable list");
+        let end = query[start..].find(')').expect("closing paren") + start;
+        let header = &query[start + 1..end];
+        let mut vars = BTreeSet::new();
+        for part in header.split(',') {
+            let trimmed = part.trim();
+            if let Some(after_dollar) = trimmed.strip_prefix('$') {
+                let name: String = after_dollar
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                assert!(!name.is_empty(), "empty variable name in `{trimmed}`");
+                assert!(
+                    vars.insert(name.clone()),
+                    "duplicate variable `${name}` in query"
+                );
+            }
+        }
+        vars
+    }
+
+    fn extract_used_vars(query: &str) -> BTreeSet<String> {
+        let body_start = query.find('{').expect("query body");
+        let body = &query[body_start..];
+        let bytes = body.as_bytes();
+        let mut vars = BTreeSet::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end > start {
+                    vars.insert(body[start..end].to_owned());
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        vars
+    }
+
+    #[test]
+    fn graphql_queries_use_exactly_their_declared_variables() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            ("CorantoPrCore", PR_CORE_QUERY, &["owner", "name", "number"]),
+            (
+                "CorantoPrSnapshot",
+                PR_SNAPSHOT_QUERY,
+                &["owner", "name", "number"],
+            ),
+            (
+                "CorantoPrCommits",
+                PR_COMMITS_PAGE_QUERY,
+                &["owner", "name", "number", "cursor"],
+            ),
+            (
+                "CorantoPrThreads",
+                PR_THREADS_PAGE_QUERY,
+                &["owner", "name", "number", "cursor"],
+            ),
+            (
+                "CorantoPrThreadComments",
+                PR_THREAD_COMMENTS_PAGE_QUERY,
+                &["threadId", "cursor"],
+            ),
+            (
+                "CorantoPrIssueComments",
+                PR_ISSUE_COMMENTS_PAGE_QUERY,
+                &["owner", "name", "number", "cursor"],
+            ),
+            (
+                "CorantoPrChecks",
+                PR_CHECKS_PAGE_QUERY,
+                &["owner", "name", "number", "cursor"],
+            ),
+        ];
+
+        for (label, query, expected) in cases {
+            let expected_set: BTreeSet<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+            let declared = extract_declared_vars(query);
+            let used = extract_used_vars(query);
+            assert_eq!(declared, expected_set, "{label}: declared vars mismatch");
+            assert_eq!(used, expected_set, "{label}: used vars mismatch");
+            assert_eq!(declared, used, "{label}: declared vs used vars mismatch");
+        }
+    }
+}

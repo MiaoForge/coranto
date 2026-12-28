@@ -13,8 +13,8 @@ pub mod store;
 pub use error::DbError;
 pub use models::{
     AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
-    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrRecord, RepositoryRecord, SearchHit,
-    SubscriptionRecord,
+    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
+    RepositoryRecord, SearchHit, SubscriptionRecord,
 };
 pub use search::sanitize_fts_query;
 pub use store::{sha256_bytes_hex, sha256_hex};
@@ -171,6 +171,18 @@ impl Database {
 
     pub async fn list_pr_checks(&self, item_id: &str) -> Result<Vec<PrCheckRecord>, DbError> {
         store::list_pr_checks(&self.pool, item_id).await
+    }
+
+    pub async fn list_pr_commits(&self, item_id: &str) -> Result<Vec<PrCommitRecord>, DbError> {
+        store::list_pr_commits(&self.pool, item_id).await
+    }
+
+    pub async fn get_pr_diff(
+        &self,
+        item_id: &str,
+        head_sha: &str,
+    ) -> Result<Option<PrDiffRecord>, DbError> {
+        store::get_pr_diff(&self.pool, item_id, head_sha).await
     }
 
     pub async fn get_draft(&self, draft_id: &str) -> Result<Option<DraftRecord>, DbError> {

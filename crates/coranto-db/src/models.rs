@@ -68,6 +68,7 @@ pub struct PrRecord {
     pub item_id: String,
     pub pr_number: i64,
     pub base_ref: String,
+    pub base_sha: String,
     pub head_ref: String,
     pub head_sha: String,
     pub mergeable_state: Option<String>,
@@ -104,6 +105,28 @@ pub struct PrCheckRecord {
     pub status: String,
     pub conclusion: Option<String>,
     pub details_url: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCommitRecord {
+    pub item_id: String,
+    pub commit_sha: String,
+    pub position: i64,
+    pub author_name: String,
+    pub author_email: Option<String>,
+    pub message_headline: String,
+    pub message_body: String,
+    pub committed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDiffRecord {
+    pub item_id: String,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub base_ref: String,
+    pub raw_diff: String,
     pub updated_at: i64,
 }
 
