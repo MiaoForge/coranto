@@ -3,7 +3,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use coranto_approval::{
-    execute_with_approval, ApprovalError, ApprovalTokenStore, FakeOutboundSender,
+    canonical_payload_sha256, execute_with_approval, ApprovalError, ApprovalTokenStore,
+    FakeOutboundSender,
 };
 use coranto_core::{
     AuditEventKind, CreateSessionRequest, GithubDiffSide, GithubInlineCommentDto,
@@ -653,6 +654,7 @@ async fn outbound_endpoints_enforce_auth_csrf_origin_human_confirmation_and_hash
         &issued.approval_token,
         &payload,
         PreSendValidationOptionsDto::default(),
+        None,
         issued.created_at + 1,
         "human",
         &sender,
@@ -666,6 +668,7 @@ async fn outbound_endpoints_enforce_auth_csrf_origin_human_confirmation_and_hash
             &issued.approval_token,
             &payload,
             PreSendValidationOptionsDto::default(),
+            None,
             issued.created_at + 2,
             "human",
             &sender,
@@ -673,6 +676,105 @@ async fn outbound_endpoints_enforce_auth_csrf_origin_human_confirmation_and_hash
         .await,
         Err(ApprovalError::AlreadyConsumed)
     ));
+
+    // 6. Client `allow_human_tested_by: true` MUST NOT bypass missing local build evidence.
+    let mut tested_by_trailer = payload.clone();
+    if let OutboundPayloadDto::MailingListReply { trailers, .. } = &mut tested_by_trailer {
+        trailers.push(MailTrailer {
+            key: "Tested-by".to_owned(),
+            value: "Reviewer <rev@example.org>".to_owned(),
+        });
+    }
+    let allow_tested_opts = PreSendValidationOptionsDto {
+        allow_human_signed_off_by: false,
+        allow_human_tested_by: true,
+    };
+
+    let tested_dr_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&PreSendCheckRequest {
+                payload: tested_by_trailer.clone(),
+                options: allow_tested_opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(tested_dr_resp.status, 200);
+    let tested_dr: PreSendCheckResponse =
+        serde_json::from_str(&tested_dr_resp.body).expect("parse tested dry run");
+    assert!(!tested_dr.ok);
+    assert!(tested_dr
+        .errors
+        .iter()
+        .any(|e| e.code == "unverified_tested_by"));
+
+    let tested_approve_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/approve",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&IssueApprovalTokenRequest {
+                payload: tested_by_trailer.clone(),
+                expected_payload_sha256: canonical_payload_sha256(&tested_by_trailer),
+                options: allow_tested_opts,
+                dry_run_audit_id: None,
+                ttl_secs: Some(300),
+                human_confirmed: true,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(tested_approve_resp.status, 400);
+    assert!(tested_approve_resp
+        .body
+        .contains("pre_send_validation_failed"));
+
+    // Same rejection applies to unquoted Tested-by: injected into body_72col.
+    let mut tested_by_body = payload.clone();
+    if let OutboundPayloadDto::MailingListReply { body_72col, .. } = &mut tested_by_body {
+        body_72col.push_str("\nTested-by: Reviewer <rev@example.org>\n");
+    }
+    let tested_body_dr = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&PreSendCheckRequest {
+                payload: tested_by_body,
+                options: allow_tested_opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(tested_body_dr.status, 200);
+    let tested_body_parsed: PreSendCheckResponse =
+        serde_json::from_str(&tested_body_dr.body).expect("parse tested body dry run");
+    assert!(!tested_body_parsed.ok);
+    assert!(tested_body_parsed
+        .errors
+        .iter()
+        .any(|e| e.code == "unverified_tested_by"));
 
     let logs = handle.db().list_audit_logs().await.expect("list logs");
     assert!(logs

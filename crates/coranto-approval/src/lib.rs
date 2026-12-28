@@ -16,4 +16,5 @@ pub use store::{
 };
 pub use validate::{
     pre_send_dry_run, validate_outbound_payload, DryRunResult, PreSendValidationReport,
+    VerifiedBuildEvidence,
 };

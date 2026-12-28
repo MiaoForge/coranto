@@ -196,10 +196,14 @@ pub async fn outbound_dry_run_handler(
     require_mutation_auth(&state, &headers)?;
     let item_id = require_matching_item(&state, &req.payload).await?;
 
+    // M2.5b has no local build/test verification records yet (wired in M2.1b), so
+    // daemon-verified evidence is always `None` and `Tested-by:` stays blocked
+    // even when a client sends `allow_human_tested_by: true`.
     let dry_run = pre_send_dry_run(
         &state.db,
         &req.payload,
         req.options,
+        None,
         Some(&item_id),
         "human",
         now_i64(),
@@ -247,7 +251,9 @@ pub async fn outbound_approve_handler(
         ));
     }
 
-    let report = validate_outbound_payload(&req.payload, req.options);
+    // M2.5b has no local build/test verification records yet (wired in M2.1b);
+    // never let client `allow_human_tested_by: true` bypass evidence verification.
+    let report = validate_outbound_payload(&req.payload, req.options, None);
     if !report.ok {
         return Err(HttpError::bad_request(
             "pre_send_validation_failed",

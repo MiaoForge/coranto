@@ -32,16 +32,58 @@ pub struct DryRunResult {
     pub dry_run_audit_id: i64,
 }
 
+/// Daemon-verified local build or test record authorizing a human-approved
+/// `Tested-by:` trailer for a specific item and revision.
+///
+/// Intentionally non-deserializable and excluded from HTTP DTOs so clients
+/// cannot self-attest verification evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBuildEvidence {
+    pub item_id: String,
+    pub revision: String,
+    pub record_id: String,
+}
+
+impl VerifiedBuildEvidence {
+    /// Returns `true` only when this record has non-empty identifiers and
+    /// matches both `item_id` and `target_revision` exactly.
+    pub fn matches(&self, item_id: &str, target_revision: Option<&str>) -> bool {
+        if self.item_id != item_id
+            || self.record_id.trim().is_empty()
+            || self.revision.trim().is_empty()
+        {
+            return false;
+        }
+        target_revision.is_some_and(|rev| rev == self.revision)
+    }
+}
+
 /// Validates an outbound payload against protocol, security, and community
 /// guardrail rules without touching SQLite or external tools.
+///
+/// `Tested-by:` requires BOTH explicit human consent
+/// (`options.allow_human_tested_by == true`) AND matching daemon-verified
+/// `verified_build_evidence`.
 pub fn validate_outbound_payload(
     payload: &OutboundPayloadDto,
     options: PreSendValidationOptionsDto,
+    verified_build_evidence: Option<&VerifiedBuildEvidence>,
 ) -> PreSendValidationReport {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
     let item_id = payload.item_id();
+    let target_revision = match payload {
+        OutboundPayloadDto::MailingListReply {
+            target_revision, ..
+        }
+        | OutboundPayloadDto::MailingListSeries {
+            target_revision, ..
+        } => target_revision.as_deref(),
+        OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
+    };
+    let has_verified_build_evidence =
+        verified_build_evidence.is_some_and(|ev| ev.matches(item_id, target_revision));
     if item_id.trim().is_empty() {
         push_error(
             &mut errors,
@@ -83,8 +125,9 @@ pub fn validate_outbound_payload(
                 "body_72col",
                 body_72col,
                 options,
+                has_verified_build_evidence,
             );
-            validate_trailers(&mut errors, trailers, options);
+            validate_trailers(&mut errors, trailers, options, has_verified_build_evidence);
         }
         OutboundPayloadDto::MailingListSeries {
             cover_letter,
@@ -104,6 +147,7 @@ pub fn validate_outbound_payload(
                     "cover_letter",
                     cover,
                     options,
+                    has_verified_build_evidence,
                 );
             }
             if patches.is_empty() {
@@ -137,10 +181,11 @@ pub fn validate_outbound_payload(
                     &body_field,
                     &patch.body,
                     options,
+                    has_verified_build_evidence,
                     true,
                 );
             }
-            validate_trailers(&mut errors, trailers, options);
+            validate_trailers(&mut errors, trailers, options, has_verified_build_evidence);
         }
         OutboundPayloadDto::GithubPrReview {
             repo_slug,
@@ -226,17 +271,32 @@ pub async fn pre_send_dry_run(
     db: &Database,
     payload: &OutboundPayloadDto,
     options: PreSendValidationOptionsDto,
+    verified_build_evidence: Option<&VerifiedBuildEvidence>,
     item_id_fk: Option<&str>,
     actor: &str,
     now_unix_secs: i64,
 ) -> Result<DryRunResult, ApprovalError> {
-    let report = validate_outbound_payload(payload, options);
+    let report = validate_outbound_payload(payload, options, verified_build_evidence);
+    let target_revision = match payload {
+        OutboundPayloadDto::MailingListReply {
+            target_revision, ..
+        }
+        | OutboundPayloadDto::MailingListSeries {
+            target_revision, ..
+        } => target_revision.as_deref(),
+        OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
+    };
+    let matching_evidence_id = verified_build_evidence
+        .filter(|ev| ev.matches(payload.item_id(), target_revision))
+        .map(|ev| ev.record_id.as_str());
     let snapshot_json = serde_json::to_string(&serde_json::json!({
         "ok": report.ok,
         "protocol": report.protocol,
         "action_kind": report.action_kind,
         "payload_sha256": report.payload_sha256,
         "options": options,
+        "has_verified_build_evidence": matching_evidence_id.is_some(),
+        "verified_build_record_id": matching_evidence_id,
         "errors": report.errors,
         "warnings": report.warnings,
         "payload": payload,
@@ -586,9 +646,17 @@ fn validate_mailing_list_body(
     field: &str,
     body: &str,
     options: PreSendValidationOptionsDto,
+    has_verified_build_evidence: bool,
 ) {
     validate_plain_text_body(errors, field, body);
-    scan_body_for_forbidden_trailers(errors, field, body, options, false);
+    scan_body_for_forbidden_trailers(
+        errors,
+        field,
+        body,
+        options,
+        has_verified_build_evidence,
+        false,
+    );
 
     for (line_idx, line) in body.lines().enumerate() {
         let trimmed = line.trim_end_matches('\r');
@@ -624,6 +692,7 @@ fn scan_body_for_forbidden_trailers(
     field: &str,
     body: &str,
     options: PreSendValidationOptionsDto,
+    has_verified_build_evidence: bool,
     stop_at_diff: bool,
 ) {
     // Normalize CRLF first, then split on bare CR and Python/Unicode line breaks
@@ -652,7 +721,13 @@ fn scan_body_for_forbidden_trailers(
         };
         let normalized_key = key.trim().to_ascii_lowercase();
         let line_field = format!("{field}:line_{}", line_idx + 1);
-        check_restricted_trailer_key(errors, &line_field, &normalized_key, options);
+        check_restricted_trailer_key(
+            errors,
+            &line_field,
+            &normalized_key,
+            options,
+            has_verified_build_evidence,
+        );
     }
 }
 
@@ -661,6 +736,7 @@ fn check_restricted_trailer_key(
     field: &str,
     normalized_key: &str,
     options: PreSendValidationOptionsDto,
+    has_verified_build_evidence: bool,
 ) {
     if normalized_key == "signed-off-by" && !options.allow_human_signed_off_by {
         push_error(
@@ -669,13 +745,22 @@ fn check_restricted_trailer_key(
             field,
             "Signed-off-by trailer requires explicit human approval",
         );
-    } else if normalized_key == "tested-by" && !options.allow_human_tested_by {
-        push_error(
-            errors,
-            "forbidden_trailer_tested_by",
-            field,
-            "Tested-by trailer requires verified build/test evidence and explicit human approval",
-        );
+    } else if normalized_key == "tested-by" {
+        if !options.allow_human_tested_by {
+            push_error(
+                errors,
+                "forbidden_trailer_tested_by",
+                field,
+                "Tested-by trailer requires verified build/test evidence and explicit human approval",
+            );
+        } else if !has_verified_build_evidence {
+            push_error(
+                errors,
+                "unverified_tested_by",
+                field,
+                "Tested-by trailer requires a daemon-verified local build or test record matching this item and revision",
+            );
+        }
     }
 }
 
@@ -732,6 +817,7 @@ fn validate_trailers(
     errors: &mut Vec<PreSendIssueDto>,
     trailers: &[MailTrailer],
     options: PreSendValidationOptionsDto,
+    has_verified_build_evidence: bool,
 ) {
     for (idx, trailer) in trailers.iter().enumerate() {
         let key_field = format!("trailers[{idx}].key");
@@ -765,7 +851,13 @@ fn validate_trailers(
         }
 
         let normalized = key.to_ascii_lowercase();
-        check_restricted_trailer_key(errors, &key_field, &normalized, options);
+        check_restricted_trailer_key(
+            errors,
+            &key_field,
+            &normalized,
+            options,
+            has_verified_build_evidence,
+        );
     }
 }
 

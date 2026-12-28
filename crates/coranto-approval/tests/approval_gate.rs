@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use coranto_approval::{
     canonical_payload_sha256, execute_with_approval, pre_send_dry_run, validate_outbound_payload,
-    ApprovalError, ApprovalTokenStore, FakeOutboundSender, IssueTokenInput,
+    ApprovalError, ApprovalTokenStore, FakeOutboundSender, IssueTokenInput, VerifiedBuildEvidence,
 };
 use coranto_core::{
     AuditEventKind, GithubDiffSide, GithubInlineCommentDto, GithubReviewDecision, ItemRole,
@@ -403,7 +403,7 @@ fn validation_enforces_header_injection_72col_trailers_and_pr_anchors() {
     let opts = PreSendValidationOptionsDto::default();
 
     // Valid baseline mailing list reply passes with zero errors and warnings.
-    let valid_ml = validate_outbound_payload(&sample_ml_reply(), opts);
+    let valid_ml = validate_outbound_payload(&sample_ml_reply(), opts, None);
     assert!(valid_ml.ok);
     assert!(valid_ml.errors.is_empty());
     assert!(valid_ml.warnings.is_empty());
@@ -418,7 +418,7 @@ fn validation_enforces_header_injection_72col_trailers_and_pr_anchors() {
             "u".repeat(90)
         );
     }
-    let long_report = validate_outbound_payload(&long_ml, opts);
+    let long_report = validate_outbound_payload(&long_ml, opts, None);
     assert!(long_report.ok);
     assert_eq!(long_report.warnings.len(), 1);
     assert_eq!(long_report.warnings[0].code, "line_exceeds_72_cols");
@@ -438,7 +438,7 @@ fn validation_enforces_header_injection_72col_trailers_and_pr_anchors() {
         *cc = vec!["bad\r@example.org".to_owned()];
         *in_reply_to = Some("<id>\r\nInjected: yes".to_owned());
     }
-    let crlf_report = validate_outbound_payload(&crlf_ml, opts);
+    let crlf_report = validate_outbound_payload(&crlf_ml, opts, None);
     assert!(!crlf_report.ok);
     assert!(
         crlf_report
@@ -461,7 +461,7 @@ fn validation_enforces_header_injection_72col_trailers_and_pr_anchors() {
             value: "Unverified <u@example.org>".to_owned(),
         });
     }
-    let blocked = validate_outbound_payload(&trailer_ml, opts);
+    let blocked = validate_outbound_payload(&trailer_ml, opts, None);
     assert!(!blocked.ok);
     assert!(blocked
         .errors
@@ -472,13 +472,65 @@ fn validation_enforces_header_injection_72col_trailers_and_pr_anchors() {
         .iter()
         .any(|e| e.code == "forbidden_trailer_tested_by"));
 
-    let allowed = validate_outbound_payload(
+    let human_opts = PreSendValidationOptionsDto {
+        allow_human_signed_off_by: true,
+        allow_human_tested_by: true,
+    };
+
+    // Human flag alone MUST NOT authorize Tested-by without daemon-verified build evidence.
+    let no_evidence = validate_outbound_payload(&trailer_ml, human_opts, None);
+    assert!(!no_evidence.ok);
+    assert!(no_evidence
+        .errors
+        .iter()
+        .any(|e| e.code == "unverified_tested_by"));
+
+    // Mismatched item_id or revision MUST NOT authorize Tested-by.
+    let wrong_item = VerifiedBuildEvidence {
+        item_id: "item-ml-other".to_owned(),
+        revision: "v2".to_owned(),
+        record_id: "build-1".to_owned(),
+    };
+    let wrong_rev = VerifiedBuildEvidence {
+        item_id: "item-ml-1".to_owned(),
+        revision: "v1".to_owned(),
+        record_id: "build-2".to_owned(),
+    };
+    assert!(!validate_outbound_payload(&trailer_ml, human_opts, Some(&wrong_item)).ok);
+    assert!(!validate_outbound_payload(&trailer_ml, human_opts, Some(&wrong_rev)).ok);
+
+    // Valid matching evidence without human consent is still rejected.
+    let matching_evidence = VerifiedBuildEvidence {
+        item_id: "item-ml-1".to_owned(),
+        revision: "v2".to_owned(),
+        record_id: "build-ok-1".to_owned(),
+    };
+    let no_human_consent = validate_outbound_payload(
         &trailer_ml,
         PreSendValidationOptionsDto {
             allow_human_signed_off_by: true,
-            allow_human_tested_by: true,
+            allow_human_tested_by: false,
         },
+        Some(&matching_evidence),
     );
+    assert!(!no_human_consent.ok);
+    assert!(no_human_consent
+        .errors
+        .iter()
+        .any(|e| e.code == "forbidden_trailer_tested_by"));
+
+    // Payload omitting target_revision cannot reuse revision-scoped evidence.
+    let mut no_target_rev = trailer_ml.clone();
+    if let OutboundPayloadDto::MailingListReply {
+        target_revision, ..
+    } = &mut no_target_rev
+    {
+        *target_revision = None;
+    }
+    assert!(!validate_outbound_payload(&no_target_rev, human_opts, Some(&matching_evidence)).ok);
+
+    // BOTH human consent AND matching daemon-verified build evidence succeed.
+    let allowed = validate_outbound_payload(&trailer_ml, human_opts, Some(&matching_evidence));
     assert!(allowed.ok);
 
     // GitHub PR validation rejects bad head_sha, traversal path, and inverted line range.
@@ -494,7 +546,7 @@ fn validation_enforces_header_injection_72col_trailers_and_pr_anchors() {
         inline_comments[0].start_line = 20;
         inline_comments[0].end_line = Some(10);
     }
-    let bad_gh_report = validate_outbound_payload(&bad_gh, opts);
+    let bad_gh_report = validate_outbound_payload(&bad_gh, opts, None);
     assert!(!bad_gh_report.ok);
     assert!(bad_gh_report
         .errors
@@ -520,6 +572,7 @@ async fn sixteen_concurrent_tasks_racing_same_token_allow_exactly_one() {
         &db,
         &payload,
         PreSendValidationOptionsDto::default(),
+        None,
         Some("item-ml-1"),
         "human",
         1_000,
@@ -665,6 +718,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
         &db,
         &payload,
         PreSendValidationOptionsDto::default(),
+        None,
         Some("item-gh-1"),
         "human",
         2_000,
@@ -693,6 +747,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
             &issued.raw_token,
             &tampered,
             PreSendValidationOptionsDto::default(),
+            None,
             2_010,
             "human",
             &sender,
@@ -708,6 +763,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
         &issued.raw_token,
         &payload,
         PreSendValidationOptionsDto::default(),
+        None,
         2_020,
         "human",
         &sender,
@@ -726,6 +782,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
             &issued.raw_token,
             &payload,
             PreSendValidationOptionsDto::default(),
+            None,
             2_021,
             "human",
             &sender,
@@ -734,6 +791,64 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
         Err(ApprovalError::AlreadyConsumed)
     ));
     assert_eq!(sender.records().len(), 1);
+
+    // execute_with_approval blocks Tested-by without daemon-verified evidence
+    // without consuming the token or invoking the sender.
+    let mut tested_payload = sample_ml_reply();
+    if let OutboundPayloadDto::MailingListReply { trailers, .. } = &mut tested_payload {
+        trailers.push(MailTrailer {
+            key: "Tested-by".to_owned(),
+            value: "Human <h@example.org>".to_owned(),
+        });
+    }
+    let tested_token = store
+        .issue_token(IssueTokenInput {
+            payload: &tested_payload,
+            item_id_fk: Some("item-ml-1"),
+            session_id_hash: "sess-hash",
+            dry_run_audit_id: None,
+            now_unix_secs: 2_030,
+            ttl_secs: 300,
+        })
+        .await
+        .expect("issue tested token");
+    let human_opts = PreSendValidationOptionsDto {
+        allow_human_signed_off_by: false,
+        allow_human_tested_by: true,
+    };
+    let rejected = execute_with_approval(
+        &store,
+        &tested_token.raw_token,
+        &tested_payload,
+        human_opts,
+        None,
+        2_031,
+        "human",
+        &sender,
+    )
+    .await;
+    assert!(matches!(rejected, Err(ApprovalError::ValidationFailed(_))));
+    assert_eq!(sender.records().len(), 1);
+
+    let evidence = VerifiedBuildEvidence {
+        item_id: "item-ml-1".to_owned(),
+        revision: "v2".to_owned(),
+        record_id: "build-verified-1".to_owned(),
+    };
+    let accepted = execute_with_approval(
+        &store,
+        &tested_token.raw_token,
+        &tested_payload,
+        human_opts,
+        Some(&evidence),
+        2_032,
+        "human",
+        &sender,
+    )
+    .await
+    .expect("verified tested-by succeeds");
+    assert_eq!(accepted.receipt_id, "fake-msg-2");
+    assert_eq!(sender.records().len(), 2);
 
     // Verify dry_run_snapshot, approval_token_issued, and outbound_send_approved are all recorded.
     let logs = db.list_audit_logs().await.expect("list logs");
@@ -765,7 +880,7 @@ fn body_trailer_guard_blocks_unquoted_trailers_and_allows_quotes_and_diff_hunks(
             "Looks fine.\n  signed-off-by: Agent <a@example.org>\nTested-by: Bot <b@example.org>\n"
                 .to_owned();
     }
-    let res = validate_outbound_payload(&reply_injected, default_opts);
+    let res = validate_outbound_payload(&reply_injected, default_opts, None);
     assert!(!res.ok);
     assert!(res
         .errors
@@ -775,7 +890,16 @@ fn body_trailer_guard_blocks_unquoted_trailers_and_allows_quotes_and_diff_hunks(
         .errors
         .iter()
         .any(|e| e.code == "forbidden_trailer_tested_by"));
-    assert!(validate_outbound_payload(&reply_injected, human_opts).ok);
+    let ml_evidence = VerifiedBuildEvidence {
+        item_id: "item-ml-1".to_owned(),
+        revision: "v2".to_owned(),
+        record_id: "build-body-1".to_owned(),
+    };
+    assert!(validate_outbound_payload(&reply_injected, human_opts, None)
+        .errors
+        .iter()
+        .any(|e| e.code == "unverified_tested_by"));
+    assert!(validate_outbound_payload(&reply_injected, human_opts, Some(&ml_evidence)).ok);
 
     // Inline quoted Signed-off-by / Tested-by lines remain allowed.
     let mut reply_quoted = sample_ml_reply();
@@ -784,14 +908,14 @@ fn body_trailer_guard_blocks_unquoted_trailers_and_allows_quotes_and_diff_hunks(
             "> Signed-off-by: Upstream <u@example.org>\n  > Tested-by: CI <ci@example.org>\n\nAck.\n"
                 .to_owned();
     }
-    assert!(validate_outbound_payload(&reply_quoted, default_opts).ok);
+    assert!(validate_outbound_payload(&reply_quoted, default_opts, None).ok);
 
     // cover_letter unquoted trailers are blocked.
     let mut series_cover = sample_ml_series();
     if let OutboundPayloadDto::MailingListSeries { cover_letter, .. } = &mut series_cover {
         *cover_letter = Some("Series intro.\n\nSigned-off-by: Agent <a@example.org>\n".to_owned());
     }
-    let cover_res = validate_outbound_payload(&series_cover, default_opts);
+    let cover_res = validate_outbound_payload(&series_cover, default_opts, None);
     assert!(!cover_res.ok);
     assert!(cover_res
         .errors
@@ -805,7 +929,7 @@ fn body_trailer_guard_blocks_unquoted_trailers_and_allows_quotes_and_diff_hunks(
             "Fix fence.\n\nTested-by: Unverified <u@example.org>\n---\ndiff --git a/a.c b/a.c\n"
                 .to_owned();
     }
-    let patch_res = validate_outbound_payload(&series_patch, default_opts);
+    let patch_res = validate_outbound_payload(&series_patch, default_opts, None);
     assert!(!patch_res.ok);
     assert!(patch_res
         .errors
@@ -817,7 +941,7 @@ fn body_trailer_guard_blocks_unquoted_trailers_and_allows_quotes_and_diff_hunks(
     if let OutboundPayloadDto::MailingListSeries { patches, .. } = &mut series_diff_hunk {
         patches[0].body = "Fix fence.\n---\ndiff --git a/doc.txt b/doc.txt\nSigned-off-by: Example <e@example.org>\nTested-by: Example <e@example.org>\n".to_owned();
     }
-    assert!(validate_outbound_payload(&series_diff_hunk, default_opts).ok);
+    assert!(validate_outbound_payload(&series_diff_hunk, default_opts, None).ok);
 
     // Bare CR, quote+bare CR, Python/Unicode line separators, and zero-width BOM
     // prefixes must never bypass the trailer gate.
@@ -833,7 +957,7 @@ fn body_trailer_guard_blocks_unquoted_trailers_and_allows_quotes_and_diff_hunks(
         if let OutboundPayloadDto::MailingListReply { body_72col, .. } = &mut p {
             *body_72col = tricky.to_owned();
         }
-        let report = validate_outbound_payload(&p, default_opts);
+        let report = validate_outbound_payload(&p, default_opts, None);
         assert!(!report.ok, "body `{tricky:?}` must be rejected");
         assert!(
             report.errors.iter().any(|e| {
@@ -850,7 +974,7 @@ fn body_trailer_guard_blocks_unquoted_trailers_and_allows_quotes_and_diff_hunks(
     if let OutboundPayloadDto::MailingListReply { body_72col, .. } = &mut bare_cr {
         *body_72col = "Line 1\rLine 2\n".to_owned();
     }
-    let bare_cr_rep = validate_outbound_payload(&bare_cr, default_opts);
+    let bare_cr_rep = validate_outbound_payload(&bare_cr, default_opts, None);
     assert!(!bare_cr_rep.ok);
     assert!(bare_cr_rep
         .errors
@@ -880,7 +1004,7 @@ fn recipient_validation_rejects_injection_and_accepts_quoted_display_names() {
         if let OutboundPayloadDto::MailingListReply { to, .. } = &mut p {
             *to = vec![bad.to_owned()];
         }
-        let report = validate_outbound_payload(&p, opts);
+        let report = validate_outbound_payload(&p, opts, None);
         assert!(
             !report.ok,
             "malformed/injected recipient `{bad}` must be rejected"
@@ -899,7 +1023,7 @@ fn recipient_validation_rejects_injection_and_accepts_quoted_display_names() {
         if let OutboundPayloadDto::MailingListReply { to, .. } = &mut p {
             *to = vec![valid.to_owned()];
         }
-        let report = validate_outbound_payload(&p, opts);
+        let report = validate_outbound_payload(&p, opts, None);
         assert!(
             report.ok,
             "valid recipient `{valid}` must be accepted, got errors: {:?}",
@@ -927,7 +1051,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
             *repo_slug = bad_slug.to_owned();
         }
         assert!(
-            !validate_outbound_payload(&p, opts).ok,
+            !validate_outbound_payload(&p, opts, None).ok,
             "bad slug `{bad_slug}` must fail"
         );
     }
@@ -939,7 +1063,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
             *in_reply_to = Some(bad_mid.to_owned());
         }
         assert!(
-            !validate_outbound_payload(&p, opts).ok,
+            !validate_outbound_payload(&p, opts, None).ok,
             "bad Message-ID `{bad_mid}` must fail"
         );
     }
@@ -947,7 +1071,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
     if let OutboundPayloadDto::MailingListReply { in_reply_to, .. } = &mut bare_mid {
         *in_reply_to = Some("cover.v2@example.org".to_owned());
     }
-    assert!(validate_outbound_payload(&bare_mid, opts).ok);
+    assert!(validate_outbound_payload(&bare_mid, opts, None).ok);
 
     // Safe relative path hardening.
     for bad_path in [
@@ -967,7 +1091,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
             inline_comments[0].file_path = bad_path.to_owned();
         }
         assert!(
-            !validate_outbound_payload(&p, opts).ok,
+            !validate_outbound_payload(&p, opts, None).ok,
             "bad path `{bad_path}` must fail"
         );
     }
@@ -977,7 +1101,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
     if let OutboundPayloadDto::MailingListReply { subject, .. } = &mut long_hdr {
         *subject = "s".repeat(999);
     }
-    let long_hdr_rep = validate_outbound_payload(&long_hdr, opts);
+    let long_hdr_rep = validate_outbound_payload(&long_hdr, opts, None);
     assert!(!long_hdr_rep.ok);
     assert!(long_hdr_rep
         .errors
@@ -991,7 +1115,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
             trailers[0].key = bad_key.to_owned();
         }
         assert!(
-            !validate_outbound_payload(&p, opts).ok,
+            !validate_outbound_payload(&p, opts, None).ok,
             "bad trailer key `{bad_key}` must fail"
         );
     }
@@ -1001,7 +1125,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
     if let OutboundPayloadDto::GithubPrReview { summary, .. } = &mut nul_summary {
         *summary = "ok\x1b[31mred".to_owned();
     }
-    assert!(!validate_outbound_payload(&nul_summary, opts).ok);
+    assert!(!validate_outbound_payload(&nul_summary, opts, None).ok);
 
     let mut nul_comment = sample_gh_review();
     if let OutboundPayloadDto::GithubPrReview {
@@ -1010,7 +1134,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
     {
         inline_comments[0].body = "hi\0there".to_owned();
     }
-    assert!(!validate_outbound_payload(&nul_comment, opts).ok);
+    assert!(!validate_outbound_payload(&nul_comment, opts, None).ok);
 
     // GitHub PR Markdown comments may exceed the email RFC 5322 998-byte line limit.
     let mut long_gh_comment = sample_gh_review();
@@ -1023,7 +1147,7 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
         *summary = format!("https://example.org/{}", "a".repeat(1_200));
         inline_comments[0].body = "x".repeat(1_100);
     }
-    let long_gh_rep = validate_outbound_payload(&long_gh_comment, opts);
+    let long_gh_rep = validate_outbound_payload(&long_gh_comment, opts, None);
     assert!(
         long_gh_rep.ok,
         "long GitHub PR Markdown lines should be allowed, got {:?}",

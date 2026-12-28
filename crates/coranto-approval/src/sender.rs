@@ -5,7 +5,7 @@ use coranto_core::{FakeSendResponse, OutboundPayloadDto, PreSendValidationOption
 
 use crate::error::ApprovalError;
 use crate::store::{ApprovalTokenStore, ConsumedApproval};
-use crate::validate::validate_outbound_payload;
+use crate::validate::{validate_outbound_payload, VerifiedBuildEvidence};
 
 /// Receipt returned after an outbound sender accepts an approved payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,16 +74,18 @@ impl OutboundSender for FakeOutboundSender {
 /// 2. Atomically consumes the single-use SHA-256-bound token and logs the
 ///    approval event to SQLite `audit_log`.
 /// 3. Invokes `sender.send(...)` only after the token has been committed as consumed.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_with_approval<S: OutboundSender>(
     store: &ApprovalTokenStore,
     raw_token: &str,
     payload: &OutboundPayloadDto,
     options: PreSendValidationOptionsDto,
+    verified_build_evidence: Option<&VerifiedBuildEvidence>,
     now_unix_secs: i64,
     actor: &str,
     sender: &S,
 ) -> Result<FakeSendResponse, ApprovalError> {
-    let report = validate_outbound_payload(payload, options);
+    let report = validate_outbound_payload(payload, options, verified_build_evidence);
     if !report.ok {
         return Err(ApprovalError::ValidationFailed(report));
     }
