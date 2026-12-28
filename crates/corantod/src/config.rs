@@ -26,6 +26,8 @@ pub struct DaemonConfig {
     pub bootstrap_secret: Option<String>,
     pub session_ttl: Duration,
     pub shutdown_grace: Duration,
+    /// Optional SQLite database path. When `None`, defaults to `~/.coranto/coranto.db`.
+    pub db_path: Option<PathBuf>,
     /// Additional explicitly trusted origins (e.g., Vite dev proxy rewriting
     /// `Host`, or Tauri shell origins such as `tauri://localhost`).
     /// By default empty: requests with an `Origin` header must match the
@@ -42,6 +44,7 @@ impl Default for DaemonConfig {
             bootstrap_secret: None,
             session_ttl: DEFAULT_SESSION_TTL,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            db_path: None,
             trusted_origins: Vec::new(),
         }
     }

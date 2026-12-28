@@ -34,6 +34,10 @@ struct CliArgs {
     #[arg(long, env = "CORANTO_BOOTSTRAP_SECRET_FILE")]
     bootstrap_secret_file: Option<PathBuf>,
 
+    /// SQLite database path (defaults to `~/.coranto/coranto.db`).
+    #[arg(long, env = "CORANTO_DB_PATH")]
+    db_path: Option<PathBuf>,
+
     /// Additional trusted origins allowed to access the daemon across ports/schemes
     /// (e.g., `http://localhost:5173` for a Host-rewriting Vite proxy or `tauri://localhost`).
     #[arg(
@@ -66,6 +70,7 @@ async fn run() -> Result<(), DaemonError> {
         allow_non_loopback: args.allow_non_loopback,
         static_dir: args.static_dir,
         bootstrap_secret: args.bootstrap_secret,
+        db_path: args.db_path,
         trusted_origins: args.trusted_origins,
         ..DaemonConfig::default()
     };
@@ -93,6 +98,7 @@ async fn run() -> Result<(), DaemonError> {
 
     info!(
         listen_addr = %handle.addr(),
+        db_path = %handle.db_path().display(),
         static_assets_available = handle.static_assets_available(),
         "corantod listening"
     );

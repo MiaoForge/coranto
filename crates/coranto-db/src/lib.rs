@@ -1,0 +1,334 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{Sqlite, SqlitePool, Transaction};
+
+pub mod error;
+pub mod models;
+pub mod search;
+pub mod store;
+
+pub use error::DbError;
+pub use models::{
+    AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
+    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrRecord, RepositoryRecord, SearchHit,
+    SubscriptionRecord,
+};
+pub use search::sanitize_fts_query;
+pub use store::sha256_hex;
+
+const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_MAX_CONNECTIONS: u32 = 5;
+
+/// Handle to Coranto's local SQLite WAL + FTS5 database.
+#[derive(Debug, Clone)]
+pub struct Database {
+    pool: SqlitePool,
+}
+
+/// Resolves the default SQLite path: `~/.coranto/coranto.db`.
+pub fn default_db_path() -> Result<PathBuf, DbError> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Err(DbError::InvalidConfig(
+            "cannot determine HOME directory; specify --db-path".to_owned(),
+        ));
+    };
+    let home_path = PathBuf::from(home);
+    if !home_path.is_absolute() {
+        return Err(DbError::InvalidConfig(
+            "HOME directory must be an absolute path; specify --db-path".to_owned(),
+        ));
+    }
+    Ok(home_path.join(".coranto").join("coranto.db"))
+}
+
+impl Database {
+    /// Opens a file-backed SQLite database with WAL mode, foreign keys,
+    /// `recursive_triggers`, `NORMAL` sync, busy timeout, and runs embedded
+    /// forward migrations idempotently.
+    pub async fn open(path: &Path) -> Result<Self, DbError> {
+        Self::open_internal(path, false).await
+    }
+
+    /// Opens the database enforcing that its parent directory is owned by the
+    /// current user and tightened to mode `0700` on Unix (used for the default
+    /// `~/.coranto/coranto.db` path).
+    pub async fn open_private(path: &Path) -> Result<Self, DbError> {
+        Self::open_internal(path, true).await
+    }
+
+    async fn open_internal(path: &Path, enforce_parent_0700: bool) -> Result<Self, DbError> {
+        prepare_parent_dir(path, enforce_parent_0700)?;
+
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .foreign_keys(true)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(DEFAULT_BUSY_TIMEOUT)
+            .pragma("recursive_triggers", "ON");
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(DEFAULT_MAX_CONNECTIONS)
+            .connect_with(options)
+            .await?;
+
+        let db = Self { pool };
+        db.verify_pragmas().await?;
+        db.run_migrations().await?;
+        Ok(db)
+    }
+
+    /// Runs embedded forward migrations idempotently without dropping existing data.
+    pub async fn run_migrations(&self) -> Result<(), DbError> {
+        sqlx::migrate!("./migrations").run(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Returns the underlying SQLite connection pool.
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Begins an explicit SQLite transaction for atomic multi-step writes.
+    pub async fn begin(&self) -> Result<Transaction<'_, Sqlite>, DbError> {
+        Ok(self.pool.begin().await?)
+    }
+
+    /// Closes all pooled SQLite connections cleanly during daemon shutdown.
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    /// Returns the active `PRAGMA journal_mode` value (lowercased).
+    pub async fn journal_mode(&self) -> Result<String, DbError> {
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(mode.to_ascii_lowercase())
+    }
+
+    /// Returns whether `PRAGMA foreign_keys` is enabled on connections.
+    pub async fn foreign_keys_enabled(&self) -> Result<bool, DbError> {
+        let enabled: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(enabled != 0)
+    }
+
+    /// Returns whether `PRAGMA recursive_triggers` is enabled on connections.
+    pub async fn recursive_triggers_enabled(&self) -> Result<bool, DbError> {
+        let enabled: i64 = sqlx::query_scalar("PRAGMA recursive_triggers")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(enabled != 0)
+    }
+
+    /// Performs a cross-protocol FTS5 search ranked by `bm25()`.
+    pub async fn search(&self, raw_query: &str, limit: u32) -> Result<Vec<SearchHit>, DbError> {
+        search::search_fts(&self.pool, raw_query, limit).await
+    }
+
+    pub async fn list_repositories(&self) -> Result<Vec<RepositoryRecord>, DbError> {
+        store::list_repositories(&self.pool).await
+    }
+
+    pub async fn list_subscriptions(
+        &self,
+        repo_id: &str,
+    ) -> Result<Vec<SubscriptionRecord>, DbError> {
+        store::list_subscriptions(&self.pool, repo_id).await
+    }
+
+    pub async fn get_item(&self, item_id: &str) -> Result<Option<ItemRecord>, DbError> {
+        store::get_item(&self.pool, item_id).await
+    }
+
+    pub async fn list_items(
+        &self,
+        triage_state: Option<coranto_core::TriageState>,
+    ) -> Result<Vec<ItemRecord>, DbError> {
+        store::list_items(&self.pool, triage_state).await
+    }
+
+    pub async fn list_mail_messages(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<MailMessageRecord>, DbError> {
+        store::list_mail_messages(&self.pool, item_id).await
+    }
+
+    pub async fn get_pr_record(&self, item_id: &str) -> Result<Option<PrRecord>, DbError> {
+        store::get_pr_record(&self.pool, item_id).await
+    }
+
+    pub async fn list_pr_comments(&self, item_id: &str) -> Result<Vec<PrCommentRecord>, DbError> {
+        store::list_pr_comments(&self.pool, item_id).await
+    }
+
+    pub async fn list_pr_checks(&self, item_id: &str) -> Result<Vec<PrCheckRecord>, DbError> {
+        store::list_pr_checks(&self.pool, item_id).await
+    }
+
+    pub async fn get_draft(&self, draft_id: &str) -> Result<Option<DraftRecord>, DbError> {
+        store::get_draft(&self.pool, draft_id).await
+    }
+
+    pub async fn list_file_viewed_states(
+        &self,
+        item_id: &str,
+        revision: &str,
+    ) -> Result<Vec<FileViewedStateRecord>, DbError> {
+        store::list_file_viewed_states(&self.pool, item_id, revision).await
+    }
+
+    pub async fn list_audit_logs(&self) -> Result<Vec<AuditLogRecord>, DbError> {
+        store::list_audit_logs(&self.pool).await
+    }
+
+    pub async fn save_draft_with_audit(
+        &self,
+        draft: &DraftRecord,
+        actor: &str,
+        payload_json: &str,
+    ) -> Result<i64, DbError> {
+        store::save_draft_with_audit(&self.pool, draft, actor, payload_json).await
+    }
+
+    async fn verify_pragmas(&self) -> Result<(), DbError> {
+        let mode = self.journal_mode().await?;
+        if mode != "wal" {
+            return Err(DbError::PragmaMismatch {
+                pragma: "journal_mode",
+                expected: "wal",
+                actual: mode,
+            });
+        }
+        if !self.foreign_keys_enabled().await? {
+            return Err(DbError::PragmaMismatch {
+                pragma: "foreign_keys",
+                expected: "1",
+                actual: "0".to_owned(),
+            });
+        }
+        if !self.recursive_triggers_enabled().await? {
+            return Err(DbError::PragmaMismatch {
+                pragma: "recursive_triggers",
+                expected: "1",
+                actual: "0".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Tightens an existing private directory to mode `0700` on Unix after verifying
+/// it is not a symlink and is owned by the current effective user.
+pub fn ensure_private_dir_owned(dir: &Path) -> Result<(), DbError> {
+    reject_symlink_ancestors(dir)?;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(DbError::InvalidConfig(format!(
+                "refusing to use symlink database directory `{}`",
+                dir.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(DbError::InvalidConfig(format!(
+                "database directory path `{}` is not a directory",
+                dir.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(dir)?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let meta = fs::symlink_metadata(dir)?;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(DbError::InvalidConfig(format!(
+                "refusing to use database directory `{}` owned by uid {} (expected {})",
+                dir.display(),
+                meta.uid(),
+                euid
+            )));
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn prepare_parent_dir(path: &Path, enforce_parent_0700: bool) -> Result<(), DbError> {
+    reject_symlink_ancestors(path)?;
+
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if enforce_parent_0700 {
+        return ensure_private_dir_owned(parent);
+    }
+
+    if fs::symlink_metadata(parent).is_ok() {
+        return Ok(());
+    }
+
+    // Create only missing directory components and set 0700 on newly created dirs
+    // without altering permissions on pre-existing shared directories like `/tmp`.
+    let mut missing = Vec::new();
+    let mut cursor = parent;
+    while !cursor.as_os_str().is_empty() && fs::symlink_metadata(cursor).is_err() {
+        missing.push(cursor.to_path_buf());
+        match cursor.parent() {
+            Some(p) => cursor = p,
+            None => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        fs::create_dir(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+fn reject_symlink_ancestors(path: &Path) -> Result<(), DbError> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
+            break;
+        }
+        // Tolerate standard Linux FHS compatibility symlinks while rejecting
+        // user-created symlinks anywhere along the database path.
+        if ancestor == Path::new("/var/run") || ancestor == Path::new("/var/lock") {
+            continue;
+        }
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(DbError::InvalidConfig(format!(
+                    "refusing to use symlink path component `{}` for database `{}`",
+                    ancestor.display(),
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(DbError::Io(err)),
+        }
+    }
+    Ok(())
+}

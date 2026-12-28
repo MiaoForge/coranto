@@ -1,0 +1,822 @@
+use std::str::FromStr;
+
+use coranto_core::{AuditEventKind, ItemRole, ProtocolKind, TriageState};
+use sha2::{Digest, Sha256};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+
+use crate::error::DbError;
+use crate::models::{
+    AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
+    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrRecord, RepositoryRecord,
+    SubscriptionRecord,
+};
+
+/// Computes lowercase hex SHA-256 of `payload`.
+pub fn sha256_hex(payload: &str) -> String {
+    let digest = Sha256::digest(payload.as_bytes());
+    hex::encode(digest)
+}
+
+pub async fn upsert_repository_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo: &RepositoryRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO repositories (
+          id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        ON CONFLICT(id) DO UPDATE SET
+          slug = excluded.slug,
+          display_name = excluded.display_name,
+          protocol = excluded.protocol,
+          local_git_path = excluded.local_git_path,
+          pinned_slot = excluded.pinned_slot,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&repo.id)
+    .bind(&repo.slug)
+    .bind(&repo.display_name)
+    .bind(repo.protocol.as_str())
+    .bind(&repo.local_git_path)
+    .bind(repo.pinned_slot)
+    .bind(repo.created_at)
+    .bind(repo.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_repositories(pool: &SqlitePool) -> Result<Vec<RepositoryRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
+        FROM repositories
+        ORDER BY COALESCE(pinned_slot, 999) ASC, slug ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let protocol_raw: String = row.try_get("protocol")?;
+        out.push(RepositoryRecord {
+            id: row.try_get("id")?,
+            slug: row.try_get("slug")?,
+            display_name: row.try_get("display_name")?,
+            protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+            local_git_path: row.try_get("local_git_path")?,
+            pinned_slot: row.try_get("pinned_slot")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_subscription_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    sub: &SubscriptionRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO subscriptions (
+          id, repo_id, kind, query, enabled, last_synced_at, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        ON CONFLICT(id) DO UPDATE SET
+          repo_id = excluded.repo_id,
+          kind = excluded.kind,
+          query = excluded.query,
+          enabled = excluded.enabled,
+          last_synced_at = excluded.last_synced_at,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&sub.id)
+    .bind(&sub.repo_id)
+    .bind(&sub.kind)
+    .bind(&sub.query)
+    .bind(i64::from(sub.enabled))
+    .bind(sub.last_synced_at)
+    .bind(sub.created_at)
+    .bind(sub.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_subscriptions(
+    pool: &SqlitePool,
+    repo_id: &str,
+) -> Result<Vec<SubscriptionRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, repo_id, kind, query, enabled, last_synced_at, created_at, updated_at
+        FROM subscriptions
+        WHERE repo_id = ?1
+        ORDER BY id ASC
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let enabled: i64 = row.try_get("enabled")?;
+        out.push(SubscriptionRecord {
+            id: row.try_get("id")?,
+            repo_id: row.try_get("repo_id")?,
+            kind: row.try_get("kind")?,
+            query: row.try_get("query")?,
+            enabled: enabled != 0,
+            last_synced_at: row.try_get("last_synced_at")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_item_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item: &ItemRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO items (
+          id, repo_id, protocol, external_id, role, title, author_name, author_email,
+          latest_revision, status, triage_state, snooze_until, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ON CONFLICT(id) DO UPDATE SET
+          repo_id = excluded.repo_id,
+          protocol = excluded.protocol,
+          external_id = excluded.external_id,
+          role = excluded.role,
+          title = excluded.title,
+          author_name = excluded.author_name,
+          author_email = excluded.author_email,
+          latest_revision = excluded.latest_revision,
+          status = excluded.status,
+          triage_state = excluded.triage_state,
+          snooze_until = excluded.snooze_until,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&item.id)
+    .bind(&item.repo_id)
+    .bind(item.protocol.as_str())
+    .bind(&item.external_id)
+    .bind(item.role.as_str())
+    .bind(&item.title)
+    .bind(&item.author_name)
+    .bind(&item.author_email)
+    .bind(&item.latest_revision)
+    .bind(&item.status)
+    .bind(item.triage_state.as_str())
+    .bind(item.snooze_until)
+    .bind(item.created_at)
+    .bind(item.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_item(pool: &SqlitePool, item_id: &str) -> Result<Option<ItemRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, repo_id, protocol, external_id, role, title, author_name, author_email,
+               latest_revision, status, triage_state, snooze_until, created_at, updated_at
+        FROM items
+        WHERE id = ?1
+        "#,
+    )
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await?;
+
+    row.map(item_from_row).transpose()
+}
+
+pub async fn list_items(
+    pool: &SqlitePool,
+    triage_state: Option<TriageState>,
+) -> Result<Vec<ItemRecord>, DbError> {
+    let rows = match triage_state {
+        Some(state) => {
+            sqlx::query(
+                r#"
+                SELECT id, repo_id, protocol, external_id, role, title, author_name, author_email,
+                       latest_revision, status, triage_state, snooze_until, created_at, updated_at
+                FROM items
+                WHERE triage_state = ?1
+                ORDER BY updated_at DESC, id ASC
+                "#,
+            )
+            .bind(state.as_str())
+            .fetch_all(pool)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                r#"
+                SELECT id, repo_id, protocol, external_id, role, title, author_name, author_email,
+                       latest_revision, status, triage_state, snooze_until, created_at, updated_at
+                FROM items
+                ORDER BY updated_at DESC, id ASC
+                "#,
+            )
+            .fetch_all(pool)
+            .await?
+        }
+    };
+
+    rows.into_iter().map(item_from_row).collect()
+}
+
+pub async fn update_item_triage_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+    triage_state: TriageState,
+    snooze_until: Option<i64>,
+    updated_at: i64,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE items
+        SET triage_state = ?1, snooze_until = ?2, updated_at = ?3
+        WHERE id = ?4
+        "#,
+    )
+    .bind(triage_state.as_str())
+    .bind(snooze_until)
+    .bind(updated_at)
+    .bind(item_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn delete_item_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+) -> Result<u64, DbError> {
+    let res = sqlx::query("DELETE FROM items WHERE id = ?1")
+        .bind(item_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn upsert_mail_message_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    msg: &MailMessageRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO mail_messages (
+          id, item_id, message_id, in_reply_to, references_json, series_version,
+          patch_index, patch_total, from_name, from_addr, to_json, cc_json,
+          subject, body_text, raw_headers_json, sent_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ON CONFLICT(id) DO UPDATE SET
+          item_id = excluded.item_id,
+          message_id = excluded.message_id,
+          in_reply_to = excluded.in_reply_to,
+          references_json = excluded.references_json,
+          series_version = excluded.series_version,
+          patch_index = excluded.patch_index,
+          patch_total = excluded.patch_total,
+          from_name = excluded.from_name,
+          from_addr = excluded.from_addr,
+          to_json = excluded.to_json,
+          cc_json = excluded.cc_json,
+          subject = excluded.subject,
+          body_text = excluded.body_text,
+          raw_headers_json = excluded.raw_headers_json,
+          sent_at = excluded.sent_at
+        "#,
+    )
+    .bind(&msg.id)
+    .bind(&msg.item_id)
+    .bind(&msg.message_id)
+    .bind(&msg.in_reply_to)
+    .bind(&msg.references_json)
+    .bind(msg.series_version)
+    .bind(msg.patch_index)
+    .bind(msg.patch_total)
+    .bind(&msg.from_name)
+    .bind(&msg.from_addr)
+    .bind(&msg.to_json)
+    .bind(&msg.cc_json)
+    .bind(&msg.subject)
+    .bind(&msg.body_text)
+    .bind(&msg.raw_headers_json)
+    .bind(msg.sent_at)
+    .bind(msg.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_mail_messages(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Vec<MailMessageRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, item_id, message_id, in_reply_to, references_json, series_version,
+               patch_index, patch_total, from_name, from_addr, to_json, cc_json,
+               subject, body_text, raw_headers_json, sent_at, created_at
+        FROM mail_messages
+        WHERE item_id = ?1
+        ORDER BY sent_at ASC, id ASC
+        "#,
+    )
+    .bind(item_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(MailMessageRecord {
+            id: row.try_get("id")?,
+            item_id: row.try_get("item_id")?,
+            message_id: row.try_get("message_id")?,
+            in_reply_to: row.try_get("in_reply_to")?,
+            references_json: row.try_get("references_json")?,
+            series_version: row.try_get("series_version")?,
+            patch_index: row.try_get("patch_index")?,
+            patch_total: row.try_get("patch_total")?,
+            from_name: row.try_get("from_name")?,
+            from_addr: row.try_get("from_addr")?,
+            to_json: row.try_get("to_json")?,
+            cc_json: row.try_get("cc_json")?,
+            subject: row.try_get("subject")?,
+            body_text: row.try_get("body_text")?,
+            raw_headers_json: row.try_get("raw_headers_json")?,
+            sent_at: row.try_get("sent_at")?,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_pr_record_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    pr: &PrRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO pr_records (
+          item_id, pr_number, base_ref, head_ref, head_sha,
+          mergeable_state, ci_summary, body_markdown, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ON CONFLICT(item_id) DO UPDATE SET
+          pr_number = excluded.pr_number,
+          base_ref = excluded.base_ref,
+          head_ref = excluded.head_ref,
+          head_sha = excluded.head_sha,
+          mergeable_state = excluded.mergeable_state,
+          ci_summary = excluded.ci_summary,
+          body_markdown = excluded.body_markdown,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&pr.item_id)
+    .bind(pr.pr_number)
+    .bind(&pr.base_ref)
+    .bind(&pr.head_ref)
+    .bind(&pr.head_sha)
+    .bind(&pr.mergeable_state)
+    .bind(&pr.ci_summary)
+    .bind(&pr.body_markdown)
+    .bind(pr.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_pr_record(pool: &SqlitePool, item_id: &str) -> Result<Option<PrRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT item_id, pr_number, base_ref, head_ref, head_sha,
+               mergeable_state, ci_summary, body_markdown, updated_at
+        FROM pr_records
+        WHERE item_id = ?1
+        "#,
+    )
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some(row) => Ok(Some(PrRecord {
+            item_id: row.try_get("item_id")?,
+            pr_number: row.try_get("pr_number")?,
+            base_ref: row.try_get("base_ref")?,
+            head_ref: row.try_get("head_ref")?,
+            head_sha: row.try_get("head_sha")?,
+            mergeable_state: row.try_get("mergeable_state")?,
+            ci_summary: row.try_get("ci_summary")?,
+            body_markdown: row.try_get("body_markdown")?,
+            updated_at: row.try_get("updated_at")?,
+        })),
+        None => Ok(None),
+    }
+}
+
+pub async fn upsert_pr_comment_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    comment: &PrCommentRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO pr_comments (
+          id, item_id, external_comment_id, thread_id, in_reply_to_id, author_login,
+          file_path, diff_side, start_line, end_line, body_markdown,
+          is_resolved, is_outdated, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ON CONFLICT(id) DO UPDATE SET
+          item_id = excluded.item_id,
+          external_comment_id = excluded.external_comment_id,
+          thread_id = excluded.thread_id,
+          in_reply_to_id = excluded.in_reply_to_id,
+          author_login = excluded.author_login,
+          file_path = excluded.file_path,
+          diff_side = excluded.diff_side,
+          start_line = excluded.start_line,
+          end_line = excluded.end_line,
+          body_markdown = excluded.body_markdown,
+          is_resolved = excluded.is_resolved,
+          is_outdated = excluded.is_outdated,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&comment.id)
+    .bind(&comment.item_id)
+    .bind(&comment.external_comment_id)
+    .bind(&comment.thread_id)
+    .bind(&comment.in_reply_to_id)
+    .bind(&comment.author_login)
+    .bind(&comment.file_path)
+    .bind(&comment.diff_side)
+    .bind(comment.start_line)
+    .bind(comment.end_line)
+    .bind(&comment.body_markdown)
+    .bind(i64::from(comment.is_resolved))
+    .bind(i64::from(comment.is_outdated))
+    .bind(comment.created_at)
+    .bind(comment.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_pr_comments(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Vec<PrCommentRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, item_id, external_comment_id, thread_id, in_reply_to_id, author_login,
+               file_path, diff_side, start_line, end_line, body_markdown,
+               is_resolved, is_outdated, created_at, updated_at
+        FROM pr_comments
+        WHERE item_id = ?1
+        ORDER BY created_at ASC, id ASC
+        "#,
+    )
+    .bind(item_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let is_resolved: i64 = row.try_get("is_resolved")?;
+        let is_outdated: i64 = row.try_get("is_outdated")?;
+        out.push(PrCommentRecord {
+            id: row.try_get("id")?,
+            item_id: row.try_get("item_id")?,
+            external_comment_id: row.try_get("external_comment_id")?,
+            thread_id: row.try_get("thread_id")?,
+            in_reply_to_id: row.try_get("in_reply_to_id")?,
+            author_login: row.try_get("author_login")?,
+            file_path: row.try_get("file_path")?,
+            diff_side: row.try_get("diff_side")?,
+            start_line: row.try_get("start_line")?,
+            end_line: row.try_get("end_line")?,
+            body_markdown: row.try_get("body_markdown")?,
+            is_resolved: is_resolved != 0,
+            is_outdated: is_outdated != 0,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_pr_check_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    check: &PrCheckRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO pr_checks (
+          id, item_id, external_check_id, name, status, conclusion, details_url, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        ON CONFLICT(id) DO UPDATE SET
+          item_id = excluded.item_id,
+          external_check_id = excluded.external_check_id,
+          name = excluded.name,
+          status = excluded.status,
+          conclusion = excluded.conclusion,
+          details_url = excluded.details_url,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&check.id)
+    .bind(&check.item_id)
+    .bind(&check.external_check_id)
+    .bind(&check.name)
+    .bind(&check.status)
+    .bind(&check.conclusion)
+    .bind(&check.details_url)
+    .bind(check.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_pr_checks(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Vec<PrCheckRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, item_id, external_check_id, name, status, conclusion, details_url, updated_at
+        FROM pr_checks
+        WHERE item_id = ?1
+        ORDER BY name ASC, id ASC
+        "#,
+    )
+    .bind(item_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(PrCheckRecord {
+            id: row.try_get("id")?,
+            item_id: row.try_get("item_id")?,
+            external_check_id: row.try_get("external_check_id")?,
+            name: row.try_get("name")?,
+            status: row.try_get("status")?,
+            conclusion: row.try_get("conclusion")?,
+            details_url: row.try_get("details_url")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn upsert_draft_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    draft: &DraftRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO drafts (
+          id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+          subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
+          trim_context, trailers_json, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ON CONFLICT(id) DO UPDATE SET
+          item_id = excluded.item_id,
+          protocol = excluded.protocol,
+          target_revision = excluded.target_revision,
+          target_message_id = excluded.target_message_id,
+          reply_to_addr = excluded.reply_to_addr,
+          subject = excluded.subject,
+          to_json = excluded.to_json,
+          cc_json = excluded.cc_json,
+          review_decision = excluded.review_decision,
+          body_text = excluded.body_text,
+          inline_comments_json = excluded.inline_comments_json,
+          trim_context = excluded.trim_context,
+          trailers_json = excluded.trailers_json,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&draft.id)
+    .bind(&draft.item_id)
+    .bind(draft.protocol.as_str())
+    .bind(&draft.target_revision)
+    .bind(&draft.target_message_id)
+    .bind(&draft.reply_to_addr)
+    .bind(&draft.subject)
+    .bind(&draft.to_json)
+    .bind(&draft.cc_json)
+    .bind(&draft.review_decision)
+    .bind(&draft.body_text)
+    .bind(&draft.inline_comments_json)
+    .bind(i64::from(draft.trim_context))
+    .bind(&draft.trailers_json)
+    .bind(draft.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_draft(pool: &SqlitePool, draft_id: &str) -> Result<Option<DraftRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+               subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
+               trim_context, trailers_json, updated_at
+        FROM drafts
+        WHERE id = ?1
+        "#,
+    )
+    .bind(draft_id)
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some(row) => {
+            let protocol_raw: String = row.try_get("protocol")?;
+            let trim_context: i64 = row.try_get("trim_context")?;
+            Ok(Some(DraftRecord {
+                id: row.try_get("id")?,
+                item_id: row.try_get("item_id")?,
+                protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+                target_revision: row.try_get("target_revision")?,
+                target_message_id: row.try_get("target_message_id")?,
+                reply_to_addr: row.try_get("reply_to_addr")?,
+                subject: row.try_get("subject")?,
+                to_json: row.try_get("to_json")?,
+                cc_json: row.try_get("cc_json")?,
+                review_decision: row.try_get("review_decision")?,
+                body_text: row.try_get("body_text")?,
+                inline_comments_json: row.try_get("inline_comments_json")?,
+                trim_context: trim_context != 0,
+                trailers_json: row.try_get("trailers_json")?,
+                updated_at: row.try_get("updated_at")?,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+pub async fn set_file_viewed_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    state: &FileViewedStateRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO file_viewed_states (item_id, revision, file_path, viewed, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        ON CONFLICT(item_id, revision, file_path) DO UPDATE SET
+          viewed = excluded.viewed,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&state.item_id)
+    .bind(&state.revision)
+    .bind(&state.file_path)
+    .bind(i64::from(state.viewed))
+    .bind(state.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_file_viewed_states(
+    pool: &SqlitePool,
+    item_id: &str,
+    revision: &str,
+) -> Result<Vec<FileViewedStateRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT item_id, revision, file_path, viewed, updated_at
+        FROM file_viewed_states
+        WHERE item_id = ?1 AND revision = ?2
+        ORDER BY file_path ASC
+        "#,
+    )
+    .bind(item_id)
+    .bind(revision)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let viewed: i64 = row.try_get("viewed")?;
+        out.push(FileViewedStateRecord {
+            item_id: row.try_get("item_id")?,
+            revision: row.try_get("revision")?,
+            file_path: row.try_get("file_path")?,
+            viewed: viewed != 0,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Appends an immutable entry to `audit_log`, automatically computing `payload_sha256`
+/// from `payload_json`.
+pub async fn append_audit_log_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    entry: &NewAuditLogEntry,
+) -> Result<i64, DbError> {
+    let payload_sha256 = sha256_hex(&entry.payload_json);
+    let res = sqlx::query(
+        r#"
+        INSERT INTO audit_log (created_at, actor, event_type, item_id, payload_sha256, payload_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "#,
+    )
+    .bind(entry.created_at)
+    .bind(&entry.actor)
+    .bind(entry.event_type.as_str())
+    .bind(&entry.item_id)
+    .bind(payload_sha256)
+    .bind(&entry.payload_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.last_insert_rowid())
+}
+
+pub async fn list_audit_logs(pool: &SqlitePool) -> Result<Vec<AuditLogRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, created_at, actor, event_type, item_id, payload_sha256, payload_json
+        FROM audit_log
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(AuditLogRecord {
+            id: row.try_get("id")?,
+            created_at: row.try_get("created_at")?,
+            actor: row.try_get("actor")?,
+            event_type: row.try_get("event_type")?,
+            item_id: row.try_get("item_id")?,
+            payload_sha256: row.try_get("payload_sha256")?,
+            payload_json: row.try_get("payload_json")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Atomically upserts a draft and records a paired `human_draft_edit` entry in `audit_log`.
+pub async fn save_draft_with_audit(
+    pool: &SqlitePool,
+    draft: &DraftRecord,
+    actor: &str,
+    payload_json: &str,
+) -> Result<i64, DbError> {
+    let mut tx = pool.begin().await?;
+    upsert_draft_tx(&mut tx, draft).await?;
+    let audit_id = append_audit_log_tx(
+        &mut tx,
+        &NewAuditLogEntry {
+            created_at: draft.updated_at,
+            actor: actor.to_owned(),
+            event_type: AuditEventKind::HumanDraftEdit,
+            item_id: Some(draft.item_id.clone()),
+            payload_json: payload_json.to_owned(),
+        },
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(audit_id)
+}
+
+fn item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ItemRecord, DbError> {
+    let protocol_raw: String = row.try_get("protocol")?;
+    let role_raw: String = row.try_get("role")?;
+    let triage_raw: String = row.try_get("triage_state")?;
+    Ok(ItemRecord {
+        id: row.try_get("id")?,
+        repo_id: row.try_get("repo_id")?,
+        protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+        external_id: row.try_get("external_id")?,
+        role: ItemRole::from_str(&role_raw).map_err(DbError::InvalidData)?,
+        title: row.try_get("title")?,
+        author_name: row.try_get("author_name")?,
+        author_email: row.try_get("author_email")?,
+        latest_revision: row.try_get("latest_revision")?,
+        status: row.try_get("status")?,
+        triage_state: TriageState::from_str(&triage_raw).map_err(DbError::InvalidData)?,
+        snooze_until: row.try_get("snooze_until")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}

@@ -15,6 +15,7 @@ use coranto_cli::CliRunner;
 use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
+use coranto_db::{default_db_path, Database};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
@@ -48,21 +49,32 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
+    pub db: Database,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
 pub struct DaemonHandle {
     addr: SocketAddr,
+    db_path: PathBuf,
     static_assets_available: bool,
     bootstrap_secret: String,
     shutdown: CancellationToken,
     cli_runner: CliRunner,
+    db: Database,
     server_task: JoinHandle<Result<(), std::io::Error>>,
 }
 
 impl DaemonHandle {
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
     }
 
     pub fn static_assets_available(&self) -> bool {
@@ -83,21 +95,26 @@ impl DaemonHandle {
         self.shutdown.child_token()
     }
 
-    /// Initiates graceful shutdown for HTTP connections, open WebSockets, and any
-    /// active child process groups managed by `CliRunner`. Stalled HTTP connections
-    /// (such as incomplete request bodies) are aborted once `shutdown_grace` elapses.
+    /// Initiates graceful shutdown for HTTP connections, open WebSockets, active
+    /// child process groups managed by `CliRunner`, and finally closes SQLite.
+    /// Stalled HTTP connections (such as incomplete request bodies) are aborted
+    /// once `shutdown_grace` elapses.
     pub async fn shutdown(self) -> Result<(), DaemonError> {
         self.shutdown.cancel();
         self.cli_runner.shutdown().await;
-        match self.server_task.await {
+        let server_res = match self.server_task.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(DaemonError::Io(err)),
             Err(join_err) => Err(DaemonError::ServerJoin(join_err)),
-        }
+        };
+        // Close database pool only after HTTP/WS handlers have drained.
+        self.db.close().await;
+        server_res
     }
 }
 
-/// Validates configuration, binds the TCP listener, and starts serving `corantod`.
+/// Validates configuration, opens and migrates SQLite, binds the TCP listener,
+/// and starts serving `corantod`.
 pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
     config.validate()?;
 
@@ -113,18 +130,38 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let static_assets_available = config.static_assets_available();
     let allowed_bind_ip = config.allowed_bind_ip();
+    let (db_path, is_default_db) = match config.db_path {
+        Some(path) => (path, false),
+        None => (default_db_path()?, true),
+    };
     let bootstrap_secret = match config.bootstrap_secret {
         Some(secret) => secret,
         None => generate_random_hex_token()?,
     };
 
-    let listener = TcpListener::bind(config.bind_addr)
-        .await
-        .map_err(|source| DaemonError::Bind {
-            addr: config.bind_addr,
-            source,
-        })?;
-    let local_addr = listener.local_addr().map_err(DaemonError::LocalAddr)?;
+    let db = if is_default_db {
+        Database::open_private(&db_path).await?
+    } else {
+        Database::open(&db_path).await?
+    };
+
+    let listener = match TcpListener::bind(config.bind_addr).await {
+        Ok(listener) => listener,
+        Err(source) => {
+            db.close().await;
+            return Err(DaemonError::Bind {
+                addr: config.bind_addr,
+                source,
+            });
+        }
+    };
+    let local_addr = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            db.close().await;
+            return Err(DaemonError::LocalAddr(err));
+        }
+    };
 
     let shutdown = CancellationToken::new();
     let cli_runner = CliRunner::with_shutdown_token(shutdown.child_token());
@@ -140,6 +177,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sessions: SessionStore::new(),
         shutdown: shutdown.clone(),
         cli_runner: cli_runner.clone(),
+        db: db.clone(),
     };
 
     let router = build_router(state);
@@ -151,10 +189,12 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     Ok(DaemonHandle {
         addr: local_addr,
+        db_path,
         static_assets_available,
         bootstrap_secret,
         shutdown,
         cli_runner,
+        db,
         server_task,
     })
 }
