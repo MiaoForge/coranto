@@ -25,6 +25,7 @@ import {
   useUiStore,
 } from "../store/uiStore";
 import {
+  buildReplyTargetFromMessage,
   computeHiddenDescendantCounts,
   formatFileRefLabel,
   normalizeDiffSide,
@@ -90,36 +91,6 @@ function computeVisibleTreeMessages(
     }
     return true;
   });
-}
-
-function buildReplyTarget(
-  protocol: ProtocolKind,
-  itemId: string,
-  latestRevision: string,
-  msg: DiscussionMessageDto,
-): ReplyTarget {
-  const authorLabel = msg.author_login
-    ? `@${msg.author_login}`
-    : msg.author_address
-      ? `${msg.author_name} <${msg.author_address}>`
-      : msg.author_name;
-
-  return {
-    protocol,
-    itemId,
-    revision: msg.revision ?? latestRevision,
-    floorId: msg.id,
-    authorLabel,
-    targetMessageId: msg.message_id,
-    replyToAddress: msg.author_address,
-    subject: msg.subject,
-    threadId: msg.thread_id,
-    authorLogin: msg.author_login,
-    filePath: msg.file_path,
-    side: normalizeDiffSide(msg.diff_side),
-    startLine: msg.start_line,
-    endLine: msg.end_line,
-  };
 }
 
 function checklistKindLabel(kind: AuthorChecklistEntryDto["kind"]): string {
@@ -483,7 +454,7 @@ export function DiscussionTab({
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11.5px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
                         onClick={() =>
                           onReplyToFloor(
-                            buildReplyTarget(
+                            buildReplyTargetFromMessage(
                               protocol,
                               itemId,
                               latestRevision,

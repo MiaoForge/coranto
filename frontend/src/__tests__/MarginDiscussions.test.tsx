@@ -1,0 +1,1242 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { apiClient } from "../api/client";
+import type {
+  InboxItemSummaryDto,
+  ItemDetailResponse,
+  ItemDiffResponse,
+  ItemDiscussionResponse,
+} from "../generated";
+import { useMarginStore } from "../store/marginStore";
+import { useUiStore } from "../store/uiStore";
+import { flattenDiffRows } from "../utils/diffLayout";
+import { resolveDiffAnchor } from "../utils/discussion";
+import {
+  buildBezierConnectorPaths,
+  buildDeterministicAiSuggestions,
+  clusterMarginCards,
+  computeNonCrossingMarginLayout,
+} from "../utils/marginLayout";
+
+function evalCubicBezierY(y1: number, y2: number, t: number): number {
+  const mt = 1 - t;
+  return (
+    mt * mt * mt * y1 +
+    3 * mt * mt * t * y1 +
+    3 * mt * t * t * y2 +
+    t * t * t * y2
+  );
+}
+
+class MockWebSocket {
+  static readonly OPEN = 1;
+  readyState = MockWebSocket.OPEN;
+  addEventListener() {}
+  send() {}
+  close() {}
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function requireHtmlElement(el: Element | null, label: string): HTMLElement {
+  if (!(el instanceof HTMLElement)) {
+    throw new Error(`Expected HTMLElement for ${label}`);
+  }
+  return el;
+}
+
+function renderApp() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <App />
+    </QueryClientProvider>,
+  );
+}
+
+const PR_ITEM: InboxItemSummaryDto = {
+  id: "pr-margin-1",
+  repo_id: "repo-1",
+  repo_slug: "example/repo",
+  repo_display_name: "Repo",
+  protocol: "github_pr",
+  external_id: "pr:42",
+  role: "to_review",
+  title: "Add margin discussion support",
+  author_name: "grace",
+  latest_revision: "sha-v2",
+  status: "open",
+  triage_state: "inbox",
+  message_or_comment_count: 2,
+  created_at: 100,
+  updated_at: 300,
+};
+
+const ML_ITEM: InboxItemSummaryDto = {
+  id: "ml-margin-1",
+  repo_id: "repo-ml",
+  repo_slug: "linux-riscv",
+  repo_display_name: "linux-riscv",
+  protocol: "mailing_list",
+  external_id: "series:tlb",
+  role: "to_review",
+  title: "[PATCH v2 1/1] riscv: guard empty tlb range",
+  author_name: "Ada Lovelace",
+  author_email: "ada@example.org",
+  latest_revision: "v2",
+  status: "open",
+  triage_state: "inbox",
+  message_or_comment_count: 2,
+  created_at: 100,
+  updated_at: 300,
+};
+
+const PR_DIFF: ItemDiffResponse = {
+  item_id: "pr-margin-1",
+  protocol: "github_pr",
+  revision: "sha-v2",
+  available_revisions: ["sha-v1", "sha-v2"],
+  total_additions: 3,
+  total_deletions: 1,
+  viewed_count: 0,
+  files: [
+    {
+      old_path: "src/tlb.rs",
+      new_path: "src/tlb.rs",
+      display_path: "src/tlb.rs",
+      status: "modified",
+      additions: 3,
+      deletions: 1,
+      viewed: false,
+      hunks: [
+        {
+          header: "@@ -10,3 +10,5 @@",
+          old_start: 10,
+          old_lines: 3,
+          new_start: 10,
+          new_lines: 5,
+          lines: [
+            { kind: "context", old_line: 10, new_line: 10, content: "fn flush(start: u64, end: u64) {", no_newline_at_eof: false },
+            { kind: "deletion", old_line: 11, content: "  let len = end - start;", no_newline_at_eof: false },
+            { kind: "addition", new_line: 11, content: "  if end <= start { return; }", no_newline_at_eof: false },
+            { kind: "addition", new_line: 12, content: "  let len = end - start;", no_newline_at_eof: false },
+            { kind: "addition", new_line: 13, content: "  flush_range(start, len);", no_newline_at_eof: false },
+            { kind: "context", old_line: 12, new_line: 14, content: "}", no_newline_at_eof: false },
+          ],
+        },
+      ],
+    },
+  ],
+};
+
+const PR_DETAIL: ItemDetailResponse = {
+  item: PR_ITEM,
+  mail_message_count: 0,
+  pr_comment_count: 2,
+  pr_check_count: 0,
+  navigation_targets: [
+    { id: "src/tlb.rs", label: "src/tlb.rs", subtitle: "+3 -1", file_path: "src/tlb.rs" },
+  ],
+};
+
+const PR_DISCUSSION: ItemDiscussionResponse = {
+  item_id: "pr-margin-1",
+  protocol: "github_pr",
+  messages: [
+    {
+      id: "pr-c1",
+      depth: 0,
+      author_name: "Bob",
+      author_login: "bob-dev",
+      body: "Good guard, should we also log when start == end?",
+      sent_at: 200,
+      revision: "sha-v2",
+      is_reply: false,
+      thread_id: "thread-11",
+      file_path: "src/tlb.rs",
+      diff_side: "RIGHT",
+      start_line: 11,
+      end_line: 11,
+      is_resolved: false,
+      is_outdated: false,
+      file_refs: [],
+    },
+    {
+      id: "pr-c2",
+      parent_id: "pr-c1",
+      depth: 1,
+      author_name: "Alice",
+      author_login: "alice-m",
+      body: "No, keep the hot path silent.",
+      sent_at: 260,
+      revision: "sha-v2",
+      is_reply: true,
+      thread_id: "thread-11",
+      file_path: "src/tlb.rs",
+      diff_side: "RIGHT",
+      start_line: 11,
+      end_line: 11,
+      is_resolved: false,
+      is_outdated: false,
+      file_refs: [],
+    },
+  ],
+};
+
+const ML_DIFF: ItemDiffResponse = {
+  ...PR_DIFF,
+  item_id: "ml-margin-1",
+  protocol: "mailing_list",
+  revision: "v2",
+  available_revisions: ["v1", "v2"],
+};
+
+const ML_DETAIL: ItemDetailResponse = {
+  item: ML_ITEM,
+  mail_message_count: 2,
+  pr_comment_count: 0,
+  pr_check_count: 0,
+  navigation_targets: [
+    { id: "p1", label: "[PATCH v2 1/1] riscv: guard empty tlb range", patch_index: 1 },
+  ],
+};
+
+const ML_DISCUSSION: ItemDiscussionResponse = {
+  item_id: "ml-margin-1",
+  protocol: "mailing_list",
+  messages: [
+    {
+      id: "ml-m1",
+      message_id: "review-1@example.org",
+      depth: 0,
+      author_name: "Linus Reviewer",
+      author_address: "linus@example.org",
+      subject: "Re: [PATCH v2 1/1] riscv: guard empty tlb range",
+      body: "See src/tlb.rs:11 for the overflow check.",
+      sent_at: 210,
+      revision: "v2",
+      is_reply: true,
+      is_resolved: false,
+      is_outdated: false,
+      file_refs: [{ path: "src/tlb.rs", start_line: 11 }],
+    },
+    {
+      id: "ml-m2",
+      message_id: "review-2@example.org",
+      parent_id: "ml-m1",
+      depth: 1,
+      author_name: "Ada Lovelace",
+      author_address: "ada@example.org",
+      subject: "Re: [PATCH v2 1/1] riscv: guard empty tlb range",
+      body: "Agreed, I will keep src/tlb.rs:11 as early return.",
+      sent_at: 240,
+      revision: "v2",
+      is_reply: true,
+      is_resolved: false,
+      is_outdated: false,
+      file_refs: [{ path: "src/tlb.rs", start_line: 11 }],
+    },
+  ],
+};
+
+describe("marginLayout pure geometry and clustering", () => {
+  it("lays out dense unsorted cards monotonically with zero overlap and zero Bézier crossings", () => {
+    const dense = [
+      { id: "c4", anchorY: 22, cardHeight: 140, severity: "note" as const, rowOrder: 4 },
+      { id: "c1", anchorY: 10, cardHeight: 120, severity: "high" as const, rowOrder: 1 },
+      { id: "c3", anchorY: 15, cardHeight: 90, severity: "note" as const, rowOrder: 3 },
+      { id: "c2", anchorY: 15, cardHeight: 160, severity: "high" as const, rowOrder: 2 },
+    ];
+    const placements = computeNonCrossingMarginLayout(dense, {
+      gap: 12,
+      anchorOffset: 26,
+      connectorOffset: 22,
+      minTop: 0,
+    });
+
+    expect(placements.map((p) => p.id)).toEqual(["c1", "c2", "c3", "c4"]);
+    for (let i = 1; i < placements.length; i += 1) {
+      const prev = placements[i - 1]!;
+      const curr = placements[i]!;
+      expect(curr.cardTop).toBeGreaterThanOrEqual(prev.cardTop + prev.cardHeight + 12);
+      expect(curr.connectorStartY).toBeGreaterThan(prev.connectorStartY);
+      expect(curr.connectorEndY).toBeGreaterThan(prev.connectorEndY);
+    }
+
+    const curves = buildBezierConnectorPaths(placements, 600, 640);
+    expect(curves).toHaveLength(4);
+    for (let i = 0; i < curves.length; i += 1) {
+      for (let j = i + 1; j < curves.length; j += 1) {
+        const a = curves[i]!;
+        const b = curves[j]!;
+        for (let step = 0; step <= 20; step += 1) {
+          const t = step / 20;
+          expect(evalCubicBezierY(a.y1, a.y2, t)).toBeLessThan(
+            evalCubicBezierY(b.y1, b.y2, t),
+          );
+        }
+      }
+    }
+  });
+
+  it("merges same-line community thread and AI fixture into one card and breaks cycles safely", () => {
+    const flattened = flattenDiffRows(PR_DIFF.files, "unified", new Set(), {}, new Set());
+    const ai = buildDeterministicAiSuggestions(PR_DIFF);
+    expect(ai).toHaveLength(1);
+    expect(ai[0]?.startLine).toBe(11);
+
+    const cyclicDiscussion: ItemDiscussionResponse = {
+      item_id: "pr-margin-1",
+      protocol: "github_pr",
+      messages: [
+        { ...PR_DISCUSSION.messages[0]!, parent_id: "pr-c2" },
+        PR_DISCUSSION.messages[1]!,
+      ],
+    };
+
+    const cards = clusterMarginCards(
+      PR_DIFF,
+      flattened,
+      cyclicDiscussion,
+      ai,
+      new Set(),
+      new Set(),
+    );
+    // Line 11 merges both community thread messages AND the AI fixture into 1 card.
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.threadNodes).toHaveLength(2);
+    expect(cards[0]?.suggestions).toHaveLength(1);
+
+    // Adopting the AI suggestion removes only the AI block, preserving community thread.
+    const adoptedCards = clusterMarginCards(
+      PR_DIFF,
+      flattened,
+      PR_DISCUSSION,
+      ai,
+      new Set([ai[0]!.id]),
+      new Set(),
+    );
+    expect(adoptedCards).toHaveLength(1);
+    expect(adoptedCards[0]?.threadNodes).toHaveLength(2);
+    expect(adoptedCards[0]?.suggestions).toHaveLength(0);
+  });
+
+  it("merges replacement lines on new side with AI, preserves per-floor reply ranges, and inherits/clusters ML replies safely", () => {
+    const flattened = flattenDiffRows(ML_DIFF.files, "unified", new Set(), {}, new Set());
+    const mlAi = buildDeterministicAiSuggestions(ML_DIFF);
+
+    // (a) Blocking #1: side-less ML ref at replacement line 11 resolves to `new` side
+    // and merges into ONE card with the AI fixture (no split deletion card).
+    const mlMerged = clusterMarginCards(ML_DIFF, flattened, ML_DISCUSSION, mlAi, new Set(), new Set());
+    expect(mlMerged).toHaveLength(1);
+    expect(mlMerged[0]?.anchor.side).toBe("new");
+    expect(mlMerged[0]?.lineKey).toBe("0:0:2");
+    expect(mlMerged[0]?.threadNodes).toHaveLength(2);
+    expect(mlMerged[0]?.suggestions).toHaveLength(1);
+
+    // (b) Blocking #2: two PR threads sharing line 11 (t0: 11..11, t1: 11..13) keep
+    // independent `anchorOverride` ranges even though the card header aggregates 11..13.
+    const rangeDiscussion: ItemDiscussionResponse = {
+      item_id: "pr-margin-1",
+      protocol: "github_pr",
+      messages: [
+        {
+          id: "t0",
+          depth: 0,
+          author_name: "Bob",
+          author_login: "bob",
+          body: "Single line 11",
+          sent_at: 100,
+          revision: "sha-v2",
+          is_reply: false,
+          thread_id: "th-0",
+          file_path: "src/tlb.rs",
+          diff_side: "RIGHT",
+          start_line: 11,
+          end_line: 11,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [],
+        },
+        {
+          id: "t1",
+          depth: 0,
+          author_name: "Carol",
+          author_login: "carol",
+          body: "Range 11-13",
+          sent_at: 120,
+          revision: "sha-v2",
+          is_reply: false,
+          thread_id: "th-1",
+          file_path: "src/tlb.rs",
+          diff_side: "RIGHT",
+          start_line: 11,
+          end_line: 13,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [],
+        },
+      ],
+    };
+    const prFlat = flattenDiffRows(PR_DIFF.files, "unified", new Set(), {}, new Set());
+    const prCards = clusterMarginCards(PR_DIFF, prFlat, rangeDiscussion, [], new Set(), new Set());
+    expect(prCards).toHaveLength(1);
+    expect(prCards[0]?.anchor.startLine).toBe(11);
+    expect(prCards[0]?.anchor.endLine).toBe(13);
+    const t0Node = prCards[0]?.threadNodes.find((n) => n.id === "t0");
+    const t1Node = prCards[0]?.threadNodes.find((n) => n.id === "t1");
+    expect(t0Node?.anchorOverride?.startLine).toBe(11);
+    expect(t0Node?.anchorOverride?.endLine).toBe(11);
+    expect(t1Node?.anchorOverride?.startLine).toBe(11);
+    expect(t1Node?.anchorOverride?.endLine).toBe(13);
+
+    // (c) Blocking #3: ML reply without `file_refs` inherits parent anchor, neighboring
+    // same-hunk line 12 merges into parent card keeping its own line 12, and cross-revision
+    // reply does NOT inherit.
+    const mlBranchDiscussion: ItemDiscussionResponse = {
+      item_id: "ml-margin-1",
+      protocol: "mailing_list",
+      messages: [
+        ML_DISCUSSION.messages[0]!,
+        {
+          id: "ml-no-ref",
+          message_id: "review-no-ref@example.org",
+          parent_id: "ml-m1",
+          depth: 1,
+          author_name: "Grace",
+          author_address: "grace@example.org",
+          subject: "Re: [PATCH v2 1/1] riscv: guard empty tlb range",
+          body: "Agreed.",
+          sent_at: 250,
+          revision: "v2",
+          is_reply: true,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [],
+        },
+        {
+          id: "ml-neighbor",
+          message_id: "review-12@example.org",
+          parent_id: "ml-m1",
+          depth: 1,
+          author_name: "Kent",
+          author_address: "kent@example.org",
+          subject: "Re: [PATCH v2 1/1] riscv: guard empty tlb range",
+          body: "Also check src/tlb.rs:12.",
+          sent_at: 260,
+          revision: "v2",
+          is_reply: true,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [{ path: "src/tlb.rs", start_line: 12 }],
+        },
+        {
+          id: "ml-cross-rev",
+          message_id: "review-v1@example.org",
+          parent_id: "ml-m1",
+          depth: 1,
+          author_name: "Old",
+          author_address: "old@example.org",
+          subject: "Re: [PATCH v1 1/1] riscv: guard empty tlb range",
+          body: "Stale revision reply.",
+          sent_at: 270,
+          revision: "v1",
+          is_reply: true,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [],
+        },
+      ],
+    };
+    const branchCards = clusterMarginCards(
+      ML_DIFF,
+      flattened,
+      mlBranchDiscussion,
+      [],
+      new Set(),
+      new Set(),
+    );
+    expect(branchCards).toHaveLength(1);
+    const ids = branchCards[0]?.threadNodes.map((n) => n.id);
+    expect(ids).toEqual(["ml-m1", "ml-no-ref", "ml-neighbor"]);
+    expect(branchCards[0]?.threadNodes.find((n) => n.id === "ml-neighbor")?.anchorOverride?.startLine).toBe(12);
+    expect(branchCards[0]?.threadNodes.find((n) => n.id === "ml-no-ref")?.message.message_id).toBe(
+      "review-no-ref@example.org",
+    );
+  });
+
+  it("enforces round-2 anchor consistency, multi-ref isolation, PR protocol boundary, and merged AI redirect", () => {
+    const mlFlat = flattenDiffRows(ML_DIFF.files, "unified", new Set(), {}, new Set());
+    const prFlat = flattenDiffRows(PR_DIFF.files, "unified", new Set(), {}, new Set());
+
+    // (1) Shared `resolveDiffAnchor` prefers `new` side (0:0:2) on replacement line 11,
+    // matching right-margin clustering exactly.
+    const deepLinkRes = resolveDiffAnchor(ML_DIFF, {
+      itemId: "ml-margin-1",
+      revision: "v2",
+      filePath: "src/tlb.rs",
+      startLine: 11,
+    });
+    expect(deepLinkRes.status).toBe("matched");
+    if (deepLinkRes.status === "matched") {
+      expect(deepLinkRes.primaryLineKey).toBe("0:0:2");
+      expect(deepLinkRes.lineKeys).toEqual(["0:0:2"]);
+    }
+
+    // (2) Multi-ref message keeps distinct `anchorOverride` per card, and unanchored
+    // child reply does NOT arbitrarily inherit the first ref of a multi-ref parent.
+    const multiRefDisc: ItemDiscussionResponse = {
+      item_id: "ml-margin-1",
+      protocol: "mailing_list",
+      messages: [
+        {
+          id: "ml-multi",
+          message_id: "multi@example.org",
+          depth: 0,
+          author_name: "Reviewer",
+          author_address: "rev@example.org",
+          subject: "[PATCH v2 1/1] tlb",
+          body: "Check src/tlb.rs:11 and src/tlb.rs:14.",
+          sent_at: 100,
+          revision: "v2",
+          is_reply: true,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [
+            { path: "src/tlb.rs", start_line: 11 },
+            { path: "src/tlb.rs", start_line: 14 },
+          ],
+        },
+        {
+          id: "ml-multi-child",
+          message_id: "multi-child@example.org",
+          parent_id: "ml-multi",
+          depth: 1,
+          author_name: "Author",
+          author_address: "ada@example.org",
+          subject: "Re: [PATCH v2 1/1] tlb",
+          body: "Will update both.",
+          sent_at: 120,
+          revision: "v2",
+          is_reply: true,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [],
+        },
+      ],
+    };
+    const multiCards = clusterMarginCards(ML_DIFF, mlFlat, multiRefDisc, [], new Set(), new Set());
+    expect(multiCards).toHaveLength(2);
+    const card11 = multiCards.find((c) => c.anchor.startLine === 11);
+    const card14 = multiCards.find((c) => c.anchor.startLine === 14);
+    expect(card11?.threadNodes).toHaveLength(1);
+    expect(card11?.threadNodes[0]?.anchorOverride?.startLine).toBe(11);
+    expect(card14?.threadNodes).toHaveLength(1);
+    expect(card14?.threadNodes[0]?.anchorOverride?.startLine).toBe(14);
+
+    // (3) GitHub PR protocol boundary: PR body's display-layer `parent_id` must NOT
+    // pull ordinary issue comments or independent review threads into line 11.
+    const prBoundaryDisc: ItemDiscussionResponse = {
+      item_id: "pr-margin-1",
+      protocol: "github_pr",
+      messages: [
+        {
+          id: "pr-body:pr-margin-1",
+          depth: 0,
+          author_name: "Author",
+          author_login: "grace",
+          body: "Body mentions src/tlb.rs:11",
+          sent_at: 100,
+          revision: "sha-v2",
+          is_reply: false,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [{ path: "src/tlb.rs", start_line: 11 }],
+        },
+        {
+          id: "pr-issue-comment",
+          parent_id: "pr-body:pr-margin-1",
+          depth: 1,
+          author_name: "Spectator",
+          author_login: "spec",
+          body: "LGTM overall!",
+          sent_at: 110,
+          revision: "sha-v2",
+          is_reply: true,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [],
+        },
+        {
+          id: "pr-thread-12",
+          parent_id: "pr-body:pr-margin-1",
+          depth: 1,
+          author_name: "Bob",
+          author_login: "bob",
+          body: "Thread comment on line 12",
+          sent_at: 120,
+          revision: "sha-v2",
+          is_reply: true,
+          thread_id: "thread-12",
+          file_path: "src/tlb.rs",
+          diff_side: "RIGHT",
+          start_line: 12,
+          end_line: 12,
+          is_resolved: false,
+          is_outdated: false,
+          file_refs: [],
+        },
+      ],
+    };
+    const prBoundaryCards = clusterMarginCards(
+      PR_DIFF,
+      prFlat,
+      prBoundaryDisc,
+      [],
+      new Set(),
+      new Set(),
+    );
+    expect(prBoundaryCards).toHaveLength(2);
+    expect(prBoundaryCards[0]?.anchor.startLine).toBe(11);
+    expect(prBoundaryCards[0]?.threadNodes.map((n) => n.id)).toEqual(["pr-body:pr-margin-1"]);
+    expect(prBoundaryCards[1]?.anchor.startLine).toBe(12);
+    expect(prBoundaryCards[1]?.threadNodes.map((n) => n.id)).toEqual(["pr-thread-12"]);
+
+    // (4) AI suggestion on child line 11 follows ±3 branch merge into parent card 12,
+    // while keeping its own original `startLine: 11` for adoption.
+    const parent12Child11Disc: ItemDiscussionResponse = {
+      item_id: "ml-margin-1",
+      protocol: "mailing_list",
+      messages: [
+        {
+          ...ML_DISCUSSION.messages[0]!,
+          id: "ml-p12",
+          file_refs: [{ path: "src/tlb.rs", start_line: 12 }],
+        },
+        {
+          ...ML_DISCUSSION.messages[1]!,
+          id: "ml-c11",
+          parent_id: "ml-p12",
+          file_refs: [{ path: "src/tlb.rs", start_line: 11 }],
+        },
+      ],
+    };
+    const ai11 = buildDeterministicAiSuggestions(ML_DIFF);
+    expect(ai11[0]?.startLine).toBe(11);
+    const mergedWithAi = clusterMarginCards(
+      ML_DIFF,
+      mlFlat,
+      parent12Child11Disc,
+      ai11,
+      new Set(),
+      new Set(),
+    );
+    expect(mergedWithAi).toHaveLength(1);
+    expect(mergedWithAi[0]?.anchor.startLine).toBe(12);
+    expect(mergedWithAi[0]?.threadNodes.map((n) => n.id)).toEqual(["ml-p12", "ml-c11"]);
+    expect(mergedWithAi[0]?.suggestions).toHaveLength(1);
+    expect(mergedWithAi[0]?.suggestions[0]?.startLine).toBe(11);
+  });
+
+  it("keeps mailing list reply identities and multi-ref uniqueness invariant when a second file is collapsed and re-expanded", () => {
+    const twoFileMlDiff: ItemDiffResponse = {
+      ...ML_DIFF,
+      files: [
+        ML_DIFF.files[0]!,
+        {
+          old_path: "src/b.rs",
+          new_path: "src/b.rs",
+          display_path: "src/b.rs",
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          viewed: false,
+          hunks: [
+            {
+              header: "@@ -10,3 +10,4 @@",
+              old_start: 10,
+              old_lines: 3,
+              new_start: 10,
+              new_lines: 4,
+              lines: [
+                { kind: "context", old_line: 10, new_line: 10, content: "fn b() {", no_newline_at_eof: false },
+                { kind: "context", old_line: 11, new_line: 11, content: "  step_one();", no_newline_at_eof: false },
+                { kind: "addition", new_line: 12, content: "  step_two();", no_newline_at_eof: false },
+                { kind: "context", old_line: 12, new_line: 13, content: "}", no_newline_at_eof: false },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const expandedFlat = flattenDiffRows(twoFileMlDiff.files, "unified", new Set(), {}, new Set());
+    const collapsedSecondFlat = flattenDiffRows(twoFileMlDiff.files, "unified", new Set([1]), {}, new Set());
+    const reexpandedFlat = flattenDiffRows(twoFileMlDiff.files, "unified", new Set(), {}, new Set());
+
+    // Scenario 1: parent refs `src/tlb.rs:11`, child explicitly refs `src/b.rs:12`.
+    const crossFileDisc: ItemDiscussionResponse = {
+      item_id: "ml-margin-1",
+      protocol: "mailing_list",
+      messages: [
+        {
+          ...ML_DISCUSSION.messages[0]!,
+          id: "p-tlb",
+          file_refs: [{ path: "src/tlb.rs", start_line: 11 }],
+        },
+        {
+          ...ML_DISCUSSION.messages[1]!,
+          id: "c-b",
+          parent_id: "p-tlb",
+          file_refs: [{ path: "src/b.rs", start_line: 12 }],
+        },
+      ],
+    };
+
+    const c1Expanded = clusterMarginCards(twoFileMlDiff, expandedFlat, crossFileDisc, [], new Set(), new Set());
+    expect(c1Expanded).toHaveLength(2);
+    expect(c1Expanded[0]?.threadNodes.map((n) => n.id)).toEqual(["p-tlb"]);
+    expect(c1Expanded[1]?.threadNodes.map((n) => n.id)).toEqual(["c-b"]);
+    expect(c1Expanded[1]?.threadNodes[0]?.anchorOverride?.filePath).toBe("src/b.rs");
+    expect(c1Expanded[1]?.threadNodes[0]?.anchorOverride?.startLine).toBe(12);
+
+    // Collapsing `src/b.rs` must NOT pull `c-b` into `p-tlb`'s card or overwrite its anchor.
+    const c1Collapsed = clusterMarginCards(twoFileMlDiff, collapsedSecondFlat, crossFileDisc, [], new Set(), new Set());
+    expect(c1Collapsed).toHaveLength(1);
+    expect(c1Collapsed[0]?.anchor.filePath).toBe("src/tlb.rs");
+    expect(c1Collapsed[0]?.threadNodes.map((n) => n.id)).toEqual(["p-tlb"]);
+
+    // Re-expanding `src/b.rs` restores both cards identically.
+    const c1Restored = clusterMarginCards(twoFileMlDiff, reexpandedFlat, crossFileDisc, [], new Set(), new Set());
+    expect(c1Restored).toHaveLength(2);
+    expect(c1Restored[1]?.threadNodes.map((n) => n.id)).toEqual(["c-b"]);
+    expect(c1Restored[1]?.threadNodes[0]?.anchorOverride?.filePath).toBe("src/b.rs");
+    expect(c1Restored[1]?.threadNodes[0]?.anchorOverride?.startLine).toBe(12);
+
+    // Scenario 2: parent refs BOTH `src/tlb.rs:11` and `src/b.rs:12`; child has no refs (`Agreed`).
+    const multiFileParentDisc: ItemDiscussionResponse = {
+      item_id: "ml-margin-1",
+      protocol: "mailing_list",
+      messages: [
+        {
+          ...ML_DISCUSSION.messages[0]!,
+          id: "p-both",
+          file_refs: [
+            { path: "src/tlb.rs", start_line: 11 },
+            { path: "src/b.rs", start_line: 12 },
+          ],
+        },
+        {
+          ...ML_DISCUSSION.messages[1]!,
+          id: "c-agreed",
+          parent_id: "p-both",
+          body: "Agreed",
+          file_refs: [],
+        },
+      ],
+    };
+
+    const c2Expanded = clusterMarginCards(twoFileMlDiff, expandedFlat, multiFileParentDisc, [], new Set(), new Set());
+    expect(c2Expanded).toHaveLength(2);
+    expect(c2Expanded[0]?.threadNodes.map((n) => n.id)).toEqual(["p-both"]);
+    expect(c2Expanded[1]?.threadNodes.map((n) => n.id)).toEqual(["p-both"]);
+
+    // Collapsing `src/b.rs` must NOT degrade `p-both` into a single-ref parent or pull `c-agreed`.
+    const c2Collapsed = clusterMarginCards(twoFileMlDiff, collapsedSecondFlat, multiFileParentDisc, [], new Set(), new Set());
+    expect(c2Collapsed).toHaveLength(1);
+    expect(c2Collapsed[0]?.threadNodes.map((n) => n.id)).toEqual(["p-both"]);
+
+    const c2Restored = clusterMarginCards(twoFileMlDiff, reexpandedFlat, multiFileParentDisc, [], new Set(), new Set());
+    expect(c2Restored).toHaveLength(2);
+    expect(c2Restored[0]?.threadNodes.map((n) => n.id)).toEqual(["p-both"]);
+    expect(c2Restored[1]?.threadNodes.map((n) => n.id)).toEqual(["p-both"]);
+  });
+});
+
+describe("DiffTab margin discussions, manual range comments, and reversible AI suggestions (M1.6c)", () => {
+  const storageMap = new Map<string, string>();
+  const origLocalStorageDesc = Object.getOwnPropertyDescriptor(
+    window,
+    "localStorage",
+  );
+
+  beforeEach(() => {
+    storageMap.clear();
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          storageMap.set(k, v);
+        },
+        removeItem: (k: string) => {
+          storageMap.delete(k);
+        },
+        clear: () => {
+          storageMap.clear();
+        },
+        key: (idx: number) => Array.from(storageMap.keys())[idx] ?? null,
+        get length() {
+          return storageMap.size;
+        },
+      },
+    });
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    apiClient.setCsrfToken(null);
+    useMarginStore.getState().resetAll();
+    useUiStore.setState({
+      selectedView: "all",
+      triageFilter: "active",
+      showArchived: false,
+      selectedRepoId: null,
+      selectedItemId: null,
+      activePatchIndex: 0,
+      pendingExplicitNav: null,
+      activeTab: "diff",
+      diffViewMode: "unified",
+      lastCodeViewMode: "unified",
+      fileTreeCollapsed: false,
+      pendingCodeJump: null,
+      codeJumpNotice: null,
+      replyTarget: null,
+      drawerCollapsed: false,
+      commandPaletteOpen: false,
+      shortcutsOpen: false,
+      settingsOpen: false,
+      publishPlaceholderOpen: false,
+      searchQuery: "",
+      toastMessage: null,
+      syncMessage: null,
+      wsConnected: false,
+      authenticated: false,
+      authPromptOpen: false,
+    });
+  });
+
+  afterEach(() => {
+    if (origLocalStorageDesc) {
+      Object.defineProperty(window, "localStorage", origLocalStorageDesc);
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("supports single/multi-line comments (+ expand 1 line & Shift+Click), localStorage persistence, edit and delete", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-margin-1/discussion") {
+        return jsonResponse(PR_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
+        return jsonResponse(PR_DIFF);
+      }
+      if (url === "/api/v1/items/pr-margin-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const view1 = renderApp();
+    // Click `+` on line 11 (new side).
+    const addBtn11 = await screen.findByRole("button", { name: "在 src/tlb.rs:11 (new) 添加评论" });
+    await user.click(addBtn11);
+    expect(within(requireHtmlElement(document.querySelector('[data-inline-composer="true"]'), "composer")).getByText("src/tlb.rs:11")).toBeInTheDocument();
+
+    // Extend range by 1 line -> 11-12, then Shift+Click line 13 -> 11-13.
+    await user.click(screen.getByRole("button", { name: "扩展 1 行" }));
+    expect(within(requireHtmlElement(document.querySelector('[data-inline-composer="true"]'), "composer")).getByText("src/tlb.rs:11-12")).toBeInTheDocument();
+
+    const line13 = document.querySelector('[data-line-number="13"]');
+    expect(line13).not.toBeNull();
+    await user.keyboard("{Shift>}");
+    await user.click(line13!);
+    await user.keyboard("{/Shift}");
+    expect(within(requireHtmlElement(document.querySelector('[data-inline-composer="true"]'), "composer")).getByText("src/tlb.rs:11-13")).toBeInTheDocument();
+    expect(document.querySelectorAll('[data-in-comment-range="true"]').length).toBe(3);
+
+    await user.type(screen.getByLabelText("人工行间评论输入"), "Check overflow guard range");
+    await user.click(screen.getByRole("button", { name: "保存草稿" }));
+    expect(await screen.findByText("Check overflow guard range")).toBeInTheDocument();
+    expect(within(requireHtmlElement(document.querySelector('[data-draft-origin="manual"]'), "manual draft")).getByText("src/tlb.rs:11-13")).toBeInTheDocument();
+
+    // Verify persisted in localStorage across cold reload (re-hydrate from storage).
+    expect(window.localStorage.getItem("coranto.marginState.v1")).toContain(
+      "Check overflow guard range",
+    );
+    view1.unmount();
+    useMarginStore.setState({
+      draftsByScope: {},
+      adoptedSuggestionIdsByScope: {},
+      dismissedSuggestionIdsByScope: {},
+    });
+    useMarginStore.getState().hydrateFromStorage();
+
+    renderApp();
+    expect(await screen.findByText("Check overflow guard range")).toBeInTheDocument();
+
+    // Edit and delete draft.
+    const draftCard = requireHtmlElement(
+      document.querySelector('[data-draft-origin="manual"]'),
+      "manual draft",
+    );
+    await user.click(within(draftCard).getByRole("button", { name: "编辑" }));
+    const editBox = screen.getByLabelText("编辑行间草稿");
+    await user.clear(editBox);
+    await user.type(editBox, "Updated range note");
+    await user.click(within(draftCard).getByRole("button", { name: "保存" }));
+    expect(await screen.findByText("Updated range note")).toBeInTheDocument();
+
+    await user.click(within(draftCard).getByRole("button", { name: "删除" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Updated range note")).not.toBeInTheDocument();
+    });
+  });
+
+  it("extends old-side composer onto context line with Shift+Click and preserves body on invalid cross-side click", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-margin-1/discussion") {
+        return jsonResponse({ item_id: "pr-margin-1", protocol: "github_pr", messages: [] });
+      }
+      if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
+        return jsonResponse(PR_DIFF);
+      }
+      if (url === "/api/v1/items/pr-margin-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    renderApp();
+    // Open composer on old side line 11 (deletion) and type draft body.
+    await user.click(await screen.findByRole("button", { name: "在 src/tlb.rs:11 (old) 添加评论" }));
+    const textarea = screen.getByLabelText("人工行间评论输入");
+    await user.type(textarea, "old side draft");
+
+    // Shift+Click context line (`old_line: 12 / new_line: 14`): must map to `old 12` and keep body!
+    const ctxClosingLine = requireHtmlElement(
+      document.querySelector('[data-line-kind="context"][data-line-number="14"]'),
+      "closing context line",
+    );
+    await user.keyboard("{Shift>}");
+    await user.click(ctxClosingLine);
+    await user.keyboard("{/Shift}");
+
+    const composerEl = requireHtmlElement(
+      document.querySelector('[data-inline-composer="true"]'),
+      "composer",
+    );
+    expect(within(composerEl).getByText("src/tlb.rs:11-12")).toBeInTheDocument();
+    expect(within(composerEl).getByText("旧侧 (-)")).toBeInTheDocument();
+    expect(screen.getByLabelText("人工行间评论输入")).toHaveValue("old side draft");
+
+    // Invalid Shift+Click on addition-only line (`new 11`) must keep range & typed text untouched!
+    const addLine11 = requireHtmlElement(
+      document.querySelector('[data-line-kind="addition"][data-line-number="11"]'),
+      "addition line 11",
+    );
+    await user.keyboard("{Shift>}");
+    await user.click(addLine11);
+    await user.keyboard("{/Shift}");
+    expect(within(composerEl).getByText("src/tlb.rs:11-12")).toBeInTheDocument();
+    expect(screen.getByLabelText("人工行间评论输入")).toHaveValue("old side draft");
+  });
+
+  it("culls off-screen connectors at high scrollTop and preserves unsaved inline draft edits across virtualization unmounts", async () => {
+    const user = userEvent.setup();
+    const bigLines = Array.from({ length: 1000 }, (_, i) => ({
+      kind: i === 0 ? ("addition" as const) : ("context" as const),
+      old_line: i === 0 ? undefined : i,
+      new_line: i + 1,
+      content: `const item_${i + 1} = ${i + 1};`,
+      no_newline_at_eof: false,
+    }));
+    const bigDiff: ItemDiffResponse = {
+      item_id: "pr-margin-1",
+      protocol: "github_pr",
+      revision: "sha-v2",
+      available_revisions: ["sha-v2"],
+      total_additions: 1,
+      total_deletions: 0,
+      viewed_count: 0,
+      files: [
+        {
+          old_path: "src/big.ts",
+          new_path: "src/big.ts",
+          display_path: "src/big.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          viewed: false,
+          hunks: [
+            {
+              header: "@@ -1,999 +1,1000 @@",
+              old_start: 1,
+              old_lines: 999,
+              new_start: 1,
+              new_lines: 1000,
+              lines: bigLines,
+            },
+          ],
+        },
+      ],
+    };
+
+    const clientHeightSpy = vi
+      .spyOn(HTMLElement.prototype, "clientHeight", "get")
+      .mockReturnValue(200);
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(900);
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.getAttribute("aria-label") === "Diff 代码区") {
+          return {
+            x: 0,
+            y: 0,
+            top: 0,
+            left: 0,
+            right: 600,
+            bottom: 200,
+            width: 600,
+            height: 200,
+            toJSON: () => ({}),
+          };
+        }
+        return origGetRect.call(this);
+      });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-margin-1/discussion") {
+        return jsonResponse({ item_id: "pr-margin-1", protocol: "github_pr", messages: [] });
+      }
+      if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
+        return jsonResponse(bigDiff);
+      }
+      if (url === "/api/v1/items/pr-margin-1") {
+        return jsonResponse({
+          ...PR_DETAIL,
+          navigation_targets: [{ id: "src/big.ts", label: "src/big.ts", file_path: "src/big.ts" }],
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    try {
+      renderApp();
+      const rail = await screen.findByLabelText("行间讨论与 AI 建议");
+      const codeArea = requireHtmlElement(screen.getByLabelText("Diff 代码区"), "Diff 代码区");
+
+      // Adopt line-1 AI suggestion and type an unsaved edit.
+      await user.click(await within(rail).findByRole("button", { name: "采纳到草稿" }));
+      const draftCard = await waitFor(() =>
+        requireHtmlElement(document.querySelector('[data-draft-origin="ai"]'), "ai draft"),
+      );
+      await user.click(within(draftCard).getByRole("button", { name: "编辑" }));
+      const editBox = screen.getByLabelText("编辑行间草稿");
+      await user.clear(editBox);
+      await user.type(editBox, "edited version");
+
+      // Scroll far down (unmounting row 1 & the draft card); verify no phantom connectors remain.
+      codeArea.scrollTop = 10000;
+      codeArea.dispatchEvent(new Event("scroll"));
+      await waitFor(() => {
+        expect(document.querySelector('[data-draft-origin="ai"]')).toBeNull();
+        expect(document.querySelectorAll("path[data-connector-id]").length).toBe(0);
+      });
+
+      // Scroll back to top: draft remounts STILL in edit mode with unsaved text intact!
+      codeArea.scrollTop = 0;
+      codeArea.dispatchEvent(new Event("scroll"));
+      await waitFor(() => {
+        expect(screen.getByLabelText("编辑行间草稿")).toHaveValue("edited version");
+      });
+    } finally {
+      rectSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+      clientWidthSpy.mockRestore();
+    }
+  });
+
+  it("renders merged discussion + AI card with SVG connectors, highlights parent floor, adopts/returns AI fixture, and hands off PR targeted reply", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-margin-1/discussion") {
+        return jsonResponse(PR_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
+        return jsonResponse(PR_DIFF);
+      }
+      if (url === "/api/v1/items/pr-margin-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    renderApp();
+    const rail = await screen.findByLabelText("行间讨论与 AI 建议");
+    const cards = rail.querySelectorAll("[data-margin-card]");
+    expect(cards).toHaveLength(1);
+    expect(within(rail).getByText("讨论 + AI")).toBeInTheDocument();
+    expect(within(rail).getByText("Good guard, should we also log when start == end?")).toBeInTheDocument();
+    expect(within(rail).getByText("建议核验边界与空值处理路径")).toBeInTheDocument();
+
+    // Non-crossing SVG Bézier connector rendered.
+    await waitFor(() => {
+      const svg = screen.getByLabelText("批注连线");
+      expect(svg.querySelectorAll("path[data-connector-id]")).toHaveLength(1);
+    });
+
+    // Hover & click `↩ 回复 Bob` highlights parent floor.
+    const parentBtn = within(rail).getByRole("button", { name: "高亮父楼层 Bob" });
+    await user.hover(parentBtn);
+    expect(document.querySelector('[data-margin-msg-id="pr-c1"]')?.getAttribute("data-parent-highlighted")).toBe("true");
+    await user.unhover(parentBtn);
+    await user.click(parentBtn);
+    expect(document.querySelector('[data-margin-msg-id="pr-c1"]')?.getAttribute("data-parent-highlighted")).toBe("true");
+
+    // Adopt AI suggestion to inline draft -> AI block leaves right margin, community thread remains.
+    await user.click(within(rail).getByRole("button", { name: "采纳到草稿" }));
+    const adoptedDraft = await waitFor(() =>
+      requireHtmlElement(document.querySelector('[data-draft-origin="ai"]'), "ai draft"),
+    );
+    expect(within(rail).queryByText("建议核验边界与空值处理路径")).not.toBeInTheDocument();
+    expect(within(rail).getByText("Good guard, should we also log when start == end?")).toBeInTheDocument();
+
+    // Return adopted AI draft back to margin losslessly.
+    await user.click(within(adoptedDraft).getByRole("button", { name: "退回右栏" }));
+    expect(await within(rail).findByText("建议核验边界与空值处理路径")).toBeInTheDocument();
+    expect(document.querySelector('[data-draft-origin="ai"]')).toBeNull();
+
+    // Targeted reply handoff preserves exact PR participant, threadId, and file:line anchor.
+    await user.click(within(rail).getByRole("button", { name: "回复 Alice" }));
+    expect(useUiStore.getState().activeTab).toBe("reply");
+    const target = useUiStore.getState().replyTarget;
+    expect(target?.protocol).toBe("github_pr");
+    expect(target?.authorLogin).toBe("alice-m");
+    expect(target?.threadId).toBe("thread-11");
+    expect(target?.filePath).toBe("src/tlb.rs");
+    expect(target?.startLine).toBe(11);
+  });
+
+  it("preserves exact Mailing List participant identity without injecting @Author and isolates drafts across revisions", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/ml-margin-1/discussion") {
+        return jsonResponse(ML_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/ml-margin-1/diff")) {
+        return jsonResponse(ML_DIFF);
+      }
+      if (url === "/api/v1/items/ml-margin-1") {
+        return jsonResponse(ML_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    // Seed a draft on an older revision `v1` and another item `other-item:v2` — must NOT leak into `ml-margin-1:v2`.
+    useMarginStore.getState().saveDraft({
+      id: "stale-v1",
+      itemId: "ml-margin-1",
+      revision: "v1",
+      filePath: "src/tlb.rs",
+      side: "new",
+      startLine: 11,
+      endLine: 11,
+      body: "STALE_V1_DRAFT_SHOULD_NOT_SHOW",
+      origin: "manual",
+      updatedAt: 10,
+    });
+    useMarginStore.getState().saveDraft({
+      id: "other-item-draft",
+      itemId: "other-item",
+      revision: "v2",
+      filePath: "src/tlb.rs",
+      side: "new",
+      startLine: 11,
+      endLine: 11,
+      body: "OTHER_ITEM_DRAFT_SHOULD_NOT_SHOW",
+      origin: "manual",
+      updatedAt: 10,
+    });
+
+    renderApp();
+    const rail = await screen.findByLabelText("行间讨论与 AI 建议");
+    expect(screen.queryByText("STALE_V1_DRAFT_SHOULD_NOT_SHOW")).not.toBeInTheDocument();
+    expect(screen.queryByText("OTHER_ITEM_DRAFT_SHOULD_NOT_SHOW")).not.toBeInTheDocument();
+
+    // Mailing List targeted reply preserves Message-ID & email address and NEVER injects `@Author:`.
+    await user.click(within(rail).getByRole("button", { name: "回复 Linus Reviewer" }));
+    expect(useUiStore.getState().activeTab).toBe("reply");
+    const target = useUiStore.getState().replyTarget;
+    expect(target?.protocol).toBe("mailing_list");
+    expect(target?.targetMessageId).toBe("review-1@example.org");
+    expect(target?.replyToAddress).toBe("linus@example.org");
+    expect(target?.authorLogin).toBeUndefined();
+    expect(target?.authorLabel).toBe("Linus Reviewer <linus@example.org>");
+    const replySummary = screen.getByLabelText("当前回复目标");
+    expect(replySummary).toHaveTextContent("linus@example.org");
+    expect(replySummary).toHaveTextContent("review-1@example.org");
+    expect(replySummary.textContent).not.toContain("@Linus");
+  });
+});

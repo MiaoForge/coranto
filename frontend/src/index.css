@@ -245,6 +245,74 @@ body,
   animation: lineFlash 1.4s ease-out;
 }
 
+.diff-line-anchored {
+  position: relative;
+  transition: background 140ms ease;
+}
+
+.diff-line-anchored.sev-high {
+  box-shadow: inset 2.5px 0 0 #ff9500;
+}
+
+.diff-line-anchored.sev-note {
+  box-shadow: inset 2.5px 0 0 #0071e3;
+}
+
+.diff-line-anchored.is-active {
+  background: rgba(0, 113, 227, 0.08) !important;
+}
+
+.diff-line-anchored.sev-high.is-active {
+  background: rgba(255, 149, 0, 0.09) !important;
+}
+
+.diff-line-in-range {
+  background: rgba(0, 113, 227, 0.1) !important;
+  box-shadow: inset 2.5px 0 0 #0071e3;
+}
+
+.margin-card {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  border-radius: 12px;
+  box-shadow:
+    0 8px 24px -8px rgba(15, 23, 42, 0.09),
+    0 1px 3px rgba(15, 23, 42, 0.04);
+  transition:
+    box-shadow 160ms ease,
+    border-color 160ms ease;
+}
+
+.margin-card:hover,
+.margin-card.is-active {
+  border-color: rgba(0, 113, 227, 0.38);
+  box-shadow:
+    0 14px 32px -10px rgba(0, 113, 227, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+.margin-card.sev-high:hover,
+.margin-card.sev-high.is-active {
+  border-color: rgba(255, 149, 0, 0.45);
+  box-shadow:
+    0 14px 32px -10px rgba(255, 149, 0, 0.16),
+    0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+.lt-msg {
+  border-radius: 6px;
+  transition:
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.lt-msg.is-parent-highlight {
+  background: rgba(0, 113, 227, 0.09);
+  box-shadow: inset 2px 0 0 #0071e3;
+}
+
 [cmdk-group-heading] {
   padding: 6px 10px 4px;
   font-size: 10.5px;

@@ -6,6 +6,12 @@ import type {
 } from "../generated";
 import type { DiffViewMode } from "../store/uiStore";
 import { diffLineKey } from "./discussion";
+import type { MarginCommentDraft } from "./marginLayout";
+
+export interface InlineAnnotationSlot {
+  drafts: MarginCommentDraft[];
+  hasComposer: boolean;
+}
 
 export interface DiffDirNode {
   kind: "dir";
@@ -239,8 +245,24 @@ export type VirtualDiffRow =
       lineKey: string;
       fileIndex: number;
       hunkIndex: number;
+      lineIndex: number;
       filePath: string;
       line: DiffLineDto;
+    }
+  | {
+      kind: "inline_draft";
+      key: string;
+      lineKey: string;
+      fileIndex: number;
+      hunkIndex: number;
+      draft: MarginCommentDraft;
+    }
+  | {
+      kind: "inline_composer";
+      key: string;
+      lineKey: string;
+      fileIndex: number;
+      hunkIndex: number;
     }
   | {
       kind: "split_line";
@@ -265,6 +287,7 @@ export function flattenDiffRows(
   collapsedFileIndices: ReadonlySet<number>,
   expandedByHunk: Readonly<Record<string, HunkExpandedContext>>,
   loadingContextKeys: ReadonlySet<string>,
+  inlineByLineKey?: ReadonlyMap<string, InlineAnnotationSlot>,
 ): FlattenedDiffResult {
   const rows: VirtualDiffRow[] = [];
   const fileIndexToRowIndex = new Map<number, number>();
@@ -388,9 +411,32 @@ export function flattenDiffRows(
             lineKey: lk,
             fileIndex: fIdx,
             hunkIndex: hIdx,
+            lineIndex: lIdx,
             filePath: file.display_path,
             line,
           });
+          const slot = inlineByLineKey?.get(lk);
+          if (slot) {
+            for (const draft of slot.drafts) {
+              rows.push({
+                kind: "inline_draft",
+                key: `draft:${draft.id}`,
+                lineKey: lk,
+                fileIndex: fIdx,
+                hunkIndex: hIdx,
+                draft,
+              });
+            }
+            if (slot.hasComposer) {
+              rows.push({
+                kind: "inline_composer",
+                key: `composer:${lk}`,
+                lineKey: lk,
+                fileIndex: fIdx,
+                hunkIndex: hIdx,
+              });
+            }
+          }
         }
       } else {
         const splitPairs = buildSplitRows(hunk.lines);

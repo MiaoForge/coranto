@@ -293,13 +293,17 @@ export function MainCanvas({
                 <DiffTab
                   key={`${selectedItem.id}:${activeRevision ?? ""}`}
                   itemId={selectedItem.id}
+                  protocol={selectedItem.protocol}
+                  latestRevision={activeRevision ?? selectedItem.latest_revision}
                   diff={diff}
+                  discussion={discussion}
                   navigationTargets={navigationTargets}
                   isLoading={showDiffLoading}
                   errorMessage={diffError}
                   activeJump={activeJump}
                   onClearJump={clearPendingCodeJump}
                   onToggleViewed={onToggleViewed}
+                  onReplyToFloor={onReplyToFloor}
                 />
               )}
 

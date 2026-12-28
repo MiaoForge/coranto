@@ -4,8 +4,50 @@ import type {
   DiscussionMessageDto,
   FileLineRef,
   ItemDiffResponse,
+  ProtocolKind,
 } from "../generated";
-import type { CodeAnchor } from "../store/uiStore";
+import type { CodeAnchor, ReplyTarget } from "../store/uiStore";
+
+/**
+ * Shared protocol-accurate `ReplyTarget` builder used by both `DiscussionTab`
+ * and `DiffTab` right-margin cards. Never injects `@Author:` in Mailing List mode.
+ */
+export function buildReplyTargetFromMessage(
+  protocol: ProtocolKind,
+  itemId: string,
+  latestRevision: string,
+  msg: DiscussionMessageDto,
+  anchorOverride?: {
+    filePath: string;
+    side: "old" | "new";
+    startLine: number;
+    endLine?: number;
+  },
+): ReplyTarget {
+  const authorLabel =
+    protocol === "github_pr" && msg.author_login
+      ? `@${msg.author_login}`
+      : msg.author_address
+        ? `${msg.author_name} <${msg.author_address}>`
+        : msg.author_name;
+
+  return {
+    protocol,
+    itemId,
+    revision: msg.revision ?? latestRevision,
+    floorId: msg.id,
+    authorLabel,
+    targetMessageId: msg.message_id,
+    replyToAddress: msg.author_address,
+    subject: msg.subject,
+    threadId: msg.thread_id,
+    authorLogin: protocol === "github_pr" ? msg.author_login : undefined,
+    filePath: anchorOverride?.filePath ?? msg.file_path,
+    side: anchorOverride?.side ?? normalizeDiffSide(msg.diff_side),
+    startLine: anchorOverride?.startLine ?? msg.start_line,
+    endLine: anchorOverride?.endLine ?? msg.end_line,
+  };
+}
 
 export function normalizeDiffSide(raw?: string): "old" | "new" | undefined {
   if (raw === "LEFT" || raw === "old") {
@@ -217,6 +259,27 @@ function lineMatchesAnchor(
   return lineNo >= anchor.startLine && lineNo <= end;
 }
 
+function findPreferredMatchingLineKeys(
+  file: DiffFileDto,
+  fileIndex: number,
+  anchor: CodeAnchor,
+): string[] {
+  if (anchor.side) {
+    return findMatchingLineKeys(file, fileIndex, anchor);
+  }
+  const newKeys = findMatchingLineKeys(file, fileIndex, {
+    ...anchor,
+    side: "new",
+  });
+  if (newKeys.length > 0) {
+    return newKeys;
+  }
+  return findMatchingLineKeys(file, fileIndex, {
+    ...anchor,
+    side: "old",
+  });
+}
+
 function findMatchingLineKeys(
   file: DiffFileDto,
   fileIndex: number,
@@ -242,6 +305,10 @@ function findMatchingLineKeys(
  * Resolves a `CodeAnchor` strictly against actual parsed diff files and hunk lines
  * in `ItemDiffResponse` for the exact matching revision (never matching stale
  * revisions or guessing from unrelated patch indices).
+ *
+ * When `anchor.side` is omitted, prefers `new` side matches (additions/context)
+ * over `old` side matches (deletions) on replacement lines so deep-links from
+ * Discussion and right-margin anchors always agree.
  */
 export function resolveDiffAnchor(
   diff: ItemDiffResponse | null,
@@ -290,7 +357,7 @@ export function resolveDiffAnchor(
     );
 
   if (explicitCandidate) {
-    const lineKeys = findMatchingLineKeys(
+    const lineKeys = findPreferredMatchingLineKeys(
       explicitCandidate.file,
       explicitCandidate.fileIndex,
       anchor,
@@ -313,20 +380,25 @@ export function resolveDiffAnchor(
 
   // Otherwise scan ALL same-path candidates so an unnumbered reply referencing
   // `src/a.rs:12` matches Patch 2 even when Patch 1 only touched line 3.
-  for (const candidate of matchingFiles) {
-    const lineKeys = findMatchingLineKeys(
-      candidate.file,
-      candidate.fileIndex,
-      anchor,
-    );
-    if (lineKeys.length > 0) {
-      return {
-        status: "matched",
-        file: candidate.file,
-        fileIndex: candidate.fileIndex,
-        lineKeys,
-        primaryLineKey: lineKeys[0]!,
-      };
+  const sidesToTry: ReadonlyArray<"new" | "old"> = anchor.side
+    ? [anchor.side]
+    : ["new", "old"];
+  for (const side of sidesToTry) {
+    for (const candidate of matchingFiles) {
+      const lineKeys = findMatchingLineKeys(
+        candidate.file,
+        candidate.fileIndex,
+        { ...anchor, side },
+      );
+      if (lineKeys.length > 0) {
+        return {
+          status: "matched",
+          file: candidate.file,
+          fileIndex: candidate.fileIndex,
+          lineKeys,
+          primaryLineKey: lineKeys[0]!,
+        };
+      }
     }
   }
 

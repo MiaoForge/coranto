@@ -10,20 +10,25 @@ import {
   FolderOpen,
   GitCompare,
   PanelLeft,
+  Plus,
   X,
 } from "lucide-react";
 import type {
   DiffFileDto,
   ItemDiffResponse,
+  ItemDiscussionResponse,
   NavigationTargetDto,
+  ProtocolKind,
   RangeDiffEntryStatus,
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
+import { generateDraftId, useMarginStore } from "../store/marginStore";
 import {
   type CodeAnchor,
   type DiffViewMode,
   type PendingCodeJump,
+  type ReplyTarget,
   useUiStore,
 } from "../store/uiStore";
 import {
@@ -33,12 +38,94 @@ import {
   hunkContextKey,
   type DiffTreeNode,
   type HunkExpandedContext,
+  type InlineAnnotationSlot,
   type VirtualDiffRow,
 } from "../utils/diffLayout";
-import { normalizeRepoPath, resolveDiffAnchor } from "../utils/discussion";
+import { diffLineKey, normalizeRepoPath, resolveDiffAnchor } from "../utils/discussion";
+import {
+  buildBezierConnectorPaths,
+  buildDeterministicAiSuggestions,
+  clusterMarginCards,
+  computeNonCrossingMarginLayout,
+  type MarginCommentDraft,
+  type MarginConnectorPath,
+} from "../utils/marginLayout";
 import { useHighlightedLines } from "../utils/shiki";
+import {
+  InlineCommentComposer,
+  InlineDraftCard,
+  MarginCard,
+} from "./MarginOverlays";
 
 const FALLBACK_WINDOW_SIZE = 120;
+const EMPTY_DRAFTS: MarginCommentDraft[] = [];
+const EMPTY_IDS: string[] = [];
+const EMPTY_EDITS: Record<string, string> = {};
+
+interface ActiveLineComposer {
+  fileIndex: number;
+  hunkIndex: number;
+  filePath: string;
+  side: "old" | "new";
+  anchorLine: number;
+  startLine: number;
+  endLine: number;
+  patchIndex?: number;
+  messageId?: string;
+}
+
+function findLineKeyForFileRangeEnd(
+  files: ReadonlyArray<DiffFileDto>,
+  filePath: string,
+  side: "old" | "new",
+  targetLine: number,
+  patchIndex?: number,
+  messageId?: string,
+): string | null {
+  const norm = normalizeRepoPath(filePath);
+  const candidateIndices: number[] = [];
+  for (let i = 0; i < files.length; i += 1) {
+    const f = files[i];
+    if (!f) {
+      continue;
+    }
+    const paths = [f.display_path, f.new_path, f.old_path];
+    if (paths.some((p) => p !== undefined && normalizeRepoPath(p) === norm)) {
+      candidateIndices.push(i);
+    }
+  }
+  const ordered = [
+    ...candidateIndices.filter((i) => {
+      const f = files[i]!;
+      return (
+        (messageId !== undefined && f.message_id === messageId) ||
+        (patchIndex !== undefined && f.patch_index === patchIndex)
+      );
+    }),
+    ...candidateIndices.filter((i) => {
+      const f = files[i]!;
+      return !(
+        (messageId !== undefined && f.message_id === messageId) ||
+        (patchIndex !== undefined && f.patch_index === patchIndex)
+      );
+    }),
+  ];
+
+  for (const fIdx of ordered) {
+    const f = files[fIdx]!;
+    for (let hIdx = 0; hIdx < f.hunks.length; hIdx += 1) {
+      const hunk = f.hunks[hIdx]!;
+      for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
+        const line = hunk.lines[lIdx]!;
+        const num = side === "old" ? line.old_line : line.new_line;
+        if (num === targetLine) {
+          return diffLineKey(fIdx, hIdx, lIdx);
+        }
+      }
+    }
+  }
+  return null;
+}
 
 function matchFileIndexForTarget(
   files: ReadonlyArray<DiffFileDto>,
@@ -88,13 +175,17 @@ function matchNavIndexForFile(
 
 interface DiffTabProps {
   itemId: string;
+  protocol: ProtocolKind;
+  latestRevision: string;
   diff: ItemDiffResponse | null;
+  discussion: ItemDiscussionResponse | null;
   navigationTargets: ReadonlyArray<NavigationTargetDto>;
   isLoading: boolean;
   errorMessage: string | null;
   activeJump: PendingCodeJump | null;
   onClearJump: () => void;
   onToggleViewed: (revision: string, filePath: string, viewed: boolean) => void;
+  onReplyToFloor: (target: ReplyTarget) => void;
 }
 
 function formatJumpLocation(anchor: CodeAnchor): string {
@@ -483,13 +574,17 @@ const VIEW_MODES: ReadonlyArray<{ id: DiffViewMode; label: string }> = [
 
 export function DiffTab({
   itemId,
+  protocol,
+  latestRevision,
   diff,
+  discussion,
   navigationTargets,
   isLoading,
   errorMessage,
   activeJump,
   onClearJump,
   onToggleViewed,
+  onReplyToFloor,
 }: DiffTabProps) {
   const diffViewMode = useUiStore((s) => s.diffViewMode);
   const setDiffViewMode = useUiStore((s) => s.setDiffViewMode);
@@ -513,10 +608,41 @@ export function DiffTab({
   } | null>(null);
 
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
+  const diffStageRef = useRef<HTMLDivElement | null>(null);
+  const marginRailRef = useRef<HTMLElement | null>(null);
+  const marginCardElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const lineRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const treeScrollNonceRef = useRef(1);
   const revision = diff?.revision ?? "";
   const scopeKey = `${itemId}:${revision}`;
+
+  const [composer, setComposer] = useState<ActiveLineComposer | null>(null);
+  // Keep typed composer body separate from anchor state so keystrokes never
+  // re-run `flattenDiffRows` or `clusterMarginCards`.
+  const [composerBody, setComposerBody] = useState<string>("");
+  const [activeMarginCardId, setActiveMarginCardId] = useState<string | null>(null);
+  const [cardTops, setCardTops] = useState<Record<string, number>>({});
+  const [connectorPaths, setConnectorPaths] = useState<MarginConnectorPath[]>([]);
+  const [railMinHeight, setRailMinHeight] = useState<number>(260);
+
+  const drafts = useMarginStore((s) => s.draftsByScope[scopeKey] ?? EMPTY_DRAFTS);
+  const editingDrafts = useMarginStore(
+    (s) => s.editingDraftsByScope[scopeKey] ?? EMPTY_EDITS,
+  );
+  const adoptedIds = useMarginStore(
+    (s) => s.adoptedSuggestionIdsByScope[scopeKey] ?? EMPTY_IDS,
+  );
+  const dismissedIds = useMarginStore(
+    (s) => s.dismissedSuggestionIdsByScope[scopeKey] ?? EMPTY_IDS,
+  );
+  const saveDraft = useMarginStore((s) => s.saveDraft);
+  const deleteDraft = useMarginStore((s) => s.deleteDraft);
+  const adoptSuggestion = useMarginStore((s) => s.adoptSuggestion);
+  const returnDraftToMargin = useMarginStore((s) => s.returnDraftToMargin);
+  const dismissSuggestion = useMarginStore((s) => s.dismissSuggestion);
+  const startEditingDraft = useMarginStore((s) => s.startEditingDraft);
+  const updateEditingDraft = useMarginStore((s) => s.updateEditingDraft);
+  const cancelEditingDraft = useMarginStore((s) => s.cancelEditingDraft);
 
   const mountedRef = useRef(true);
   const scopeKeyRef = useRef(scopeKey);
@@ -540,6 +666,11 @@ export function DiffTab({
     setManualCollapse({});
     setExpandedByHunk({});
     setLoadingContextKeys(new Set());
+    setComposer(null);
+    setComposerBody("");
+    setActiveMarginCardId(null);
+    setCardTops({});
+    setConnectorPaths([]);
   }, [scopeKey]);
 
   const files = useMemo(() => diff?.files ?? [], [diff?.files]);
@@ -593,6 +724,49 @@ export function DiffTab({
   }, [jumpResolution]);
 
   const flatMode = diffViewMode === "split" ? "split" : "unified";
+
+  const inlineByLineKey = useMemo(() => {
+    const map = new Map<string, InlineAnnotationSlot>();
+    if (flatMode !== "unified" || files.length === 0) {
+      return map;
+    }
+    for (const draft of drafts) {
+      if (draft.itemId !== itemId || draft.revision !== revision) {
+        continue;
+      }
+      const lk = findLineKeyForFileRangeEnd(
+        files,
+        draft.filePath,
+        draft.side,
+        draft.endLine,
+        draft.patchIndex,
+        draft.messageId,
+      );
+      if (!lk) {
+        continue;
+      }
+      const existing = map.get(lk) ?? { drafts: [], hasComposer: false };
+      existing.drafts.push(draft);
+      map.set(lk, existing);
+    }
+    if (composer) {
+      const lk = findLineKeyForFileRangeEnd(
+        files,
+        composer.filePath,
+        composer.side,
+        composer.endLine,
+        composer.patchIndex,
+        composer.messageId,
+      );
+      if (lk) {
+        const existing = map.get(lk) ?? { drafts: [], hasComposer: false };
+        existing.hasComposer = true;
+        map.set(lk, existing);
+      }
+    }
+    return map;
+  }, [composer, drafts, files, flatMode, itemId, revision]);
+
   const flattened = useMemo(
     () =>
       flattenDiffRows(
@@ -601,9 +775,54 @@ export function DiffTab({
         collapsedFileIndices,
         expandedByHunk,
         loadingContextKeys,
+        inlineByLineKey,
       ),
-    [files, flatMode, collapsedFileIndices, expandedByHunk, loadingContextKeys],
+    [
+      files,
+      flatMode,
+      collapsedFileIndices,
+      expandedByHunk,
+      loadingContextKeys,
+      inlineByLineKey,
+    ],
   );
+
+  const aiSuggestions = useMemo(
+    () => buildDeterministicAiSuggestions(diff),
+    [diff],
+  );
+  const adoptedIdSet = useMemo(() => new Set(adoptedIds), [adoptedIds]);
+  const dismissedIdSet = useMemo(() => new Set(dismissedIds), [dismissedIds]);
+
+  const marginCards = useMemo(() => {
+    if (diffViewMode !== "unified") {
+      return [];
+    }
+    return clusterMarginCards(
+      diff,
+      flattened,
+      discussion,
+      aiSuggestions,
+      adoptedIdSet,
+      dismissedIdSet,
+    );
+  }, [
+    adoptedIdSet,
+    aiSuggestions,
+    diff,
+    diffViewMode,
+    discussion,
+    dismissedIdSet,
+    flattened,
+  ]);
+
+  const marginCardByLineKey = useMemo(() => {
+    const map = new Map<string, (typeof marginCards)[number]>();
+    for (const card of marginCards) {
+      map.set(card.lineKey, card);
+    }
+    return map;
+  }, [marginCards]);
 
   const virtualizer = useVirtualizer({
     count: flattened.rows.length,
@@ -622,6 +841,10 @@ export function DiffTab({
         case "context_notice":
         case "binary_notice":
           return 34;
+        case "inline_draft":
+          return 116;
+        case "inline_composer":
+          return 156;
         default:
           return 22;
       }
@@ -930,6 +1153,340 @@ export function DiffTab({
     [diff, itemId, loadingContextKeys, scopeKey],
   );
 
+  const virtualItems = virtualizer.getVirtualItems();
+  const virtualTotalSize = virtualizer.getTotalSize();
+  const useFallbackRender = virtualItems.length === 0 && flattened.rows.length > 0;
+  const fallbackWindow = useMemo(() => {
+    if (!useFallbackRender) {
+      return { start: 0, end: 0 };
+    }
+    const center =
+      jumpResolution?.status === "matched"
+        ? (flattened.lineKeyToRowIndex.get(jumpResolution.primaryLineKey) ?? 0)
+        : 0;
+    const half = Math.floor(FALLBACK_WINDOW_SIZE / 2);
+    const start = Math.max(
+      0,
+      Math.min(flattened.rows.length - FALLBACK_WINDOW_SIZE, center - half),
+    );
+    const end = Math.min(flattened.rows.length, start + FALLBACK_WINDOW_SIZE);
+    return { start, end };
+  }, [flattened.lineKeyToRowIndex, flattened.rows.length, jumpResolution, useFallbackRender]);
+
+  const virtualItemRangeKey =
+    virtualItems.length > 0
+      ? `${virtualItems[0]!.index}:${virtualItems[virtualItems.length - 1]!.index}:${virtualTotalSize}`
+      : `fb:${fallbackWindow.start}:${fallbackWindow.end}`;
+
+  const recomputeMarginLayout = useCallback(() => {
+    if (diffViewMode !== "unified" || marginCards.length === 0) {
+      setCardTops({});
+      setConnectorPaths([]);
+      setRailMinHeight(260);
+      return;
+    }
+
+    const stageEl = diffStageRef.current;
+    const codeEl = scrollParentRef.current;
+    const railEl = marginRailRef.current;
+    const stageRect = stageEl?.getBoundingClientRect();
+    const codeRect = codeEl?.getBoundingClientRect();
+    const railRect = railEl?.getBoundingClientRect();
+    const hasRealRects = Boolean(
+      stageRect && codeRect && railRect && stageRect.width > 0 && codeRect.width > 0,
+    );
+    const scrollTop = codeEl?.scrollTop ?? 0;
+    const currentVirtualItems = virtualizer.getVirtualItems();
+    const virtualByIndex = new Map(currentVirtualItems.map((vi) => [vi.index, vi]));
+    const hasVirtualViewport = currentVirtualItems.length > 0;
+
+    const layoutInputs: Array<{
+      id: string;
+      anchorY: number;
+      cardHeight: number;
+      severity: "high" | "note";
+      rowOrder: number;
+    }> = [];
+
+    for (const card of marginCards) {
+      const lineEl = lineRefs.current.get(card.lineKey);
+      const lineRect = lineEl?.getBoundingClientRect();
+      let anchorY: number | null = null;
+
+      if (hasRealRects && stageRect && codeRect && lineRect && lineRect.height > 0) {
+        // Cull anchors scrolled outside the real code viewport so unmounted or
+        // clipped rows never emit phantom top-edge connectors.
+        if (lineRect.bottom >= codeRect.top && lineRect.top <= codeRect.bottom) {
+          anchorY = lineRect.top - stageRect.top + lineRect.height / 2;
+        }
+      } else if (hasVirtualViewport) {
+        const vi = virtualByIndex.get(card.rowIndex);
+        if (vi) {
+          const viewportHeight =
+            codeEl && codeEl.clientHeight > 0 ? codeEl.clientHeight : 800;
+          const relativeMidY = vi.start - scrollTop + vi.size / 2;
+          if (relativeMidY + vi.size >= 0 && relativeMidY - vi.size <= viewportHeight) {
+            anchorY = Math.max(0, relativeMidY);
+          }
+        }
+      } else if (
+        card.rowIndex >= fallbackWindow.start &&
+        card.rowIndex < fallbackWindow.end
+      ) {
+        anchorY = Math.max(12, (card.rowIndex - fallbackWindow.start) * 22 + 11);
+      }
+
+      if (anchorY === null) {
+        continue;
+      }
+
+      const cardEl = marginCardElsRef.current.get(card.id);
+      const measuredHeight = cardEl?.getBoundingClientRect().height ?? 0;
+      const estimatedHeight =
+        44 +
+        card.threadNodes.length * 64 +
+        card.suggestions.length * 124;
+      const cardHeight = measuredHeight > 0 ? measuredHeight : estimatedHeight;
+
+      layoutInputs.push({
+        id: card.id,
+        anchorY,
+        cardHeight,
+        severity: card.highestSeverity,
+        rowOrder: card.rowIndex,
+      });
+    }
+
+    const placements = computeNonCrossingMarginLayout(layoutInputs, {
+      gap: 12,
+      anchorOffset: 26,
+      connectorOffset: 22,
+      minTop: 8,
+    });
+
+    const nextTops: Record<string, number> = {};
+    let bottomEdge = 260;
+    for (const p of placements) {
+      nextTops[p.id] = p.cardTop;
+      bottomEdge = Math.max(bottomEdge, p.cardTop + p.cardHeight + 16);
+    }
+
+    const railScrollTop = railEl?.scrollTop ?? 0;
+    const x1 =
+      hasRealRects && stageRect && codeRect
+        ? codeRect.right - stageRect.left
+        : 600;
+    const x2 =
+      hasRealRects && stageRect && railRect
+        ? railRect.left - stageRect.left + 8
+        : 624;
+
+    const connectorPlacements =
+      railScrollTop > 0
+        ? placements.map((p) => ({
+            ...p,
+            connectorEndY: p.connectorEndY - railScrollTop,
+          }))
+        : placements;
+
+    setCardTops(nextTops);
+    setRailMinHeight(bottomEdge);
+    setConnectorPaths(buildBezierConnectorPaths(connectorPlacements, x1, x2));
+  }, [diffViewMode, fallbackWindow.end, fallbackWindow.start, marginCards, virtualizer]);
+
+  useEffect(() => {
+    recomputeMarginLayout();
+    const raf = requestAnimationFrame(recomputeMarginLayout);
+    const codeEl = scrollParentRef.current;
+    const railEl = marginRailRef.current;
+    const onScrollOrResize = () => {
+      recomputeMarginLayout();
+      requestAnimationFrame(recomputeMarginLayout);
+    };
+    if (codeEl) {
+      codeEl.addEventListener("scroll", onScrollOrResize, { passive: true });
+    }
+    if (railEl) {
+      railEl.addEventListener("scroll", onScrollOrResize, { passive: true });
+    }
+    window.addEventListener("resize", onScrollOrResize);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && diffStageRef.current) {
+      ro = new ResizeObserver(onScrollOrResize);
+      ro.observe(diffStageRef.current);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      if (codeEl) {
+        codeEl.removeEventListener("scroll", onScrollOrResize);
+      }
+      if (railEl) {
+        railEl.removeEventListener("scroll", onScrollOrResize);
+      }
+      window.removeEventListener("resize", onScrollOrResize);
+      ro?.disconnect();
+    };
+  }, [
+    fileTreeCollapsed,
+    flattened.rows.length,
+    marginCards.length,
+    recomputeMarginLayout,
+    virtualItemRangeKey,
+  ]);
+
+  const handleMeasureMarginCard = useCallback(
+    (cardId: string, el: HTMLElement | null) => {
+      if (el) {
+        marginCardElsRef.current.set(cardId, el);
+      } else {
+        marginCardElsRef.current.delete(cardId);
+      }
+    },
+    [],
+  );
+
+  const handleOpenOrExtendComment = useCallback(
+    (
+      row: Extract<VirtualDiffRow, { kind: "unified_line" }>,
+      extendWithShift: boolean,
+    ) => {
+      const file = files[row.fileIndex];
+      if (!file || !diff) {
+        return;
+      }
+
+      if (extendWithShift && composer) {
+        // When extending an active composer with Shift+Click, strictly honor
+        // the composer's own side (so context lines map to `old_line` for `old`
+        // and `new_line` for `new`). Ignore invalid cross-file/cross-hunk/cross-side
+        // clicks without clearing typed text or resetting the anchor.
+        if (
+          row.fileIndex !== composer.fileIndex ||
+          row.hunkIndex !== composer.hunkIndex
+        ) {
+          return;
+        }
+        const sideLineNo =
+          composer.side === "old" ? row.line.old_line : row.line.new_line;
+        if (sideLineNo === undefined) {
+          return;
+        }
+        setComposer((prev) =>
+          prev
+            ? {
+                ...prev,
+                startLine: Math.min(prev.anchorLine, sideLineNo),
+                endLine: Math.max(prev.anchorLine, sideLineNo),
+              }
+            : null,
+        );
+        return;
+      }
+
+      const side: "old" | "new" =
+        row.line.kind === "deletion" ? "old" : "new";
+      const lineNo =
+        side === "old"
+          ? row.line.old_line
+          : row.line.new_line ?? row.line.old_line;
+      if (lineNo === undefined) {
+        return;
+      }
+
+      setComposerBody("");
+      setComposer({
+        fileIndex: row.fileIndex,
+        hunkIndex: row.hunkIndex,
+        filePath: file.display_path,
+        side,
+        anchorLine: lineNo,
+        startLine: lineNo,
+        endLine: lineNo,
+        patchIndex: file.patch_index,
+        messageId: file.message_id,
+      });
+    },
+    [composer, diff, files],
+  );
+
+  const nextExtendableLine = useMemo(() => {
+    if (!composer) {
+      return null;
+    }
+    const hunk = files[composer.fileIndex]?.hunks[composer.hunkIndex];
+    if (!hunk) {
+      return null;
+    }
+    let best: number | null = null;
+    for (const line of hunk.lines) {
+      const num = composer.side === "old" ? line.old_line : line.new_line;
+      if (num !== undefined && num > composer.endLine) {
+        if (best === null || num < best) {
+          best = num;
+        }
+      }
+    }
+    return best;
+  }, [composer, files]);
+
+  const handleSaveComposer = useCallback(() => {
+    if (!composer || !diff) {
+      return;
+    }
+    const trimmed = composerBody.trim();
+    if (!trimmed) {
+      return;
+    }
+    saveDraft({
+      id: generateDraftId("manual"),
+      itemId,
+      revision: diff.revision,
+      filePath: composer.filePath,
+      side: composer.side,
+      startLine: composer.startLine,
+      endLine: composer.endLine,
+      patchIndex: composer.patchIndex,
+      messageId: composer.messageId,
+      body: trimmed,
+      origin: "manual",
+      updatedAt: Math.floor(Date.now() / 1000),
+    });
+    setComposer(null);
+    setComposerBody("");
+  }, [composer, composerBody, diff, itemId, saveDraft]);
+
+  const handleUpdateDraftBody = useCallback(
+    (draft: MarginCommentDraft, nextBody: string) => {
+      saveDraft({
+        ...draft,
+        body: nextBody,
+        updatedAt: Math.floor(Date.now() / 1000),
+      });
+    },
+    [saveDraft],
+  );
+
+  const handleDeleteDraft = useCallback(
+    (draftId: string) => {
+      deleteDraft(scopeKey, draftId);
+    },
+    [deleteDraft, scopeKey],
+  );
+
+  const handleReturnDraftToMargin = useCallback(
+    (draftId: string) => {
+      returnDraftToMargin(scopeKey, draftId);
+    },
+    [returnDraftToMargin, scopeKey],
+  );
+
+  const handleDismissSuggestion = useCallback(
+    (suggestionId: string) => {
+      dismissSuggestion(scopeKey, suggestionId);
+    },
+    [dismissSuggestion, scopeKey],
+  );
+
   const clampedTargetIdx =
     navigationTargets.length === 0
       ? -1
@@ -940,24 +1497,14 @@ export function DiffTab({
   const viewedCount = files.filter((f) => f.viewed).length;
   const viewedPct = files.length > 0 ? Math.round((viewedCount / files.length) * 100) : 0;
 
-  const virtualItems = virtualizer.getVirtualItems();
-  const useFallbackRender = virtualItems.length === 0 && flattened.rows.length > 0;
   const rowsToRender = useFallbackRender
-    ? (() => {
-        const center =
-          jumpResolution?.status === "matched"
-            ? (flattened.lineKeyToRowIndex.get(jumpResolution.primaryLineKey) ?? 0)
-            : 0;
-        const half = Math.floor(FALLBACK_WINDOW_SIZE / 2);
-        const start = Math.max(
-          0,
-          Math.min(flattened.rows.length - FALLBACK_WINDOW_SIZE, center - half),
-        );
-        const end = Math.min(flattened.rows.length, start + FALLBACK_WINDOW_SIZE);
-        return flattened.rows
-          .slice(start, end)
-          .map((row, offset) => ({ row, index: start + offset, start: 0 }));
-      })()
+    ? flattened.rows
+        .slice(fallbackWindow.start, fallbackWindow.end)
+        .map((row, offset) => ({
+          row,
+          index: fallbackWindow.start + offset,
+          start: 0,
+        }))
     : virtualItems
         .map((vi) => ({
           row: flattened.rows[vi.index],
@@ -1082,6 +1629,7 @@ export function DiffTab({
         const isFlashing = flashingLineSet.has(row.lineKey);
         const isDel = row.line.kind === "deletion";
         const isAdd = row.line.kind === "addition";
+        const side: "old" | "new" = isDel ? "old" : "new";
         const displayLineNo = isDel
           ? row.line.old_line
           : row.line.new_line ?? row.line.old_line;
@@ -1092,6 +1640,19 @@ export function DiffTab({
             ? "bg-[#FFF3F2] text-[#7C1D24]"
             : "bg-white text-[#24292F]";
         const lnColor = isDel ? "text-[#CF222E]/80" : "text-[#A1A1AA]";
+        const anchoredCard = marginCardByLineKey.get(row.lineKey);
+        const isAnchoredActive = Boolean(
+          anchoredCard && activeMarginCardId === anchoredCard.id,
+        );
+        const inComposerRange = Boolean(
+          composer &&
+            displayLineNo !== undefined &&
+            composer.fileIndex === row.fileIndex &&
+            composer.hunkIndex === row.hunkIndex &&
+            composer.side === side &&
+            displayLineNo >= composer.startLine &&
+            displayLineNo <= composer.endLine,
+        );
         return (
           <div
             ref={(node) => {
@@ -1105,11 +1666,50 @@ export function DiffTab({
             data-line-number={displayLineNo}
             data-line-kind={row.line.kind}
             data-flashing={isFlashing ? "true" : undefined}
-            className={`grid grid-cols-[48px_18px_1fr] pr-4 font-mono-code text-[12px] leading-[1.62] ${rowBg} ${
+            data-in-comment-range={inComposerRange ? "true" : undefined}
+            data-anchored-card={anchoredCard?.id}
+            onMouseEnter={() => {
+              if (anchoredCard) {
+                setActiveMarginCardId(anchoredCard.id);
+              }
+            }}
+            onClick={(e) => {
+              if (e.shiftKey) {
+                e.preventDefault();
+                handleOpenOrExtendComment(row, true);
+              } else if (anchoredCard) {
+                setActiveMarginCardId(anchoredCard.id);
+              }
+            }}
+            className={`group grid grid-cols-[20px_44px_18px_1fr] pr-4 font-mono-code text-[12px] leading-[1.62] ${rowBg} ${
               isFlashing ? "diff-line-flash" : ""
-            }`}
+            } ${
+              anchoredCard
+                ? `diff-line-anchored ${
+                    anchoredCard.highestSeverity === "high"
+                      ? "sev-high"
+                      : "sev-note"
+                  } ${isAnchoredActive ? "is-active" : ""}`
+                : ""
+            } ${inComposerRange ? "diff-line-in-range" : ""}`}
           >
-            <span className={`text-right pr-2.5 select-none text-[11px] ${lnColor}`}>
+            <div className="flex items-center justify-center">
+              {displayLineNo !== undefined && (
+                <button
+                  type="button"
+                  aria-label={`在 ${row.filePath}:${displayLineNo} (${side}) 添加评论`}
+                  title="点击添加评论（Shift+Click 可选择多行范围）"
+                  className="w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleOpenOrExtendComment(row, e.shiftKey);
+                  }}
+                >
+                  <Plus className="w-2.5 h-2.5" />
+                </button>
+              )}
+            </div>
+            <span className={`text-right pr-2 select-none text-[11px] ${lnColor}`}>
               {displayLineNo ?? ""}
             </span>
             <span className="text-center select-none font-semibold">{sign}</span>
@@ -1117,6 +1717,47 @@ export function DiffTab({
           </div>
         );
       }
+
+      case "inline_draft":
+        return (
+          <InlineDraftCard
+            draft={row.draft}
+            editingBody={editingDrafts[row.draft.id]}
+            onStartEdit={(d) => startEditingDraft(scopeKey, d.id, d.body)}
+            onEditBodyChange={(id, nextBody) =>
+              updateEditingDraft(scopeKey, id, nextBody)
+            }
+            onCancelEdit={(id) => cancelEditingDraft(scopeKey, id)}
+            onUpdateBody={handleUpdateDraftBody}
+            onDelete={handleDeleteDraft}
+            onReturnToMargin={handleReturnDraftToMargin}
+          />
+        );
+
+      case "inline_composer":
+        return composer ? (
+          <InlineCommentComposer
+            filePath={composer.filePath}
+            side={composer.side}
+            startLine={composer.startLine}
+            endLine={composer.endLine}
+            canExtend={nextExtendableLine !== null}
+            initialBody={composerBody}
+            onBodyChange={setComposerBody}
+            onExtendOneLine={() => {
+              if (nextExtendableLine !== null) {
+                setComposer((prev) =>
+                  prev ? { ...prev, endLine: nextExtendableLine } : null,
+                );
+              }
+            }}
+            onSave={handleSaveComposer}
+            onCancel={() => {
+              setComposer(null);
+              setComposerBody("");
+            }}
+          />
+        ) : null;
 
       case "split_line": {
         const leftFlash = row.leftLineKey
@@ -1329,45 +1970,127 @@ export function DiffTab({
           )}
 
           <div
-            ref={scrollParentRef}
-            aria-label="Diff 代码区"
-            className="flex-1 min-w-0 overflow-auto bg-white"
+            ref={diffStageRef}
+            className="relative flex-1 min-w-0 flex overflow-hidden bg-white"
           >
-            {flattened.rows.length === 0 ? (
-              <div className="px-5 py-10 text-center text-[12.5px] text-[#6E6E73]">
-                当前版本暂无可显示的 Diff 内容。
-              </div>
-            ) : useFallbackRender ? (
-              <div>
-                {rowsToRender.map(({ row }) => (
-                  <div key={row.key}>{renderRow(row)}</div>
-                ))}
-              </div>
-            ) : (
-              <div
-                style={{
-                  height: `${virtualizer.getTotalSize()}px`,
-                  position: "relative",
-                  width: "100%",
-                }}
-              >
-                {rowsToRender.map(({ row, index, start }) => (
+            <div
+              ref={scrollParentRef}
+              aria-label="Diff 代码区"
+              className="flex-1 min-w-0 overflow-auto bg-white"
+            >
+              {flattened.rows.length === 0 ? (
+                <div className="px-5 py-10 text-center text-[12.5px] text-[#6E6E73]">
+                  当前版本暂无可显示的 Diff 内容。
+                </div>
+              ) : useFallbackRender ? (
+                <div>
+                  {rowsToRender.map(({ row }) => (
+                    <div key={row.key}>{renderRow(row)}</div>
+                  ))}
+                </div>
+              ) : (
+                <div
+                  style={{
+                    height: `${virtualizer.getTotalSize()}px`,
+                    position: "relative",
+                    width: "100%",
+                  }}
+                >
+                  {rowsToRender.map(({ row, index, start }) => (
+                    <div
+                      key={row.key}
+                      data-index={index}
+                      ref={virtualizer.measureElement}
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${start}px)`,
+                      }}
+                    >
+                      {renderRow(row)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {diffViewMode === "unified" && marginCards.length > 0 && (
+              <>
+                <svg
+                  aria-label="批注连线"
+                  className="pointer-events-none absolute inset-0 w-full h-full overflow-visible z-10"
+                >
+                  {connectorPaths.map((p) => {
+                    const isActive = activeMarginCardId === p.id;
+                    const stroke =
+                      p.severity === "high"
+                        ? isActive
+                          ? "#FF9500"
+                          : "rgba(255, 149, 0, 0.45)"
+                        : isActive
+                          ? "#0071E3"
+                          : "rgba(0, 113, 227, 0.36)";
+                    const strokeWidth = isActive ? 2 : 1.25;
+                    return (
+                      <g key={p.id}>
+                        <path
+                          data-connector-id={p.id}
+                          d={p.d}
+                          fill="none"
+                          stroke={stroke}
+                          strokeWidth={strokeWidth}
+                          strokeLinecap="round"
+                        />
+                        <circle
+                          cx={p.x1}
+                          cy={p.y1}
+                          r={isActive ? 3.5 : 2.5}
+                          fill={stroke}
+                        />
+                        <circle
+                          cx={p.x2}
+                          cy={p.y2}
+                          r={isActive ? 3 : 2}
+                          fill={stroke}
+                        />
+                      </g>
+                    );
+                  })}
+                </svg>
+
+                <aside
+                  ref={marginRailRef}
+                  aria-label="行间讨论与 AI 建议"
+                  className="w-[290px] xl:w-[316px] shrink-0 border-l border-black/[0.06] bg-[#F7F7F9]/75 overflow-y-auto relative"
+                >
                   <div
-                    key={row.key}
-                    data-index={index}
-                    ref={virtualizer.measureElement}
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      transform: `translateY(${start}px)`,
-                    }}
+                    className="relative w-full"
+                    style={{ minHeight: `${railMinHeight}px` }}
                   >
-                    {renderRow(row)}
+                    {marginCards
+                      .filter((card) => card.id in cardTops)
+                      .map((card) => (
+                        <MarginCard
+                          key={card.id}
+                          card={card}
+                          protocol={protocol}
+                          itemId={itemId}
+                          latestRevision={latestRevision}
+                          top={cardTops[card.id]!}
+                          isActive={activeMarginCardId === card.id}
+                          onActivate={setActiveMarginCardId}
+                          onDeactivate={() => setActiveMarginCardId(null)}
+                          onMeasure={handleMeasureMarginCard}
+                          onAdoptSuggestion={(sug) => adoptSuggestion(sug)}
+                          onDismissSuggestion={handleDismissSuggestion}
+                          onReplyToFloor={onReplyToFloor}
+                        />
+                      ))}
                   </div>
-                ))}
-              </div>
+                </aside>
+              </>
             )}
           </div>
         </div>
