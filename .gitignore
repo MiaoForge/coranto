@@ -1,0 +1,50 @@
+# Rust / Cargo / Tauri
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+src-tauri/gen/
+
+# Frontend / Node / Vite / pnpm
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+*.tsbuildinfo
+.pnpm-store/
+
+# Local Coranto runtime state & SQLite databases
+.coranto/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Secrets, tokens, keys, and raw private mail dumps
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.gpg
+*.asc
+fixtures/raw/
+*.raw.mbox
+*.raw.eml
+
+# Test & coverage outputs
+coverage/
+playwright-report/
+test-results/
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*~
