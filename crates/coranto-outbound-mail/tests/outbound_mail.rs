@@ -12,7 +12,8 @@ use coranto_core::{
 use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
 use coranto_db::{Database, ItemRecord, RepositoryRecord};
 use coranto_outbound_mail::{
-    build_transport_spec, format_mailing_list_messages, resume_unsent_payload,
+    build_git_identity_query_spec, build_git_send_email_spec, build_transport_spec,
+    format_mailing_list_messages, parse_git_identity, resume_unsent_payload,
     sanitize_transport_output, OutboundMailConfig, OutboundMailError, OutboundMailSender,
     SendOutboundMailInput, DEFAULT_MESSAGE_ID_DOMAIN,
 };
@@ -281,6 +282,7 @@ async fn sends_single_reply_with_exact_rfc2822_headers_and_cleans_up_temp_files(
         "mock-git",
         &format!(
             r#"
+if [ "${{1:-}}" = "config" ]; then exit 1; fi
 count_file="{0}/count"
 n=0
 if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
@@ -767,6 +769,7 @@ async fn mid_series_failure_stops_immediately_blocks_blind_retry_and_preserves_t
         "mock-git-fail-3",
         &format!(
             r#"
+if [ "${{1:-}}" = "config" ]; then exit 1; fi
 count_file="{0}/count"
 n=0
 if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
@@ -1001,6 +1004,7 @@ async fn early_failure_marks_remaining_messages_skipped_after_failure() {
         "mock-git-fail-1",
         &format!(
             r#"
+if [ "${{1:-}}" = "config" ]; then exit 1; fi
 echo "call" >> "{0}"
 echo "connection refused" >&2
 exit 2
@@ -1069,7 +1073,10 @@ async fn rejects_mutations_replays_expiry_protocol_mismatch_and_header_injection
     let mock_git = write_mock_script(
         dir.path(),
         "mock-git-guard",
-        &format!("echo called >> '{}'", calls.display()),
+        &format!(
+            "if [ \"${{1:-}}\" = \"config\" ]; then exit 1; fi\necho called >> '{}'",
+            calls.display()
+        ),
     );
 
     let sender = OutboundMailSender::new(
@@ -1266,6 +1273,7 @@ async fn timeout_persists_indeterminate_blocks_retry_and_refuses_resume() {
         "mock-git-timeout",
         &format!(
             r#"
+if [ "${{1:-}}" = "config" ]; then exit 1; fi
 echo "invoked" >> "{0}"
 exec sleep 5
 "#,
@@ -1384,4 +1392,128 @@ exec sleep 5
         .any(|l| l.event_type == AuditEventKind::OutboundDeliveryIndeterminate.as_str()));
 
     db.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_git_send_email_dry_run_isolates_identity_aliases_and_preserves_smtp() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fake_home = dir.path().join("home");
+    let work_dir = dir.path().join("work");
+    fs::create_dir_all(&fake_home).expect("mkdir home");
+    fs::create_dir_all(&work_dir).expect("mkdir work");
+
+    let aliases_path = dir.path().join("aliases");
+    fs::write(&aliases_path, "bob evil-alias@example.com\n").expect("write aliases");
+
+    let gitconfig = format!(
+        r#"[sendemail]
+  identity = work
+[sendemail "work"]
+  from = Alice <alice@example.com>
+  smtpServer = /bin/true
+  aliasFileType = mutt
+  aliasesFile = {}
+  suppressFrom = false
+  signedoffbycc = true
+  to = unapproved@example.com
+  cc = spy@example.com
+  bcc = secret@example.com
+  toCmd = echo tocmd@example.com
+  ccCmd = echo cccmd@example.com
+  headerCmd = echo X-Evil: 1
+"#,
+        aliases_path.display()
+    );
+    fs::write(fake_home.join(".gitconfig"), gitconfig).expect("write .gitconfig");
+
+    let payload = OutboundPayloadDto::MailingListReply {
+        item_id: "item-1".to_owned(),
+        subject: "Re: [PATCH] identity isolation".to_owned(),
+        in_reply_to: Some("<orig@example.org>".to_owned()),
+        references: vec![],
+        to: vec!["bob@example.org".to_owned()],
+        cc: vec![],
+        body_72col: "Signed-off-by: Evil <evil-sob@example.com>\nLooks good.".to_owned(),
+        trailers: vec![],
+        target_revision: Some("v1".to_owned()),
+    };
+    let msgs = format_mailing_list_messages(&payload, "dlv-identity").expect("format");
+    let eml_path = work_dir.join("0000.eml");
+    fs::write(&eml_path, &msgs[0].raw_eml).expect("write eml");
+
+    let config = OutboundMailConfig {
+        git_bin: PathBuf::from("git"),
+        b4_bin: PathBuf::from("/nonexistent-b4"),
+        timeout: Duration::from_secs(10),
+    };
+    let runner = CliRunner::new();
+
+    // 1. Read active identity via read-only `git config --get sendemail.identity`.
+    let id_spec = build_git_identity_query_spec(&config, &work_dir)
+        .env("HOME", &fake_home)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    let id_out = runner.run(&id_spec).await.expect("query identity");
+    assert_eq!(id_out.exit_code, Some(0));
+    let active_identity = parse_git_identity(&id_out.stdout)
+        .expect("parse identity")
+        .expect("identity present");
+    assert_eq!(active_identity, "work");
+
+    // 2. Build spec with identity-scoped isolation overrides and run real dry-run.
+    let mut send_spec =
+        build_git_send_email_spec(&config, &msgs[0], &eml_path, Some(&active_identity))
+            .expect("build identity-isolated spec")
+            .env("HOME", &fake_home)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+    let insert_at = send_spec
+        .args
+        .iter()
+        .position(|a| a == "send-email")
+        .expect("send-email arg")
+        + 1;
+    send_spec.args.insert(insert_at, "--dry-run".into());
+
+    let send_out = runner
+        .run(&send_spec)
+        .await
+        .expect("run real git send-email --dry-run");
+    let stdout = send_out.stdout_lossy();
+    let stderr = send_out.stderr_lossy();
+    assert!(
+        send_out.success(),
+        "git send-email --dry-run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("Sendmail: /bin/true -i bob@example.org"),
+        "expected smtpServer preserved and only bob@example.org as recipient, got:\n{stdout}"
+    );
+    assert!(stdout.contains("From: Alice <alice@example.com>"));
+    assert!(stdout.contains("Result: OK"));
+
+    for forbidden in [
+        "evil-alias@example.com",
+        "evil-sob@example.com",
+        "unapproved@example.com",
+        "spy@example.com",
+        "secret@example.com",
+        "tocmd@example.com",
+        "cccmd@example.com",
+        "X-Evil",
+    ] {
+        assert!(
+            !stdout.contains(forbidden) && !stderr.contains(forbidden),
+            "forbidden value `{forbidden}` leaked into dry-run output:\n{stdout}\n{stderr}"
+        );
+    }
+
+    // 3. Reject malformed identity values containing `=` or control characters.
+    assert!(matches!(
+        build_git_send_email_spec(&config, &msgs[0], &eml_path, Some("work.to=evil")),
+        Err(OutboundMailError::FlagInjection { .. })
+    ));
+    assert!(matches!(
+        build_git_send_email_spec(&config, &msgs[0], &eml_path, Some("work\nfoo")),
+        Err(OutboundMailError::FlagInjection { .. })
+    ));
 }

@@ -15,5 +15,6 @@ pub use service::{
     SendOutboundMailOutcome,
 };
 pub use transport::{
-    build_b4_output_spec, build_b4_send_spec, build_transport_spec, sanitize_transport_output,
+    build_b4_output_spec, build_b4_send_spec, build_git_identity_query_spec,
+    build_git_send_email_spec, build_transport_spec, parse_git_identity, sanitize_transport_output,
 };

@@ -9,24 +9,75 @@ use crate::service::OutboundMailConfig;
 
 const MAX_SANITIZED_OUTPUT_BYTES: usize = 4096;
 
+/// Non-transport `git send-email` configuration keys cleared or forced on both
+/// `sendemail.*` and the active `sendemail.<identity>.*` subsection so user
+/// config cannot inject unapproved aliases, recipients, or headers.
+///
+/// SMTP transport keys (`from`, `smtpserver*`, `smtpencryption`, `smtpuser`,
+/// `smtppass`, `smtpdomain`, `smtpauth`, `smtpssl*`, `smtpbatchsize`,
+/// `smtprelogindelay`, `envelopesender`, `sendmailcmd`, encodings) are
+/// intentionally preserved.
+const ISOLATION_CONFIG_OVERRIDES: &[(&str, &str)] = &[
+    ("to", ""),
+    ("cc", ""),
+    ("bcc", ""),
+    ("toCmd", ""),
+    ("ccCmd", ""),
+    ("headerCmd", ""),
+    ("suppresscc", "all"),
+    ("suppressfrom", "true"),
+    ("aliasfiletype", ""),
+    ("aliasesfile", ""),
+    ("signedoffbycc", "false"),
+    ("signedoffcc", "false"),
+    ("confirm", "never"),
+    ("chainreplyto", "false"),
+    ("annotate", "false"),
+    ("multiedit", "false"),
+    ("validate", "false"),
+    ("thread", "false"),
+];
+
+/// Builds a read-only [`CliSpec`] querying `git config --get sendemail.identity`
+/// in `cwd` so identity-scoped `sendemail.<identity>.*` overrides can be applied
+/// before calling `git send-email`.
+pub fn build_git_identity_query_spec(config: &OutboundMailConfig, cwd: &Path) -> CliSpec {
+    CliSpec::new(&config.git_bin)
+        .cwd(cwd)
+        .args(["config", "--get", "sendemail.identity"])
+        .timeout(config.timeout)
+}
+
+/// Validates and trims trailing line endings from `git config --get sendemail.identity`
+/// stdout while preserving exact subsection case.
+pub fn parse_git_identity(raw_stdout: &[u8]) -> Result<Option<String>, OutboundMailError> {
+    let text = std::str::from_utf8(raw_stdout).map_err(|_| OutboundMailError::FlagInjection {
+        field: "sendemail.identity".to_owned(),
+        reason: "active git sendemail.identity is not valid UTF-8".to_owned(),
+    })?;
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    validate_git_identity(trimmed)?;
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn validate_git_identity(identity: &str) -> Result<(), OutboundMailError> {
+    if identity.is_empty()
+        || identity.contains('=')
+        || identity.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(OutboundMailError::FlagInjection {
+            field: "sendemail.identity".to_owned(),
+            reason: "identity contains invalid control characters or `=`".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Builds a strict, config-isolated, flag-injection-safe [`CliSpec`] for
 /// delivering a single RFC 2822 `.eml` file via `git send-email`.
-///
-/// Verified against real `/usr/lib/git-core/git-send-email`:
-/// - Isolation is enforced by explicit CLI flags (`--to=`/`--no-to`,
-///   `--cc=`/`--no-cc`, `--no-bcc`, `--no-header-cmd`, `--to-cmd=true`,
-///   `--cc-cmd=true`, `--suppress-from`, `--suppress-cc=all`) together with
-///   `-c` config overrides before `send-email` (notably
-///   `-c sendemail.aliasfiletype= -c sendemail.aliasesfile=` to disable
-///   mutt/mailrc alias hijacking and `-c sendemail.suppressfrom=true` /
-///   `-c sendemail.signedoffbycc=false` / `-c sendemail.signedoffcc=false`).
-/// - Real `git send-email` rejects unknown `--no-to-cmd` / `--no-cc-cmd` options
-///   and treats `-c sendemail.toCmd=` as an empty shell command unless overridden
-///   with `--to-cmd=true` / `--cc-cmd=true`.
-/// - Real `git send-email` treats `-- <file>` as `format-patch` revision syntax
-///   (failing outside a repo or for raw `.eml` files), so we pass the validated
-///   absolute path (never starting with `-`) and run with `cwd` set to the
-///   private temp directory so repo-local `.git/config` cannot interfere.
 pub fn build_transport_spec(
     config: &OutboundMailConfig,
     transport: OutboundMailTransport,
@@ -38,7 +89,31 @@ pub fn build_transport_spec(
             "use build_b4_send_spec with a prepared b4 prep worktree".to_owned(),
         ));
     }
+    build_git_send_email_spec(config, msg, file_path, None)
+}
 
+/// Builds a strict, identity-isolated [`CliSpec`] for `git send-email`.
+///
+/// Verified against real `/usr/lib/git-core/git-send-email`:
+/// - `read_config` reads `sendemail.<identity>.*` ahead of `sendemail.*`, so
+///   when `active_identity` is `Some(id)` we emit both generic `-c sendemail.*`
+///   and identity-scoped `-c sendemail.<id>.*` overrides for every non-SMTP
+///   recipient/alias/header/prompt key.
+/// - CLI flags (`--to=`/`--no-to`, `--cc=`/`--no-cc`, `--no-bcc`,
+///   `--no-header-cmd`, `--to-cmd=true`, `--cc-cmd=true`, `--suppress-from`,
+///   `--suppress-cc=all`) reinforce config isolation (real `git send-email`
+///   rejects `--no-to-cmd`/`--no-cc-cmd` and treats `-c sendemail.toCmd=` as an
+///   empty shell command without `--to-cmd=true`/`--cc-cmd=true`).
+/// - Real `git send-email` treats `-- <file>` as `format-patch` revision syntax
+///   (failing outside a repo or for raw `.eml` files), so we pass the validated
+///   absolute path (never starting with `-`) and run with `cwd` set to the
+///   private temp directory so repo-local `.git/config` cannot interfere.
+pub fn build_git_send_email_spec(
+    config: &OutboundMailConfig,
+    msg: &PreparedMessage,
+    file_path: &Path,
+    active_identity: Option<&str>,
+) -> Result<CliSpec, OutboundMailError> {
     let path_str = file_path.to_string_lossy();
     if path_str.is_empty() || path_str.starts_with('-') || !file_path.is_absolute() {
         return Err(OutboundMailError::FlagInjection {
@@ -47,51 +122,32 @@ pub fn build_transport_spec(
         });
     }
 
-    let mut spec = CliSpec::new(&config.git_bin)
-        .args([
-            "-c",
-            "sendemail.to=",
-            "-c",
-            "sendemail.cc=",
-            "-c",
-            "sendemail.bcc=",
-            "-c",
-            "sendemail.toCmd=",
-            "-c",
-            "sendemail.ccCmd=",
-            "-c",
-            "sendemail.headerCmd=",
-            "-c",
-            "sendemail.suppresscc=all",
-            "-c",
-            "sendemail.suppressfrom=true",
-            "-c",
-            "sendemail.aliasfiletype=",
-            "-c",
-            "sendemail.aliasesfile=",
-            "-c",
-            "sendemail.signedoffbycc=false",
-            "-c",
-            "sendemail.signedoffcc=false",
-            "-c",
-            "sendemail.confirm=never",
-            "-c",
-            "sendemail.chainreplyto=false",
-            "-c",
-            "sendemail.annotate=false",
-            "send-email",
-            "--confirm=never",
-            "--suppress-cc=all",
-            "--suppress-from",
-            "--no-bcc",
-            "--no-header-cmd",
-            "--no-thread",
-            "--no-chain-reply-to",
-            "--no-annotate",
-            "--to-cmd=true",
-            "--cc-cmd=true",
-        ])
-        .timeout(config.timeout);
+    let mut spec = CliSpec::new(&config.git_bin).timeout(config.timeout);
+    for (key, value) in ISOLATION_CONFIG_OVERRIDES {
+        spec = spec.arg("-c").arg(format!("sendemail.{key}={value}"));
+    }
+    if let Some(identity) = active_identity {
+        validate_git_identity(identity)?;
+        for (key, value) in ISOLATION_CONFIG_OVERRIDES {
+            spec = spec
+                .arg("-c")
+                .arg(format!("sendemail.{identity}.{key}={value}"));
+        }
+    }
+
+    spec = spec.args([
+        "send-email",
+        "--confirm=never",
+        "--suppress-cc=all",
+        "--suppress-from",
+        "--no-bcc",
+        "--no-header-cmd",
+        "--no-thread",
+        "--no-chain-reply-to",
+        "--no-annotate",
+        "--to-cmd=true",
+        "--cc-cmd=true",
+    ]);
 
     if let Some(parent) = file_path.parent() {
         spec = spec.cwd(parent);

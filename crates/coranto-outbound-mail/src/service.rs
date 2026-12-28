@@ -31,7 +31,10 @@ use crate::format::{
     derive_cover_letter_subject_and_body, ensure_mailing_list_action, format_mailing_list_messages,
     normalize_message_id, PrivateMessageDir,
 };
-use crate::transport::{build_b4_send_spec, build_transport_spec, sanitize_transport_output};
+use crate::transport::{
+    build_b4_send_spec, build_git_identity_query_spec, build_git_send_email_spec,
+    parse_git_identity, sanitize_transport_output,
+};
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -592,6 +595,146 @@ impl OutboundMailSender {
                     }
                 };
 
+                // Query active `sendemail.identity` once from the same `cwd` so
+                // identity-scoped `sendemail.<id>.*` overrides block aliases,
+                // unapproved recipients, and headerCmd without clobbering SMTP.
+                let active_identity = match self
+                    .cli_runner
+                    .run_with_cancel(
+                        &build_git_identity_query_spec(&self.config, temp_dir.dir_path()),
+                        input.cancel.clone(),
+                    )
+                    .await
+                {
+                    Ok(output) if output.exit_code == Some(0) && output.signal.is_none() => {
+                        match parse_git_identity(&output.stdout) {
+                            Ok(id) => id,
+                            Err(err) => {
+                                let err_msg = sanitize_transport_output(err.to_string().as_bytes());
+                                self.record_failure_and_skip_rest(
+                                    &delivery_id,
+                                    &mut message_records,
+                                    0,
+                                    OutboundMailMessageStatus::Failed,
+                                    None,
+                                    err_msg,
+                                    &mut failed_count,
+                                    &mut error_summary,
+                                )
+                                .await;
+                                let finished_at = current_unix_secs(now);
+                                delivery_record.status = OutboundMailDeliveryStatus::Failed;
+                                delivery_record.failed_count = failed_count;
+                                delivery_record.error_summary = error_summary.clone();
+                                delivery_record.updated_at = finished_at;
+                                let _ = finalize_delivery(
+                                    self.db.pool(),
+                                    &delivery_id,
+                                    delivery_record.status,
+                                    0,
+                                    failed_count,
+                                    error_summary.as_deref(),
+                                    finished_at,
+                                )
+                                .await;
+                                let _ = self
+                                    .record_outcome_audit(
+                                        finished_at,
+                                        input.actor,
+                                        AuditEventKind::OutboundDeliveryFailed,
+                                        &delivery_record,
+                                        &message_records,
+                                    )
+                                    .await;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok(output) if output.exit_code == Some(1) && output.signal.is_none() => None,
+                    Ok(output) => {
+                        let combined = combine_sanitized_output(&output.stdout, &output.stderr);
+                        let err_msg = format!(
+                            "failed to query sendemail.identity (exit_code={:?}, signal={:?}): {combined}",
+                            output.exit_code, output.signal
+                        );
+                        self.record_failure_and_skip_rest(
+                            &delivery_id,
+                            &mut message_records,
+                            0,
+                            OutboundMailMessageStatus::Failed,
+                            (!combined.is_empty()).then_some(combined),
+                            err_msg.clone(),
+                            &mut failed_count,
+                            &mut error_summary,
+                        )
+                        .await;
+                        let finished_at = current_unix_secs(now);
+                        delivery_record.status = OutboundMailDeliveryStatus::Failed;
+                        delivery_record.failed_count = failed_count;
+                        delivery_record.error_summary = error_summary.clone();
+                        delivery_record.updated_at = finished_at;
+                        let _ = finalize_delivery(
+                            self.db.pool(),
+                            &delivery_id,
+                            delivery_record.status,
+                            0,
+                            failed_count,
+                            error_summary.as_deref(),
+                            finished_at,
+                        )
+                        .await;
+                        let _ = self
+                            .record_outcome_audit(
+                                finished_at,
+                                input.actor,
+                                AuditEventKind::OutboundDeliveryFailed,
+                                &delivery_record,
+                                &message_records,
+                            )
+                            .await;
+                        return Err(OutboundMailError::MessageFormatting(err_msg));
+                    }
+                    Err(cli_err) => {
+                        let (out_opt, err_msg, _is_indet) = classify_cli_error(&cli_err);
+                        self.record_failure_and_skip_rest(
+                            &delivery_id,
+                            &mut message_records,
+                            0,
+                            OutboundMailMessageStatus::Failed,
+                            out_opt,
+                            format!("failed to query sendemail.identity: {err_msg}"),
+                            &mut failed_count,
+                            &mut error_summary,
+                        )
+                        .await;
+                        let finished_at = current_unix_secs(now);
+                        delivery_record.status = OutboundMailDeliveryStatus::Failed;
+                        delivery_record.failed_count = failed_count;
+                        delivery_record.error_summary = error_summary.clone();
+                        delivery_record.updated_at = finished_at;
+                        let _ = finalize_delivery(
+                            self.db.pool(),
+                            &delivery_id,
+                            delivery_record.status,
+                            0,
+                            failed_count,
+                            error_summary.as_deref(),
+                            finished_at,
+                        )
+                        .await;
+                        let _ = self
+                            .record_outcome_audit(
+                                finished_at,
+                                input.actor,
+                                AuditEventKind::OutboundDeliveryFailed,
+                                &delivery_record,
+                                &message_records,
+                            )
+                            .await;
+                        return Err(OutboundMailError::Cli(cli_err));
+                    }
+                };
+
                 // Deliver messages sequentially, persisting immediately and halting on first failure.
                 for (idx, (msg, file_path)) in prepared
                     .iter()
@@ -615,11 +758,11 @@ impl OutboundMailSender {
                         break;
                     }
 
-                    let spec = match build_transport_spec(
+                    let spec = match build_git_send_email_spec(
                         &self.config,
-                        input.transport,
                         msg,
                         file_path.as_path(),
+                        active_identity.as_deref(),
                     ) {
                         Ok(s) => s,
                         Err(err) => {

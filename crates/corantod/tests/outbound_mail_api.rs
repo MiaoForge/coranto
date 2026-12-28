@@ -257,6 +257,7 @@ async fn outbound_mail_http_end_to_end_reply_partial_failure_conflict_and_repo_d
         "mock-git",
         &format!(
             r#"
+if [ "${{1:-}}" = "config" ]; then exit 1; fi
 n=0
 if [ -f "{0}" ]; then n=$(cat "{0}"); fi
 n=$((n + 1))
@@ -741,7 +742,10 @@ async fn outbound_mail_http_blocks_mutations_injections_and_unverified_tested_by
     let mock_git = write_mock_script(
         script_dir.path(),
         "mock-git",
-        &format!("echo called >> '{}'", calls_log.display()),
+        &format!(
+            "if [ \"${{1:-}}\" = \"config\" ]; then exit 1; fi\necho called >> '{}'",
+            calls_log.display()
+        ),
     );
     let mock_b4 = write_mock_script(
         script_dir.path(),
@@ -871,6 +875,7 @@ async fn outbound_mail_http_timeout_marks_indeterminate_and_blocks_retry() {
         "mock-git-hang",
         &format!(
             r#"
+if [ "${{1:-}}" = "config" ]; then exit 1; fi
 echo "invoked" >> "{0}"
 exec sleep 5
 "#,
