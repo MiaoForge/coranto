@@ -128,6 +128,10 @@ agent processes. Preserve all four gates.
   - Write concise, natural English. Describe the requested feature or the
     observed problem in user-facing terms.
   - Include only necessary context and reproduction steps.
+  - Review each user-provided image before filing an issue. Attach it only if
+    it helps explain the problem or requested behavior. Omit redundant images.
+    Redact sensitive details before uploading. If sharing permission is unclear,
+    ask the user first.
   - Avoid redundant explanations, implementation details, proposed solutions,
     and additional sections unless explicitly requested.
 - **PR descriptions and commit bodies**:
