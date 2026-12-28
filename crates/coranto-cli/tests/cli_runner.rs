@@ -226,11 +226,13 @@ async fn timeout_terminates_process_group_and_grandchild() {
     );
 
     let runner = CliRunner::new();
-    // Generous timeout avoids racing grandchild startup on loaded CI hosts.
+    // Large command deadline guarantees the grandchild signals readiness first;
+    // once ready, we pause and advance Tokio's clock past the deadline deterministically.
+    let timeout = Duration::from_secs(600);
     let spec = CliSpec::new("sh")
         .arg("-c")
         .arg(script)
-        .timeout(Duration::from_millis(800))
+        .timeout(timeout)
         .kill_grace(Duration::from_millis(120));
 
     let run_task = {
@@ -239,6 +241,12 @@ async fn timeout_terminates_process_group_and_grandchild() {
     };
 
     let gpid = ready.read_pid().await;
+
+    // Deterministically advance past the command timeout only after readiness is observed.
+    tokio::time::pause();
+    tokio::time::advance(timeout + Duration::from_secs(1)).await;
+    tokio::time::resume();
+
     let err = run_task
         .await
         .expect("task join")

@@ -1,16 +1,20 @@
 use std::borrow::Cow;
+use std::pin::Pin;
+use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use coranto_core::{WsClientMessage, WsServerEvent, API_VERSION};
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::HttpError;
 use crate::security::{extract_session_cookie, validate_required_origin};
 use crate::server::AppState;
+
+const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Authenticated WebSocket upgrade endpoint (`GET /api/v1/ws`).
 ///
@@ -43,89 +47,142 @@ pub async fn ws_handler(State(state): State<AppState>, mut parts: Parts) -> Resp
     ws.on_upgrade(move |socket| handle_socket(socket, shutdown, expires_at))
 }
 
+enum SendOutcome {
+    Sent,
+    Shutdown,
+    Expired,
+    Closed,
+}
+
 async fn handle_socket(mut socket: WebSocket, shutdown: CancellationToken, expires_at: Instant) {
+    let expiry = tokio::time::sleep_until(expires_at);
+    tokio::pin!(expiry);
+
     let ready = WsServerEvent::Ready {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         api_version: API_VERSION.to_owned(),
     };
-    if send_event(&mut socket, &ready).await.is_err() {
-        return;
+    match send_event_interruptible(&mut socket, &ready, &shutdown, &mut expiry).await {
+        SendOutcome::Sent => {}
+        SendOutcome::Shutdown => {
+            close_with_timeout(socket, 1001, "daemon shutting down").await;
+            return;
+        }
+        SendOutcome::Expired => {
+            close_with_timeout(socket, 1008, "session expired").await;
+            return;
+        }
+        SendOutcome::Closed => return,
     }
-
-    let expiry = tokio::time::sleep_until(expires_at);
-    tokio::pin!(expiry);
 
     loop {
         tokio::select! {
+            biased;
             _ = shutdown.cancelled() => {
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: 1001,
-                        reason: Cow::Borrowed("daemon shutting down"),
-                    })))
-                    .await;
-                let _ = socket.close().await;
+                close_with_timeout(socket, 1001, "daemon shutting down").await;
                 break;
             }
             _ = &mut expiry => {
-                let _ = socket
-                    .send(Message::Close(Some(CloseFrame {
-                        code: 1008,
-                        reason: Cow::Borrowed("session expired"),
-                    })))
-                    .await;
-                let _ = socket.close().await;
+                close_with_timeout(socket, 1008, "session expired").await;
                 break;
             }
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else {
                     break;
                 };
-                match message {
+                let outcome = match message {
                     Message::Text(text) => {
                         match serde_json::from_str::<WsClientMessage>(&text) {
                             Ok(WsClientMessage::Ping { nonce }) => {
                                 let pong = WsServerEvent::Pong { nonce };
-                                if send_event(&mut socket, &pong).await.is_err() {
-                                    break;
-                                }
+                                send_event_interruptible(&mut socket, &pong, &shutdown, &mut expiry).await
                             }
                             Err(err) => {
                                 let err_event = WsServerEvent::Error {
                                     code: "invalid_message".to_owned(),
                                     message: err.to_string(),
                                 };
-                                if send_event(&mut socket, &err_event).await.is_err() {
-                                    break;
-                                }
+                                send_event_interruptible(&mut socket, &err_event, &shutdown, &mut expiry).await
                             }
                         }
                     }
                     Message::Ping(payload) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
+                        send_message_interruptible(
+                            &mut socket,
+                            Message::Pong(payload),
+                            &shutdown,
+                            &mut expiry,
+                        )
+                        .await
                     }
                     Message::Binary(_) => {
                         let err_event = WsServerEvent::Error {
                             code: "unsupported_frame".to_owned(),
                             message: "binary WebSocket frames are not supported".to_owned(),
                         };
-                        if send_event(&mut socket, &err_event).await.is_err() {
-                            break;
-                        }
+                        send_event_interruptible(&mut socket, &err_event, &shutdown, &mut expiry).await
                     }
                     Message::Close(_) => break,
-                    Message::Pong(_) => {}
+                    Message::Pong(_) => SendOutcome::Sent,
+                };
+                match outcome {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Shutdown => {
+                        close_with_timeout(socket, 1001, "daemon shutting down").await;
+                        break;
+                    }
+                    SendOutcome::Expired => {
+                        close_with_timeout(socket, 1008, "session expired").await;
+                        break;
+                    }
+                    SendOutcome::Closed => break,
                 }
             }
         }
     }
 }
 
-async fn send_event(socket: &mut WebSocket, event: &WsServerEvent) -> Result<(), ()> {
+async fn send_event_interruptible(
+    socket: &mut WebSocket,
+    event: &WsServerEvent,
+    shutdown: &CancellationToken,
+    expiry: &mut Pin<&mut Sleep>,
+) -> SendOutcome {
     let Ok(payload) = serde_json::to_string(event) else {
-        return Err(());
+        return SendOutcome::Closed;
     };
-    socket.send(Message::Text(payload)).await.map_err(|_| ())
+    send_message_interruptible(socket, Message::Text(payload), shutdown, expiry).await
+}
+
+async fn send_message_interruptible(
+    socket: &mut WebSocket,
+    message: Message,
+    shutdown: &CancellationToken,
+    expiry: &mut Pin<&mut Sleep>,
+) -> SendOutcome {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => SendOutcome::Shutdown,
+        _ = expiry.as_mut() => SendOutcome::Expired,
+        res = socket.send(message) => {
+            if res.is_ok() {
+                SendOutcome::Sent
+            } else {
+                SendOutcome::Closed
+            }
+        }
+    }
+}
+
+async fn close_with_timeout(mut socket: WebSocket, code: u16, reason: &'static str) {
+    let _ = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, async move {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code,
+                reason: Cow::Borrowed(reason),
+            })))
+            .await;
+        let _ = socket.close().await;
+    })
+    .await;
 }
