@@ -78,6 +78,8 @@ def summary_state(comments, sha):
 
     if isinstance(review, dict) and review.get("commit_sha") != sha:
         return "pending", "Waiting for Codex to review this commit", "stop"
+    if isinstance(review, dict) and review.get("status") in ("queued", "running", "in_progress", "pending"):
+        return "pending", "Waiting for Codex to complete review", "stop"
     review_done = (
         isinstance(review, dict)
         and review.get("commit_sha") == sha
@@ -137,8 +139,12 @@ def evaluate_findings(threads, sha, unresolved_reported):
     return "success", "Codex code review passed without unresolved P0-P1 findings"
 
 
-def api(*args):
-    return json.loads(subprocess.check_output(["gh", "api", *args]))
+def api(*args, resolve=False):
+    env = os.environ.copy()
+    resolver = env.pop("CODEX_RESOLVE_TOKEN", None)
+    if resolve and resolver:
+        env["GH_TOKEN"] = resolver
+    return json.loads(subprocess.check_output(["gh", "api", *args], env=env))
 
 
 FINDINGS = """
@@ -172,7 +178,7 @@ query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $number) {
       reviewThreads(first: 100, after: $endCursor) {
-        nodes { id isResolved viewerCanResolve }
+        nodes { id isResolved }
         pageInfo { hasNextPage endCursor }
       }
     }
@@ -184,7 +190,7 @@ THREAD = """
 query($id: ID!) {
   node(id: $id) {
     ... on PullRequestReviewThread {
-      isResolved viewerCanResolve
+      isResolved
       pullRequest { headRefOid state baseRefName }
       comments(first: 100) {
         totalCount
@@ -207,7 +213,7 @@ mutation($id: ID!) {
 
 
 def eligible(thread, sha):
-    if thread["isResolved"] or not thread["viewerCanResolve"]:
+    if thread["isResolved"]:
         return False
     comments = thread["comments"]["nodes"]
     # Skip partial histories, including a human reply beyond the first page.
@@ -263,9 +269,6 @@ def reconcile(repo, number, sha):
         for item in page["reviewThreads"]["nodes"]:
             if item["isResolved"]:
                 continue
-            if not item["viewerCanResolve"]:
-                print("Skipping unresolvable Codex review thread", item["id"])
-                continue
             # Re-read replies and the head immediately before each mutation.
             args = ("-f", "id=" + item["id"])
             thread = api("graphql", "-f", "query=" + THREAD, *args)["data"]["node"]
@@ -273,7 +276,13 @@ def reconcile(repo, number, sha):
                 return "pending", "Pull request changed during review"
             if not eligible(thread, sha):
                 continue
-            result = api("graphql", "-f", "query=" + RESOLVE, *args)
+            # The viewer hint can be false for Actions. Let GitHub authorize
+            # the mutation after checking the full thread and current head.
+            try:
+                result = api("graphql", "-f", "query=" + RESOLVE, *args, resolve=True)
+            except subprocess.CalledProcessError:
+                print("::error::GitHub could not resolve Codex thread", item["id"])
+                return "failure", "Could not resolve Codex review thread (see gate logs)"
             if not result["data"]["resolveReviewThread"]["thread"]["isResolved"]:
                 return "failure", "Could not resolve Codex review thread"
             print("Resolved prior Codex finding", item["id"])

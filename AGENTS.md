@@ -78,6 +78,12 @@ agent processes. Preserve all four gates.
 
 ## 5. Code Review
 
+### Review guidelines
+
+- In automated GitHub code reviews, post only P0 (critical) and P1 (high-priority)
+  findings. Omit P2 and lower findings from inline comments, replies, and summaries.
+  Do not raise their severity to report them. If none qualify, report no findings.
+
 - Compare the same scenario on PR base and head. Report only introduced or worsened defects.
   For pre-existing issues, identify the new trigger or additional impact.
 - Establish reachability with a reproducer or trace through real callers. Malformed inputs

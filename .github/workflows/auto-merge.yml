@@ -1,0 +1,52 @@
+name: Enable auto-merge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    if: >-
+      !github.event.pull_request.auto_merge &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable native squash auto-merge for trusted contributors
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_ID: ${{ github.event.pull_request.node_id }}
+        run: |
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$AUTHOR/permission" --jq .permission)
+          case "$permission" in
+            admin|maintain|write) ;;
+            *) echo "Skipping auto-merge for author with $permission access"; exit 0 ;;
+          esac
+
+          # Respect a previous decision to disable auto-merge on this PR.
+          can_enable=$(gh api graphql -f id="$PR_ID" -f query='
+            query($id: ID!) {
+              node(id: $id) {
+                ... on PullRequest {
+                  timelineItems(last: 1, itemTypes: [AUTO_MERGE_DISABLED_EVENT]) { nodes { __typename } }
+                }
+              }
+            }' --jq '.data.node.timelineItems.nodes == []')
+          if [[ "$can_enable" != true ]]; then
+            echo "No confirmation that the PR is free of auto-merge disable events"
+            exit 0
+          fi
+          gh api graphql -f id="$PR_ID" -f query='
+            mutation($id: ID!) {
+              enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) {
+                pullRequest { number }
+              }
+            }'
