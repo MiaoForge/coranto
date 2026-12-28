@@ -14,6 +14,12 @@ export const queryKeys = {
   itemDiscussion: (itemId: string) => ["discussion", itemId] as const,
   itemDiff: (itemId: string, revision?: string | null) =>
     revision ? (["diff", itemId, revision] as const) : (["diff", itemId] as const),
+  rangeDiff: (
+    itemId: string,
+    fromRevision: string,
+    toRevision: string,
+    overridesKey = "",
+  ) => ["range-diff", itemId, fromRevision, toRevision, overridesKey] as const,
 };
 
 /**
