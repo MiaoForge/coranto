@@ -313,6 +313,18 @@ body,
   box-shadow: inset 2px 0 0 #0071e3;
 }
 
+.mail-preview {
+  position: relative;
+  background-color: #ffffff;
+  background-image: linear-gradient(
+    to right,
+    transparent calc(72ch + 20px),
+    rgba(0, 0, 0, 0.06) calc(72ch + 20px),
+    rgba(0, 0, 0, 0.06) calc(72ch + 21px),
+    rgba(0, 0, 0, 0.015) calc(72ch + 21px)
+  );
+}
+
 [cmdk-group-heading] {
   padding: 6px 10px 4px;
   font-size: 10.5px;

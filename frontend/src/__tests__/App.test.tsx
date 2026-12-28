@@ -239,6 +239,10 @@ function installFetchMock(options?: {
       });
     }
 
+    if (url.endsWith("/draft") && method === "GET") {
+      return jsonResponse({ draft: null });
+    }
+
     if (url.startsWith("/api/v1/items/") && url.endsWith("/triage") && method === "POST") {
       const headers = new Headers(init?.headers);
       triageCalls.push({
@@ -544,7 +548,9 @@ describe("Coranto frontend shell (M1.5a)", () => {
 
     // `r` switches to 回信 tab (does NOT trigger sync!).
     fireEvent.keyDown(window, { key: "r" });
-    expect(await screen.findByText(/回信草稿/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/原位引述回信|GitHub PR 批量 Review 草稿/),
+    ).toBeInTheDocument();
     expect(syncCalls).toHaveLength(0);
 
     // `b` collapses and expands queue drawer.

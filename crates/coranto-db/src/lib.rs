@@ -258,6 +258,30 @@ impl Database {
         store::get_draft(&self.pool, draft_id).await
     }
 
+    pub async fn get_latest_draft_for_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<DraftRecord>, DbError> {
+        store::get_latest_draft_for_item(&self.pool, item_id).await
+    }
+
+    pub async fn delete_drafts_for_item_with_audit(
+        &self,
+        item_id: &str,
+        actor: &str,
+        now_unix_secs: i64,
+        payload_json: &str,
+    ) -> Result<(u64, Option<i64>), DbError> {
+        store::delete_drafts_for_item_with_audit(
+            &self.pool,
+            item_id,
+            actor,
+            now_unix_secs,
+            payload_json,
+        )
+        .await
+    }
+
     pub async fn list_file_viewed_states(
         &self,
         item_id: &str,

@@ -3,7 +3,6 @@ import {
   Mail,
   PanelLeft,
   RefreshCw,
-  Reply,
   X,
 } from "lucide-react";
 import type {
@@ -28,6 +27,7 @@ import { BuildTab } from "./BuildTab";
 import { DiffTab } from "./DiffTab";
 import { DiscussionTab } from "./DiscussionTab";
 import { EmbeddedTerminal } from "./EmbeddedTerminal";
+import { ReplyTab } from "./ReplyTab";
 import { VerificationStrip } from "./VerificationStrip";
 
 interface MainCanvasProps {
@@ -85,16 +85,6 @@ function formatDate(unixSecs: number): string {
     hour: "2-digit",
     minute: "2-digit",
   });
-}
-
-function formatDiffAnchorShort(
-  filePath: string,
-  startLine: number,
-  endLine?: number,
-): string {
-  return endLine !== undefined && endLine !== startLine
-    ? `${filePath}:${startLine}-${endLine}`
-    : `${filePath}:${startLine}`;
 }
 
 export function MainCanvas({
@@ -360,94 +350,20 @@ export function MainCanvas({
               )}
 
               {activeTab === "reply" && (
-                <section className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] p-6 space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-[14px] font-semibold text-[#1D1D1F]">
-                      <Reply className="w-4 h-4 text-[#6E6E73]" />
-                      <span>回信草稿（M1.5a 壳层）</span>
-                    </div>
-                    {replyTarget && (
-                      <button
-                        type="button"
-                        className="text-[12px] text-[#0071E3] hover:underline cursor-pointer"
-                        onClick={clearReplyTarget}
-                      >
-                        重置为顶层回复
-                      </button>
-                    )}
-                  </div>
-
-                  {replyTarget && replyTarget.itemId === selectedItem.id && (
-                    <dl
-                      aria-label="当前回复目标"
-                      className="rounded-[8px] bg-white border border-black/[0.07] px-4 py-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-[12px]"
-                    >
-                      {replyTarget.protocol === "mailing_list" ? (
-                        <>
-                          <div>
-                            <dt className="text-[#86868B]">To</dt>
-                            <dd className="font-mono-code text-[#1D1D1F] break-all">
-                              {replyTarget.replyToAddress ?? replyTarget.authorLabel}
-                            </dd>
-                          </div>
-                          <div>
-                            <dt className="text-[#86868B]">In-Reply-To</dt>
-                            <dd className="font-mono-code text-[#1D1D1F] break-all">
-                              {replyTarget.targetMessageId ?? "-"}
-                            </dd>
-                          </div>
-                          {replyTarget.subject && (
-                            <div className="sm:col-span-2">
-                              <dt className="text-[#86868B]">Subject</dt>
-                              <dd className="font-mono-code text-[#1D1D1F]">
-                                {replyTarget.subject.startsWith("Re:")
-                                  ? replyTarget.subject
-                                  : `Re: ${replyTarget.subject}`}
-                              </dd>
-                            </div>
-                          )}
-                        </>
-                      ) : (
-                        <>
-                          <div>
-                            <dt className="text-[#86868B]">回复对象</dt>
-                            <dd className="font-mono-code text-[#1D1D1F]">
-                              {replyTarget.authorLogin
-                                ? `@${replyTarget.authorLogin}`
-                                : replyTarget.authorLabel}
-                            </dd>
-                          </div>
-                          {replyTarget.threadId && (
-                            <div>
-                              <dt className="text-[#86868B]">Thread</dt>
-                              <dd className="font-mono-code text-[#1D1D1F] break-all">
-                                {replyTarget.threadId}
-                              </dd>
-                            </div>
-                          )}
-                          {replyTarget.filePath &&
-                            replyTarget.startLine !== undefined && (
-                              <div className="sm:col-span-2">
-                                <dt className="text-[#86868B]">代码定位</dt>
-                                <dd className="font-mono-code text-[#1D1D1F]">
-                                  {formatDiffAnchorShort(
-                                    replyTarget.filePath,
-                                    replyTarget.startLine,
-                                    replyTarget.endLine,
-                                  )}
-                                  {replyTarget.side ? ` (${replyTarget.side})` : ""}
-                                </dd>
-                              </div>
-                            )}
-                        </>
-                      )}
-                    </dl>
-                  )}
-
+                <div className="space-y-4">
+                  <ReplyTab
+                    key={selectedItem.id}
+                    item={selectedItem}
+                    activeRevision={activeRevision ?? selectedItem.latest_revision}
+                    diff={diff}
+                    discussion={discussion}
+                    replyTarget={replyTarget}
+                    onClearReplyTarget={clearReplyTarget}
+                  />
                   {currentReplyAttachments.length > 0 && (
                     <div
                       data-testid="reply-draft-attachments"
-                      className="rounded-[8px] bg-white border border-black/[0.08] p-4 space-y-2.5"
+                      className="max-w-[1040px] rounded-[8px] bg-white border border-black/[0.08] p-4 space-y-2.5"
                     >
                       <div className="flex items-center justify-between gap-2 text-[12px]">
                         <span className="font-semibold text-[#1D1D1F]">
@@ -473,13 +389,7 @@ export function MainCanvas({
                       ))}
                     </div>
                   )}
-
-                  <p className="text-[13px] text-[#6E6E73] leading-[1.6]">
-                    {selectedItem.protocol === "mailing_list"
-                      ? "Mailing List 72 列纯文本原位引述邮件编辑器与 Dry-run 校验将在 M1.7 接入。"
-                      : "GitHub PR 批量 Review 预览（Comment / Approve / Request changes）将在 M1.7 接入。"}
-                  </p>
-                </section>
+                </div>
               )}
 
               {activeTab === "build" && (

@@ -12,12 +12,17 @@ interface PersistedMarginState {
   draftsByScope: Record<string, MarginCommentDraft[]>;
   adoptedSuggestionIdsByScope: Record<string, string[]>;
   dismissedSuggestionIdsByScope: Record<string, string[]>;
+  /** Local tombstones for drafts explicitly deleted/returned in DiffTab so
+   * ReplyTab removes them without wiping SQLite drafts in another browser
+   * that simply has empty localStorage. */
+  deletedDraftIdsByScope: Record<string, string[]>;
 }
 
 const EMPTY_STATE: PersistedMarginState = {
   draftsByScope: {},
   adoptedSuggestionIdsByScope: {},
   dismissedSuggestionIdsByScope: {},
+  deletedDraftIdsByScope: {},
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -155,6 +160,9 @@ function loadPersistedMarginState(): PersistedMarginState {
       dismissedSuggestionIdsByScope: decodeStringArrayMap(
         parsed.dismissedSuggestionIdsByScope,
       ),
+      deletedDraftIdsByScope: decodeStringArrayMap(
+        parsed.deletedDraftIdsByScope,
+      ),
     };
   } catch {
     return EMPTY_STATE;
@@ -222,10 +230,21 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
           delete nextEditing[scope];
         }
       }
+      const nextDeleted = { ...state.deletedDraftIdsByScope };
+      const scopeDeleted = nextDeleted[scope];
+      if (scopeDeleted && scopeDeleted.includes(draft.id)) {
+        const filtered = scopeDeleted.filter((id) => id !== draft.id);
+        if (filtered.length > 0) {
+          nextDeleted[scope] = filtered;
+        } else {
+          delete nextDeleted[scope];
+        }
+      }
       const next: PersistedMarginState = {
         draftsByScope: { ...state.draftsByScope, [scope]: updated },
         adoptedSuggestionIdsByScope: state.adoptedSuggestionIdsByScope,
         dismissedSuggestionIdsByScope: state.dismissedSuggestionIdsByScope,
+        deletedDraftIdsByScope: nextDeleted,
       };
       persistMarginState(next);
       return { ...next, editingDraftsByScope: nextEditing };
@@ -268,10 +287,20 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
         }
       }
 
+      const currentDeleted = state.deletedDraftIdsByScope[scopeKey] ?? [];
+      const nextDeleted: PersistedMarginState["deletedDraftIdsByScope"] =
+        currentDeleted.includes(draftId)
+          ? state.deletedDraftIdsByScope
+          : {
+              ...state.deletedDraftIdsByScope,
+              [scopeKey]: [...currentDeleted, draftId],
+            };
+
       const next: PersistedMarginState = {
         draftsByScope: nextDrafts,
         adoptedSuggestionIdsByScope: nextAdopted,
         dismissedSuggestionIdsByScope: state.dismissedSuggestionIdsByScope,
+        deletedDraftIdsByScope: nextDeleted,
       };
       persistMarginState(next);
       return { ...next, editingDraftsByScope: nextEditing };
@@ -314,6 +343,16 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
       const nextAdoptedList = currentAdopted.includes(suggestion.id)
         ? currentAdopted
         : [...currentAdopted, suggestion.id];
+      const nextDeleted = { ...state.deletedDraftIdsByScope };
+      const scopeDeleted = nextDeleted[scope];
+      if (scopeDeleted && scopeDeleted.includes(draft.id)) {
+        const filtered = scopeDeleted.filter((id) => id !== draft.id);
+        if (filtered.length > 0) {
+          nextDeleted[scope] = filtered;
+        } else {
+          delete nextDeleted[scope];
+        }
+      }
       const next: PersistedMarginState = {
         draftsByScope: {
           ...state.draftsByScope,
@@ -324,6 +363,7 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
           [scope]: nextAdoptedList,
         },
         dismissedSuggestionIdsByScope: state.dismissedSuggestionIdsByScope,
+        deletedDraftIdsByScope: nextDeleted,
       };
       persistMarginState(next);
       return next;
@@ -352,6 +392,7 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
           ...state.dismissedSuggestionIdsByScope,
           [scopeKey]: [...current, suggestionId],
         },
+        deletedDraftIdsByScope: state.deletedDraftIdsByScope,
       };
       persistMarginState(next);
       return next;

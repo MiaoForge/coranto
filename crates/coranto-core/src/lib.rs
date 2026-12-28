@@ -7,6 +7,7 @@ pub mod ensemble;
 pub mod inbox;
 pub mod mcp;
 pub mod outbound;
+pub mod reply;
 pub mod sandbox;
 pub mod worktree;
 pub mod ws;
@@ -67,6 +68,10 @@ pub use outbound::{
     MailingListPatchDto, OutboundActionKind, OutboundPayloadDto, PreSendCheckRequest,
     PreSendCheckResponse, PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto,
     SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse,
+};
+pub use reply::{
+    DeleteReplyDraftResponse, DraftDryRunRequest, DraftDryRunResponse, DraftInlineCommentDto,
+    GetReplyDraftResponse, ReplyDraftDto, SaveReplyDraftRequest, SaveReplyDraftResponse,
 };
 pub use sandbox::{SandboxBackendKind, SandboxDiagnosticsDto};
 pub use worktree::{

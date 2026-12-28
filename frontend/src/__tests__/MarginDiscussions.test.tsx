@@ -1182,6 +1182,9 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
       if (url.startsWith("/api/v1/inbox")) {
         return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
       }
+      if (url === "/api/v1/items/ml-margin-1/draft") {
+        return jsonResponse({ draft: null });
+      }
       if (url === "/api/v1/items/ml-margin-1/discussion") {
         return jsonResponse(ML_DISCUSSION);
       }
@@ -1234,9 +1237,9 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     expect(target?.replyToAddress).toBe("linus@example.org");
     expect(target?.authorLogin).toBeUndefined();
     expect(target?.authorLabel).toBe("Linus Reviewer <linus@example.org>");
-    const replySummary = screen.getByLabelText("当前回复目标");
-    expect(replySummary).toHaveTextContent("linus@example.org");
-    expect(replySummary).toHaveTextContent("review-1@example.org");
-    expect(replySummary.textContent).not.toContain("@Linus");
+    expect(await screen.findByLabelText("To")).toHaveValue("linus@example.org");
+    expect(screen.getByLabelText("In-Reply-To")).toHaveValue("review-1@example.org");
+    const mailBody = screen.getByLabelText("Mailing List 72 列回信正文");
+    expect(mailBody instanceof HTMLTextAreaElement ? mailBody.value : "").not.toContain("@Linus");
   });
 });
