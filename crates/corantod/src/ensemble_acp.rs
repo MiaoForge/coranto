@@ -43,7 +43,7 @@ impl ReadOnlyReviewPermissionHandler {
 
     fn evaluate(&self, request: &PermissionRequest) -> AcpPermissionDecision {
         if let Some(cmd) = request.command.as_deref() {
-            if is_forbidden_review_command(cmd) {
+            if is_forbidden_review_command(cmd, &self.worktree_root) {
                 return AcpPermissionDecision::Deny {
                     reason: format!("blocked disallowed command during read-only review: `{cmd}`"),
                     option_id: None,
@@ -80,129 +80,253 @@ impl PermissionHandler for ReadOnlyReviewPermissionHandler {
     }
 }
 
-fn is_forbidden_review_command(cmd: &str) -> bool {
-    // Reject command, process, or parameter substitutions and output redirections.
-    if cmd.contains("$(")
-        || cmd.contains('`')
-        || cmd.contains("<(")
-        || cmd.contains(">(")
-        || cmd.contains('>')
-    {
+fn is_forbidden_review_command(cmd: &str, worktree_root: &Path) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
         return true;
     }
 
-    // Split on common shell command separators and inspect each segment strictly.
-    for segment in cmd.split([';', '|', '&', '\n', '\r']) {
-        let tokens: Vec<&str> = segment.split_whitespace().collect();
-        let Some(&raw_first) = tokens.first() else {
-            continue;
-        };
-        let first = Path::new(raw_first)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(raw_first)
-            .to_ascii_lowercase();
+    // Fail-closed: reject control characters and ALL shell quoting, escaping,
+    // substitution, redirection, glob, and subshell metacharacters so quoting
+    // tricks like `git 'push'`, `'git' push`, or `git p\ush` can never bypass
+    // the allowlist.
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '\\'
+                    | '$'
+                    | '`'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '~'
+            )
+    }) {
+        return true;
+    }
 
-        // Reject shell wrappers, interpreters, and indirect execution helpers.
-        if matches!(
-            first.as_str(),
-            "sh" | "bash"
-                | "dash"
-                | "zsh"
-                | "ksh"
-                | "fish"
-                | "eval"
-                | "exec"
-                | "env"
-                | "xargs"
-                | "python"
-                | "python3"
-                | "perl"
-                | "ruby"
-                | "node"
-        ) {
+    let Some(segments) = split_command_segments(trimmed) else {
+        return true;
+    };
+
+    // Every segment must independently pass the strict read-only allowlist.
+    for segment in segments {
+        if !is_allowed_read_only_segment(segment, worktree_root) {
             return true;
-        }
-
-        // Reject mutating filesystem commands.
-        if matches!(
-            first.as_str(),
-            "rm" | "mv"
-                | "cp"
-                | "chmod"
-                | "chown"
-                | "ln"
-                | "mkdir"
-                | "touch"
-                | "tee"
-                | "patch"
-                | "dd"
-                | "truncate"
-        ) {
-            return true;
-        }
-
-        if first == "sed" && tokens.iter().any(|t| *t == "-i" || t.starts_with("-i")) {
-            return true;
-        }
-
-        if first == "find"
-            && tokens
-                .iter()
-                .any(|t| matches!(*t, "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete"))
-        {
-            return true;
-        }
-
-        if first == "git" {
-            for token in &tokens[1..] {
-                let lower = token.to_ascii_lowercase();
-                if matches!(
-                    lower.as_str(),
-                    "-c" | "--git-dir" | "--work-tree" | "--config-env"
-                ) || *token == "-C"
-                    || lower.starts_with("-c=")
-                    || (token.starts_with("-C") && token.len() > 2)
-                    || lower.starts_with("--git-dir=")
-                    || lower.starts_with("--work-tree=")
-                    || lower.starts_with("--config-env=")
-                {
-                    return true;
-                }
-                if lower.starts_with('-') {
-                    continue;
-                }
-                // First positional argument is the git subcommand. Never
-                // short-circuit to `false` here so subsequent shell segments
-                // after `;`, `&&`, `||`, or `|` are still inspected.
-                if matches!(
-                    lower.as_str(),
-                    "push"
-                        | "send-email"
-                        | "commit"
-                        | "tag"
-                        | "reset"
-                        | "clean"
-                        | "checkout"
-                        | "switch"
-                        | "rebase"
-                        | "merge"
-                        | "cherry-pick"
-                        | "apply"
-                        | "am"
-                        | "config"
-                        | "remote"
-                        | "fetch"
-                        | "pull"
-                ) {
-                    return true;
-                }
-                break;
-            }
         }
     }
 
     false
+}
+
+/// Splits a metachar-free command on `;`, `&&`, `||`, `|`, and `&`.
+/// Returns `None` if any segment is empty (e.g., trailing `&` or `&&`).
+fn split_command_segments(cmd: &str) -> Option<Vec<&str>> {
+    let bytes = cmd.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let sep_len = match bytes[i] {
+            b';' => 1,
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => 2,
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => 2,
+            b'&' | b'|' => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let seg = cmd[start..i].trim();
+        if seg.is_empty() {
+            return None;
+        }
+        segments.push(seg);
+        i += sep_len;
+        start = i;
+    }
+
+    let tail = cmd[start..].trim();
+    if tail.is_empty() {
+        return None;
+    }
+    segments.push(tail);
+    Some(segments)
+}
+
+fn is_allowed_read_only_segment(segment: &str, worktree_root: &Path) -> bool {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    let Some(&raw_exe) = tokens.first() else {
+        return false;
+    };
+
+    // Permit only bare executable names (reject path-qualified binaries such
+    // as `/tmp/git` or `./git` that could spoof an allowlisted command).
+    if raw_exe.contains('/') {
+        return false;
+    }
+
+    match raw_exe {
+        "git" => is_allowed_git_segment(&tokens[1..], worktree_root),
+        "cat" | "head" | "tail" | "wc" | "ls" | "stat" | "file" => {
+            is_allowed_file_inspector_segment(&tokens[1..], worktree_root, false)
+        }
+        "rg" | "grep" => is_allowed_file_inspector_segment(&tokens[1..], worktree_root, true),
+        _ => false,
+    }
+}
+
+fn is_forbidden_git_flag(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "-c" | "--git-dir"
+            | "--work-tree"
+            | "--config-env"
+            | "--exec-path"
+            | "--namespace"
+            | "--output"
+            | "--no-index"
+            | "--ext-diff"
+            | "--textconv"
+            | "-o"
+            | "-f"
+            | "--file"
+            | "--pager"
+            | "--open-files-in-pager"
+    ) || token == "-C"
+        || token == "-O"
+        || (token.starts_with("-c") && token.len() > 2)
+        || (token.starts_with("-C") && token.len() > 2)
+        || (token.starts_with("-o") && token.len() > 2)
+        || (token.starts_with("-O") && token.len() > 2)
+        || (token.starts_with("-f") && token.len() > 2)
+        || lower.starts_with("--git-dir=")
+        || lower.starts_with("--work-tree=")
+        || lower.starts_with("--config-env=")
+        || lower.starts_with("--exec-path=")
+        || lower.starts_with("--namespace=")
+        || lower.starts_with("--output=")
+        || lower.starts_with("--file=")
+        || lower.starts_with("--pager=")
+        || lower.starts_with("--open-files-in-pager=")
+}
+
+fn is_allowed_git_segment(args: &[&str], worktree_root: &Path) -> bool {
+    const ALLOWED_SUBCOMMANDS: &[&str] = &[
+        "status",
+        "diff",
+        "show",
+        "log",
+        "rev-parse",
+        "ls-files",
+        "blame",
+        "grep",
+        "merge-base",
+        "range-diff",
+    ];
+
+    let mut subcommand: Option<&str> = None;
+    let mut after_double_dash = false;
+
+    for &token in args {
+        if !after_double_dash && token == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && token.starts_with('-') {
+            if is_forbidden_git_flag(token) {
+                return false;
+            }
+            continue;
+        }
+        if subcommand.is_none() {
+            if !ALLOWED_SUBCOMMANDS.contains(&token) {
+                return false;
+            }
+            subcommand = Some(token);
+            continue;
+        }
+        // Reject absolute path operands escaping the worktree or `..` traversal.
+        if token.starts_with('/') && !is_path_within_worktree(token, worktree_root) {
+            return false;
+        }
+        if Path::new(token)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+    }
+
+    subcommand.is_some()
+}
+
+fn is_allowed_file_inspector_segment(args: &[&str], worktree_root: &Path, is_search: bool) -> bool {
+    let mut after_double_dash = false;
+    let mut saw_pattern = !is_search;
+
+    for &token in args {
+        if !after_double_dash && token == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && token.starts_with('-') {
+            let lower = token.to_ascii_lowercase();
+            // Reject flags that read patterns/config/files from arbitrary paths
+            // or execute preprocessor helpers.
+            if matches!(
+                lower.as_str(),
+                "-f" | "--file"
+                    | "--pre"
+                    | "--pre-glob"
+                    | "-e"
+                    | "--regexp"
+                    | "--ignore-file"
+                    | "--config"
+                    | "--files0-from"
+            ) || (lower.starts_with("-f") && lower.len() > 2)
+                || (lower.starts_with("-e") && lower.len() > 2)
+                || lower.starts_with("--file=")
+                || lower.starts_with("--pre=")
+                || lower.starts_with("--pre-glob=")
+                || lower.starts_with("--regexp=")
+                || lower.starts_with("--ignore-file=")
+                || lower.starts_with("--config=")
+                || lower.starts_with("--files0-from=")
+            {
+                return false;
+            }
+            continue;
+        }
+        if !saw_pattern {
+            saw_pattern = true;
+            // Disallow absolute paths or parent traversal even in the pattern slot.
+            if token.starts_with('/')
+                || Path::new(token)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return false;
+            }
+            continue;
+        }
+        if !is_path_within_worktree(token, worktree_root) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn is_path_within_worktree(raw_path: &str, worktree: &Path) -> bool {
@@ -876,18 +1000,33 @@ mod tests {
 
         let handler = ReadOnlyReviewPermissionHandler::new(&wt_dir);
 
+        std::fs::create_dir_all(wt_dir.join("src")).expect("create wt/src");
+        std::fs::write(wt_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+
         for cmd in [
+            "git 'push' origin main",
+            "'git' push origin main",
+            "git \"push\" origin main",
+            "git p\\ush origin main",
             "git push origin main",
+            "git diff --output=.git HEAD",
+            "git diff --output .git HEAD",
+            "git diff --no-index /etc/passwd /dev/null",
+            "cat /etc/passwd",
             "git status; git push origin main",
             "git status && rm tracked.c",
             "git diff | tee out.txt",
             "git -C /tmp push",
             "git -c core.sshCommand=evil fetch",
-            "sh -c 'echo hi'",
+            "sh -c 'git status'",
             "echo $(whoami)",
             "find . -exec rm {} +",
             "sed -i 's/a/b/' mm/tlb.c",
             "python3 -c 'print(1)'",
+            "git status &&",
+            "/tmp/git status",
+            "rg -f /etc/passwd foo src/lib.rs",
+            "grep -e foo /etc/passwd",
         ] {
             let req = PermissionRequest {
                 session_id: "sess-1".to_owned(),
@@ -902,6 +1041,33 @@ mod tests {
             assert!(
                 matches!(handler.evaluate(&req), AcpPermissionDecision::Deny { .. }),
                 "expected command `{cmd}` to be denied"
+            );
+        }
+
+        for cmd in [
+            "git status",
+            "git diff --stat",
+            "git status && git diff --stat",
+            "git show HEAD",
+            "cat src/lib.rs",
+            "rg nr_pages mm/tlb.c",
+        ] {
+            let req = PermissionRequest {
+                session_id: "sess-1".to_owned(),
+                tool_call_id: "tc-ok".to_owned(),
+                title: Some("read".to_owned()),
+                kind: Some("read".to_owned()),
+                command: Some(cmd.to_owned()),
+                paths: Vec::new(),
+                raw_input: None,
+                options: Vec::new(),
+            };
+            assert!(
+                matches!(
+                    handler.evaluate(&req),
+                    AcpPermissionDecision::AllowOnce { .. }
+                ),
+                "expected command `{cmd}` to be allowed"
             );
         }
 
