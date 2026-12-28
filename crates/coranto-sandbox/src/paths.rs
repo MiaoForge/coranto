@@ -319,10 +319,12 @@ pub fn validate_temp_dir_with_roots(
         reason: format!("failed to canonicalize temp directory: {err}"),
     })?;
 
-    if canon == Path::new("/") || canon == Path::new("/tmp") {
+    if canon == Path::new("/") || canon == Path::new("/tmp") || canon == Path::new("/var/tmp") {
         return Err(SandboxError::InvalidTempDir {
             path: temp_dir.to_path_buf(),
-            reason: "temp directory must be an isolated subdirectory, not `/` or `/tmp`".to_owned(),
+            reason:
+                "temp directory must be an isolated subdirectory, not `/`, `/tmp`, or `/var/tmp`"
+                    .to_owned(),
         });
     }
 

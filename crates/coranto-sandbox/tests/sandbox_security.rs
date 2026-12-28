@@ -341,6 +341,7 @@ git -C "$1" status --porcelain > /dev/null
     let sib_err = out_sib.stderr_lossy().to_ascii_lowercase();
     assert!(
         sib_err.contains("no such file or directory")
+            || sib_err.contains("directory nonexistent")
             || sib_err.contains("read-only file system")
             || sib_err.contains("permission denied"),
         "expected hidden/read-only denial for sibling_dir, got: {sib_err:?}"
@@ -1038,12 +1039,20 @@ fn rejects_path_traversal_symlink_sensitive_file_overlap_and_invalid_cwd() {
         "explicit coranto_home override must also be protected"
     );
 
-    // `temp_dir` set to `/tmp`.
+    // `temp_dir` set to `/tmp` or `/var/tmp`.
     let err = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
         .temp_dir("/tmp")
         .prepare("/bin/true", Vec::<&str>::new())
         .expect_err("/tmp must be rejected as temp_dir");
     assert!(matches!(err, SandboxError::InvalidTempDir { .. }));
+
+    if Path::new("/var/tmp").is_dir() {
+        let err = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+            .temp_dir("/var/tmp")
+            .prepare("/bin/true", Vec::<&str>::new())
+            .expect_err("/var/tmp must be rejected as temp_dir");
+        assert!(matches!(err, SandboxError::InvalidTempDir { .. }));
+    }
 
     // `cwd` outside worktree_dir and temp_dir.
     let err = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)

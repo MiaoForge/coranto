@@ -213,16 +213,13 @@ pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
             if let Some(ref lp) = landlock_probe {
                 if lp.available {
                     let helper = lp.helper_bin.clone().unwrap_or_default();
-                    let abi = lp.abi_version.unwrap_or(1);
+                    let abi = lp
+                        .abi_version
+                        .unwrap_or(landlock::MIN_SUPPORTED_LANDLOCK_ABI);
                     notes.push(
                         "Landlock enforces kernel write confinement and env stripping; credential directory read masking requires bwrap."
                             .to_owned(),
                     );
-                    if abi < 3 {
-                        notes.push(format!(
-                            "Landlock ABI v{abi} does not support LANDLOCK_ACCESS_FS_TRUNCATE (requires ABI v3 / Linux 6.2+); truncating existing files outside the worktree may not be blocked by Landlock."
-                        ));
-                    }
                     (
                         Some(SandboxBackend::Landlock {
                             helper_bin: helper,
@@ -269,7 +266,9 @@ pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
                 } else if let Some(ref lp) = landlock_probe {
                     if lp.available {
                         let helper = lp.helper_bin.clone().unwrap_or_default();
-                        let abi = lp.abi_version.unwrap_or(1);
+                        let abi = lp
+                            .abi_version
+                            .unwrap_or(landlock::MIN_SUPPORTED_LANDLOCK_ABI);
                         notes.push(format!(
                             "Falling back from unavailable bwrap to Landlock ABI v{abi} write confinement."
                         ));
@@ -277,11 +276,6 @@ pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
                             "Landlock enforces kernel write confinement and env stripping; install/enable bwrap for credential directory read masking."
                                 .to_owned(),
                         );
-                        if abi < 3 {
-                            notes.push(format!(
-                                "Landlock ABI v{abi} does not support LANDLOCK_ACCESS_FS_TRUNCATE (requires ABI v3 / Linux 6.2+); truncating existing files outside the worktree may not be blocked by Landlock."
-                            ));
-                        }
                         remediation.extend(bp.remediation.clone());
                         (
                             Some(SandboxBackend::Landlock {

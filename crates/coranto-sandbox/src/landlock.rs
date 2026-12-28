@@ -7,6 +7,24 @@ use crate::env::SanitizedEnv;
 use crate::paths::ValidatedSandboxPaths;
 use crate::SandboxError;
 
+/// Minimum Landlock ABI version required for complete write confinement.
+///
+/// ABI v3 (Linux 6.2+) introduced `LANDLOCK_ACCESS_FS_TRUNCATE`. Earlier ABIs
+/// cannot block truncating existing host files outside the worktree, so they
+/// fail closed instead of reporting `enforced: true`.
+pub const MIN_SUPPORTED_LANDLOCK_ABI: u32 = 3;
+
+/// Validates that a detected Landlock kernel ABI meets [`MIN_SUPPORTED_LANDLOCK_ABI`].
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn validate_abi_supported(abi: u32) -> Result<u32, String> {
+    if abi < MIN_SUPPORTED_LANDLOCK_ABI {
+        return Err(format!(
+            "Landlock ABI v{abi} is unsupported: ABI v{MIN_SUPPORTED_LANDLOCK_ABI}+ (Linux 6.2+) is required to enforce LANDLOCK_ACCESS_FS_TRUNCATE"
+        ));
+    }
+    Ok(abi)
+}
+
 /// Result of probing Linux kernel Landlock support and helper binary readiness.
 #[derive(Debug, Clone)]
 pub struct LandlockProbe {
@@ -178,7 +196,9 @@ mod linux_impl {
         worktree_dir: &Path,
         temp_dir: &Path,
     ) -> Result<u32, SandboxError> {
-        let abi = probe_kernel_abi().map_err(SandboxError::Landlock)?;
+        let abi = probe_kernel_abi()
+            .and_then(crate::landlock::validate_abi_supported)
+            .map_err(SandboxError::Landlock)?;
         let handled_fs = handled_fs_access_for_abi(abi);
 
         let attr = LandlockRulesetAttr {
@@ -286,6 +306,19 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
             };
         }
     };
+
+    if let Err(err) = validate_abi_supported(abi_version) {
+        return LandlockProbe {
+            available: false,
+            abi_version: Some(abi_version),
+            helper_bin: helper_bin.map(Path::to_path_buf),
+            error: Some(err),
+            remediation: vec![
+                "Upgrade to Linux 6.2+ (Landlock ABI v3+) for LANDLOCK_ACCESS_FS_TRUNCATE enforcement, or install and enable bubblewrap (`bwrap`)."
+                    .to_owned(),
+            ],
+        };
+    }
 
     let resolved_helper = resolve_helper_bin(helper_bin);
     let Some(helper) = resolved_helper else {
@@ -407,4 +440,31 @@ pub fn build_landlock_cli_spec(
     spec.args.extend(args.iter().cloned());
 
     spec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_landlock_abi_below_v3_and_accepts_v3_plus() {
+        for abi in [0, 1, 2] {
+            let err = validate_abi_supported(abi).expect_err("ABI < 3 must fail closed");
+            assert!(
+                err.contains("LANDLOCK_ACCESS_FS_TRUNCATE"),
+                "error should explain missing truncate right for ABI v{abi}: {err}"
+            );
+            assert!(
+                err.contains("ABI v3+"),
+                "error should state minimum ABI v3+ for ABI v{abi}: {err}"
+            );
+        }
+
+        for abi in [3, 4, 5, 12] {
+            assert_eq!(
+                validate_abi_supported(abi).expect("ABI >= 3 must be accepted"),
+                abi
+            );
+        }
+    }
 }
