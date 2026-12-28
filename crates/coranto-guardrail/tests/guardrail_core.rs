@@ -689,3 +689,41 @@ fn launch_guard_requires_m2_1a_m2_3_and_m2_5a_bound_to_same_worktree() {
         Err(LaunchReadinessError::PolicyMismatch(_))
     ));
 }
+
+#[tokio::test]
+async fn gate4_preserves_utf8_boundaries_in_inline_assignments() {
+    let payload = serde_json::json!({
+        "ordinary": "说明：x=1",
+        "github": "说明：GH_TOKEN=ghp_1234567890abcdef",
+        "api": "键：api_key=secret123",
+        "mixed": "📝说明：x=1，🔐api_key='密钥🔑'；完成✅",
+        "short": "éTOKEN=private",
+    });
+    let expected = serde_json::json!({
+        "ordinary": "说明：x=1",
+        "github": "说明：GH_TOKEN=[REDACTED]",
+        "api": "键：api_key=[REDACTED]",
+        "mixed": "📝说明：x=1，🔐api_key='[REDACTED]'；完成✅",
+        "short": "éTOKEN=[REDACTED]",
+    });
+    let mut redacted = payload.clone();
+    redact_json_secrets(&mut redacted);
+    assert_eq!(redacted, expected);
+    redact_json_secrets(&mut redacted);
+    assert_eq!(redacted, expected);
+
+    let (_dir, path, db) = setup_test_db().await;
+    AuditRecorder::new()
+        .record_human_edit(&db, 1001, Some("item-22"), payload)
+        .await
+        .expect("record Unicode edit");
+    db.close().await;
+    let reopened = Database::open(&path).await.expect("reopen audit database");
+    let rows = reopened.list_audit_logs().await.expect("list edits");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].event_type, AuditEventKind::HumanDraftEdit.as_str());
+    let stored: serde_json::Value = serde_json::from_str(&rows[0].payload_json).expect("payload");
+    assert_eq!(stored, expected);
+    assert_eq!(rows[0].payload_sha256, sha256_hex(&rows[0].payload_json));
+    reopened.close().await;
+}

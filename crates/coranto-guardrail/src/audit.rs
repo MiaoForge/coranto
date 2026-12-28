@@ -553,9 +553,9 @@ fn redact_inline_kv_secrets(input: &str) -> String {
         };
         let before = &remaining[..eq_pos];
         let key_start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .map(|idx| idx + 1)
-            .unwrap_or(0);
+            .char_indices()
+            .rfind(|&(_, ch)| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+            .map_or(0, |(idx, ch)| idx + ch.len_utf8());
         let key = &before[key_start..];
         let normalized = key.to_ascii_uppercase().replace('-', "_");
         // Skip CLI flags here (handled by `redact_cli_flag_secrets` with `--` boundary).
@@ -572,9 +572,15 @@ fn redact_inline_kv_secrets(input: &str) -> String {
             let val_len = if !quote_prefix.is_empty() {
                 val_body.find(quote_prefix).unwrap_or(val_body.len())
             } else {
+                // Earlier passes may have replaced a token suffix. Its
+                // closing bracket belongs to the marker, not the surrounding text.
                 val_body
-                    .find(|c: char| {
-                        c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '&' | '|')
+                    .char_indices()
+                    .find_map(|(idx, ch)| {
+                        let delimiter = ch.is_whitespace()
+                            || matches!(ch, ',' | ';' | ')' | '&' | '|')
+                            || (ch == ']' && !val_body[..=idx].ends_with(REDACTED));
+                        delimiter.then_some(idx)
                     })
                     .unwrap_or(val_body.len())
             };
