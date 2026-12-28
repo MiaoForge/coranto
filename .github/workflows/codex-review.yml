@@ -26,7 +26,8 @@ jobs:
       group: codex-gate-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
       cancel-in-progress: false
     permissions:
-      contents: read
+      # GitHub's resolveReviewThread mutation requires contents: write alongside pull-requests: write.
+      contents: write
       pull-requests: write
       statuses: write
     steps:

@@ -4,7 +4,27 @@ import unittest
 from unittest.mock import patch
 
 import codex_gate as gate
-from codex_gate import eligible, evaluate
+from codex_gate import eligible, evaluate, evaluate_findings, finding_severity, summary_state
+
+
+def finding_thread(level="P2", color="yellow", resolved=False, outdated=False,
+                   orig="head", commit="head", author_id=199175422,
+                   editor_id=None, edited_at=None, body=None):
+    if body is None:
+        badge = f"**<sub><sub>![{level} Badge](https://img.shields.io/badge/{level}-{color}?style=flat)</sub></sub>  Sample**\n\n"
+        body = badge + "<!-- codex-code-review-finding:v1 -->"
+    return dict(
+        isResolved=resolved,
+        isOutdated=outdated,
+        comments=dict(nodes=[dict(
+            author={"databaseId": author_id} if author_id is not None else None,
+            editor={"databaseId": editor_id} if editor_id is not None else None,
+            lastEditedAt=edited_at,
+            originalCommit={"oid": orig} if orig is not None else None,
+            commit={"oid": commit} if commit is not None else None,
+            body=body,
+        )]),
+    )
 
 
 class ReviewGateTest(unittest.TestCase):
@@ -69,14 +89,22 @@ class ResolveTest(unittest.TestCase):
             self.assertFalse(eligible(dict(self.thread, **change), "head"))
 
     @patch("codex_gate.api")
-    @patch("codex_gate.review_status", return_value=("failure", "findings"))
+    @patch("codex_gate.review_status", return_value=("failure", "findings", False))
     def test_unclean_review_never_touches_threads(self, status, api):
         self.assertEqual(gate.reconcile("org/repo", 1, "head")[0], "failure")
         api.assert_not_called()
 
     @patch("codex_gate.pages")
     @patch("codex_gate.api")
-    @patch("codex_gate.review_status", return_value=("success", "clean"))
+    @patch("codex_gate.review_status", return_value=("success", "ignored", False))
+    def test_filtered_pass_never_auto_resolves_threads(self, status, api, pages):
+        self.assertEqual(gate.reconcile("org/repo", 1, "head")[0], "success")
+        pages.assert_not_called()
+        api.assert_not_called()
+
+    @patch("codex_gate.pages")
+    @patch("codex_gate.api")
+    @patch("codex_gate.review_status", return_value=("success", "clean", True))
     def test_recheck_head_before_resolving(self, status, api, pages):
         pages.return_value = [dict(reviewThreads=dict(nodes=[dict(self.thread, id="thread")]))]
         pr = dict(headRefOid="new", state="OPEN", baseRefName="main")
@@ -89,3 +117,74 @@ class ResolveTest(unittest.TestCase):
             thread=dict(isResolved=True))))]
         self.assertEqual(gate.reconcile("org/repo", 1, "head")[0], "success")
         api.assert_called_with("graphql", "-f", "query=" + gate.RESOLVE, "-f", "id=thread")
+
+
+class SeverityFilterTest(unittest.TestCase):
+    def setUp(self):
+        self.review = dict(commit_sha="head", status="completed",
+                           has_any_findings=True, has_unresolved_findings=True)
+        self.security = dict.fromkeys(self.review)
+
+    def summary(self):
+        state = json.dumps(dict(code_review=self.review, security_review=self.security))
+        bot = {"databaseId": 199175422}
+        return dict(author=bot, editor=bot, lastEditedAt="2026-12-27T00:00:00Z",
+                    body="<!-- codex-pull-request-review-summary -->\n"
+                         f"<!-- codex-review-state:v1 {state} -->\n<details>")
+
+    def test_parse_severity_badge(self):
+        self.assertEqual(finding_severity(finding_thread("P0", "red")["comments"]["nodes"][0]["body"]), 0)
+        self.assertEqual(finding_severity(finding_thread("P1", "orange")["comments"]["nodes"][0]["body"]), 1)
+        self.assertEqual(finding_severity(finding_thread("P2", "yellow")["comments"]["nodes"][0]["body"]), 2)
+        self.assertEqual(finding_severity(finding_thread("P3", "blue")["comments"]["nodes"][0]["body"]), 3)
+        self.assertIsNone(finding_severity(
+            "**<sub><sub>![P2 Badge](https://img.shields.io/badge/P1-orange?style=flat)</sub></sub>  Mismatch**\n"
+            "<!-- codex-code-review-finding:v1 -->"
+        ))
+        self.assertIsNone(finding_severity("No badge\n<!-- codex-code-review-finding:v1 -->"))
+        self.assertIsNone(finding_severity(
+            "Intro line\n**<sub><sub>![P2 Badge](https://img.shields.io/badge/P2-yellow?style=flat)</sub></sub>  Quoted**\n"
+            "<!-- codex-code-review-finding:v1 -->"
+        ))
+
+    def test_summary_state_routes_code_review_findings(self):
+        self.assertEqual(summary_state([self.summary()], "head")[2], "check_unresolved")
+        self.review["has_unresolved_findings"] = False
+        self.assertEqual(summary_state([self.summary()], "head")[2], "check_resolved")
+        self.review["has_any_findings"] = False
+        self.assertEqual(summary_state([self.summary()], "head")[2], "clean")
+
+    def test_summary_state_keeps_security_review_strict(self):
+        self.security = dict(commit_sha="head", status="completed",
+                             has_any_findings=True, has_unresolved_findings=True)
+        status, _, mode = summary_state([self.summary()], "head")
+        self.assertEqual((status, mode), ("failure", "stop"))
+
+    def test_blocks_p0_and_p1_but_ignores_p2_and_lower(self):
+        self.assertEqual(evaluate_findings([finding_thread("P2", "yellow")], "head", True)[0], "success")
+        self.assertEqual(evaluate_findings([finding_thread("P3", "blue")], "head", True)[0], "success")
+        self.assertEqual(evaluate_findings([finding_thread("P0", "red")], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([finding_thread("P1", "orange")], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings(
+            [finding_thread("P1", "orange"), finding_thread("P2", "yellow")], "head", True
+        )[0], "failure")
+
+    def test_old_non_outdated_p1_blocks_while_old_outdated_p1_is_ignored(self):
+        non_outdated = finding_thread("P1", "orange", orig="old", commit="head", outdated=False)
+        outdated = finding_thread("P1", "orange", orig="old", commit="old", outdated=True)
+        current_p2 = finding_thread("P2", "yellow")
+        self.assertEqual(evaluate_findings([non_outdated, current_p2], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([outdated, current_p2], "head", True)[0], "success")
+
+    def test_tampered_unknown_or_missing_findings_fail_closed(self):
+        tampered = finding_thread("P2", "yellow", edited_at="today", editor_id=1)
+        marker_stripped = finding_thread(edited_at="today", editor_id=1, body="Edited without marker")
+        ordinary_p2 = finding_thread("P2", "yellow")
+        unknown = finding_thread(body="No badge\n<!-- codex-code-review-finding:v1 -->")
+        human = finding_thread("P2", "yellow", author_id=2)
+        self.assertEqual(evaluate_findings([tampered], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([marker_stripped, ordinary_p2], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([unknown], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([human], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([], "head", True)[0], "failure")
+        self.assertEqual(evaluate_findings([], "head", False)[0], "success")
