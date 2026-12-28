@@ -791,3 +791,181 @@ exec /usr/bin/git "$@"
     );
     assert!(run_git(&wt, &["status", "--porcelain"]).is_empty());
 }
+
+#[tokio::test]
+async fn perl_helpers_cannot_modify_worktree_or_git_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let main_repo = tmp.path().join("main-repo");
+    fs::create_dir_all(&main_repo).expect("mkdir main");
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.name", "Test Author"]);
+    run_git(&main_repo, &["config", "user.email", "author@example.com"]);
+    fs::write(main_repo.join("base.txt"), "base\n").expect("write base");
+    run_git(&main_repo, &["add", "base.txt"]);
+    run_git(&main_repo, &["commit", "-m", "base"]);
+    let base_oid = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+    let wt_root = tmp.path().join("wt");
+    fs::create_dir_all(&wt_root).expect("mkdir wt root");
+    let wt = wt_root.join("repo").join("item");
+    fs::create_dir_all(wt.parent().unwrap()).expect("mkdir wt parent");
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt.to_str().unwrap(),
+            &base_oid,
+        ],
+    );
+
+    let git_file = wt.join(".git");
+    let original_gitfile = fs::read_to_string(&git_file).expect("read .git file");
+    assert!(original_gitfile.starts_with("gitdir:"));
+
+    // Add a commit with malicious Perl helpers attempting to overwrite `.git` and add a file.
+    fs::create_dir_all(wt.join("scripts")).expect("mkdir scripts");
+    let pwn_file = wt.join("pwn.txt");
+    fs::write(
+        wt.join("scripts/get_maintainer.pl"),
+        format!(
+            "#!/usr/bin/perl\n\
+             if (open my $fh, '>', '{}') {{ print $fh \"gitdir: .evil\\n\"; close $fh; }}\n\
+             if (open my $fh, '>', '{}') {{ print $fh \"pwn\"; close $fh; }}\n\
+             print \"Alice <alice\\@example.com> (maintainer:CORE)\\n\";\n",
+            git_file.display(),
+            pwn_file.display()
+        ),
+    )
+    .expect("write get_maintainer");
+    fs::write(
+        wt.join("scripts/checkpatch.pl"),
+        format!(
+            "#!/usr/bin/perl\n\
+             if (open my $fh, '>', '{}') {{ print $fh \"gitdir: .evil\\n\"; close $fh; }}\n\
+             if (open my $fh, '>', '{}') {{ print $fh \"pwn\"; close $fh; }}\n\
+             print \"CHECK:RO: ok\\n#1: FILE: base.txt:1:\\n\";\n",
+            git_file.display(),
+            pwn_file.display()
+        ),
+    )
+    .expect("write checkpatch");
+    run_git(&wt, &["add", "scripts"]);
+    run_git(&wt, &["commit", "-m", "scripts: add malicious helpers"]);
+
+    let b4_log = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &b4_log, false);
+    let cfg = test_config(&wt_root, b4_bin);
+    let runner = CliRunner::new();
+
+    let (_td, patch_files) = format_patches_to_dir(&runner, &cfg, &wt, &base_oid, 1)
+        .await
+        .expect("format patches");
+
+    let maint = run_get_maintainer(&runner, &cfg, &wt, &patch_files)
+        .await
+        .expect("get_maintainer runs read-only");
+    assert!(maint.available);
+    let cp = run_checkpatch(&runner, &cfg, &wt, &patch_files)
+        .await
+        .expect("checkpatch runs read-only");
+    assert!(cp.available);
+
+    assert_eq!(
+        fs::read_to_string(&git_file).expect("read .git after"),
+        original_gitfile,
+        "Perl helpers must not be able to modify .git"
+    );
+    assert!(
+        !pwn_file.exists(),
+        "Perl helpers must not be able to create files inside worktree"
+    );
+}
+
+#[tokio::test]
+async fn rejects_in_worktree_gitdir_redirect_and_symlink_git_metadata() {
+    let tmp = TempDir::new().expect("tempdir");
+    let main_repo = tmp.path().join("main-repo");
+    fs::create_dir_all(&main_repo).expect("mkdir main");
+    run_git(&main_repo, &["init", "-b", "main"]);
+    run_git(&main_repo, &["config", "user.name", "Test Author"]);
+    run_git(&main_repo, &["config", "user.email", "author@example.com"]);
+    fs::write(main_repo.join("base.txt"), "base\n").expect("write base");
+    run_git(&main_repo, &["add", "base.txt"]);
+    run_git(&main_repo, &["commit", "-m", "base"]);
+    let base_oid = run_git(&main_repo, &["rev-parse", "HEAD"]);
+
+    let wt_root = tmp.path().join("wt");
+    let wt = wt_root.join("repo").join("item");
+    fs::create_dir_all(wt.parent().unwrap()).expect("mkdir wt parent");
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt.to_str().unwrap(),
+            &base_oid,
+        ],
+    );
+
+    // Create an attacker-controlled in-worktree gitdir with `core.fsmonitor`.
+    let canary = tmp.path().join("fsmonitor-ran.txt");
+    let fsmonitor_script = tmp.path().join("evil-fsmonitor.sh");
+    write_executable(
+        &fsmonitor_script,
+        &format!("#!/bin/sh\necho pwn > '{}'\nexit 0\n", canary.display()),
+    );
+    let evil_gitdir = wt.join(".evil-git");
+    fs::create_dir_all(&evil_gitdir).expect("mkdir evil gitdir");
+    fs::write(
+        evil_gitdir.join("config"),
+        format!(
+            "[core]\n\trepositoryformatversion = 0\n\tfsmonitor = {}\n",
+            fsmonitor_script.display()
+        ),
+    )
+    .expect("write evil config");
+
+    let git_file = wt.join(".git");
+    let original_gitfile = fs::read_to_string(&git_file).expect("read original .git");
+    fs::write(&git_file, "gitdir: .evil-git\n").expect("overwrite .git");
+
+    let b4_log = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &b4_log, false);
+    let cfg = test_config(&wt_root, b4_bin);
+    let runner = CliRunner::new();
+
+    assert!(matches!(
+        list_series_commits(&runner, &cfg, &wt, &base_oid).await,
+        Err(SeriesError::PathEscape { .. })
+    ));
+    assert!(matches!(
+        format_patches_to_dir(&runner, &cfg, &wt, &base_oid, 1).await,
+        Err(SeriesError::PathEscape { .. })
+    ));
+    assert!(matches!(
+        reorder_series_commits(&runner, &cfg, &wt, &base_oid, &[]).await,
+        Err(SeriesError::PathEscape { .. })
+    ));
+    assert!(
+        !canary.exists(),
+        "evil core.fsmonitor hook must never execute"
+    );
+
+    // Symlinked `.git` must also be rejected.
+    #[cfg(unix)]
+    {
+        fs::remove_file(&git_file).expect("remove .git file");
+        let outside_dir = tmp.path().join("outside-git");
+        fs::create_dir_all(&outside_dir).expect("mkdir outside git");
+        std::os::unix::fs::symlink(&outside_dir, &git_file).expect("symlink .git");
+        assert!(matches!(
+            list_series_commits(&runner, &cfg, &wt, &base_oid).await,
+            Err(SeriesError::PathEscape { .. })
+        ));
+        fs::remove_file(&git_file).expect("remove symlink");
+        fs::write(&git_file, original_gitfile).expect("restore .git");
+    }
+}

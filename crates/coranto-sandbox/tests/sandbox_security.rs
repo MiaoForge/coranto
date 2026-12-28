@@ -1171,3 +1171,76 @@ fn rejects_path_traversal_symlink_sensitive_file_overlap_and_invalid_cwd() {
         .expect_err("cwd outside worktree must be rejected");
     assert!(matches!(err, SandboxError::InvalidCwd { .. }));
 }
+
+#[tokio::test]
+async fn read_only_worktree_blocks_worktree_and_git_writes_while_allowing_temp_writes() {
+    let fx = TestFixture::new();
+    let original_git = "gitdir: /outside/repo/.git/worktrees/item-42\n";
+    let git_file = fx.worktree.join(".git");
+    fs::write(&git_file, original_git).expect("write .git");
+    let readable = fx.worktree.join("MAINTAINERS");
+    fs::write(&readable, "CORE\n").expect("write MAINTAINERS");
+    let temp_dir = tempfile::Builder::new()
+        .prefix("coranto-ro-wt-tmp-")
+        .tempdir_in(if Path::new("/var/tmp").is_dir() {
+            Path::new("/var/tmp")
+        } else {
+            Path::new("/tmp")
+        })
+        .expect("tempdir");
+
+    let runner = CliRunner::new();
+    for pref in [
+        BackendPreference::BwrapOnly,
+        BackendPreference::LandlockOnly,
+    ] {
+        let cfg = fx.base_config(pref);
+        if probe_sandbox(&cfg).backend.is_none() {
+            continue;
+        }
+        let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+            .temp_dir(temp_dir.path())
+            .read_only_worktree(true)
+            .prepare(
+                "/bin/sh",
+                [
+                    "-c",
+                    &format!(
+                        "cat \"{read}\" > \"{tmp}/read.out\" && \
+                         printf 'ok' > \"{tmp}/scratch.txt\" && \
+                         (printf 'pwn' > \"{git}\" 2>/dev/null && exit 10 || true) && \
+                         (printf 'pwn' > \"{wt}/extra.txt\" 2>/dev/null && exit 11 || true)",
+                        read = readable.display(),
+                        tmp = temp_dir.path().display(),
+                        git = git_file.display(),
+                        wt = fx.worktree.display(),
+                    ),
+                ],
+            )
+            .expect("prepare ro sandbox");
+
+        let out = runner
+            .run(&prepared.cli_spec)
+            .await
+            .expect("run ro sandbox");
+        assert!(
+            out.success(),
+            "backend={pref:?} exit={:?} stderr={}",
+            out.exit_code,
+            out.stderr_lossy()
+        );
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("read.out")).expect("read.out"),
+            "CORE\n"
+        );
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("scratch.txt")).expect("scratch.txt"),
+            "ok"
+        );
+        assert_eq!(
+            fs::read_to_string(&git_file).expect("read .git"),
+            original_git
+        );
+        assert!(!fx.worktree.join("extra.txt").exists());
+    }
+}

@@ -317,12 +317,165 @@ pub fn wrap_perl_helper_in_sandbox(
         )
     })?;
 
-    let mut sandbox_spec = SandboxSpec::new(config.sandbox.clone(), wt_root, canonical_worktree);
+    let mut sandbox_spec = SandboxSpec::new(config.sandbox.clone(), wt_root, canonical_worktree)
+        .read_only_worktree(true);
     if let Some(patch_dir) = shared_external_parent(canonical_worktree, patch_files) {
         sandbox_spec = sandbox_spec.temp_dir(patch_dir);
     }
 
     Ok(sandbox_spec.wrap_cli_spec(inner_spec)?)
+}
+
+/// Validates `<canonical_worktree>/.git` before invoking host-side `git`.
+///
+/// Rejects:
+/// - missing or symlinked `.git`,
+/// - malformed gitfiles (non-`gitdir:` format, extra lines, control chars),
+/// - gitfile targets that are symlinks, missing, non-directories, or reside
+///   inside `canonical_worktree` (defeating attacker-controlled in-worktree
+///   `gitdir:` redirects such as injected `core.fsmonitor` config).
+///
+/// Regular non-symlink `.git` directories (used by standalone test repos) and
+/// detached linked-worktree gitfiles pointing to a real directory outside
+/// `canonical_worktree` are permitted.
+pub fn verify_worktree_git_metadata(canonical_worktree: &Path) -> Result<(), SeriesError> {
+    let git_entry = canonical_worktree.join(".git");
+    let meta = fs::symlink_metadata(&git_entry).map_err(|err| SeriesError::PathEscape {
+        path: git_entry.clone(),
+        reason: format!("cannot stat worktree .git metadata: {err}"),
+    })?;
+
+    if meta.file_type().is_symlink() {
+        return Err(SeriesError::PathEscape {
+            path: git_entry,
+            reason: "worktree .git must not be a symlink".to_owned(),
+        });
+    }
+
+    if meta.is_dir() {
+        return Ok(());
+    }
+
+    if !meta.is_file() {
+        return Err(SeriesError::PathEscape {
+            path: git_entry,
+            reason: "worktree .git must be a regular file or directory".to_owned(),
+        });
+    }
+
+    let raw = fs::read_to_string(&git_entry).map_err(|err| SeriesError::PathEscape {
+        path: git_entry.clone(),
+        reason: format!("cannot read worktree .git gitfile: {err}"),
+    })?;
+    if raw.contains('\0') {
+        return Err(SeriesError::PathEscape {
+            path: git_entry,
+            reason: "worktree .git gitfile contains NUL byte".to_owned(),
+        });
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.len() != 1 {
+        return Err(SeriesError::PathEscape {
+            path: git_entry,
+            reason: "worktree .git gitfile must contain exactly one line".to_owned(),
+        });
+    }
+    let Some(target_raw) = lines[0].strip_prefix("gitdir:").map(str::trim) else {
+        return Err(SeriesError::PathEscape {
+            path: git_entry,
+            reason: "worktree .git gitfile must start with `gitdir:`".to_owned(),
+        });
+    };
+    if target_raw.is_empty()
+        || target_raw
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b < 0x20 || b == 0x7f)
+    {
+        return Err(SeriesError::PathEscape {
+            path: git_entry,
+            reason: "worktree .git gitdir target is empty or contains control characters"
+                .to_owned(),
+        });
+    }
+
+    let target_path = Path::new(target_raw);
+    let resolved_lexical = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        canonical_worktree.join(target_path)
+    };
+
+    let target_meta =
+        fs::symlink_metadata(&resolved_lexical).map_err(|err| SeriesError::PathEscape {
+            path: resolved_lexical.clone(),
+            reason: format!("gitdir target cannot be stated: {err}"),
+        })?;
+    if target_meta.file_type().is_symlink() {
+        return Err(SeriesError::PathEscape {
+            path: resolved_lexical,
+            reason: "gitdir target must not be a symlink".to_owned(),
+        });
+    }
+    if !target_meta.is_dir() {
+        return Err(SeriesError::PathEscape {
+            path: resolved_lexical,
+            reason: "gitdir target is not a directory".to_owned(),
+        });
+    }
+
+    let canon_target =
+        fs::canonicalize(&resolved_lexical).map_err(|err| SeriesError::PathEscape {
+            path: resolved_lexical.clone(),
+            reason: format!("cannot canonicalize gitdir target: {err}"),
+        })?;
+    let canon_wt = fs::canonicalize(canonical_worktree).map_err(|err| SeriesError::PathEscape {
+        path: canonical_worktree.to_path_buf(),
+        reason: format!("cannot canonicalize worktree directory: {err}"),
+    })?;
+    if canon_target.starts_with(&canon_wt) {
+        return Err(SeriesError::PathEscape {
+            path: canon_target,
+            reason: "gitdir target must not reside inside the worktree".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+/// Validates `<canonical_worktree>/.git` and builds a hardened `git` [`CliSpec`]
+/// disabling `fsmonitor`, `untrackedCache`, hooks, external helpers, signing,
+/// pagers, and `ext::` protocol execution on every invocation.
+pub fn build_hardened_git_spec(
+    config: &SeriesConfig,
+    canonical_worktree: &Path,
+) -> Result<CliSpec, SeriesError> {
+    verify_worktree_git_metadata(canonical_worktree)?;
+    Ok(
+        base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.sshCommand=/bin/false",
+            "-c",
+            "core.askPass=/bin/false",
+            "-c",
+            "core.editor=/bin/false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "commit.gpgsign=false",
+        ]),
+    )
 }
 
 fn shared_external_parent(canonical_worktree: &Path, files: &[PathBuf]) -> Option<PathBuf> {

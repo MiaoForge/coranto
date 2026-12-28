@@ -212,14 +212,16 @@ pub struct BwrapInvocation<'a> {
     pub mask_file: Option<&'a Path>,
     pub sanitized_env: &'a SanitizedEnv,
     pub unshare_net: bool,
+    pub read_only_worktree: bool,
     pub program: &'a OsString,
     pub args: &'a [OsString],
 }
 
 /// Builds a [`CliSpec`] wrapping `inv.program` and `inv.args` inside a `bwrap`
 /// mount, PID, IPC, and UTS namespace with strict read-only root, read-write
-/// access only to `inv.paths.worktree_dir` and `inv.paths.temp_dir`, masked
-/// credential paths, and physically stripped environment variables.
+/// access only to `inv.paths.worktree_dir` (unless `read_only_worktree` is set)
+/// and `inv.paths.temp_dir`, masked credential paths, and physically stripped
+/// environment variables.
 pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
     let BwrapInvocation {
         bwrap_bin,
@@ -228,6 +230,7 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         mask_file,
         sanitized_env,
         unshare_net,
+        read_only_worktree,
         program,
         args,
     } = *inv;
@@ -326,14 +329,20 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         masked_dirs.push(coranto.clone());
     }
 
-    // Grant read-write strictly to the validated item worktree and isolated temp dir.
+    // Grant access to the validated item worktree (read-only when requested)
+    // and read-write strictly to the isolated temp dir.
+    let wt_bind_flag = if read_only_worktree {
+        "--ro-bind"
+    } else {
+        "--bind"
+    };
     spec.args.extend([
-        OsString::from("--bind"),
+        OsString::from(wt_bind_flag),
         paths.worktree_dir.as_os_str().to_os_string(),
         paths.worktree_dir.as_os_str().to_os_string(),
     ]);
 
-    if !paths.temp_dir.starts_with(&paths.worktree_dir) {
+    if read_only_worktree || !paths.temp_dir.starts_with(&paths.worktree_dir) {
         spec.args.extend([
             OsString::from("--bind"),
             paths.temp_dir.as_os_str().to_os_string(),

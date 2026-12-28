@@ -22,8 +22,9 @@ pub use git_ops::{
 };
 pub use maintainers::{parse_get_maintainer_output, run_get_maintainer, GET_MAINTAINER_REL_PATH};
 pub use path::{
-    base_cli_spec, resolve_confined_script, validate_commit_oid, validate_git_ref_strict,
-    verify_worktree_dir, wrap_perl_helper_in_sandbox,
+    base_cli_spec, build_hardened_git_spec, resolve_confined_script, validate_commit_oid,
+    validate_git_ref_strict, verify_worktree_dir, verify_worktree_git_metadata,
+    wrap_perl_helper_in_sandbox,
 };
 pub use preflight::{build_series_payload, run_series_preflight, SeriesPreflightInput};
 

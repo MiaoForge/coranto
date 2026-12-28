@@ -10,7 +10,8 @@ use crate::checkpatch::CHECKPATCH_REL_PATH;
 use crate::error::SeriesError;
 use crate::maintainers::GET_MAINTAINER_REL_PATH;
 use crate::path::{
-    base_cli_spec, resolve_confined_script, validate_commit_oid, validate_git_ref_strict,
+    base_cli_spec, build_hardened_git_spec, resolve_confined_script, validate_commit_oid,
+    validate_git_ref_strict,
 };
 use crate::SeriesConfig;
 
@@ -138,7 +139,7 @@ pub async fn resolve_commit_oid(
 ) -> Result<String, SeriesError> {
     let safe_ref = validate_git_ref_strict(git_ref)?;
     let target = format!("{safe_ref}^{{commit}}");
-    let spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+    let spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "rev-parse",
         "--verify",
         "--end-of-options",
@@ -162,7 +163,7 @@ async fn resolve_tree_oid(
     commit_oid: &str,
 ) -> Result<String, SeriesError> {
     let target = format!("{commit_oid}^{{tree}}");
-    let spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+    let spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "rev-parse",
         "--verify",
         "--end-of-options",
@@ -183,7 +184,7 @@ async fn ensure_clean_worktree(
     config: &SeriesConfig,
     canonical_worktree: &Path,
 ) -> Result<(), SeriesError> {
-    let spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+    let spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "status",
         "--porcelain=v1",
         "-z",
@@ -209,7 +210,7 @@ async fn ensure_is_ancestor(
     base_oid: &str,
     head_oid: &str,
 ) -> Result<(), SeriesError> {
-    let spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+    let spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "merge-base",
         "--is-ancestor",
         "--end-of-options",
@@ -246,7 +247,7 @@ pub async fn list_series_commits(
     let range = format!("{base_oid}..{head_oid}");
     // Use NUL (`%x00`) for both field separation and `-z` record termination so
     // subjects/bodies containing ASCII control bytes such as `0x1F` never mis-split.
-    let spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+    let spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "log",
         "--reverse",
         "--no-decorate",
@@ -364,11 +365,7 @@ pub async fn reorder_series_commits(
     // Optional read-only `b4 prep --show-info` probe; report actual mutation method honestly.
     let b4_prep_detected = has_b4_prep_metadata(runner, config, canonical_worktree).await;
 
-    let checkout_spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "commit.gpgsign=false",
+    let checkout_spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "checkout",
         "--detach",
         "--end-of-options",
@@ -382,14 +379,8 @@ pub async fn reorder_series_commits(
         )));
     }
 
-    let mut cp_spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "commit.gpgsign=false",
-        "cherry-pick",
-        "--",
-    ]);
+    let mut cp_spec =
+        build_hardened_git_spec(config, canonical_worktree)?.args(["cherry-pick", "--"]);
     for oid in &normalized_order {
         cp_spec = cp_spec.arg(oid);
     }
@@ -523,21 +514,18 @@ async fn has_active_cherry_pick_state(
     config: &SeriesConfig,
     canonical_worktree: &Path,
 ) -> bool {
-    let head_check = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
-        "rev-parse",
-        "--verify",
-        "-q",
-        "CHERRY_PICK_HEAD",
-    ]);
+    let Ok(head_check) = build_hardened_git_spec(config, canonical_worktree) else {
+        return false;
+    };
+    let head_check = head_check.args(["rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD"]);
     if runner.run(&head_check).await.is_ok_and(|out| out.success()) {
         return true;
     }
 
-    let seq_check = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
-        "rev-parse",
-        "--git-path",
-        "sequencer",
-    ]);
+    let Ok(seq_check) = build_hardened_git_spec(config, canonical_worktree) else {
+        return false;
+    };
+    let seq_check = seq_check.args(["rev-parse", "--git-path", "sequencer"]);
     if let Ok(out) = runner.run(&seq_check).await {
         if out.success() {
             let rel = out.stdout_lossy().trim().to_owned();
@@ -566,44 +554,43 @@ async fn abort_and_restore(
 ) -> Result<(), String> {
     let mut errors = Vec::new();
     if abort_cherry_pick && has_active_cherry_pick_state(runner, config, canonical_worktree).await {
-        let abort_spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "commit.gpgsign=false",
-            "cherry-pick",
-            "--abort",
-        ]);
-        match runner.run(&abort_spec).await {
-            Ok(out) if out.success() => {}
-            Ok(out) => errors.push(format!(
-                "cherry-pick --abort exited {:?}: {}",
-                out.exit_code,
-                out.stderr_lossy().trim()
-            )),
-            Err(err) => errors.push(format!("cherry-pick --abort failed: {err}")),
+        match build_hardened_git_spec(config, canonical_worktree) {
+            Ok(spec) => {
+                let abort_spec = spec.args(["cherry-pick", "--abort"]);
+                match runner.run(&abort_spec).await {
+                    Ok(out) if out.success() => {}
+                    Ok(out) => errors.push(format!(
+                        "cherry-pick --abort exited {:?}: {}",
+                        out.exit_code,
+                        out.stderr_lossy().trim()
+                    )),
+                    Err(err) => errors.push(format!("cherry-pick --abort failed: {err}")),
+                }
+            }
+            Err(err) => errors.push(format!("git metadata validation failed: {err}")),
         }
     }
 
-    let restore_spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "commit.gpgsign=false",
-        "checkout",
-        "--detach",
-        "--force",
-        "--end-of-options",
-        original_head,
-    ]);
-    match runner.run(&restore_spec).await {
-        Ok(out) if out.success() => {}
-        Ok(out) => errors.push(format!(
-            "checkout --detach --force exited {:?}: {}",
-            out.exit_code,
-            out.stderr_lossy().trim()
-        )),
-        Err(err) => errors.push(format!("checkout --detach --force failed: {err}")),
+    match build_hardened_git_spec(config, canonical_worktree) {
+        Ok(spec) => {
+            let restore_spec = spec.args([
+                "checkout",
+                "--detach",
+                "--force",
+                "--end-of-options",
+                original_head,
+            ]);
+            match runner.run(&restore_spec).await {
+                Ok(out) if out.success() => {}
+                Ok(out) => errors.push(format!(
+                    "checkout --detach --force exited {:?}: {}",
+                    out.exit_code,
+                    out.stderr_lossy().trim()
+                )),
+                Err(err) => errors.push(format!("checkout --detach --force failed: {err}")),
+            }
+        }
+        Err(err) => errors.push(format!("git metadata validation failed: {err}")),
     }
 
     if errors.is_empty() {
@@ -667,7 +654,7 @@ pub async fn format_patches_to_dir(
     }
 
     let range = format!("{base_oid}..{head_oid}");
-    let mut spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+    let mut spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "format-patch",
         "--numbered",
         "--zero-commit",

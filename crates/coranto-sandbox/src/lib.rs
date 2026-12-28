@@ -350,6 +350,7 @@ pub struct SandboxSpec {
     temp_dir: Option<PathBuf>,
     cwd: Option<PathBuf>,
     env: Option<SanitizedEnv>,
+    read_only_worktree: bool,
 }
 
 impl SandboxSpec {
@@ -365,7 +366,14 @@ impl SandboxSpec {
             temp_dir: None,
             cwd: None,
             env: None,
+            read_only_worktree: false,
         }
+    }
+
+    /// Mounts `worktree_dir` read-only while keeping `temp_dir` writable.
+    pub fn read_only_worktree(mut self, read_only: bool) -> Self {
+        self.read_only_worktree = read_only;
+        self
     }
 
     /// Uses a caller-managed temporary directory instead of allocating a fresh one.
@@ -452,6 +460,7 @@ impl SandboxSpec {
                     mask_file: mask_file.as_ref().map(NamedTempFile::path),
                     sanitized_env: &sanitized_env,
                     unshare_net: self.config.unshare_net,
+                    read_only_worktree: self.read_only_worktree,
                     program: &program_os,
                     args: &args_os,
                 });
@@ -462,6 +471,7 @@ impl SandboxSpec {
                     helper_bin,
                     &validated,
                     &sanitized_env,
+                    self.read_only_worktree,
                     &program_os,
                     &args_os,
                 );
