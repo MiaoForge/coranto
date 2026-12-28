@@ -25,7 +25,6 @@ import type {
   PinnedRepoTilesResponse,
   PrepareWorktreeRequest,
   RangeDiffResponse,
-  ReplyDraftDto,
   RepositoryDto,
   SaveCoverLetterRequest,
   SaveCoverLetterResponse,

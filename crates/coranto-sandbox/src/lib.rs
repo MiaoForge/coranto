@@ -351,6 +351,7 @@ pub struct SandboxSpec {
     cwd: Option<PathBuf>,
     env: Option<SanitizedEnv>,
     read_only_worktree: bool,
+    read_only_dirs: Vec<PathBuf>,
 }
 
 impl SandboxSpec {
@@ -367,12 +368,22 @@ impl SandboxSpec {
             cwd: None,
             env: None,
             read_only_worktree: false,
+            read_only_dirs: Vec::new(),
         }
     }
 
     /// Mounts `worktree_dir` read-only while keeping `temp_dir` writable.
     pub fn read_only_worktree(mut self, read_only: bool) -> Self {
         self.read_only_worktree = read_only;
+        self
+    }
+
+    /// Exposes an additional directory strictly read-only inside the sandbox.
+    ///
+    /// Useful when inputs live under `/tmp` (which `bwrap` hides with a fresh
+    /// read-only tmpfs) and must remain readable without granting write access.
+    pub fn read_only_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.read_only_dirs.push(dir.into());
         self
     }
 
@@ -428,6 +439,14 @@ impl SandboxSpec {
             }
         };
 
+        let mut canon_read_only_dirs = Vec::with_capacity(self.read_only_dirs.len());
+        for dir in self.read_only_dirs {
+            let canon = validate_temp_dir_with_roots(&dir, roots)?;
+            if !canon_read_only_dirs.contains(&canon) {
+                canon_read_only_dirs.push(canon);
+            }
+        }
+
         let canon_cwd = validate_cwd(self.cwd.as_deref(), &canon_wt, &temp_path)?;
         let validated = ValidatedSandboxPaths {
             wt_root: canon_wt_root,
@@ -461,6 +480,7 @@ impl SandboxSpec {
                     sanitized_env: &sanitized_env,
                     unshare_net: self.config.unshare_net,
                     read_only_worktree: self.read_only_worktree,
+                    read_only_dirs: &canon_read_only_dirs,
                     program: &program_os,
                     args: &args_os,
                 });

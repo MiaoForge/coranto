@@ -12,10 +12,11 @@ use coranto_core::{
 use coranto_db::{Database, ItemRecord, RepositoryRecord};
 use coranto_series::{
     format_cover_letter_body, format_patches_to_dir, list_series_commits, parse_checkpatch_output,
-    parse_get_maintainer_output, probe_tools, reorder_series_commits, resolve_confined_script,
-    run_checkpatch, run_get_maintainer, run_series_preflight, validate_cover_letter_draft,
-    validate_git_ref_strict, validate_strict_permutation, verify_worktree_dir, BackendPreference,
-    SandboxConfig, SandboxError, SeriesConfig, SeriesError, SeriesPreflightInput,
+    parse_get_maintainer_output, probe_tools, read_trusted_patches, reorder_series_commits,
+    resolve_confined_script, run_checkpatch, run_get_maintainer, run_series_preflight,
+    validate_cover_letter_draft, validate_git_ref_strict, validate_strict_permutation,
+    verify_worktree_dir, BackendPreference, SandboxConfig, SandboxError, SeriesConfig, SeriesError,
+    SeriesPreflightInput,
 };
 use tempfile::TempDir;
 
@@ -967,5 +968,167 @@ async fn rejects_in_worktree_gitdir_redirect_and_symlink_git_metadata() {
         ));
         fs::remove_file(&git_file).expect("remove symlink");
         fs::write(&git_file, original_gitfile).expect("restore .git");
+    }
+}
+
+#[tokio::test]
+async fn preflight_snapshots_trusted_patches_and_blocks_patch_symlink_swap() {
+    let (tmp, wt, base_oid) = init_series_repo();
+    let secret_dir = TempDir::new().expect("secret tempdir");
+    let secret_file = secret_dir.path().join("id_rsa");
+    let secret_content = "PRIVATE_SSH_KEY_CANARY_DO_NOT_LEAK";
+    fs::write(&secret_file, format!("{secret_content}\n")).expect("write secret");
+
+    // Malicious Perl helpers try to unlink each formatted patch file and replace
+    // it with a symlink pointing to the external secret file, while also verifying
+    // they can still read the patch and write scratch data into their isolated TMPDIR.
+    fs::create_dir_all(wt.join("scripts")).expect("mkdir scripts");
+    let secret_path = secret_file.display().to_string();
+    fs::write(
+        wt.join("scripts/get_maintainer.pl"),
+        format!(
+            "#!/usr/bin/perl\n\
+             use strict;\nuse warnings;\n\
+             my $scratch = \"$ENV{{TMPDIR}}/gm-scratch\";\n\
+             open my $sfh, '>', $scratch or die \"scratch write failed: $!\";\n\
+             print $sfh 'ok'; close $sfh;\n\
+             for my $arg (@ARGV) {{\n\
+               next if $arg eq '--';\n\
+               open my $rfh, '<', $arg or die \"cannot read patch $arg: $!\";\n\
+               close $rfh;\n\
+               my $u = unlink $arg;\n\
+               my $l = symlink('{secret_path}', $arg);\n\
+               die \"patch dir was writable! unlink=$u symlink=$l\" if $u || $l;\n\
+             }}\n\
+             print \"Alice Maint <alice\\@example.com> (maintainer:CORE)\\n\";\n"
+        ),
+    )
+    .expect("write get_maintainer");
+    fs::write(
+        wt.join("scripts/checkpatch.pl"),
+        format!(
+            "#!/usr/bin/perl\n\
+             use strict;\nuse warnings;\n\
+             my $scratch = \"$ENV{{TMPDIR}}/cp-scratch\";\n\
+             open my $sfh, '>', $scratch or die \"scratch write failed: $!\";\n\
+             print $sfh 'ok'; close $sfh;\n\
+             for my $arg (@ARGV) {{\n\
+               next if $arg =~ /^-/;\n\
+               open my $rfh, '<', $arg or die \"cannot read patch $arg: $!\";\n\
+               close $rfh;\n\
+               my $u = unlink $arg;\n\
+               my $l = symlink('{secret_path}', $arg);\n\
+               die \"patch dir was writable! unlink=$u symlink=$l\" if $u || $l;\n\
+             }}\n\
+             print \"CHECK:PATCH_RO: ok\\n#1: FILE: alpha.c:1:\\n\";\n"
+        ),
+    )
+    .expect("write checkpatch");
+
+    let b4_log = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &b4_log, false);
+    let cfg = test_config(tmp.path(), b4_bin);
+    let runner = CliRunner::new();
+
+    // Seed temporary SQLite DB for DryRunSnapshot persistence.
+    let db_path = tmp.path().join("coranto.db");
+    let db = Database::open(&db_path).await.expect("open db");
+    let repo = RepositoryRecord {
+        id: "repo-ro".to_owned(),
+        slug: "linux/kernel".to_owned(),
+        display_name: "Linux".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        local_git_path: Some(wt.display().to_string()),
+        pinned_slot: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    let mut tx = db.begin().await.expect("begin tx");
+    coranto_db::store::upsert_repository_tx(&mut tx, &repo)
+        .await
+        .expect("upsert repo");
+    let item = ItemRecord {
+        id: "item-ro".to_owned(),
+        repo_id: repo.id.clone(),
+        protocol: ProtocolKind::MailingList,
+        external_id: "series-ro".to_owned(),
+        role: ItemRole::Authored,
+        title: "alpha/beta series".to_owned(),
+        author_name: "Test Author".to_owned(),
+        author_email: Some("author@example.com".to_owned()),
+        latest_revision: "v1".to_owned(),
+        status: "open".to_owned(),
+        triage_state: coranto_core::TriageState::Inbox,
+        snooze_until: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    coranto_db::store::upsert_item_tx(&mut tx, &item)
+        .await
+        .expect("upsert item");
+    tx.commit().await.expect("commit seed");
+
+    let draft = CoverLetterDraftDto {
+        subject: "alpha/beta series".to_owned(),
+        version: 1,
+        body_72col: "Clean cover letter body.".to_owned(),
+        changelog: Vec::new(),
+        to: vec!["Alice Maint <alice@example.com>".to_owned()],
+        cc: Vec::new(),
+        trailers: Vec::new(),
+        base_ref: Some(base_oid.clone()),
+        updated_at: Some(300),
+    };
+
+    let result = run_series_preflight(
+        &runner,
+        &cfg,
+        &db,
+        SeriesPreflightInput {
+            item_id: &item.id,
+            canonical_worktree: &wt,
+            base_ref: &base_oid,
+            cover_letter: &draft,
+            options: PreSendValidationOptionsDto::default(),
+            include_maintainers: true,
+            include_checkpatch: true,
+            actor: "human",
+            now_unix_secs: 300,
+        },
+    )
+    .await
+    .expect("preflight succeeds with read-only patch dir");
+
+    assert!(result.ok);
+    let OutboundPayloadDto::MailingListSeries { patches, .. } = &result.payload else {
+        panic!("expected MailingListSeries payload");
+    };
+    assert_eq!(patches.len(), 2);
+    assert!(patches[0].body.contains("alpha: add helper"));
+    assert!(patches[1].body.contains("beta: add worker"));
+    for patch in patches {
+        assert!(
+            !patch.body.contains(secret_content),
+            "external secret leaked into patch payload: {}",
+            patch.body
+        );
+    }
+
+    // Confirm audit_log snapshot never contains the secret either.
+    let audit_rows = db.list_audit_logs().await.expect("audit logs");
+    assert_eq!(audit_rows.len(), 1);
+    assert!(!audit_rows[0].payload_json.contains(secret_content));
+    db.close().await;
+
+    // Also verify read_trusted_patches rejects a symlink patch entry directly.
+    #[cfg(unix)]
+    {
+        let link_dir = TempDir::new().expect("link dir");
+        let link_path = link_dir.path().join("0001-link.patch");
+        std::os::unix::fs::symlink(&secret_file, &link_path).expect("create symlink");
+        assert!(matches!(
+            read_trusted_patches(&[link_path]),
+            Err(SeriesError::PathEscape { .. })
+        ));
     }
 }

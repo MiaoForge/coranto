@@ -213,6 +213,7 @@ pub struct BwrapInvocation<'a> {
     pub sanitized_env: &'a SanitizedEnv,
     pub unshare_net: bool,
     pub read_only_worktree: bool,
+    pub read_only_dirs: &'a [PathBuf],
     pub program: &'a OsString,
     pub args: &'a [OsString],
 }
@@ -231,6 +232,7 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         sanitized_env,
         unshare_net,
         read_only_worktree,
+        read_only_dirs,
         program,
         args,
     } = *inv;
@@ -270,13 +272,14 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
     let tmp_root = Path::new("/tmp");
     if tmp_root.is_dir() {
         let canon_tmp = std::fs::canonicalize(tmp_root).unwrap_or_else(|_| tmp_root.to_path_buf());
-        let contains_rw =
-            paths.worktree_dir.starts_with(&canon_tmp) || paths.temp_dir.starts_with(&canon_tmp);
+        let contains_bound = paths.worktree_dir.starts_with(&canon_tmp)
+            || paths.temp_dir.starts_with(&canon_tmp)
+            || read_only_dirs.iter().any(|d| d.starts_with(&canon_tmp));
         spec.args.extend([
             OsString::from("--tmpfs"),
             canon_tmp.as_os_str().to_os_string(),
         ]);
-        if contains_rw {
+        if contains_bound {
             deferred_remount_ro.push(canon_tmp.clone());
         } else {
             spec.args.extend([
@@ -347,6 +350,17 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
             OsString::from("--bind"),
             paths.temp_dir.as_os_str().to_os_string(),
             paths.temp_dir.as_os_str().to_os_string(),
+        ]);
+    }
+
+    // Bind caller-requested read-only directories AFTER writable binds so even
+    // overlapping paths stay strictly read-only, and BEFORE deferred remount-ro
+    // and credential file masks so no bind can unmask sensitive files.
+    for ro_dir in read_only_dirs {
+        spec.args.extend([
+            OsString::from("--ro-bind"),
+            ro_dir.as_os_str().to_os_string(),
+            ro_dir.as_os_str().to_os_string(),
         ]);
     }
 

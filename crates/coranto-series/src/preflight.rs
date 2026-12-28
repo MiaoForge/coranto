@@ -30,26 +30,55 @@ pub struct SeriesPreflightInput<'a> {
     pub now_unix_secs: i64,
 }
 
+/// Immutable in-memory snapshot of a formatted patch captured before running
+/// any worktree-controlled helper script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedPatch {
+    pub filename: String,
+    pub content: String,
+}
+
+/// Reads formatted patch files into memory after verifying via
+/// `symlink_metadata` that every entry is a regular non-symlink file.
+pub fn read_trusted_patches(patch_files: &[PathBuf]) -> Result<Vec<TrustedPatch>, SeriesError> {
+    let mut out = Vec::with_capacity(patch_files.len());
+    for (idx, path) in patch_files.iter().enumerate() {
+        let meta = fs::symlink_metadata(path).map_err(|err| SeriesError::PathEscape {
+            path: path.clone(),
+            reason: format!("cannot stat formatted patch file: {err}"),
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(SeriesError::PathEscape {
+                path: path.clone(),
+                reason: "formatted patch path must be a regular non-symlink file".to_owned(),
+            });
+        }
+        let content = fs::read_to_string(path)?;
+        let filename = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("patch-{}", idx + 1));
+        out.push(TrustedPatch { filename, content });
+    }
+    Ok(out)
+}
+
 /// Builds the canonical `OutboundPayloadDto::MailingListSeries` from a draft
-/// and formatted patch files on disk.
+/// and immutable in-memory [`TrustedPatch`] snapshots captured before helpers ran.
 pub fn build_series_payload(
     item_id: &str,
     cover_letter: &CoverLetterDraftDto,
-    patch_files: &[PathBuf],
+    trusted_patches: &[TrustedPatch],
     target_revision: Option<String>,
 ) -> Result<OutboundPayloadDto, SeriesError> {
-    let mut patches = Vec::with_capacity(patch_files.len());
-    for (idx, path) in patch_files.iter().enumerate() {
-        let content = fs::read_to_string(path)?;
-        let subject = extract_patch_subject(&content).unwrap_or_else(|| {
-            path.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("patch-{}", idx + 1))
-        });
+    let mut patches = Vec::with_capacity(trusted_patches.len());
+    for (idx, patch) in trusted_patches.iter().enumerate() {
+        let subject =
+            extract_patch_subject(&patch.content).unwrap_or_else(|| patch.filename.clone());
         patches.push(MailingListPatchDto {
             index: u32::try_from(idx + 1).unwrap_or(u32::MAX),
             subject,
-            body: content,
+            body: patch.content.clone(),
         });
     }
 
@@ -91,6 +120,10 @@ pub async fn run_series_preflight(
     )
     .await?;
 
+    // Snapshot trusted patch contents BEFORE executing any worktree-controlled
+    // Perl helper so helpers can never tamper with or symlink-swap payload inputs.
+    let trusted_patches = read_trusted_patches(&patch_files)?;
+
     let maintainers: Option<SeriesMaintainersResponse> = if input.include_maintainers {
         Some(run_get_maintainer(runner, config, input.canonical_worktree, &patch_files).await?)
     } else {
@@ -106,7 +139,7 @@ pub async fn run_series_preflight(
     let payload = build_series_payload(
         input.item_id,
         input.cover_letter,
-        &patch_files,
+        &trusted_patches,
         Some(head_oid),
     )?;
 

@@ -26,7 +26,10 @@ pub use path::{
     validate_git_ref_strict, verify_worktree_dir, verify_worktree_git_metadata,
     wrap_perl_helper_in_sandbox,
 };
-pub use preflight::{build_series_payload, run_series_preflight, SeriesPreflightInput};
+pub use preflight::{
+    build_series_payload, read_trusted_patches, run_series_preflight, SeriesPreflightInput,
+    TrustedPatch,
+};
 
 /// Configuration for Mailing List series preparation commands.
 ///

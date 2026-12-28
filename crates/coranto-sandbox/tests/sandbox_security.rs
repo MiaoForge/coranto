@@ -1244,3 +1244,67 @@ async fn read_only_worktree_blocks_worktree_and_git_writes_while_allowing_temp_w
         assert!(!fx.worktree.join("extra.txt").exists());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_dir_in_tmp_is_readable_and_non_writable() {
+    let fx = TestFixture::new();
+    let ro_dir = tempfile::Builder::new()
+        .prefix("coranto-ro-dir-")
+        .tempdir_in("/tmp")
+        .expect("ro tempdir");
+    let ro_file = ro_dir.path().join("0001-patch.patch");
+    fs::write(&ro_file, "Subject: trusted patch\n").expect("write ro file");
+    let secret_dir = TempDir::new().expect("secret tempdir");
+    let secret_file = secret_dir.path().join("secret.txt");
+    fs::write(&secret_file, "SUPER_SECRET_KEY\n").expect("write secret");
+
+    let runner = CliRunner::new();
+    for pref in [
+        BackendPreference::BwrapOnly,
+        BackendPreference::LandlockOnly,
+    ] {
+        let cfg = fx.base_config(pref);
+        if probe_sandbox(&cfg).backend.is_none() {
+            continue;
+        }
+        let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+            .read_only_worktree(true)
+            .read_only_dir(ro_dir.path())
+            .prepare(
+                "/bin/sh",
+                [
+                    "-c",
+                    &format!(
+                        "grep -q 'trusted patch' \"{file}\" && \
+                         printf 'scratch' > \"$TMPDIR/ok.txt\" && \
+                         test \"$TMPDIR\" != \"{dir}\" && \
+                         (rm -f \"{file}\" 2>/dev/null && exit 10 || true) && \
+                         (ln -s \"{secret}\" \"{file}\" 2>/dev/null && exit 11 || true) && \
+                         (printf 'tamper' >> \"{file}\" 2>/dev/null && exit 12 || true)",
+                        file = ro_file.display(),
+                        dir = ro_dir.path().display(),
+                        secret = secret_file.display(),
+                    ),
+                ],
+            )
+            .expect("prepare ro_dir sandbox");
+
+        let out = runner
+            .run(&prepared.cli_spec)
+            .await
+            .expect("run ro_dir sandbox");
+        assert!(
+            out.success(),
+            "backend={pref:?} exit={:?} stderr={}",
+            out.exit_code,
+            out.stderr_lossy()
+        );
+        let meta = fs::symlink_metadata(&ro_file).expect("stat ro_file");
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(&ro_file).expect("read ro_file"),
+            "Subject: trusted patch\n"
+        );
+    }
+}
