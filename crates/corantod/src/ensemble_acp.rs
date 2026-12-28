@@ -179,47 +179,101 @@ fn is_allowed_read_only_segment(segment: &str, worktree_root: &Path) -> bool {
     match raw_exe {
         "git" => is_allowed_git_segment(&tokens[1..], worktree_root),
         "cat" | "head" | "tail" | "wc" | "ls" | "stat" | "file" => {
-            is_allowed_file_inspector_segment(&tokens[1..], worktree_root, false)
+            is_allowed_viewer_segment(raw_exe, &tokens[1..], worktree_root, false)
         }
-        "rg" | "grep" => is_allowed_file_inspector_segment(&tokens[1..], worktree_root, true),
+        "rg" | "grep" => is_allowed_viewer_segment(raw_exe, &tokens[1..], worktree_root, true),
         _ => false,
     }
 }
 
-fn is_forbidden_git_flag(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "-c" | "--git-dir"
-            | "--work-tree"
-            | "--config-env"
-            | "--exec-path"
-            | "--namespace"
-            | "--output"
-            | "--no-index"
-            | "--ext-diff"
-            | "--textconv"
-            | "-o"
-            | "-f"
-            | "--file"
-            | "--pager"
-            | "--open-files-in-pager"
-    ) || token == "-C"
-        || token == "-O"
-        || (token.starts_with("-c") && token.len() > 2)
-        || (token.starts_with("-C") && token.len() > 2)
-        || (token.starts_with("-o") && token.len() > 2)
-        || (token.starts_with("-O") && token.len() > 2)
-        || (token.starts_with("-f") && token.len() > 2)
-        || lower.starts_with("--git-dir=")
-        || lower.starts_with("--work-tree=")
-        || lower.starts_with("--config-env=")
-        || lower.starts_with("--exec-path=")
-        || lower.starts_with("--namespace=")
-        || lower.starts_with("--output=")
-        || lower.starts_with("--file=")
-        || lower.starts_with("--pager=")
-        || lower.starts_with("--open-files-in-pager=")
+fn is_ascii_digits(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_allowed_git_post_flag(token: &str, expect_digits: &mut bool) -> bool {
+    if matches!(
+        token,
+        "--stat"
+            | "--short"
+            | "--porcelain"
+            | "--name-only"
+            | "--name-status"
+            | "--oneline"
+            | "--no-color"
+            | "--color=never"
+            | "--cached"
+            | "--staged"
+            | "--ignore-space-change"
+            | "--ignore-all-space"
+            | "--no-patch"
+            | "--raw"
+            | "--numstat"
+            | "--shortstat"
+            | "--summary"
+            | "--word-diff"
+            | "--abbrev-commit"
+            | "--no-merges"
+            | "--first-parent"
+            | "--reverse"
+            | "--graph"
+            | "--decorate"
+            | "--all"
+            | "--line-number"
+            | "--fixed-strings"
+            | "--ignore-case"
+            | "--files-with-matches"
+            | "--count"
+            | "--heading"
+            | "--break"
+            | "--show-function"
+            | "--untracked-files=all"
+            | "--untracked-files=no"
+            | "--untracked-files=normal"
+            | "--verify"
+            | "--abbrev-ref"
+            | "--is-inside-work-tree"
+            | "--show-toplevel"
+            | "-n"
+            | "-i"
+            | "-v"
+            | "-l"
+            | "-p"
+            | "-q"
+            | "-w"
+            | "-b"
+            | "-s"
+            | "-F"
+            | "-E"
+            | "-I"
+            | "-H"
+            | "-h"
+            | "-W"
+    ) {
+        return true;
+    }
+
+    if matches!(token, "-A" | "-B" | "-C") {
+        *expect_digits = true;
+        return true;
+    }
+
+    // Permit only strictly numeric context/count suffixes (no bundled letters
+    // such as `-nOsh` or `-Osh`).
+    if let Some(digits) = token
+        .strip_prefix("--unified=")
+        .or_else(|| token.strip_prefix("--max-count="))
+        .or_else(|| token.strip_prefix("--context="))
+        .or_else(|| token.strip_prefix("-U"))
+        .or_else(|| token.strip_prefix("-n"))
+        .or_else(|| token.strip_prefix("-A"))
+        .or_else(|| token.strip_prefix("-B"))
+        .or_else(|| token.strip_prefix("-C"))
+        .or_else(|| token.strip_prefix('-'))
+    {
+        return is_ascii_digits(digits);
+    }
+
+    false
 }
 
 fn is_allowed_git_segment(args: &[&str], worktree_root: &Path) -> bool {
@@ -238,25 +292,48 @@ fn is_allowed_git_segment(args: &[&str], worktree_root: &Path) -> bool {
 
     let mut subcommand: Option<&str> = None;
     let mut after_double_dash = false;
+    let mut expect_digits = false;
 
     for &token in args {
-        if !after_double_dash && token == "--" {
-            after_double_dash = true;
-            continue;
-        }
-        if !after_double_dash && token.starts_with('-') {
-            if is_forbidden_git_flag(token) {
+        if expect_digits {
+            if !is_ascii_digits(token) {
                 return false;
             }
+            expect_digits = false;
             continue;
         }
+
         if subcommand.is_none() {
-            if !ALLOWED_SUBCOMMANDS.contains(&token) {
+            // Before the subcommand, only `--no-pager` is permitted; reject all
+            // other flags (including `-C`, `-c`, `--git-dir`, and `--`).
+            if token == "--no-pager" {
+                continue;
+            }
+            if token.starts_with('-') || !ALLOWED_SUBCOMMANDS.contains(&token) {
                 return false;
             }
             subcommand = Some(token);
             continue;
         }
+
+        if !after_double_dash && token == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && token.starts_with('-') {
+            if !is_allowed_git_post_flag(token, &mut expect_digits) {
+                return false;
+            }
+            continue;
+        }
+
+        if after_double_dash {
+            if !is_path_within_worktree(token, worktree_root) {
+                return false;
+            }
+            continue;
+        }
+
         // Reject absolute path operands escaping the worktree or `..` traversal.
         if token.starts_with('/') && !is_path_within_worktree(token, worktree_root) {
             return false;
@@ -269,42 +346,78 @@ fn is_allowed_git_segment(args: &[&str], worktree_root: &Path) -> bool {
         }
     }
 
-    subcommand.is_some()
+    subcommand.is_some() && !expect_digits
 }
 
-fn is_allowed_file_inspector_segment(args: &[&str], worktree_root: &Path, is_search: bool) -> bool {
+fn is_allowed_viewer_flag(exe: &str, token: &str, expect_digits: &mut bool) -> bool {
+    let expects_count_value = matches!(exe, "head" | "tail");
+    if expects_count_value && matches!(token, "-n" | "-c") {
+        *expect_digits = true;
+        return true;
+    }
+
+    if matches!(
+        token,
+        "--line-number"
+            | "--fixed-strings"
+            | "--ignore-case"
+            | "--files-with-matches"
+            | "--count"
+            | "--color=never"
+            | "--no-heading"
+            | "-n"
+            | "-l"
+            | "-c"
+            | "-w"
+            | "-a"
+            | "-i"
+            | "-v"
+            | "-F"
+            | "-E"
+            | "-H"
+            | "-q"
+            | "-s"
+    ) {
+        return true;
+    }
+
+    if expects_count_value {
+        if let Some(digits) = token
+            .strip_prefix("-n")
+            .or_else(|| token.strip_prefix("-c"))
+            .or_else(|| token.strip_prefix('-'))
+        {
+            return is_ascii_digits(digits);
+        }
+    }
+
+    false
+}
+
+fn is_allowed_viewer_segment(
+    exe: &str,
+    args: &[&str],
+    worktree_root: &Path,
+    is_search: bool,
+) -> bool {
     let mut after_double_dash = false;
     let mut saw_pattern = !is_search;
+    let mut expect_digits = false;
 
     for &token in args {
+        if expect_digits {
+            if !is_ascii_digits(token) {
+                return false;
+            }
+            expect_digits = false;
+            continue;
+        }
         if !after_double_dash && token == "--" {
             after_double_dash = true;
             continue;
         }
         if !after_double_dash && token.starts_with('-') {
-            let lower = token.to_ascii_lowercase();
-            // Reject flags that read patterns/config/files from arbitrary paths
-            // or execute preprocessor helpers.
-            if matches!(
-                lower.as_str(),
-                "-f" | "--file"
-                    | "--pre"
-                    | "--pre-glob"
-                    | "-e"
-                    | "--regexp"
-                    | "--ignore-file"
-                    | "--config"
-                    | "--files0-from"
-            ) || (lower.starts_with("-f") && lower.len() > 2)
-                || (lower.starts_with("-e") && lower.len() > 2)
-                || lower.starts_with("--file=")
-                || lower.starts_with("--pre=")
-                || lower.starts_with("--pre-glob=")
-                || lower.starts_with("--regexp=")
-                || lower.starts_with("--ignore-file=")
-                || lower.starts_with("--config=")
-                || lower.starts_with("--files0-from=")
-            {
+            if !is_allowed_viewer_flag(exe, token, &mut expect_digits) {
                 return false;
             }
             continue;
@@ -326,7 +439,7 @@ fn is_allowed_file_inspector_segment(args: &[&str], worktree_root: &Path, is_sea
         }
     }
 
-    true
+    !expect_digits
 }
 
 fn is_path_within_worktree(raw_path: &str, worktree: &Path) -> bool {
@@ -1004,6 +1117,17 @@ mod tests {
         std::fs::write(wt_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
 
         for cmd in [
+            "git grep -nOsh PATTERN -- probe.sh",
+            "git grep -iOsh PATTERN",
+            "git grep -n --open-files-in-pager=sh PATTERN",
+            "git diff -O/etc/passwd",
+            "git -cfoo=bar status",
+            "git -c core.sshCommand=evil fetch",
+            "git -C /tmp push",
+            "git grep -S foo",
+            "git diff -C",
+            "git grep -C foo bar",
+            "git grep -A",
             "git 'push' origin main",
             "'git' push origin main",
             "git \"push\" origin main",
@@ -1012,12 +1136,13 @@ mod tests {
             "git diff --output=.git HEAD",
             "git diff --output .git HEAD",
             "git diff --no-index /etc/passwd /dev/null",
+            "git diff --ext-diff HEAD",
             "cat /etc/passwd",
+            "cat -nA src/lib.rs",
+            "head -n foo src/lib.rs",
             "git status; git push origin main",
             "git status && rm tracked.c",
             "git diff | tee out.txt",
-            "git -C /tmp push",
-            "git -c core.sshCommand=evil fetch",
             "sh -c 'git status'",
             "echo $(whoami)",
             "find . -exec rm {} +",
@@ -1025,7 +1150,9 @@ mod tests {
             "python3 -c 'print(1)'",
             "git status &&",
             "/tmp/git status",
+            "rg -n --pre=sh foo",
             "rg -f /etc/passwd foo src/lib.rs",
+            "rg -ni foo src/lib.rs",
             "grep -e foo /etc/passwd",
         ] {
             let req = PermissionRequest {
@@ -1046,11 +1173,17 @@ mod tests {
 
         for cmd in [
             "git status",
+            "git --no-pager diff --stat",
             "git diff --stat",
             "git status && git diff --stat",
-            "git show HEAD",
-            "cat src/lib.rs",
-            "rg nr_pages mm/tlb.c",
+            "git show --stat HEAD",
+            "git grep -n foo -- src/lib.rs",
+            "git grep -n -C 3 foo -- src/lib.rs",
+            "git log -n 5 --oneline",
+            "git diff -U3 HEAD",
+            "cat -n src/lib.rs",
+            "head -n 20 src/lib.rs",
+            "rg -n nr_pages mm/tlb.c",
         ] {
             let req = PermissionRequest {
                 session_id: "sess-1".to_owned(),
