@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+coranto-acp = { path = "../coranto-acp" }
 coranto-core = { path = "../coranto-core" }
 coranto-db = { path = "../coranto-db" }
 serde.workspace = true

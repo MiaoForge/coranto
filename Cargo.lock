@@ -425,6 +425,7 @@ dependencies = [
 name = "coranto-guardrail"
 version = "0.1.0"
 dependencies = [
+ "coranto-acp",
  "coranto-core",
  "coranto-db",
  "serde",
