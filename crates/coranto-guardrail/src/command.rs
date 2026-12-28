@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::GuardrailViolation;
 use crate::path::{ensure_confined_path, is_worktree_git_entry};
-use crate::trailer::restricted_trailer_key;
+use crate::trailer::{restricted_trailer_key, TrailerActor, TrailerGuard};
 
 const MAX_WRAP_DEPTH: usize = 16;
 
@@ -496,53 +496,14 @@ fn inspect_argv(
             );
         }
         "xargs" => {
-            let mut j = 0usize;
-            while j < rest.len() {
-                let arg = &rest[j];
-                if arg == "--" {
-                    j += 1;
-                    break;
-                }
-                if matches!(
-                    arg.as_str(),
-                    "-a" | "-d"
-                        | "-E"
-                        | "-I"
-                        | "-L"
-                        | "-n"
-                        | "-P"
-                        | "-s"
-                        | "--arg-file"
-                        | "--delimiter"
-                        | "--eof"
-                        | "--replace"
-                        | "--max-lines"
-                        | "--max-args"
-                        | "--max-procs"
-                        | "--max-chars"
-                ) {
-                    j += 2;
-                    continue;
-                }
-                if arg.starts_with('-') && arg.len() > 1 {
-                    j += 1;
-                    continue;
-                }
-                break;
-            }
-            if j < rest.len() {
-                return inspect_argv(
-                    &rest[j..],
-                    &env_pairs,
-                    false,
-                    false,
-                    raw_display,
-                    canonical_worktree,
-                    resolved_cwd,
-                    depth + 1,
-                );
-            }
-            return Ok(());
+            return inspect_xargs(
+                rest,
+                &env_pairs,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth,
+            );
         }
         "find" => {
             return inspect_find(
@@ -1222,6 +1183,98 @@ fn inspect_sudo_wrapper(
     )
 }
 
+fn inspect_xargs(
+    args: &[String],
+    inherited_env: &[(String, String)],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    let mut j = 0usize;
+    while j < args.len() {
+        let arg = &args[j];
+        if arg == "--" {
+            j += 1;
+            break;
+        }
+        if arg == "-a" || arg == "--arg-file" {
+            let Some(file) = args.get(j + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("xargs `{arg}` requires a file path"),
+                });
+            };
+            let _ = check_flag_dir(canonical_worktree, resolved_cwd, file, "xargs -a")?;
+            j += 2;
+            continue;
+        }
+        if let Some(file) = arg
+            .strip_prefix("--arg-file=")
+            .or_else(|| arg.strip_prefix("-a"))
+        {
+            if !file.is_empty() {
+                let _ = check_flag_dir(canonical_worktree, resolved_cwd, file, "xargs -a")?;
+                j += 1;
+                continue;
+            }
+        }
+        if matches!(
+            arg.as_str(),
+            "-d" | "-E"
+                | "-I"
+                | "-L"
+                | "-n"
+                | "-P"
+                | "-s"
+                | "--delimiter"
+                | "--eof"
+                | "--replace"
+                | "--max-lines"
+                | "--max-args"
+                | "--max-procs"
+                | "--max-chars"
+        ) {
+            j += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            j += 1;
+            continue;
+        }
+        break;
+    }
+
+    if j >= args.len() {
+        // Default xargs command is `echo`; safe once any `-a` path is confined.
+        return Ok(());
+    }
+
+    let target_cmd = &args[j..];
+    let cmd_raw = &target_cmd[0];
+    let cmd_name = executable_basename(cmd_raw);
+    if split_env_assignment(cmd_raw).is_some() || is_sensitive_command_for_expansion(&cmd_name) {
+        return Err(forbidden(
+            raw_display,
+            "xargs dynamic command",
+            &format!(
+                "xargs cannot pass unverified dynamic arguments to security-sensitive command `{cmd_name}`"
+            ),
+        ));
+    }
+
+    inspect_argv(
+        target_cmd,
+        inherited_env,
+        false,
+        false,
+        raw_display,
+        canonical_worktree,
+        resolved_cwd,
+        depth + 1,
+    )
+}
+
 fn inspect_find(
     args: &[String],
     inherited_env: &[(String, String)],
@@ -1245,8 +1298,22 @@ fn inspect_find(
                     reason: format!("find {arg} is missing command or terminator (`;` or `+`)"),
                 });
             }
+            let exec_argv = &args[start..end];
+            let exec_name = executable_basename(&exec_argv[0]);
+            if (split_env_assignment(&exec_argv[0]).is_some()
+                || is_sensitive_command_for_expansion(&exec_name))
+                && exec_argv[1..].iter().any(|tok| tok.contains("{}"))
+            {
+                return Err(forbidden(
+                    raw_display,
+                    "find -exec dynamic arg",
+                    &format!(
+                        "find {arg} cannot pass dynamic `{{}}` arguments to security-sensitive command `{exec_name}`"
+                    ),
+                ));
+            }
             inspect_argv(
-                &args[start..end],
+                exec_argv,
                 inherited_env,
                 false,
                 false,
@@ -2041,8 +2108,30 @@ fn inspect_git_tag(args: &[String], raw_display: &str) -> Result<(), GuardrailVi
     Ok(())
 }
 
+fn check_git_commit_message(msg: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
+    // Also inspect literal `\n` / `\r` sequences in case a single-quoted message
+    // contains escaped line breaks alongside restricted trailers.
+    let normalized = msg.replace("\\r\\n", "\n").replace("\\n", "\n");
+    let guard = TrailerGuard::new();
+    let actor = TrailerActor::Agent {
+        provider: "agent".to_owned(),
+    };
+    let result = guard.check_text(&normalized, &actor, None, None);
+    if let Some(violation) = result.violations.first() {
+        return Err(forbidden(
+            raw_display,
+            "git commit message trailer",
+            &format!("restricted trailer in git commit message: {violation}"),
+        ));
+    }
+    Ok(())
+}
+
 fn inspect_git_commit(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
     let mut i = 0usize;
+    let mut has_message = false;
+    let mut has_amend = false;
+
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" {
@@ -2062,6 +2151,11 @@ fn inspect_git_commit(args: &[String], raw_display: &str) -> Result<(), Guardrai
                 "git commit --signoff",
                 "agent-authored Signed-off-by via --signoff is forbidden",
             ));
+        }
+        if arg == "--amend" {
+            has_amend = true;
+            i += 1;
+            continue;
         }
         if arg == "--trailer" {
             if let Some(val) = args.get(i + 1) {
@@ -2087,33 +2181,61 @@ fn inspect_git_commit(args: &[String], raw_display: &str) -> Result<(), Guardrai
             i += 1;
             continue;
         }
+        if arg == "-m" || arg == "--message" {
+            let Some(msg) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("git commit `{arg}` requires a message argument"),
+                });
+            };
+            check_git_commit_message(msg, raw_display)?;
+            has_message = true;
+            i += 2;
+            continue;
+        }
+        if let Some(msg) = arg.strip_prefix("--message=") {
+            check_git_commit_message(msg, raw_display)?;
+            has_message = true;
+            i += 1;
+            continue;
+        }
         if matches!(
             arg.as_str(),
-            "-m" | "--message"
-                | "-F"
-                | "--file"
+            "-F" | "--file"
                 | "-C"
                 | "--reuse-message"
                 | "-c"
                 | "--reedit-message"
                 | "-t"
                 | "--template"
-                | "--author"
-                | "--date"
-                | "--cleanup"
                 | "--fixup"
                 | "--squash"
-                | "--pathspec-from-file"
-                | "--untracked-files"
+        ) || arg.starts_with("--file=")
+            || arg.starts_with("--reuse-message=")
+            || arg.starts_with("--reedit-message=")
+            || arg.starts_with("--template=")
+            || arg.starts_with("--fixup=")
+            || arg.starts_with("--squash=")
+        {
+            return Err(forbidden(
+                raw_display,
+                &format!("git commit {arg}"),
+                "unchecked commit message source cannot be verified as free of restricted trailers",
+            ));
+        }
+        if matches!(
+            arg.as_str(),
+            "--author" | "--date" | "--cleanup" | "--pathspec-from-file" | "--untracked-files"
         ) {
             i += 2;
             continue;
         }
         if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            // Parse combined short options (e.g. `-aSm`, `-sS`, `-as`).
+            // Parse combined short options (e.g. `-aSm`, `-sS`, `-am`, `-amMSG`).
             // Once a value-consuming short option (`m`, `F`, `C`, `c`, `t`, `u`) is
             // reached, the remainder of the token is its option argument, not flags.
-            for ch in arg[1..].chars() {
+            let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
+            for (pos, ch) in chars {
                 if ch == 'S' {
                     return Err(forbidden(
                         raw_display,
@@ -2128,13 +2250,47 @@ fn inspect_git_commit(args: &[String], raw_display: &str) -> Result<(), Guardrai
                         "agent-authored Signed-off-by via -s is forbidden",
                     ));
                 }
-                if matches!(ch, 'm' | 'F' | 'C' | 'c' | 't' | 'u') {
+                if matches!(ch, 'F' | 'C' | 'c' | 't') {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("git commit -{ch}"),
+                        "unchecked commit message source cannot be verified as free of restricted trailers",
+                    ));
+                }
+                if ch == 'm' {
+                    let inline_msg = &arg[1 + pos + ch.len_utf8()..];
+                    if !inline_msg.is_empty() {
+                        check_git_commit_message(inline_msg, raw_display)?;
+                        has_message = true;
+                    } else {
+                        let Some(msg) = args.get(i + 1) else {
+                            return Err(GuardrailViolation::InvalidCommand {
+                                command: raw_display.to_owned(),
+                                reason: "git commit `-m` requires a message argument".to_owned(),
+                            });
+                        };
+                        check_git_commit_message(msg, raw_display)?;
+                        has_message = true;
+                        i += 1;
+                    }
+                    break;
+                }
+                if ch == 'u' {
                     break;
                 }
             }
         }
         i += 1;
     }
+
+    if has_amend && !has_message {
+        return Err(forbidden(
+            raw_display,
+            "git commit --amend",
+            "git commit --amend without an explicit verified -m message cannot be verified for restricted trailers",
+        ));
+    }
+
     Ok(())
 }
 

@@ -497,6 +497,10 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git status >/dev/null 2>&1",
         "echo '$HOME'",
         "echo $HOME",
+        "xargs wc -l",
+        "git commit -m 'normal commit message'",
+        "git commit -am 'fix typo'",
+        "git commit --allow-empty -m 'wip'",
         "bash --rcfile /dev/null -c \"cargo test\"",
         "git config --get user.name",
         "git config --list",
@@ -526,6 +530,50 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
             violation: GuardrailViolation::InvalidCommand { .. }
         }
     ));
+
+    assert!(matches!(
+        engine.evaluate(&PermissionRequest::Command(CommandInvocation::from_shell(
+            "xargs -a args.txt git",
+            wt.clone()
+        ))),
+        PermissionDecision::Deny {
+            violation: GuardrailViolation::ForbiddenCommand { .. }
+        }
+    ));
+
+    // Direct argv requests must enforce the exact same xargs and git commit trailer checks.
+    let direct_argv_denied = [
+        vec!["xargs", "git"],
+        vec![
+            "git",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "msg",
+            "-m",
+            "Signed-off-by: Agent <a@b>",
+        ],
+        vec!["git", "commit", "-m", "fix\n\nTested-by: Agent <a@b>"],
+        vec!["git", "commit", "-F", "msg.txt"],
+        vec!["git", "commit", "-C", "HEAD"],
+        vec!["git", "commit", "-c", "HEAD"],
+        vec!["git", "commit", "-t", "tmpl.txt"],
+    ];
+    for argv in direct_argv_denied {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for direct argv {argv:?}"
+        );
+    }
 
     // Regression: `b4 -C/outside send` is blocked as PathEscape (before subcommand).
     let b4_escape = PermissionRequest::Command(CommandInvocation::from_shell(
@@ -596,6 +644,23 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "eval \"$var\"",
         "cd $dir",
         "git -C $dir status",
+        // Codex PR #50 P1 findings (round 2): xargs dynamic args & git commit message trailers
+        "printf 'push origin main' | xargs git",
+        "xargs -I{} git {} origin main",
+        "xargs -a args.txt git",
+        "xargs sh -c",
+        "find . -exec git {} origin main \\;",
+        "git commit --allow-empty -m msg -m 'Signed-off-by: Agent <a@b>'",
+        "git commit -m 'fix\\n\\nTested-by: Agent <a@b>'",
+        "git commit -am'Signed-off-by: Agent <a@b>'",
+        "git commit --message='Signed-off-by: Agent <a@b>'",
+        "git commit -m'Signed-off-by: Agent <a@b>'",
+        "git commit -F msg.txt",
+        "git commit --file=msg.txt",
+        "git commit -t tmpl.txt",
+        "git commit -C HEAD",
+        "git commit -c HEAD",
+        "git commit --amend",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -629,6 +694,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         format!("echo x &> {}/all.log", outside.display()),
         "cat < $SECRET".to_owned(),
         "echo x > $OUT".to_owned(),
+        format!("xargs -a {}/args.txt wc -l", outside.display()),
     ];
     for cmd in r2_path_escapes {
         let req =
