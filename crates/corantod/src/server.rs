@@ -15,8 +15,10 @@ use coranto_cli::CliRunner;
 use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
@@ -54,7 +56,6 @@ pub struct DaemonHandle {
     static_assets_available: bool,
     bootstrap_secret: String,
     shutdown: CancellationToken,
-    shutdown_grace: Duration,
     cli_runner: CliRunner,
     server_task: JoinHandle<Result<(), std::io::Error>>,
 }
@@ -85,18 +86,13 @@ impl DaemonHandle {
     /// Initiates graceful shutdown for HTTP connections, open WebSockets, and any
     /// active child process groups managed by `CliRunner`. Stalled HTTP connections
     /// (such as incomplete request bodies) are aborted once `shutdown_grace` elapses.
-    pub async fn shutdown(mut self) -> Result<(), DaemonError> {
+    pub async fn shutdown(self) -> Result<(), DaemonError> {
         self.shutdown.cancel();
         self.cli_runner.shutdown().await;
-        match tokio::time::timeout(self.shutdown_grace, &mut self.server_task).await {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(err))) => Err(DaemonError::Io(err)),
-            Ok(Err(join_err)) => Err(DaemonError::ServerJoin(join_err)),
-            Err(_) => {
-                self.server_task.abort();
-                let _ = self.server_task.await;
-                Ok(())
-            }
+        match self.server_task.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(DaemonError::Io(err)),
+            Err(join_err) => Err(DaemonError::ServerJoin(join_err)),
         }
     }
 }
@@ -148,12 +144,9 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let router = build_router(state);
     let server_shutdown = shutdown.clone();
+    let shutdown_grace = config.shutdown_grace;
     let server_task = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async move {
-                server_shutdown.cancelled().await;
-            })
-            .await
+        serve_with_tracked_connections(listener, router, server_shutdown, shutdown_grace).await
     });
 
     Ok(DaemonHandle {
@@ -161,10 +154,68 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         static_assets_available,
         bootstrap_secret,
         shutdown,
-        shutdown_grace: config.shutdown_grace,
         cli_runner,
         server_task,
     })
+}
+
+async fn serve_with_tracked_connections(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+    shutdown_grace: Duration,
+) -> Result<(), std::io::Error> {
+    let mut connections = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                let (stream, _remote) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) if is_transient_accept_error(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+                let service = TowerToHyperService::new(router.clone());
+                let conn_shutdown = shutdown.clone();
+                connections.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let mut conn = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .with_upgrades();
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = conn_shutdown.cancelled() => {
+                            Pin::new(&mut conn).graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    drop(listener);
+
+    let _ = tokio::time::timeout(shutdown_grace, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+
+    Ok(())
+}
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
 }
 
 /// Constructs the complete Axum router with Host/Origin guards, API routes,

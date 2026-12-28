@@ -903,6 +903,22 @@ async fn shutdown_returns_despite_incomplete_http_request_body() {
         .await
         .expect("shutdown task join")
         .expect("shutdown must return once shutdown_grace elapses");
+
+    // Verify the stalled connection task was actually aborted and the peer sees EOF/error
+    // rather than an HTTP response if it tries to finish sending the body.
+    let _ = stalled.write_all(&vec![b' '; 1024]).await;
+    let mut resp = Vec::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(2), stalled.read_to_end(&mut resp))
+        .await
+        .expect("stalled socket must close after shutdown");
+    match read_res {
+        Ok(0) => {}
+        Err(_) => {}
+        Ok(n) => panic!(
+            "aborted connection must not produce an HTTP response after shutdown (got {n} bytes: {})",
+            String::from_utf8_lossy(&resp)
+        ),
+    }
     drop(stalled);
 }
 
