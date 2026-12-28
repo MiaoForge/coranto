@@ -31,6 +31,9 @@ export interface ReplyTarget {
   revision: string;
   floorId: string;
   authorLabel: string;
+  /** Monotonic token assigned by `setReplyTarget` so ReplyTab consumes each
+   * explicit reply action strictly once across tab switches and remounts. */
+  nonce?: number;
   targetMessageId?: string;
   replyToAddress?: string;
   subject?: string;
@@ -84,6 +87,7 @@ export const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; ke
 
 let nextJumpNonce = 1;
 let nextNavNonce = 1;
+let nextReplyTargetNonce = 1;
 
 export interface UiState {
   selectedView: InboxView;
@@ -318,7 +322,12 @@ export const useUiStore = create<UiState>((set) => ({
       delete next[itemId];
       return { replyDraftAttachments: next };
     }),
-  setReplyTarget: (target) => set({ replyTarget: target }),
+  setReplyTarget: (target) =>
+    set({
+      replyTarget: target
+        ? { ...target, nonce: nextReplyTargetNonce++ }
+        : null,
+    }),
   clearReplyTarget: () => set({ replyTarget: null }),
   setDrawerCollapsed: (collapsed) => set({ drawerCollapsed: collapsed }),
   toggleDrawer: () =>

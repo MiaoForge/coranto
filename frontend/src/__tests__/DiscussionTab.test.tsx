@@ -383,8 +383,28 @@ function installMock(
   items: InboxItemSummaryDto[],
   overrides?: { mlDetail?: ItemDetailResponse },
 ) {
-  vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input.toString();
+    if (url.endsWith("/draft") && (!init?.method || init.method === "GET")) {
+      return jsonResponse({ draft: null });
+    }
+    if (url.endsWith("/draft") && init?.method === "PUT") {
+      return jsonResponse({
+        draft: {
+          id: "reply-draft:x",
+          item_id: "x",
+          protocol: url.includes("pr-") ? "github_pr" : "mailing_list",
+          to: [],
+          cc: [],
+          body_text: "",
+          inline_comments: [],
+          trim_context: !url.includes("pr-"),
+          trailers: [],
+          updated_at: 1,
+        },
+        audit_id: 1,
+      });
+    }
     if (url === "/api/v1/auth/session") {
       return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
     }
@@ -670,10 +690,12 @@ describe("Discussion tab (M1.5b)", () => {
     await user.click(screen.getByRole("button", { name: "讨论" }));
     const palmerFloor = (await screen.findByText("Palmer")).closest("article")!;
     await user.click(within(palmerFloor).getByRole("button", { name: "回复" }));
-    const replyTargetBox = await screen.findByLabelText("当前回复目标");
-    expect(replyTargetBox).toHaveTextContent("palmer@example.org");
-    expect(replyTargetBox).toHaveTextContent("reply-1@e");
-    expect(replyTargetBox).toHaveTextContent("Re: [PATCH v2 0/2] tlbflush cleanup");
+    const toInput = await screen.findByLabelText("To");
+    expect(toInput).toHaveValue("palmer@example.org");
+    expect(screen.getByLabelText("In-Reply-To")).toHaveValue("reply-1@e");
+    expect(screen.getByLabelText("Subject")).toHaveValue(
+      "Re: [PATCH v2 0/2] tlbflush cleanup",
+    );
 
     // Simulate item revision updating v2 -> v3: stale reply target clears cleanly.
     qc.setQueryData(["item", "ml-1"], {
@@ -681,7 +703,7 @@ describe("Discussion tab (M1.5b)", () => {
       item: { ...ML_ITEM, latest_revision: "v3" },
     });
     await waitFor(() => {
-      expect(screen.queryByLabelText("当前回复目标")).not.toBeInTheDocument();
+      expect(useUiStore.getState().replyTarget).toBeNull();
     });
   });
 
@@ -725,10 +747,12 @@ describe("Discussion tab (M1.5b)", () => {
     await user.click(screen.getByRole("button", { name: "讨论" }));
     const bobFloor = (await screen.findByText("Check bounds here.")).closest("article")!;
     await user.click(within(bobFloor).getByRole("button", { name: "回复" }));
-    const targetBox = await screen.findByLabelText("当前回复目标");
-    expect(targetBox).toHaveTextContent("@bob");
-    expect(targetBox).toHaveTextContent("thread-9");
-    expect(targetBox).toHaveTextContent("src/mask.rs:10-12 (old)");
+    expect(await screen.findByText("回复对象：@bob")).toBeInTheDocument();
+    expect(useUiStore.getState().replyTarget?.threadId).toBe("thread-9");
+    expect(useUiStore.getState().replyTarget?.filePath).toBe("src/mask.rs");
+    expect(useUiStore.getState().replyTarget?.startLine).toBe(10);
+    expect(useUiStore.getState().replyTarget?.endLine).toBe(12);
+    expect(useUiStore.getState().replyTarget?.side).toBe("old");
   });
 
   it("waits cleanly for delayed /diff response and then scrolls and flashes the exact line", async () => {

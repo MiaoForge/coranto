@@ -62,6 +62,10 @@ use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handle
 use crate::handlers_outbound_github::{
     list_github_review_submissions_handler, submit_github_pr_review_handler,
 };
+use crate::handlers_reply::{
+    delete_reply_draft_handler, dry_run_reply_draft_handler, get_reply_draft_handler,
+    put_reply_draft_handler,
+};
 use crate::handlers_worktree::{
     delete_worktree_handler, list_worktrees_handler, prepare_worktree_handler,
 };
@@ -432,6 +436,16 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/items/:item_id/discussion",
             get(get_item_discussion_handler),
+        )
+        .route(
+            "/items/:item_id/draft",
+            get(get_reply_draft_handler)
+                .put(put_reply_draft_handler)
+                .delete(delete_reply_draft_handler),
+        )
+        .route(
+            "/items/:item_id/draft/dry-run",
+            post(dry_run_reply_draft_handler),
         )
         .route("/items/:item_id/triage", post(mutate_triage_handler))
         .route("/items/:item_id/role", patch(update_item_role_handler))

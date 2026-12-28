@@ -10,8 +10,12 @@ import type {
   CreateSubscriptionRequest,
   DaemonHealth,
   DaemonInfo,
+  DeleteReplyDraftResponse,
   DiffContextResponse,
   DiffContextSide,
+  DraftDryRunRequest,
+  DraftDryRunResponse,
+  GetReplyDraftResponse,
   InboxListResponse,
   InboxTriageFilter,
   InboxView,
@@ -22,6 +26,8 @@ import type {
   PrepareWorktreeRequest,
   RangeDiffResponse,
   RepositoryDto,
+  SaveReplyDraftRequest,
+  SaveReplyDraftResponse,
   SessionInfo,
   SetFileViewedRequest,
   SetFileViewedResponse,
@@ -51,7 +57,10 @@ import {
   decodeBuildRunListResponse,
   decodeDaemonHealth,
   decodeDaemonInfo,
+  decodeDeleteReplyDraftResponse,
   decodeDiffContextResponse,
+  decodeDraftDryRunResponse,
+  decodeGetReplyDraftResponse,
   decodeInboxListResponse,
   decodeItemDetailResponse,
   decodeItemDiffResponse,
@@ -60,6 +69,7 @@ import {
   decodeRangeDiffResponse,
   decodeRepository,
   decodeRepositoryList,
+  decodeSaveReplyDraftResponse,
   decodeSessionInfo,
   decodeSetFileViewedResponse,
   decodeStateExport,
@@ -442,6 +452,46 @@ export class CorantoApiClient {
       "PUT",
       `/items/${encodeURIComponent(itemId)}/viewed`,
       decodeSetFileViewedResponse,
+      payload,
+    );
+  }
+
+  getReplyDraft(itemId: string): Promise<GetReplyDraftResponse> {
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/draft`,
+      decodeGetReplyDraftResponse,
+    );
+  }
+
+  saveReplyDraft(
+    itemId: string,
+    payload: SaveReplyDraftRequest,
+  ): Promise<SaveReplyDraftResponse> {
+    return this.requestJson(
+      "PUT",
+      `/items/${encodeURIComponent(itemId)}/draft`,
+      decodeSaveReplyDraftResponse,
+      payload,
+    );
+  }
+
+  deleteReplyDraft(itemId: string): Promise<DeleteReplyDraftResponse> {
+    return this.requestJson(
+      "DELETE",
+      `/items/${encodeURIComponent(itemId)}/draft`,
+      decodeDeleteReplyDraftResponse,
+    );
+  }
+
+  dryRunReplyDraft(
+    itemId: string,
+    payload: DraftDryRunRequest = { options: { allow_human_signed_off_by: false, allow_human_tested_by: false } },
+  ): Promise<DraftDryRunResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/draft/dry-run`,
+      decodeDraftDryRunResponse,
       payload,
     );
   }

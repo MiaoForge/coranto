@@ -1364,6 +1364,86 @@ pub async fn list_audit_logs(pool: &SqlitePool) -> Result<Vec<AuditLogRecord>, D
     Ok(out)
 }
 
+pub async fn get_latest_draft_for_item(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Option<DraftRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+               subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
+               trim_context, trailers_json, updated_at
+        FROM drafts
+        WHERE item_id = ?1
+        ORDER BY updated_at DESC, id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some(row) => {
+            let protocol_raw: String = row.try_get("protocol")?;
+            let trim_context: i64 = row.try_get("trim_context")?;
+            Ok(Some(DraftRecord {
+                id: row.try_get("id")?,
+                item_id: row.try_get("item_id")?,
+                protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+                target_revision: row.try_get("target_revision")?,
+                target_message_id: row.try_get("target_message_id")?,
+                reply_to_addr: row.try_get("reply_to_addr")?,
+                subject: row.try_get("subject")?,
+                to_json: row.try_get("to_json")?,
+                cc_json: row.try_get("cc_json")?,
+                review_decision: row.try_get("review_decision")?,
+                body_text: row.try_get("body_text")?,
+                inline_comments_json: row.try_get("inline_comments_json")?,
+                trim_context: trim_context != 0,
+                trailers_json: row.try_get("trailers_json")?,
+                updated_at: row.try_get("updated_at")?,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Atomically deletes all drafts for `item_id` and records a `human_draft_edit`
+/// entry in `audit_log` when at least one row was deleted.
+pub async fn delete_drafts_for_item_with_audit(
+    pool: &SqlitePool,
+    item_id: &str,
+    actor: &str,
+    now_unix_secs: i64,
+    payload_json: &str,
+) -> Result<(u64, Option<i64>), DbError> {
+    let mut tx = pool.begin().await?;
+    let res = sqlx::query("DELETE FROM drafts WHERE item_id = ?1")
+        .bind(item_id)
+        .execute(&mut *tx)
+        .await?;
+    let deleted = res.rows_affected();
+    let audit_id = if deleted > 0 {
+        let id = append_audit_log_tx(
+            &mut tx,
+            &NewAuditLogEntry {
+                created_at: now_unix_secs,
+                actor: actor.to_owned(),
+                event_type: AuditEventKind::HumanDraftEdit,
+                item_id: Some(item_id.to_owned()),
+                payload_json: payload_json.to_owned(),
+            },
+        )
+        .await?;
+        Some(id)
+    } else {
+        None
+    };
+    tx.commit().await?;
+    Ok((deleted, audit_id))
+}
+
 /// Atomically upserts a draft and records a paired `human_draft_edit` entry in `audit_log`.
 pub async fn save_draft_with_audit(
     pool: &SqlitePool,

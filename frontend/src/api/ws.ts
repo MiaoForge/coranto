@@ -20,6 +20,7 @@ export const queryKeys = {
   itemPrefix: ["item"] as const,
   itemDetail: (itemId: string) => ["item", itemId] as const,
   itemDiscussion: (itemId: string) => ["discussion", itemId] as const,
+  itemDraft: (itemId: string) => ["draft", itemId] as const,
   itemDiff: (itemId: string, revision?: string | null) =>
     revision ? (["diff", itemId, revision] as const) : (["diff", itemId] as const),
   rangeDiff: (

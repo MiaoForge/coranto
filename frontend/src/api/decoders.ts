@@ -21,6 +21,7 @@ import type {
   BuildRunListResponse,
   DaemonHealth,
   DaemonInfo,
+  DeleteReplyDraftResponse,
   DiffContextLineDto,
   DiffContextResponse,
   DiffContextSide,
@@ -30,6 +31,8 @@ import type {
   DiffLineDto,
   DiffLineKind,
   DiscussionMessageDto,
+  DraftDryRunResponse,
+  DraftInlineCommentDto,
   ExportBuildRecipeDto,
   ExportDraftDto,
   ExportRepositoryDto,
@@ -38,21 +41,31 @@ import type {
   ExportTriageOverrideDto,
   ExportViewedFileDto,
   FileLineRef,
+  GetReplyDraftResponse,
+  GithubDiffSide,
+  GithubReviewDecision,
   InboxItemSummaryDto,
   InboxListResponse,
   ItemDetailResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
   ItemRole,
+  MailTrailer,
   NavigationTargetDto,
+  OutboundActionKind,
+  OutboundPayloadDto,
   PinnedRepoTileDto,
   PinnedRepoTilesResponse,
+  PreSendIssueDto,
+  PreSendIssueSeverity,
   ProtocolKind,
   PtyServerFrame,
   RangeDiffEntryDto,
   RangeDiffEntryStatus,
   RangeDiffResponse,
+  ReplyDraftDto,
   RepositoryDto,
+  SaveReplyDraftResponse,
   SessionInfo,
   SetFileViewedResponse,
   StateExportDto,
@@ -1701,4 +1714,259 @@ export function decodePtyServerFrame(value: unknown): PtyServerFrame | null {
   } catch {
     return null;
   }
+}
+
+function reqStringArray(value: unknown, label: string): string[] {
+  return reqArray(value, label, (item, itemLabel) => {
+    if (typeof item !== "string") {
+      throw new Error(`Expected string at ${itemLabel}`);
+    }
+    return item;
+  });
+}
+
+function decodeGithubDiffSide(value: unknown, label: string): GithubDiffSide {
+  if (value === "LEFT" || value === "RIGHT") {
+    return value;
+  }
+  throw new Error(`Invalid GithubDiffSide at ${label}`);
+}
+
+function decodeGithubReviewDecision(
+  value: unknown,
+  label: string,
+): GithubReviewDecision {
+  if (value === "comment" || value === "approve" || value === "request_changes") {
+    return value;
+  }
+  throw new Error(`Invalid GithubReviewDecision at ${label}`);
+}
+
+function decodeOutboundActionKind(
+  value: unknown,
+  label: string,
+): OutboundActionKind {
+  if (
+    value === "mailing_list_reply" ||
+    value === "mailing_list_series" ||
+    value === "github_pr_review"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid OutboundActionKind at ${label}`);
+}
+
+function decodePreSendIssueSeverity(
+  value: unknown,
+  label: string,
+): PreSendIssueSeverity {
+  if (value === "error" || value === "warning") {
+    return value;
+  }
+  throw new Error(`Invalid PreSendIssueSeverity at ${label}`);
+}
+
+function decodePreSendIssue(value: unknown, label: string): PreSendIssueDto {
+  const obj = asRecord(value, label);
+  return {
+    code: reqString(obj, "code", label),
+    field: reqString(obj, "field", label),
+    severity: decodePreSendIssueSeverity(obj.severity, `${label}.severity`),
+    message: reqString(obj, "message", label),
+  };
+}
+
+function decodeMailTrailer(value: unknown, label: string): MailTrailer {
+  const obj = asRecord(value, label);
+  return {
+    key: reqString(obj, "key", label),
+    value: reqString(obj, "value", label),
+  };
+}
+
+function decodeDraftInlineComment(
+  value: unknown,
+  label: string,
+): DraftInlineCommentDto {
+  const obj = asRecord(value, label);
+  return {
+    id: optString(obj, "id", label),
+    file_path: reqString(obj, "file_path", label),
+    diff_side: decodeGithubDiffSide(obj.diff_side, `${label}.diff_side`),
+    start_line: reqNumber(obj, "start_line", label),
+    end_line: optNumber(obj, "end_line", label),
+    body: reqString(obj, "body", label),
+    origin: optString(obj, "origin", label),
+    source_label: optString(obj, "source_label", label),
+    thread_id: optString(obj, "thread_id", label),
+    patch_index: optNumber(obj, "patch_index", label),
+    message_id: optString(obj, "message_id", label),
+    user_edited:
+      obj.user_edited === undefined || obj.user_edited === null
+        ? undefined
+        : reqBoolean(obj, "user_edited", label),
+  };
+}
+
+export function decodeReplyDraftDto(
+  value: unknown,
+  label = "ReplyDraftDto",
+): ReplyDraftDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    item_id: reqString(obj, "item_id", label),
+    protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
+    target_revision: optString(obj, "target_revision", label),
+    target_message_id: optString(obj, "target_message_id", label),
+    reply_to_addr: optString(obj, "reply_to_addr", label),
+    subject: optString(obj, "subject", label),
+    to: reqStringArray(obj.to, `${label}.to`),
+    cc: reqStringArray(obj.cc, `${label}.cc`),
+    review_decision:
+      obj.review_decision === undefined || obj.review_decision === null
+        ? undefined
+        : decodeGithubReviewDecision(
+            obj.review_decision,
+            `${label}.review_decision`,
+          ),
+    body_text: reqString(obj, "body_text", label),
+    quote_block: optString(obj, "quote_block", label),
+    manual_body: optString(obj, "manual_body", label),
+    closing_note: optString(obj, "closing_note", label),
+    inline_comments: reqArray(
+      obj.inline_comments,
+      `${label}.inline_comments`,
+      decodeDraftInlineComment,
+    ),
+    dismissed_inline_ids:
+      obj.dismissed_inline_ids === undefined || obj.dismissed_inline_ids === null
+        ? []
+        : reqStringArray(obj.dismissed_inline_ids, `${label}.dismissed_inline_ids`),
+    trim_context: reqBoolean(obj, "trim_context", label),
+    trailers: reqArray(obj.trailers, `${label}.trailers`, decodeMailTrailer),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+export function decodeGetReplyDraftResponse(
+  value: unknown,
+): GetReplyDraftResponse {
+  const obj = asRecord(value, "GetReplyDraftResponse");
+  return {
+    draft:
+      obj.draft === undefined || obj.draft === null
+        ? undefined
+        : decodeReplyDraftDto(obj.draft, "GetReplyDraftResponse.draft"),
+  };
+}
+
+export function decodeSaveReplyDraftResponse(
+  value: unknown,
+): SaveReplyDraftResponse {
+  const obj = asRecord(value, "SaveReplyDraftResponse");
+  return {
+    draft: decodeReplyDraftDto(obj.draft, "SaveReplyDraftResponse.draft"),
+    audit_id: reqNumber(obj, "audit_id", "SaveReplyDraftResponse"),
+  };
+}
+
+export function decodeDeleteReplyDraftResponse(
+  value: unknown,
+): DeleteReplyDraftResponse {
+  const obj = asRecord(value, "DeleteReplyDraftResponse");
+  return {
+    deleted: reqBoolean(obj, "deleted", "DeleteReplyDraftResponse"),
+    audit_id: optNumber(obj, "audit_id", "DeleteReplyDraftResponse"),
+  };
+}
+
+function decodeOutboundPayload(
+  value: unknown,
+  label = "OutboundPayloadDto",
+): OutboundPayloadDto {
+  const obj = asRecord(value, label);
+  const kind = reqString(obj, "kind", label);
+  if (kind === "mailing_list_reply") {
+    return {
+      kind,
+      item_id: reqString(obj, "item_id", label),
+      subject: reqString(obj, "subject", label),
+      in_reply_to: optString(obj, "in_reply_to", label),
+      references: reqStringArray(obj.references, `${label}.references`),
+      to: reqStringArray(obj.to, `${label}.to`),
+      cc: reqStringArray(obj.cc, `${label}.cc`),
+      body_72col: reqString(obj, "body_72col", label),
+      trailers: reqArray(obj.trailers, `${label}.trailers`, decodeMailTrailer),
+      target_revision: optString(obj, "target_revision", label),
+    };
+  }
+  if (kind === "mailing_list_series") {
+    return {
+      kind,
+      item_id: reqString(obj, "item_id", label),
+      cover_letter: optString(obj, "cover_letter", label),
+      patches: reqArray(obj.patches, `${label}.patches`, (p, pl) => {
+        const po = asRecord(p, pl);
+        return {
+          index: reqNumber(po, "index", pl),
+          subject: reqString(po, "subject", pl),
+          body: reqString(po, "body", pl),
+        };
+      }),
+      to: reqStringArray(obj.to, `${label}.to`),
+      cc: reqStringArray(obj.cc, `${label}.cc`),
+      trailers: reqArray(obj.trailers, `${label}.trailers`, decodeMailTrailer),
+      target_revision: optString(obj, "target_revision", label),
+    };
+  }
+  if (kind === "github_pr_review") {
+    return {
+      kind,
+      item_id: reqString(obj, "item_id", label),
+      repo_slug: reqString(obj, "repo_slug", label),
+      pr_number: reqNumber(obj, "pr_number", label),
+      head_sha: reqString(obj, "head_sha", label),
+      decision: decodeGithubReviewDecision(obj.decision, `${label}.decision`),
+      summary: reqString(obj, "summary", label),
+      inline_comments: reqArray(
+        obj.inline_comments,
+        `${label}.inline_comments`,
+        (c, cl) => {
+          const co = asRecord(c, cl);
+          return {
+            file_path: reqString(co, "file_path", cl),
+            diff_side: decodeGithubDiffSide(co.diff_side, `${cl}.diff_side`),
+            start_line: reqNumber(co, "start_line", cl),
+            end_line: optNumber(co, "end_line", cl),
+            body: reqString(co, "body", cl),
+          };
+        },
+      ),
+    };
+  }
+  throw new Error(`Invalid OutboundPayloadDto.kind: ${kind}`);
+}
+
+export function decodeDraftDryRunResponse(value: unknown): DraftDryRunResponse {
+  const obj = asRecord(value, "DraftDryRunResponse");
+  return {
+    ok: reqBoolean(obj, "ok", "DraftDryRunResponse"),
+    protocol: decodeProtocolKind(obj.protocol, "DraftDryRunResponse.protocol"),
+    action_kind: decodeOutboundActionKind(
+      obj.action_kind,
+      "DraftDryRunResponse.action_kind",
+    ),
+    payload_sha256: reqString(obj, "payload_sha256", "DraftDryRunResponse"),
+    dry_run_audit_id: reqNumber(obj, "dry_run_audit_id", "DraftDryRunResponse"),
+    preview_text: reqString(obj, "preview_text", "DraftDryRunResponse"),
+    payload: decodeOutboundPayload(obj.payload, "DraftDryRunResponse.payload"),
+    errors: reqArray(obj.errors, "DraftDryRunResponse.errors", decodePreSendIssue),
+    warnings: reqArray(
+      obj.warnings,
+      "DraftDryRunResponse.warnings",
+      decodePreSendIssue,
+    ),
+    read_only_notice: reqString(obj, "read_only_notice", "DraftDryRunResponse"),
+  };
 }
