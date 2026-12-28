@@ -371,6 +371,20 @@ fn inspect_argv(
     let cmd_name = executable_basename(cmd_raw);
     let rest = &argv[idx + 1..];
 
+    // A worktree executable must not inherit a system command's policy
+    // just because it has the same basename.
+    if cmd_raw != &cmd_name
+        && !["/bin/", "/usr/bin/"]
+            .iter()
+            .any(|prefix| cmd_raw.strip_prefix(prefix) == Some(cmd_name.as_str()))
+    {
+        return Err(forbidden(
+            raw_display,
+            cmd_raw,
+            "unsupported executable path",
+        ));
+    }
+
     // Unwrap common shell and process wrappers.
     match cmd_name.as_str() {
         // Reject unsupported shell control-flow keywords and compound constructs
@@ -405,12 +419,12 @@ fn inspect_argv(
                 depth + 1,
             );
         }
-        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "ash" | "csh" | "tcsh" | "fish" => {
             return inspect_shell_wrapper(
+                &cmd_name,
                 rest,
                 &env_pairs,
-                piped_in,
-                has_stdin_redir,
+                piped_in || has_stdin_redir,
                 raw_display,
                 canonical_worktree,
                 resolved_cwd,
@@ -418,20 +432,7 @@ fn inspect_argv(
             );
         }
         "busybox" => {
-            if let Some((first, tail)) = rest.split_first() {
-                let applet = executable_basename(first);
-                if matches!(applet.as_str(), "sh" | "ash") {
-                    return inspect_shell_wrapper(
-                        tail,
-                        &env_pairs,
-                        piped_in,
-                        has_stdin_redir,
-                        raw_display,
-                        canonical_worktree,
-                        resolved_cwd,
-                        depth,
-                    );
-                }
+            if !rest.is_empty() {
                 return inspect_argv(
                     rest,
                     &env_pairs,
@@ -457,23 +458,12 @@ fn inspect_argv(
                 depth,
             );
         }
-        "eval" => {
-            let mut j = 0usize;
-            if rest.first().map(String::as_str) == Some("--") {
-                j = 1;
-            }
-            if j < rest.len() {
-                let joined = rest[j..].join(" ");
-                return inspect_shell_string(
-                    &joined,
-                    &env_pairs,
-                    raw_display,
-                    canonical_worktree,
-                    resolved_cwd,
-                    depth + 1,
-                );
-            }
-            return Ok(());
+        "eval" | "source" | "." => {
+            return Err(forbidden(
+                raw_display,
+                &cmd_name,
+                "dynamic shell evaluation is forbidden",
+            ));
         }
         "command" => {
             let mut j = 0usize;
@@ -1092,8 +1082,6 @@ fn inspect_file_command_or_fallback(
         name if is_response_file_tool(name) =>
             inspect_fallback_operands(name, args, canonical_worktree, resolved_cwd, raw_display),
         _ => {
-            // Preserve specific path denials in the audit record.
-            inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display)?;
             Err(forbidden(raw_display, cmd_name, "no command policy for this executable"))
         }
     }
@@ -3532,141 +3520,65 @@ fn looks_like_git_entry(val: &str) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn inspect_shell_wrapper(
+    shell: &str,
     args: &[String],
     inherited_env: &[(String, String)],
-    piped_in: bool,
-    has_stdin_redir: bool,
+    stdin_supplied: bool,
     raw_display: &str,
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     depth: usize,
 ) -> Result<(), GuardrailViolation> {
-    let mut i = 0usize;
-    let mut has_c = false;
-    let mut saw_unknown_opt = false;
-
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            i += 1;
-            break;
-        }
-        if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
-            i += 2;
-            continue;
-        }
-        if matches!(arg.as_str(), "--rcfile" | "--init-file") {
-            let Some(rc_path) = args.get(i + 1) else {
-                return Err(GuardrailViolation::InvalidCommand {
-                    command: raw_display.to_owned(),
-                    reason: format!("shell option `{arg}` requires a file path"),
-                });
-            };
-            if rc_path != "/dev/null" {
-                return Err(forbidden(
-                    raw_display,
-                    arg,
-                    "loading external shell startup files via --rcfile/--init-file is forbidden for agents",
-                ));
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(rc_path) = arg
-            .strip_prefix("--rcfile=")
-            .or_else(|| arg.strip_prefix("--init-file="))
+    let reject = || {
+        forbidden(
+            raw_display,
+            shell,
+            "expected a supported -c invocation with one inline command",
+        )
+    };
+    // Work backwards from the only script operand. Never treat a filename,
+    // stdin or trailing positional arguments as an inspected program.
+    let [options @ .., command_flag, script] = args else {
+        return Err(reject());
+    };
+    if stdin_supplied || script.trim().is_empty() || script.starts_with(['-', '+']) {
+        return Err(reject());
+    }
+    if matches!(shell, "csh" | "tcsh" | "fish") {
+        // These dialects are not parsed by the POSIX tokenizer. Limit them
+        // to a single plain command with literal words.
+        if !options.is_empty()
+            || command_flag != "-c"
+            || !script
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" _-./".contains(&b))
         {
-            if rc_path != "/dev/null" {
-                return Err(forbidden(
-                    raw_display,
-                    "--rcfile/--init-file",
-                    "loading external shell startup files via --rcfile/--init-file is forbidden for agents",
-                ));
+            return Err(reject());
+        }
+    } else {
+        if !matches!(
+            command_flag.as_str(),
+            "-c" | "-ec" | "-uc" | "-euc" | "-uec"
+        ) {
+            return Err(reject());
+        }
+        let mut options = options.iter();
+        while let Some(option) = options.next() {
+            match option.as_str() {
+                "-e" | "-u" | "-eu" | "-ue" => {}
+                "-o" if options.next().map(String::as_str) == Some("pipefail") => {}
+                _ => return Err(reject()),
             }
-            i += 1;
-            continue;
         }
-        if arg == "-c" {
-            has_c = true;
-            i += 1;
-            continue;
-        }
-        if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("--") {
-            let flags = &arg[1..];
-            let mut o_count = 0usize;
-            for ch in flags.chars() {
-                match ch {
-                    'c' => has_c = true,
-                    'o' | 'O' => o_count += 1,
-                    'a' | 'b' | 'e' | 'f' | 'h' | 'i' | 'k' | 'l' | 'm' | 'n' | 'p' | 'r' | 's'
-                    | 't' | 'u' | 'v' | 'x' | 'B' | 'C' | 'E' | 'H' | 'P' | 'T' | 'D' => {}
-                    _ => saw_unknown_opt = true,
-                }
-            }
-            i += 1 + o_count;
-            continue;
-        }
-        if arg.starts_with('+') && arg.len() > 1 && !arg.starts_with("++") {
-            let flags = &arg[1..];
-            let o_count = flags.chars().filter(|ch| matches!(ch, 'o' | 'O')).count();
-            i += 1 + o_count;
-            continue;
-        }
-        if arg.starts_with("--") {
-            if !matches!(
-                arg.as_str(),
-                "--login"
-                    | "--noprofile"
-                    | "--norc"
-                    | "--posix"
-                    | "--restricted"
-                    | "--noediting"
-                    | "--verbose"
-                    | "--debugger"
-            ) {
-                saw_unknown_opt = true;
-            }
-            i += 1;
-            continue;
-        }
-        break;
     }
-
-    if has_c {
-        if saw_unknown_opt {
-            return Err(GuardrailViolation::InvalidCommand {
-                command: raw_display.to_owned(),
-                reason: "unrecognized shell option combined with -c cannot be verified safely"
-                    .to_owned(),
-            });
-        }
-        let Some(script) = args.get(i) else {
-            return Err(GuardrailViolation::InvalidCommand {
-                command: raw_display.to_owned(),
-                reason: "shell -c invocation missing command string".to_owned(),
-            });
-        };
-        return inspect_shell_string(
-            script,
-            inherited_env,
-            raw_display,
-            canonical_worktree,
-            resolved_cwd,
-            depth + 1,
-        );
-    }
-
-    // Reject piping or stdin redirection into an interactive shell (`echo ... | sh`,
-    // `bash <<< ...`, `sh < file`) because its executed commands cannot be statically verified.
-    if piped_in || has_stdin_redir {
-        return Err(forbidden(
-            raw_display,
-            "piped/redirected shell",
-            "piping or redirecting stdin into a shell interpreter bypasses command inspection",
-        ));
-    }
-
-    Ok(())
+    inspect_shell_string(
+        script,
+        inherited_env,
+        raw_display,
+        canonical_worktree,
+        resolved_cwd,
+        depth + 1,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6046,6 +5958,10 @@ fn is_sensitive_command_for_expansion(cmd_name: &str) -> bool {
             | "zsh"
             | "ksh"
             | "ash"
+            | "mksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
             | "busybox"
             | "eval"
             | "env"

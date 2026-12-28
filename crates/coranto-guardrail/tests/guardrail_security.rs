@@ -225,6 +225,9 @@ fn gate1_blocks_direct_and_obfuscated_forbidden_commands() {
     let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
 
     let forbidden_shell = [
+        "bash --rcfile /dev/null -c \"cargo test\"",
+        "foo /etc/passwd",
+        "foo .git",
         "git send-email *.patch",
         "git push",
         "git push origin main",
@@ -519,7 +522,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git commit -m 'normal commit message'",
         "git commit -am 'fix typo'",
         "git commit --allow-empty -m 'wip'",
-        "bash --rcfile /dev/null -c \"cargo test\"",
         "git config --get user.name",
         "git config --list",
         "gh api repos/o/r/pulls/1",
@@ -1031,8 +1033,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "ls /etc".to_owned(),
         "grep root /etc/passwd".to_owned(),
         "head /etc/passwd".to_owned(),
-        "foo /etc/passwd".to_owned(),
-        "foo .git".to_owned(),
         // Codex PR #50 P1 findings (round 4): find search roots & file outputs
         "find /etc -type f".to_owned(),
         "find . -fprint .git".to_owned(),
@@ -2440,4 +2440,99 @@ fn gate1_rejects_dynamic_filters_in_shell_and_argv() {
             );
         }
     }
+}
+
+#[test]
+fn gate1_requires_an_inspected_inline_shell_command() {
+    let (_tmp, wt, _) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    let check = |invocation, allowed| {
+        let req = PermissionRequest::Command(invocation);
+        let decision = engine.evaluate(&req);
+        if allowed {
+            assert!(decision.is_allowed(), "{req:?}: {decision:?}");
+        } else {
+            assert!(
+                matches!(
+                    decision,
+                    PermissionDecision::Deny {
+                        violation: GuardrailViolation::ForbiddenCommand { .. }
+                    }
+                ),
+                "{req:?}: {decision:?}"
+            );
+        }
+    };
+    let both = |argv: &[&str], allowed| {
+        let shell = argv
+            .iter()
+            .map(|word| format!("'{word}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        check(CommandInvocation::from_shell(shell, wt.clone()), allowed);
+        check(
+            CommandInvocation::from_argv(argv.iter().map(|s| s.to_string()).collect(), wt.clone()),
+            allowed,
+        );
+    };
+    for shell in [
+        "bash",
+        "sh",
+        "dash",
+        "zsh",
+        "ksh",
+        "mksh",
+        "ash",
+        "csh",
+        "tcsh",
+        "fish",
+        "/bin/sh",
+        "/usr/bin/bash",
+    ] {
+        both(&[shell, "payload.sh"], false);
+        both(&[shell], false);
+        both(&[shell, "-c", "git status"], true);
+        both(&[shell, "-c", "git push"], false);
+    }
+    for command in [
+        "bash -e payload.sh",
+        "bash -s",
+        "bash -",
+        "bash -i",
+        "bash -l",
+        "bash --login",
+        "bash --init-file x",
+        "bash -c",
+        "bash -Z -c true",
+        "bash --unknown -c true",
+        "bash -c true arg0",
+        "bash -c true arg0 extra",
+        "bash -o unknown -c true",
+        "source payload.sh",
+        ". payload.sh",
+        "eval true",
+        "./payload.sh",
+        "/tmp/payload.sh",
+        "./bash -c true",
+        "env bash payload.sh",
+        "timeout 5 sh payload.sh",
+        "nohup bash payload.sh",
+        "nice sh payload.sh",
+        "command sh payload.sh",
+        "time bash payload.sh",
+        "busybox ash payload.sh",
+    ] {
+        both(&command.split_whitespace().collect::<Vec<_>>(), false);
+    }
+    both(&["bash", "--rcfile", "x", "-c", "echo hi"], false);
+    both(&["bash", "-c", "sh payload.sh"], false);
+    both(&["bash", "-c", ""], false);
+    both(&["sh", "-c", "cargo test"], true);
+    both(&["bash", "-ec", "git status"], true);
+    both(&["bash", "-euc", "git status"], true);
+    both(&["bash", "-o", "pipefail", "-c", "git status"], true);
+    check(
+        CommandInvocation::from_shell("sh < payload.sh", wt.clone()),
+        false,
+    );
 }
