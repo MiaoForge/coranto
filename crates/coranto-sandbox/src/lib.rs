@@ -217,7 +217,7 @@ pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
                         .abi_version
                         .unwrap_or(landlock::MIN_SUPPORTED_LANDLOCK_ABI);
                     notes.push(
-                        "Landlock enforces kernel write confinement and env stripping; credential directory read masking requires bwrap."
+                        "Landlock ABI v3+ with seccomp-bpf enforces kernel write confinement, metadata-mutation blocking (chmod/chown/xattr), and env stripping; credential directory read masking requires bwrap."
                             .to_owned(),
                     );
                     (
@@ -273,7 +273,7 @@ pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
                             "Falling back from unavailable bwrap to Landlock ABI v{abi} write confinement."
                         ));
                         notes.push(
-                            "Landlock enforces kernel write confinement and env stripping; install/enable bwrap for credential directory read masking."
+                            "Landlock ABI v3+ with seccomp-bpf enforces kernel write confinement, metadata-mutation blocking (chmod/chown/xattr), and env stripping; install/enable bwrap for credential directory read masking."
                                 .to_owned(),
                         );
                         remediation.extend(bp.remediation.clone());

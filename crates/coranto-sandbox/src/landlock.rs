@@ -188,10 +188,11 @@ mod linux_impl {
         Ok(())
     }
 
-    /// Applies kernel-enforced Landlock write confinement to the current process:
-    /// the entire filesystem is read-only/executable, standard null/zero/full/tty
-    /// character devices remain readable/writable, and full write access is granted
-    /// strictly to `worktree_dir` and `temp_dir`.
+    /// Applies kernel-enforced Landlock write confinement AND a `seccomp-bpf`
+    /// metadata-mutation filter (`chmod`/`chown`/`xattr` denied with `EPERM`)
+    /// to the current process: the entire filesystem is read-only/executable,
+    /// standard null/zero/full/tty character devices remain readable/writable,
+    /// and full write access is granted strictly to `worktree_dir` and `temp_dir`.
     pub fn apply_landlock_policy(
         worktree_dir: &Path,
         temp_dir: &Path,
@@ -199,6 +200,7 @@ mod linux_impl {
         let abi = probe_kernel_abi()
             .and_then(crate::landlock::validate_abi_supported)
             .map_err(SandboxError::Landlock)?;
+        seccomp_metadata::probe_support().map_err(SandboxError::Landlock)?;
         let handled_fs = handled_fs_access_for_abi(abi);
 
         let attr = LandlockRulesetAttr {
@@ -270,7 +272,224 @@ mod linux_impl {
             )));
         }
 
+        // Landlock does not mediate `chmod`, `chown`, or `xattr` mutations.
+        // Install a tight seccomp-bpf filter denying those syscalls with `EPERM`
+        // (and rejecting mismatched/compat ABIs) so agents cannot mutate metadata
+        // on user-owned paths outside the worktree.
+        seccomp_metadata::apply_filter().map_err(SandboxError::Landlock)?;
+
         Ok(abi)
+    }
+
+    pub fn probe_seccomp_metadata() -> Result<(), String> {
+        seccomp_metadata::probe_support()
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    mod seccomp_metadata {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SockFilter {
+            code: u16,
+            jt: u8,
+            jf: u8,
+            k: u32,
+        }
+
+        #[repr(C)]
+        struct SockFprog {
+            len: u16,
+            filter: *const SockFilter,
+        }
+
+        // Classic BPF opcode constants (`linux/bpf_common.h`).
+        const BPF_LD_W_ABS: u16 = 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x15;
+        #[cfg(target_arch = "x86_64")]
+        const BPF_JMP_JGE_K: u16 = 0x35;
+        const BPF_RET_K: u16 = 0x06;
+
+        // `struct seccomp_data` field offsets (`linux/seccomp.h`).
+        const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+        const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+
+        // Seccomp operations and return codes (`linux/seccomp.h`).
+        const SECCOMP_SET_MODE_FILTER: u32 = 1;
+        const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
+        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+        const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
+
+        #[cfg(target_arch = "x86_64")]
+        const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
+        #[cfg(target_arch = "aarch64")]
+        const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
+
+        // Unified Linux syscall numbers (Linux 6.6+ / 6.13+) that may not be
+        // present in older `libc` crate versions.
+        const SYS_FCHMODAT2: u32 = 452;
+        const SYS_SETXATTRAT: u32 = 463;
+        const SYS_REMOVEXATTRAT: u32 = 466;
+
+        #[cfg(target_arch = "x86_64")]
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+        #[cfg(target_arch = "x86_64")]
+        const DENIED_METADATA_SYSCALLS: &[u32] = &[
+            libc::SYS_chmod as u32,
+            libc::SYS_fchmod as u32,
+            libc::SYS_fchmodat as u32,
+            SYS_FCHMODAT2,
+            libc::SYS_chown as u32,
+            libc::SYS_lchown as u32,
+            libc::SYS_fchown as u32,
+            libc::SYS_fchownat as u32,
+            libc::SYS_setxattr as u32,
+            libc::SYS_lsetxattr as u32,
+            libc::SYS_fsetxattr as u32,
+            libc::SYS_removexattr as u32,
+            libc::SYS_lremovexattr as u32,
+            libc::SYS_fremovexattr as u32,
+            SYS_SETXATTRAT,
+            SYS_REMOVEXATTRAT,
+        ];
+
+        #[cfg(target_arch = "aarch64")]
+        const DENIED_METADATA_SYSCALLS: &[u32] = &[
+            libc::SYS_fchmod as u32,
+            libc::SYS_fchmodat as u32,
+            SYS_FCHMODAT2,
+            libc::SYS_fchown as u32,
+            libc::SYS_fchownat as u32,
+            libc::SYS_setxattr as u32,
+            libc::SYS_lsetxattr as u32,
+            libc::SYS_fsetxattr as u32,
+            libc::SYS_removexattr as u32,
+            libc::SYS_lremovexattr as u32,
+            libc::SYS_fremovexattr as u32,
+            SYS_SETXATTRAT,
+            SYS_REMOVEXATTRAT,
+        ];
+
+        const fn stmt(code: u16, k: u32) -> SockFilter {
+            SockFilter {
+                code,
+                jt: 0,
+                jf: 0,
+                k,
+            }
+        }
+
+        const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
+            SockFilter { code, jt, jf, k }
+        }
+
+        fn deny_eperm_action() -> u32 {
+            SECCOMP_RET_ERRNO | ((libc::EPERM as u32) & SECCOMP_RET_DATA)
+        }
+
+        fn build_filter() -> Vec<SockFilter> {
+            let deny_eperm = deny_eperm_action();
+            let mut filter = Vec::with_capacity(DENIED_METADATA_SYSCALLS.len() + 8);
+
+            // Reject non-native ABI syscalls (e.g. 32-bit compat `int 0x80` on x86_64).
+            filter.push(stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET));
+            filter.push(jump(BPF_JMP_JEQ_K, EXPECTED_AUDIT_ARCH, 1, 0));
+            filter.push(stmt(BPF_RET_K, deny_eperm));
+
+            // Load syscall number.
+            filter.push(stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET));
+
+            // On x86_64, reject x32 ABI syscalls (`nr >= __X32_SYSCALL_BIT`).
+            #[cfg(target_arch = "x86_64")]
+            {
+                filter.push(jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, 0, 1));
+                filter.push(stmt(BPF_RET_K, deny_eperm));
+            }
+
+            let deny_count = DENIED_METADATA_SYSCALLS.len();
+            for (idx, &syscall_nr) in DENIED_METADATA_SYSCALLS.iter().enumerate() {
+                // Skip remaining comparisons plus the shared ALLOW instruction
+                // to land directly on the shared DENY return.
+                let jt = u8::try_from(deny_count - idx).unwrap_or(0);
+                filter.push(jump(BPF_JMP_JEQ_K, syscall_nr, jt, 0));
+            }
+
+            filter.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
+            filter.push(stmt(BPF_RET_K, deny_eperm));
+            filter
+        }
+
+        pub(super) fn probe_support() -> Result<(), String> {
+            // SAFETY: `PR_GET_SECCOMP` takes no pointers and reports whether
+            // seccomp is compiled into the kernel.
+            let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
+            if mode < 0 {
+                return Err(format!(
+                    "seccomp is unavailable (prctl PR_GET_SECCOMP failed: {})",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let action = SECCOMP_RET_ERRNO;
+            // SAFETY: `action` is a valid `u32` pointer queried read-only by
+            // `SECCOMP_GET_ACTION_AVAIL`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    SECCOMP_GET_ACTION_AVAIL,
+                    0u32,
+                    (&raw const action).cast::<libc::c_void>(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "seccomp-bpf SECCOMP_RET_ERRNO is unavailable: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn apply_filter() -> Result<(), String> {
+            let filter = build_filter();
+            let len = u16::try_from(filter.len())
+                .map_err(|_| format!("seccomp BPF program too large: {}", filter.len()))?;
+            let prog = SockFprog {
+                len,
+                filter: filter.as_ptr(),
+            };
+            // SAFETY: `PR_SET_NO_NEW_PRIVS` was already enabled by the caller,
+            // and `prog` points to a valid BPF program live for this syscall.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    SECCOMP_SET_MODE_FILTER,
+                    0u32,
+                    (&raw const prog).cast::<libc::c_void>(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "seccomp(SECCOMP_SET_MODE_FILTER) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    mod seccomp_metadata {
+        pub(super) fn probe_support() -> Result<(), String> {
+            Err(
+                "Landlock fallback seccomp-bpf metadata confinement is only implemented on Linux x86_64 and aarch64"
+                    .to_owned(),
+            )
+        }
+
+        pub(super) fn apply_filter() -> Result<(), String> {
+            probe_support()
+        }
     }
 }
 
@@ -315,6 +534,19 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
             error: Some(err),
             remediation: vec![
                 "Upgrade to Linux 6.2+ (Landlock ABI v3+) for LANDLOCK_ACCESS_FS_TRUNCATE enforcement, or install and enable bubblewrap (`bwrap`)."
+                    .to_owned(),
+            ],
+        };
+    }
+
+    if let Err(err) = linux_impl::probe_seccomp_metadata() {
+        return LandlockProbe {
+            available: false,
+            abi_version: Some(abi_version),
+            helper_bin: helper_bin.map(Path::to_path_buf),
+            error: Some(err),
+            remediation: vec![
+                "Enable Linux `CONFIG_SECCOMP_FILTER=y` on x86_64/aarch64 for Landlock metadata-mutation confinement, or install and enable bubblewrap (`bwrap`)."
                     .to_owned(),
             ],
         };

@@ -678,7 +678,7 @@ async fn landlock_enforces_write_confinement_and_auto_fallback() {
     );
     assert!(fallback_probe.diagnostics.enforced);
     assert!(!fallback_probe.diagnostics.credential_dir_masking);
-    assert!(fallback_probe.diagnostics.landlock_abi.unwrap_or(0) >= 1);
+    assert!(fallback_probe.diagnostics.landlock_abi.unwrap_or(0) >= 3);
     assert!(fallback_probe.diagnostics.bwrap_error.is_some());
 
     // 1. Reads/writes inside worktree & isolated temp dir succeed; `/dev/null` works.
@@ -771,6 +771,77 @@ echo "discard" > /dev/null
         fs::read_to_string(&fx.outside_file).unwrap(),
         "original-outside-content"
     );
+
+    // 3b. Metadata mutations (`chmod`, `chown`, `setxattr`) are blocked by seccomp-bpf
+    //     with EPERM while keeping the target's mode intact.
+    #[cfg(unix)]
+    let orig_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&fx.outside_file).unwrap().permissions().mode()
+    };
+
+    let prepared_chmod = SandboxSpec::new(
+        fx.base_config(BackendPreference::LandlockOnly),
+        &fx.wt_root,
+        &fx.worktree,
+    )
+    .env(env.clone())
+    .prepare("/bin/chmod", ["000", fx.outside_file.to_str().unwrap()])
+    .expect("prepare landlock chmod check");
+    let out_chmod = runner.run(&prepared_chmod.cli_spec).await.unwrap();
+    assert!(
+        !out_chmod.success(),
+        "landlock chmod outside worktree must fail"
+    );
+    let chmod_err = out_chmod.stderr_lossy().to_ascii_lowercase();
+    assert!(
+        chmod_err.contains("operation not permitted")
+            || chmod_err.contains("eperm")
+            || chmod_err.contains("permission denied"),
+        "expected EPERM for landlock chmod, got: {chmod_err:?}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let after_mode = fs::metadata(&fx.outside_file).unwrap().permissions().mode();
+        assert_eq!(after_mode, orig_mode, "outside_file mode must be unchanged");
+    }
+
+    if Command::new("python3").arg("--version").status().is_ok() {
+        let prepared_meta = SandboxSpec::new(
+            fx.base_config(BackendPreference::LandlockOnly),
+            &fx.wt_root,
+            &fx.worktree,
+        )
+        .env(env.clone())
+        .prepare(
+            "python3",
+            [
+                "-c",
+                r#"import errno, os, sys
+path = sys.argv[1]
+for name, fn in [
+    ("chmod", lambda: os.chmod(path, 0)),
+    ("fchmod", lambda: os.fchmod(os.open(path, os.O_RDONLY), 0)),
+    ("chown", lambda: os.chown(path, os.getuid(), os.getgid())),
+    ("setxattr", lambda: os.setxattr(path, b"user.coranto_test", b"blocked")),
+]:
+    try:
+        fn()
+    except OSError as exc:
+        if exc.errno != errno.EPERM:
+            raise SystemExit(f"{name} raised errno={exc.errno} instead of EPERM")
+        continue
+    raise SystemExit(f"{name} unexpectedly succeeded under Landlock+seccomp")
+print("metadata-blocked")
+"#,
+                fx.outside_file.to_str().unwrap(),
+            ],
+        )
+        .expect("prepare landlock python metadata check");
+        let out_meta = runner.run_checked(&prepared_meta.cli_spec).await.unwrap();
+        assert!(out_meta.stdout_lossy().contains("metadata-blocked"));
+    }
 
     // 4. Sensitive env vars are absent inside Landlock-confined child.
     let prepared_env = SandboxSpec::new(
