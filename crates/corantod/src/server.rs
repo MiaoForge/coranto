@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use axum::extract::{Request, State};
 use axum::http::header::{ACCEPT, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, patch, post};
 use axum::{Json, Router};
 use coranto_cli::CliRunner;
 use coranto_core::{
@@ -24,16 +24,23 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
+use crate::broadcast::EventBus;
 use crate::config::DaemonConfig;
 use crate::error::{DaemonError, HttpError};
-use crate::security::{
-    extract_session_cookie, extract_single_header, host_origin_guard, parse_trusted_origin,
-    validate_required_origin, NormalizedOrigin,
+use crate::handlers::{
+    create_repo_handler, create_subscription_handler, delete_repo_handler,
+    delete_subscription_handler, export_state_handler, get_item_checklist_handler,
+    get_item_detail_handler, get_repo_handler, get_subscription_handler, list_inbox_handler,
+    list_pinned_repos_handler, list_repos_handler, list_subscriptions_handler,
+    mutate_triage_handler, require_mutation_auth, require_session, sync_repo_handler,
+    sync_subscription_handler, update_item_role_handler, update_repo_handler,
+    update_subscription_handler,
 };
+use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
 use crate::session::{
-    constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now,
-    SessionStore, CSRF_HEADER_NAME,
+    constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now, SessionStore,
 };
+use crate::sync::{SyncCliPaths, SyncManager};
 use crate::ws::ws_handler;
 
 /// Shared runtime state injected into all Axum handlers and middleware.
@@ -41,7 +48,7 @@ use crate::ws::ws_handler;
 pub struct AppState {
     pub bind_addr: SocketAddr,
     pub allowed_bind_ip: Option<IpAddr>,
-    pub trusted_origins: Arc<HashSet<NormalizedOrigin>>,
+    pub trusted_origins: Arc<HashSet<crate::security::NormalizedOrigin>>,
     pub static_dir: PathBuf,
     pub static_assets_available: bool,
     pub session_ttl: Duration,
@@ -50,6 +57,8 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
     pub db: Database,
+    pub events: EventBus,
+    pub sync: SyncManager,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
@@ -165,6 +174,15 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let shutdown = CancellationToken::new();
     let cli_runner = CliRunner::with_shutdown_token(shutdown.child_token());
+    let events = EventBus::new();
+    let sync = SyncManager::new(SyncCliPaths {
+        lei_bin: config.lei_bin,
+        b4_bin: config.b4_bin,
+        gh_bin: config.gh_bin,
+        timeout: config.cli_timeout,
+        github_logins: config.github_logins,
+        mail_addresses: config.mail_addresses,
+    });
 
     let state = AppState {
         bind_addr: local_addr,
@@ -178,6 +196,8 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         shutdown: shutdown.clone(),
         cli_runner: cli_runner.clone(),
         db: db.clone(),
+        events,
+        sync,
     };
 
     let router = build_router(state);
@@ -266,6 +286,35 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/session", post(create_session_handler))
         .route("/info", get(info_handler))
         .route("/confirm/check", post(confirm_check_handler))
+        .route("/inbox", get(list_inbox_handler))
+        .route("/repos/pinned", get(list_pinned_repos_handler))
+        .route("/repos", get(list_repos_handler).post(create_repo_handler))
+        .route(
+            "/repos/:repo_id",
+            get(get_repo_handler)
+                .patch(update_repo_handler)
+                .delete(delete_repo_handler),
+        )
+        .route("/repos/:repo_id/sync", post(sync_repo_handler))
+        .route(
+            "/subscriptions",
+            get(list_subscriptions_handler).post(create_subscription_handler),
+        )
+        .route(
+            "/subscriptions/:sub_id",
+            get(get_subscription_handler)
+                .patch(update_subscription_handler)
+                .delete(delete_subscription_handler),
+        )
+        .route(
+            "/subscriptions/:sub_id/sync",
+            post(sync_subscription_handler),
+        )
+        .route("/items/:item_id", get(get_item_detail_handler))
+        .route("/items/:item_id/checklist", get(get_item_checklist_handler))
+        .route("/items/:item_id/triage", post(mutate_triage_handler))
+        .route("/items/:item_id/role", patch(update_item_role_handler))
+        .route("/export", get(export_state_handler))
         .route("/ws", get(ws_handler))
         .fallback(api_not_found_handler);
 
@@ -329,14 +378,7 @@ async fn info_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<DaemonInfo>, HttpError> {
-    let session_id = extract_session_cookie(&headers)
-        .ok_or_else(|| HttpError::unauthorized("unauthorized", "valid session cookie required"))?;
-    if state.sessions.get(&session_id).is_none() {
-        return Err(HttpError::unauthorized(
-            "unauthorized",
-            "session is invalid or expired",
-        ));
-    }
+    require_session(&state, &headers)?;
 
     Ok(Json(DaemonInfo {
         name: "corantod".to_owned(),
@@ -351,27 +393,7 @@ async fn confirm_check_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<ConfirmCheckResponse>, HttpError> {
-    validate_required_origin(&headers, &state.trusted_origins)?;
-
-    let session_id = extract_session_cookie(&headers)
-        .ok_or_else(|| HttpError::unauthorized("unauthorized", "valid session cookie required"))?;
-    if state.sessions.get(&session_id).is_none() {
-        return Err(HttpError::unauthorized(
-            "unauthorized",
-            "session is invalid or expired",
-        ));
-    }
-
-    let csrf_header_name = HeaderName::from_static(CSRF_HEADER_NAME);
-    let csrf_token = extract_single_header(&headers, csrf_header_name).ok_or_else(|| {
-        HttpError::forbidden("csrf_required", "missing or invalid X-Coranto-Csrf header")
-    })?;
-    if !state.sessions.verify_csrf(&session_id, csrf_token) {
-        return Err(HttpError::forbidden(
-            "invalid_csrf",
-            "CSRF token does not match active session",
-        ));
-    }
+    require_mutation_auth(&state, &headers)?;
 
     Ok(Json(ConfirmCheckResponse {
         ok: true,

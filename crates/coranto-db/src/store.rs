@@ -773,6 +773,27 @@ pub async fn update_item_triage_tx(
     Ok(res.rows_affected())
 }
 
+pub async fn update_item_role_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+    role: ItemRole,
+    updated_at: i64,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE items
+        SET role = ?1, updated_at = ?2
+        WHERE id = ?3
+        "#,
+    )
+    .bind(role.as_str())
+    .bind(updated_at)
+    .bind(item_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
 pub async fn delete_item_tx(
     tx: &mut Transaction<'_, Sqlite>,
     item_id: &str,
@@ -885,11 +906,12 @@ pub async fn upsert_pr_record_tx(
     sqlx::query(
         r#"
         INSERT INTO pr_records (
-          item_id, pr_number, base_ref, base_sha, head_ref, head_sha,
+          item_id, pr_number, author_login, base_ref, base_sha, head_ref, head_sha,
           mergeable_state, ci_summary, body_markdown, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         ON CONFLICT(item_id) DO UPDATE SET
           pr_number = excluded.pr_number,
+          author_login = excluded.author_login,
           base_ref = excluded.base_ref,
           base_sha = excluded.base_sha,
           head_ref = excluded.head_ref,
@@ -902,6 +924,7 @@ pub async fn upsert_pr_record_tx(
     )
     .bind(&pr.item_id)
     .bind(pr.pr_number)
+    .bind(&pr.author_login)
     .bind(&pr.base_ref)
     .bind(&pr.base_sha)
     .bind(&pr.head_ref)
@@ -918,7 +941,7 @@ pub async fn upsert_pr_record_tx(
 pub async fn get_pr_record(pool: &SqlitePool, item_id: &str) -> Result<Option<PrRecord>, DbError> {
     let row = sqlx::query(
         r#"
-        SELECT item_id, pr_number, base_ref, base_sha, head_ref, head_sha,
+        SELECT item_id, pr_number, author_login, base_ref, base_sha, head_ref, head_sha,
                mergeable_state, ci_summary, body_markdown, updated_at
         FROM pr_records
         WHERE item_id = ?1
@@ -932,6 +955,7 @@ pub async fn get_pr_record(pool: &SqlitePool, item_id: &str) -> Result<Option<Pr
         Some(row) => Ok(Some(PrRecord {
             item_id: row.try_get("item_id")?,
             pr_number: row.try_get("pr_number")?,
+            author_login: row.try_get("author_login")?,
             base_ref: row.try_get("base_ref")?,
             base_sha: row.try_get("base_sha")?,
             head_ref: row.try_get("head_ref")?,

@@ -344,6 +344,8 @@ dependencies = [
  "coranto-cli",
  "coranto-core",
  "coranto-db",
+ "coranto-github",
+ "coranto-mail",
  "futures-util",
  "getrandom 0.3.4",
  "hex",

@@ -1,0 +1,587 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::domain::{FileLineRef, ItemRole, ProtocolKind, TriageState};
+
+/// Inbox view filter matching the left icon rail (`全部信箱 / 待我评审 / 我提交的`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxView {
+    #[default]
+    All,
+    ToReview,
+    Authored,
+}
+
+impl InboxView {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::ToReview => "to_review",
+            Self::Authored => "authored",
+        }
+    }
+}
+
+impl fmt::Display for InboxView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InboxView {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "all" => Ok(Self::All),
+            "to_review" => Ok(Self::ToReview),
+            "authored" => Ok(Self::Authored),
+            other => Err(format!("unknown inbox view `{other}`")),
+        }
+    }
+}
+
+/// Triage filter applied when listing the unified inbox.
+///
+/// `Active` (the default) includes `inbox` items plus `snoozed` items whose
+/// `snooze_until` timestamp has already passed (`<= now`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum InboxTriageFilter {
+    #[default]
+    Active,
+    Snoozed,
+    Muted,
+    Archived,
+    All,
+}
+
+impl InboxTriageFilter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Snoozed => "snoozed",
+            Self::Muted => "muted",
+            Self::Archived => "archived",
+            Self::All => "all",
+        }
+    }
+}
+
+impl fmt::Display for InboxTriageFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for InboxTriageFilter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "active" => Ok(Self::Active),
+            "snoozed" => Ok(Self::Snoozed),
+            "muted" => Ok(Self::Muted),
+            "archived" => Ok(Self::Archived),
+            "all" => Ok(Self::All),
+            other => Err(format!("unknown inbox triage filter `{other}`")),
+        }
+    }
+}
+
+/// Supported subscription source kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionKind {
+    LeiQuery,
+    B4Mbox,
+    GithubPrQuery,
+    GithubPrNumber,
+}
+
+impl SubscriptionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeiQuery => "lei_query",
+            Self::B4Mbox => "b4_mbox",
+            Self::GithubPrQuery => "github_pr_query",
+            Self::GithubPrNumber => "github_pr_number",
+        }
+    }
+
+    pub const fn protocol(self) -> ProtocolKind {
+        match self {
+            Self::LeiQuery | Self::B4Mbox => ProtocolKind::MailingList,
+            Self::GithubPrQuery | Self::GithubPrNumber => ProtocolKind::GithubPr,
+        }
+    }
+}
+
+impl fmt::Display for SubscriptionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SubscriptionKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "lei_query" | "lei" => Ok(Self::LeiQuery),
+            "b4_mbox" => Ok(Self::B4Mbox),
+            "github_pr_query" | "github_pr" => Ok(Self::GithubPrQuery),
+            "github_pr_number" => Ok(Self::GithubPrNumber),
+            other => Err(format!("unknown subscription kind `{other}`")),
+        }
+    }
+}
+
+/// Execution state for repository/subscription read-only sync.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncStatus {
+    #[default]
+    Idle,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+/// Triage mutation action invoked from queue cards or archived view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageAction {
+    Snooze,
+    Mute,
+    Archive,
+    Restore,
+}
+
+/// Kind of entry in the read-only Author Feedback Checklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorFeedbackKind {
+    FailingCheck,
+    ReviewerComment,
+    ReviewerReply,
+}
+
+/// Repository record returned by `/api/v1/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RepositoryDto {
+    pub id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: ProtocolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_git_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub pinned_slot: Option<i64>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Request payload for `POST /api/v1/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CreateRepositoryRequest {
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: ProtocolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_git_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub pinned_slot: Option<i64>,
+}
+
+/// Request payload for `PATCH /api/v1/repos/:repo_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpdateRepositoryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_git_path: Option<String>,
+    #[serde(default)]
+    pub clear_local_git_path: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub pinned_slot: Option<i64>,
+    #[serde(default)]
+    pub clear_pinned_slot: bool,
+}
+
+/// Summary tile for a pinned repository slot (2x2 Arc-style grid).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PinnedRepoTileDto {
+    #[ts(type = "number")]
+    pub slot: i64,
+    pub repo_id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: ProtocolKind,
+    #[ts(type = "number")]
+    pub to_review_count: u64,
+    #[ts(type = "number")]
+    pub authored_count: u64,
+    #[ts(type = "number")]
+    pub active_count: u64,
+    #[ts(type = "number")]
+    pub snoozed_count: u64,
+    #[ts(type = "number")]
+    pub archived_count: u64,
+    #[ts(type = "number")]
+    pub muted_count: u64,
+    #[ts(type = "number")]
+    pub failing_checks_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_synced_at: Option<i64>,
+    pub sync_status: SyncStatus,
+}
+
+/// Response returned by `GET /api/v1/repos/pinned`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PinnedRepoTilesResponse {
+    pub tiles: Vec<PinnedRepoTileDto>,
+}
+
+/// Subscription configuration returned by `/api/v1/subscriptions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubscriptionDto {
+    pub id: String,
+    pub repo_id: String,
+    pub kind: SubscriptionKind,
+    pub query: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_synced_at: Option<i64>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Request payload for `POST /api/v1/subscriptions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CreateSubscriptionRequest {
+    pub repo_id: String,
+    pub kind: SubscriptionKind,
+    pub query: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Request payload for `PATCH /api/v1/subscriptions/:sub_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpdateSubscriptionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub enabled: Option<bool>,
+}
+
+/// Unified queue row interleaving Mailing List series and GitHub PRs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct InboxItemSummaryDto {
+    pub id: String,
+    pub repo_id: String,
+    pub repo_slug: String,
+    pub repo_display_name: String,
+    pub protocol: ProtocolKind,
+    pub external_id: String,
+    pub role: ItemRole,
+    pub title: String,
+    pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub author_email: Option<String>,
+    pub latest_revision: String,
+    pub status: String,
+    pub triage_state: TriageState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub snooze_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ci_summary: Option<String>,
+    #[ts(type = "number")]
+    pub message_or_comment_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub search_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub search_score: Option<f64>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Paginated response returned by `GET /api/v1/inbox`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct InboxListResponse {
+    pub items: Vec<InboxItemSummaryDto>,
+    #[ts(type = "number")]
+    pub total: u64,
+    #[ts(type = "number")]
+    pub limit: u32,
+    #[ts(type = "number")]
+    pub offset: u32,
+    pub has_more: bool,
+}
+
+/// Single read-only feedback checklist item aggregated for `authored` work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AuthorChecklistEntryDto {
+    pub id: String,
+    pub kind: AuthorFeedbackKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub author: Option<String>,
+    pub body: String,
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub start_line: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub end_line: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub details_url: Option<String>,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub file_refs: Vec<FileLineRef>,
+    #[ts(type = "number")]
+    pub timestamp: i64,
+}
+
+/// Read-only Author Feedback Checklist response for an item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AuthorFeedbackChecklistDto {
+    pub item_id: String,
+    pub protocol: ProtocolKind,
+    pub entries: Vec<AuthorChecklistEntryDto>,
+    #[ts(type = "number")]
+    pub failing_check_count: u32,
+    #[ts(type = "number")]
+    pub feedback_comment_count: u32,
+}
+
+/// Unified item detail returned by `GET /api/v1/items/:item_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ItemDetailResponse {
+    pub item: InboxItemSummaryDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pr_body_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mergeable_state: Option<String>,
+    #[ts(type = "number")]
+    pub mail_message_count: u32,
+    #[ts(type = "number")]
+    pub pr_comment_count: u32,
+    #[ts(type = "number")]
+    pub pr_check_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub author_checklist: Option<AuthorFeedbackChecklistDto>,
+}
+
+/// Request payload for `POST /api/v1/items/:item_id/triage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TriageActionRequest {
+    pub action: TriageAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub snooze_until: Option<i64>,
+}
+
+/// Response returned after mutating an item's local triage state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TriageMutationResponse {
+    pub item: InboxItemSummaryDto,
+}
+
+/// Request payload for `PATCH /api/v1/items/:item_id/role`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpdateItemRoleRequest {
+    pub role: ItemRole,
+}
+
+/// Outcome returned by manual read-only sync trigger endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SyncRunResultDto {
+    pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub subscription_id: Option<String>,
+    pub status: SyncStatus,
+    #[ts(type = "number")]
+    pub items_touched: u64,
+    #[ts(type = "number")]
+    pub records_processed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    #[ts(type = "number")]
+    pub synced_at: i64,
+}
+
+/// Repository configuration entry in local state JSON export (no credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportRepositoryDto {
+    pub id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: ProtocolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub local_git_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub pinned_slot: Option<i64>,
+}
+
+/// Subscription configuration entry in local state JSON export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportSubscriptionDto {
+    pub id: String,
+    pub repo_id: String,
+    pub kind: SubscriptionKind,
+    pub query: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_synced_at: Option<i64>,
+}
+
+/// Draft entry in local state JSON export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportDraftDto {
+    pub id: String,
+    pub item_id: String,
+    pub protocol: ProtocolKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reply_to_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub subject: Option<String>,
+    pub to_json: String,
+    pub cc_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub review_decision: Option<String>,
+    pub body_text: String,
+    pub inline_comments_json: String,
+    pub trim_context: bool,
+    pub trailers_json: String,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Per-file `Viewed` progress entry in local state JSON export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportViewedFileDto {
+    pub item_id: String,
+    pub revision: String,
+    pub file_path: String,
+    pub viewed: bool,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Non-default triage override entry in local state JSON export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportTriageOverrideDto {
+    pub item_id: String,
+    pub repo_id: String,
+    pub external_id: String,
+    pub triage_state: TriageState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub snooze_until: Option<i64>,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Manual role override entry in local state JSON export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportRoleOverrideDto {
+    pub item_id: String,
+    pub repo_id: String,
+    pub external_id: String,
+    pub role: ItemRole,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Extensible build recipe slot reserved for M2.1b in JSON exports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportBuildRecipeDto {
+    pub id: String,
+    pub repo_id: String,
+    pub name: String,
+    pub command: String,
+}
+
+/// Deterministic local state JSON backup returned by `GET /api/v1/export`.
+///
+/// Never includes bootstrap secrets, session cookies, CSRF tokens, `GH_TOKEN`,
+/// SSH/GPG material, or SMTP credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct StateExportDto {
+    #[ts(type = "number")]
+    pub schema_version: u32,
+    pub repositories: Vec<ExportRepositoryDto>,
+    pub subscriptions: Vec<ExportSubscriptionDto>,
+    pub drafts: Vec<ExportDraftDto>,
+    pub viewed_files: Vec<ExportViewedFileDto>,
+    pub triage_overrides: Vec<ExportTriageOverrideDto>,
+    pub role_overrides: Vec<ExportRoleOverrideDto>,
+    pub build_recipes: Vec<ExportBuildRecipeDto>,
+}

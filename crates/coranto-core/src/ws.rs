@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::domain::{ItemRole, TriageState};
+use crate::inbox::SyncStatus;
+
 /// Typed client-to-daemon WebSocket messages sent over `GET /api/v1/ws`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -24,6 +27,54 @@ pub enum WsServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         nonce: Option<String>,
+    },
+    TriageUpdated {
+        item_id: String,
+        repo_id: String,
+        triage_state: TriageState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        snooze_until: Option<i64>,
+        #[ts(type = "number")]
+        updated_at: i64,
+    },
+    RoleUpdated {
+        item_id: String,
+        repo_id: String,
+        role: ItemRole,
+        #[ts(type = "number")]
+        updated_at: i64,
+    },
+    RepoUpdated {
+        repo_id: String,
+        action: String,
+    },
+    SubscriptionUpdated {
+        subscription_id: String,
+        repo_id: String,
+        action: String,
+    },
+    SyncProgress {
+        repo_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        subscription_id: Option<String>,
+        stage: String,
+        message: String,
+    },
+    SyncCompleted {
+        repo_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        subscription_id: Option<String>,
+        status: SyncStatus,
+        #[ts(type = "number")]
+        items_touched: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error: Option<String>,
+        #[ts(type = "number")]
+        synced_at: i64,
     },
     Error {
         code: String,

@@ -92,6 +92,23 @@ impl MailIngestor {
         req: &IngestRequest,
         messages: &[ParsedMessage],
     ) -> Result<IngestSummary, MailError> {
+        Self::ingest_messages_with_authors(db, req, messages, &[]).await
+    }
+
+    /// Variant of [`Self::ingest_messages`] that marks newly created items as
+    /// [`ItemRole::Authored`] when their author email matches `authored_addresses`
+    /// (case-insensitive). Existing items always preserve their persisted role.
+    pub async fn ingest_messages_with_authors(
+        db: &Database,
+        req: &IngestRequest,
+        messages: &[ParsedMessage],
+        authored_addresses: &[String],
+    ) -> Result<IngestSummary, MailError> {
+        let authored_set: HashSet<String> = authored_addresses
+            .iter()
+            .map(|a| a.trim().to_ascii_lowercase())
+            .filter(|a| !a.is_empty())
+            .collect();
         let mut by_id: BTreeMap<&str, &ParsedMessage> = BTreeMap::new();
         for msg in messages {
             by_id.entry(msg.message_id.as_str()).or_insert(msg);
@@ -247,12 +264,22 @@ impl MailIngestor {
                     )
                     .await?;
 
+                    let initial_role = if author_email
+                        .as_deref()
+                        .map(|e| e.trim().to_ascii_lowercase())
+                        .is_some_and(|e| authored_set.contains(&e))
+                    {
+                        ItemRole::Authored
+                    } else {
+                        ItemRole::ToReview
+                    };
+
                     let item = ItemRecord {
                         id: new_item_id,
                         repo_id: req.repo_id.clone(),
                         protocol: ProtocolKind::MailingList,
                         external_id,
-                        role: ItemRole::ToReview,
+                        role: initial_role,
                         title,
                         author_name,
                         author_email,

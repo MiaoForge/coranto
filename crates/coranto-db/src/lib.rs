@@ -6,11 +6,13 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub mod error;
+pub mod inbox;
 pub mod models;
 pub mod search;
 pub mod store;
 
 pub use error::DbError;
+pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow};
 pub use models::{
     AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
     NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
@@ -136,11 +138,66 @@ impl Database {
         store::list_repositories(&self.pool).await
     }
 
+    pub async fn get_repository(&self, repo_id: &str) -> Result<Option<RepositoryRecord>, DbError> {
+        inbox::get_repository(&self.pool, repo_id).await
+    }
+
+    pub async fn get_repository_by_slug(
+        &self,
+        slug: &str,
+    ) -> Result<Option<RepositoryRecord>, DbError> {
+        inbox::get_repository_by_slug(&self.pool, slug).await
+    }
+
     pub async fn list_subscriptions(
         &self,
         repo_id: &str,
     ) -> Result<Vec<SubscriptionRecord>, DbError> {
         store::list_subscriptions(&self.pool, repo_id).await
+    }
+
+    pub async fn list_all_subscriptions(&self) -> Result<Vec<SubscriptionRecord>, DbError> {
+        inbox::list_all_subscriptions(&self.pool).await
+    }
+
+    pub async fn get_subscription(
+        &self,
+        sub_id: &str,
+    ) -> Result<Option<SubscriptionRecord>, DbError> {
+        inbox::get_subscription(&self.pool, sub_id).await
+    }
+
+    pub async fn list_all_drafts(&self) -> Result<Vec<DraftRecord>, DbError> {
+        inbox::list_all_drafts(&self.pool).await
+    }
+
+    pub async fn list_all_viewed_files(&self) -> Result<Vec<FileViewedStateRecord>, DbError> {
+        inbox::list_all_viewed_files(&self.pool).await
+    }
+
+    pub async fn list_triage_overrides(&self) -> Result<Vec<ItemRecord>, DbError> {
+        inbox::list_triage_overrides(&self.pool).await
+    }
+
+    pub async fn query_inbox(
+        &self,
+        params: &InboxQueryParams,
+    ) -> Result<(Vec<InboxItemRow>, u64), DbError> {
+        inbox::query_inbox(&self.pool, params).await
+    }
+
+    pub async fn get_inbox_item_summary(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<InboxItemRow>, DbError> {
+        inbox::get_inbox_item_summary(&self.pool, item_id).await
+    }
+
+    pub async fn list_pinned_repo_tiles(
+        &self,
+        now_unix_secs: i64,
+    ) -> Result<Vec<PinnedRepoTileRow>, DbError> {
+        inbox::list_pinned_repo_tiles(&self.pool, now_unix_secs).await
     }
 
     pub async fn get_item(&self, item_id: &str) -> Result<Option<ItemRecord>, DbError> {

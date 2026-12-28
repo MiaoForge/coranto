@@ -19,6 +19,8 @@ clap.workspace = true
 coranto-cli = { path = "../coranto-cli" }
 coranto-core = { path = "../coranto-core" }
 coranto-db = { path = "../coranto-db" }
+coranto-github = { path = "../coranto-github" }
+coranto-mail = { path = "../coranto-mail" }
 getrandom.workspace = true
 hex.workspace = true
 http.workspace = true

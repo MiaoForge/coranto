@@ -1,5 +1,6 @@
 pub mod api;
 pub mod domain;
+pub mod inbox;
 pub mod ws;
 
 #[cfg(test)]
@@ -10,6 +11,16 @@ pub use api::{
     SessionInfo, API_VERSION,
 };
 pub use domain::{AuditEventKind, FileLineRef, ItemRole, MailTrailer, ProtocolKind, TriageState};
+pub use inbox::{
+    AuthorChecklistEntryDto, AuthorFeedbackChecklistDto, AuthorFeedbackKind,
+    CreateRepositoryRequest, CreateSubscriptionRequest, ExportBuildRecipeDto, ExportDraftDto,
+    ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto,
+    ExportViewedFileDto, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView,
+    ItemDetailResponse, PinnedRepoTileDto, PinnedRepoTilesResponse, RepositoryDto, StateExportDto,
+    SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
+    TriageActionRequest, TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
+    UpdateSubscriptionRequest,
+};
 pub use ws::{WsClientMessage, WsServerEvent};
 
 /// Core domain error shared across Coranto crates.

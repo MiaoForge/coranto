@@ -46,6 +46,17 @@ impl GithubIngestor {
         req: &GithubIngestRequest,
         pr: &FetchedPullRequest,
     ) -> Result<GithubIngestSummary, GithubError> {
+        Self::ingest_pull_request_with_role(db, req, pr, ItemRole::ToReview).await
+    }
+
+    /// Atomically persists a fully fetched PR, assigning `initial_role` only when
+    /// creating a new item (existing items always preserve their local `role`).
+    pub async fn ingest_pull_request_with_role(
+        db: &Database,
+        req: &GithubIngestRequest,
+        pr: &FetchedPullRequest,
+        initial_role: ItemRole,
+    ) -> Result<GithubIngestSummary, GithubError> {
         let external_id = format!("pr:{}", pr.number);
         let new_item_id = format!(
             "item-{}",
@@ -87,7 +98,7 @@ impl GithubIngestor {
                 repo_id: req.repo_id.clone(),
                 protocol: ProtocolKind::GithubPr,
                 external_id,
-                role: ItemRole::ToReview,
+                role: initial_role,
                 title: pr.title.clone(),
                 author_name: pr
                     .author_name
@@ -112,6 +123,7 @@ impl GithubIngestor {
             &PrRecord {
                 item_id: item_id.clone(),
                 pr_number: i64::try_from(pr.number).unwrap_or(i64::MAX),
+                author_login: pr.author_login.clone(),
                 base_ref: pr.base_ref.clone(),
                 base_sha: pr.base_sha.clone(),
                 head_ref: pr.head_ref.clone(),

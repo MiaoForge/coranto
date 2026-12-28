@@ -144,6 +144,7 @@ pub enum AuditEventKind {
     DryRunSnapshot,
     ItemIngested,
     TriageChanged,
+    RoleChanged,
 }
 
 impl AuditEventKind {
@@ -153,6 +154,7 @@ impl AuditEventKind {
             Self::DryRunSnapshot => "dry_run_snapshot",
             Self::ItemIngested => "item_ingested",
             Self::TriageChanged => "triage_changed",
+            Self::RoleChanged => "role_changed",
         }
     }
 }
@@ -172,6 +174,7 @@ impl FromStr for AuditEventKind {
             "dry_run_snapshot" => Ok(Self::DryRunSnapshot),
             "item_ingested" => Ok(Self::ItemIngested),
             "triage_changed" => Ok(Self::TriageChanged),
+            "role_changed" => Ok(Self::RoleChanged),
             other => Err(format!("unknown audit event kind `{other}`")),
         }
     }

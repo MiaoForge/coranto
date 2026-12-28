@@ -652,6 +652,7 @@ async fn fts5_cross_protocol_search_ranking_sync_and_safe_queries() {
         &PrRecord {
             item_id: "pr-item".to_owned(),
             pr_number: 10,
+            author_login: "ada".to_owned(),
             base_ref: "main".to_owned(),
             base_sha: "basebeef".to_owned(),
             head_ref: "fix/timer".to_owned(),

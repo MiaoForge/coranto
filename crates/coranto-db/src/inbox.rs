@@ -1,0 +1,881 @@
+use std::str::FromStr;
+
+use coranto_core::{InboxTriageFilter, InboxView, ItemRole, ProtocolKind, TriageState};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
+
+use crate::error::DbError;
+use crate::models::{
+    DraftRecord, FileViewedStateRecord, ItemRecord, RepositoryRecord, SubscriptionRecord,
+};
+use crate::search::sanitize_fts_query;
+
+/// Filter and pagination parameters for unified inbox queries.
+#[derive(Debug, Clone)]
+pub struct InboxQueryParams {
+    pub view: InboxView,
+    pub repo_id: Option<String>,
+    pub triage: InboxTriageFilter,
+    pub q: Option<String>,
+    pub limit: u32,
+    pub offset: u32,
+    pub now_unix_secs: i64,
+}
+
+/// Denormalized unified inbox row returned from SQLite.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxItemRow {
+    pub id: String,
+    pub repo_id: String,
+    pub repo_slug: String,
+    pub repo_display_name: String,
+    pub protocol: ProtocolKind,
+    pub external_id: String,
+    pub role: ItemRole,
+    pub title: String,
+    pub author_name: String,
+    pub author_email: Option<String>,
+    pub latest_revision: String,
+    pub status: String,
+    pub triage_state: TriageState,
+    pub snooze_until: Option<i64>,
+    pub ci_summary: Option<String>,
+    pub message_or_comment_count: u64,
+    pub search_snippet: Option<String>,
+    pub search_score: Option<f64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Aggregated counts and sync metadata for a pinned repository tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedRepoTileRow {
+    pub slot: i64,
+    pub repo_id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: ProtocolKind,
+    pub to_review_count: u64,
+    pub authored_count: u64,
+    pub active_count: u64,
+    pub snoozed_count: u64,
+    pub archived_count: u64,
+    pub muted_count: u64,
+    pub failing_checks_count: u64,
+    pub last_synced_at: Option<i64>,
+}
+
+/// Shared predicate identifying currently snoozed (unexpired) items.
+/// Items with `snooze_until <= now` are treated as expired and resurface under `Active`.
+const SNOOZED_UNEXPIRED_PRED: &str =
+    "(i.triage_state = 'snoozed' AND (i.snooze_until IS NULL OR i.snooze_until > ?1))";
+
+pub async fn get_repository(
+    pool: &SqlitePool,
+    repo_id: &str,
+) -> Result<Option<RepositoryRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
+        FROM repositories
+        WHERE id = ?1
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_optional(pool)
+    .await?;
+
+    row.map(repo_from_row).transpose()
+}
+
+pub async fn list_repositories_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<RepositoryRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
+        FROM repositories
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    rows.into_iter().map(repo_from_row).collect()
+}
+
+pub async fn get_repository_by_slug(
+    pool: &SqlitePool,
+    slug: &str,
+) -> Result<Option<RepositoryRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
+        FROM repositories
+        WHERE LOWER(slug) = LOWER(?1)
+        "#,
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await?;
+
+    row.map(repo_from_row).transpose()
+}
+
+/// Pure `INSERT` for creating a new repository configuration (never overwrites).
+pub async fn insert_repository_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo: &RepositoryRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO repositories (
+          id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "#,
+    )
+    .bind(&repo.id)
+    .bind(&repo.slug)
+    .bind(&repo.display_name)
+    .bind(repo.protocol.as_str())
+    .bind(&repo.local_git_path)
+    .bind(repo.pinned_slot)
+    .bind(repo.created_at)
+    .bind(repo.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Pure `UPDATE` for modifying an existing repository configuration (never resurrects).
+pub async fn update_repository_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo: &RepositoryRecord,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE repositories
+        SET display_name = ?1, local_git_path = ?2, pinned_slot = ?3, updated_at = ?4
+        WHERE id = ?5
+        "#,
+    )
+    .bind(&repo.display_name)
+    .bind(&repo.local_git_path)
+    .bind(repo.pinned_slot)
+    .bind(repo.updated_at)
+    .bind(&repo.id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Returns `true` if any item in `repo_id` carries local user state (`drafts`,
+/// `file_viewed_states`, non-default triage overrides, or human role overrides).
+pub async fn repo_has_local_user_state_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+) -> Result<bool, DbError> {
+    let exists: Option<i64> = sqlx::query_scalar(
+        r#"
+        SELECT 1
+        FROM items i
+        WHERE i.repo_id = ?1
+          AND (
+            i.triage_state != 'inbox'
+            OR i.snooze_until IS NOT NULL
+            OR EXISTS (SELECT 1 FROM drafts d WHERE d.item_id = i.id)
+            OR EXISTS (SELECT 1 FROM file_viewed_states v WHERE v.item_id = i.id)
+            OR EXISTS (
+              SELECT 1 FROM audit_log a
+              WHERE a.item_id = i.id
+                AND a.actor = 'human'
+                AND a.event_type = 'role_changed'
+            )
+          )
+        LIMIT 1
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    Ok(exists.is_some())
+}
+
+pub async fn delete_repository_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+) -> Result<u64, DbError> {
+    let res = sqlx::query("DELETE FROM repositories WHERE id = ?1")
+        .bind(repo_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn list_all_subscriptions(pool: &SqlitePool) -> Result<Vec<SubscriptionRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, repo_id, kind, query, enabled, last_synced_at, created_at, updated_at
+        FROM subscriptions
+        ORDER BY repo_id ASC, id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    rows.into_iter().map(subscription_from_row).collect()
+}
+
+pub async fn list_all_subscriptions_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<SubscriptionRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, repo_id, kind, query, enabled, last_synced_at, created_at, updated_at
+        FROM subscriptions
+        ORDER BY repo_id ASC, id ASC
+        "#,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    rows.into_iter().map(subscription_from_row).collect()
+}
+
+pub async fn get_subscription(
+    pool: &SqlitePool,
+    sub_id: &str,
+) -> Result<Option<SubscriptionRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, repo_id, kind, query, enabled, last_synced_at, created_at, updated_at
+        FROM subscriptions
+        WHERE id = ?1
+        "#,
+    )
+    .bind(sub_id)
+    .fetch_optional(pool)
+    .await?;
+
+    row.map(subscription_from_row).transpose()
+}
+
+pub async fn get_subscription_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    sub_id: &str,
+) -> Result<Option<SubscriptionRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, repo_id, kind, query, enabled, last_synced_at, created_at, updated_at
+        FROM subscriptions
+        WHERE id = ?1
+        "#,
+    )
+    .bind(sub_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    row.map(subscription_from_row).transpose()
+}
+
+/// Pure `INSERT` for creating a new subscription configuration (never overwrites).
+pub async fn insert_subscription_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    sub: &SubscriptionRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO subscriptions (
+          id, repo_id, kind, query, enabled, last_synced_at, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "#,
+    )
+    .bind(&sub.id)
+    .bind(&sub.repo_id)
+    .bind(&sub.kind)
+    .bind(&sub.query)
+    .bind(i64::from(sub.enabled))
+    .bind(sub.last_synced_at)
+    .bind(sub.created_at)
+    .bind(sub.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Pure `UPDATE` for modifying an existing subscription configuration (never resurrects).
+pub async fn update_subscription_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    sub: &SubscriptionRecord,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE subscriptions
+        SET kind = ?1, query = ?2, enabled = ?3, last_synced_at = ?4, updated_at = ?5
+        WHERE id = ?6
+        "#,
+    )
+    .bind(&sub.kind)
+    .bind(&sub.query)
+    .bind(i64::from(sub.enabled))
+    .bind(sub.last_synced_at)
+    .bind(sub.updated_at)
+    .bind(&sub.id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Updates `subscriptions.last_synced_at` only if its `kind` and `query` still
+/// match the snapshot captured when sync started, preventing stale syncs from
+/// stamping a concurrently edited subscription.
+pub async fn mark_subscription_synced_guarded_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    sub_id: &str,
+    expected_kind: &str,
+    expected_query: &str,
+    synced_at: i64,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE subscriptions
+        SET last_synced_at = ?1, updated_at = ?1
+        WHERE id = ?2 AND repo_id = ?3 AND kind = ?4 AND query = ?5
+        "#,
+    )
+    .bind(synced_at)
+    .bind(sub_id)
+    .bind(repo_id)
+    .bind(expected_kind)
+    .bind(expected_query)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn delete_subscription_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    sub_id: &str,
+) -> Result<u64, DbError> {
+    let res = sqlx::query("DELETE FROM subscriptions WHERE id = ?1")
+        .bind(sub_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn list_all_drafts_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<DraftRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+               subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
+               trim_context, trailers_json, updated_at
+        FROM drafts
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let protocol_raw: String = row.try_get("protocol")?;
+        let trim_context: i64 = row.try_get("trim_context")?;
+        out.push(DraftRecord {
+            id: row.try_get("id")?,
+            item_id: row.try_get("item_id")?,
+            protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+            target_revision: row.try_get("target_revision")?,
+            target_message_id: row.try_get("target_message_id")?,
+            reply_to_addr: row.try_get("reply_to_addr")?,
+            subject: row.try_get("subject")?,
+            to_json: row.try_get("to_json")?,
+            cc_json: row.try_get("cc_json")?,
+            review_decision: row.try_get("review_decision")?,
+            body_text: row.try_get("body_text")?,
+            inline_comments_json: row.try_get("inline_comments_json")?,
+            trim_context: trim_context != 0,
+            trailers_json: row.try_get("trailers_json")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn list_all_drafts(pool: &SqlitePool) -> Result<Vec<DraftRecord>, DbError> {
+    let mut tx = pool.begin().await?;
+    let out = list_all_drafts_tx(&mut tx).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+pub async fn list_all_viewed_files_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<FileViewedStateRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT item_id, revision, file_path, viewed, updated_at
+        FROM file_viewed_states
+        ORDER BY item_id ASC, revision ASC, file_path ASC
+        "#,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let viewed: i64 = row.try_get("viewed")?;
+        out.push(FileViewedStateRecord {
+            item_id: row.try_get("item_id")?,
+            revision: row.try_get("revision")?,
+            file_path: row.try_get("file_path")?,
+            viewed: viewed != 0,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn list_all_viewed_files(
+    pool: &SqlitePool,
+) -> Result<Vec<FileViewedStateRecord>, DbError> {
+    let mut tx = pool.begin().await?;
+    let out = list_all_viewed_files_tx(&mut tx).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// Lists items whose triage state deviates from default (`inbox` with no snooze).
+pub async fn list_triage_overrides_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<ItemRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, repo_id, protocol, external_id, role, title, author_name, author_email,
+               latest_revision, status, triage_state, snooze_until, created_at, updated_at
+        FROM items
+        WHERE triage_state != 'inbox' OR snooze_until IS NOT NULL
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let protocol_raw: String = row.try_get("protocol")?;
+        let role_raw: String = row.try_get("role")?;
+        let triage_raw: String = row.try_get("triage_state")?;
+        out.push(ItemRecord {
+            id: row.try_get("id")?,
+            repo_id: row.try_get("repo_id")?,
+            protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+            external_id: row.try_get("external_id")?,
+            role: ItemRole::from_str(&role_raw).map_err(DbError::InvalidData)?,
+            title: row.try_get("title")?,
+            author_name: row.try_get("author_name")?,
+            author_email: row.try_get("author_email")?,
+            latest_revision: row.try_get("latest_revision")?,
+            status: row.try_get("status")?,
+            triage_state: TriageState::from_str(&triage_raw).map_err(DbError::InvalidData)?,
+            snooze_until: row.try_get("snooze_until")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+pub async fn list_triage_overrides(pool: &SqlitePool) -> Result<Vec<ItemRecord>, DbError> {
+    let mut tx = pool.begin().await?;
+    let out = list_triage_overrides_tx(&mut tx).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// Lists items whose `role` was manually changed by a human (`audit_log` marker).
+pub async fn list_role_overrides_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+) -> Result<Vec<ItemRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT i.id, i.repo_id, i.protocol, i.external_id, i.role, i.title, i.author_name,
+               i.author_email, i.latest_revision, i.status, i.triage_state, i.snooze_until,
+               i.created_at, i.updated_at
+        FROM items i
+        WHERE EXISTS (
+          SELECT 1 FROM audit_log a
+          WHERE a.item_id = i.id
+            AND a.actor = 'human'
+            AND a.event_type = 'role_changed'
+        )
+        ORDER BY i.id ASC
+        "#,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let protocol_raw: String = row.try_get("protocol")?;
+        let role_raw: String = row.try_get("role")?;
+        let triage_raw: String = row.try_get("triage_state")?;
+        out.push(ItemRecord {
+            id: row.try_get("id")?,
+            repo_id: row.try_get("repo_id")?,
+            protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+            external_id: row.try_get("external_id")?,
+            role: ItemRole::from_str(&role_raw).map_err(DbError::InvalidData)?,
+            title: row.try_get("title")?,
+            author_name: row.try_get("author_name")?,
+            author_email: row.try_get("author_email")?,
+            latest_revision: row.try_get("latest_revision")?,
+            status: row.try_get("status")?,
+            triage_state: TriageState::from_str(&triage_raw).map_err(DbError::InvalidData)?,
+            snooze_until: row.try_get("snooze_until")?,
+            created_at: row.try_get("created_at")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Queries the interleaved unified inbox in a single read-only SQLite transaction
+/// snapshot so `total` and `items` are always consistent under concurrent writes.
+pub async fn query_inbox(
+    pool: &SqlitePool,
+    params: &InboxQueryParams,
+) -> Result<(Vec<InboxItemRow>, u64), DbError> {
+    let fts_query = match params.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match sanitize_fts_query(raw) {
+            Some(sanitized) => Some(sanitized),
+            // Query contained only punctuation/NUL bytes: never error and never ignore `q`.
+            None => return Ok((Vec::new(), 0)),
+        },
+        None => None,
+    };
+
+    let limit = i64::from(params.limit.clamp(1, 200));
+    let offset = i64::from(params.offset);
+
+    let mut tx = pool.begin().await?;
+
+    // Count query
+    let mut count_qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new("");
+    if let Some(ref fts) = fts_query {
+        count_qb.push(
+            "WITH fts_raw AS ( \
+               SELECT item_id FROM search_index_fts WHERE search_index_fts MATCH ",
+        );
+        count_qb.push_bind(fts.clone());
+        count_qb.push(" GROUP BY item_id) ");
+    }
+    count_qb.push("SELECT COUNT(*) FROM items i INNER JOIN repositories r ON r.id = i.repo_id ");
+    if fts_query.is_some() {
+        count_qb.push("INNER JOIN fts_raw f ON f.item_id = i.id ");
+    }
+    push_inbox_where(&mut count_qb, params);
+
+    let total_i64: i64 = count_qb.build_query_scalar().fetch_one(&mut *tx).await?;
+    let total = u64::try_from(total_i64.max(0)).unwrap_or(0);
+
+    // Data query
+    let mut qb: QueryBuilder<'_, Sqlite> = QueryBuilder::new("");
+    if let Some(ref fts) = fts_query {
+        qb.push(
+            "WITH fts_raw AS ( \
+               SELECT \
+                 item_id, \
+                 bm25(search_index_fts, 0.0, 0.0, 0.0, 0.0, 3.0, 1.5, 1.0) AS score, \
+                 snippet(search_index_fts, 6, '[', ']', '...', 24) AS snippet \
+               FROM search_index_fts \
+               WHERE search_index_fts MATCH ",
+        );
+        qb.push_bind(fts.clone());
+        qb.push(
+            "), fts_ranked AS ( \
+               SELECT item_id, score, snippet, \
+                 ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY score ASC) AS rn \
+               FROM fts_raw \
+             ) ",
+        );
+    }
+
+    qb.push(
+        "SELECT \
+           i.id, i.repo_id, r.slug AS repo_slug, r.display_name AS repo_display_name, \
+           i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email, \
+           i.latest_revision, i.status, i.triage_state, i.snooze_until, \
+           pr.ci_summary, \
+           CASE \
+             WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id) \
+             ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) \
+           END AS message_or_comment_count, ",
+    );
+    if fts_query.is_some() {
+        qb.push("f.snippet AS search_snippet, f.score AS search_score, ");
+    } else {
+        qb.push("NULL AS search_snippet, NULL AS search_score, ");
+    }
+    qb.push(
+        "i.created_at, i.updated_at \
+         FROM items i \
+         INNER JOIN repositories r ON r.id = i.repo_id \
+         LEFT JOIN pr_records pr ON pr.item_id = i.id ",
+    );
+    if fts_query.is_some() {
+        qb.push("INNER JOIN fts_ranked f ON f.item_id = i.id AND f.rn = 1 ");
+    }
+    push_inbox_where(&mut qb, params);
+    if fts_query.is_some() {
+        qb.push(" ORDER BY f.score ASC, i.updated_at DESC, i.id ASC LIMIT ");
+    } else {
+        qb.push(" ORDER BY i.updated_at DESC, i.id ASC LIMIT ");
+    }
+    qb.push_bind(limit);
+    qb.push(" OFFSET ");
+    qb.push_bind(offset);
+
+    let rows = qb.build().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    let items = rows
+        .into_iter()
+        .map(inbox_item_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((items, total))
+}
+
+pub async fn get_inbox_item_summary_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+) -> Result<Option<InboxItemRow>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+          i.id, i.repo_id, r.slug AS repo_slug, r.display_name AS repo_display_name,
+          i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email,
+          i.latest_revision, i.status, i.triage_state, i.snooze_until,
+          pr.ci_summary,
+          CASE
+            WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id)
+            ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
+          END AS message_or_comment_count,
+          NULL AS search_snippet,
+          NULL AS search_score,
+          i.created_at, i.updated_at
+        FROM items i
+        INNER JOIN repositories r ON r.id = i.repo_id
+        LEFT JOIN pr_records pr ON pr.item_id = i.id
+        WHERE i.id = ?1
+        "#,
+    )
+    .bind(item_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    row.map(inbox_item_from_row).transpose()
+}
+
+pub async fn get_inbox_item_summary(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Option<InboxItemRow>, DbError> {
+    let mut tx = pool.begin().await?;
+    let out = get_inbox_item_summary_tx(&mut tx, item_id).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+pub async fn list_pinned_repo_tiles(
+    pool: &SqlitePool,
+    now_unix_secs: i64,
+) -> Result<Vec<PinnedRepoTileRow>, DbError> {
+    let sql = format!(
+        r#"
+        SELECT
+          r.pinned_slot AS slot,
+          r.id AS repo_id,
+          r.slug,
+          r.display_name,
+          r.protocol,
+          COALESCE(SUM(CASE
+            WHEN i.role = 'to_review'
+              AND (i.triage_state = 'inbox' OR (i.triage_state = 'snoozed' AND i.snooze_until IS NOT NULL AND i.snooze_until <= ?1))
+            THEN 1 ELSE 0 END), 0) AS to_review_count,
+          COALESCE(SUM(CASE
+            WHEN i.role = 'authored'
+              AND (i.triage_state = 'inbox' OR (i.triage_state = 'snoozed' AND i.snooze_until IS NOT NULL AND i.snooze_until <= ?1))
+            THEN 1 ELSE 0 END), 0) AS authored_count,
+          COALESCE(SUM(CASE
+            WHEN i.triage_state = 'inbox' OR (i.triage_state = 'snoozed' AND i.snooze_until IS NOT NULL AND i.snooze_until <= ?1)
+            THEN 1 ELSE 0 END), 0) AS active_count,
+          COALESCE(SUM(CASE
+            WHEN {SNOOZED_UNEXPIRED_PRED}
+            THEN 1 ELSE 0 END), 0) AS snoozed_count,
+          COALESCE(SUM(CASE WHEN i.triage_state = 'archived' THEN 1 ELSE 0 END), 0) AS archived_count,
+          COALESCE(SUM(CASE WHEN i.triage_state = 'muted' THEN 1 ELSE 0 END), 0) AS muted_count,
+          (
+            SELECT COUNT(*)
+            FROM pr_checks c
+            INNER JOIN items ci ON ci.id = c.item_id
+            WHERE ci.repo_id = r.id
+              AND (ci.triage_state = 'inbox' OR (ci.triage_state = 'snoozed' AND ci.snooze_until IS NOT NULL AND ci.snooze_until <= ?1))
+              AND LOWER(COALESCE(c.conclusion, '')) IN ('failure', 'error', 'timed_out', 'action_required', 'startup_failure')
+          ) AS failing_checks_count,
+          (
+            SELECT MAX(s.last_synced_at)
+            FROM subscriptions s
+            WHERE s.repo_id = r.id
+          ) AS last_synced_at
+        FROM repositories r
+        LEFT JOIN items i ON i.repo_id = r.id
+        WHERE r.pinned_slot IS NOT NULL
+        GROUP BY r.id
+        ORDER BY r.pinned_slot ASC
+        "#
+    );
+
+    let rows = sqlx::query(&sql)
+        .bind(now_unix_secs)
+        .fetch_all(pool)
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let protocol_raw: String = row.try_get("protocol")?;
+        out.push(PinnedRepoTileRow {
+            slot: row.try_get("slot")?,
+            repo_id: row.try_get("repo_id")?,
+            slug: row.try_get("slug")?,
+            display_name: row.try_get("display_name")?,
+            protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+            to_review_count: non_neg_u64(row.try_get("to_review_count")?),
+            authored_count: non_neg_u64(row.try_get("authored_count")?),
+            active_count: non_neg_u64(row.try_get("active_count")?),
+            snoozed_count: non_neg_u64(row.try_get("snoozed_count")?),
+            archived_count: non_neg_u64(row.try_get("archived_count")?),
+            muted_count: non_neg_u64(row.try_get("muted_count")?),
+            failing_checks_count: non_neg_u64(row.try_get("failing_checks_count")?),
+            last_synced_at: row.try_get("last_synced_at")?,
+        });
+    }
+    Ok(out)
+}
+
+fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams) {
+    let mut has_cond = false;
+    let mut sep = |qb: &mut QueryBuilder<'_, Sqlite>| {
+        if has_cond {
+            qb.push(" AND ");
+        } else {
+            qb.push("WHERE ");
+            has_cond = true;
+        }
+    };
+
+    match params.view {
+        InboxView::All => {}
+        InboxView::ToReview => {
+            sep(qb);
+            qb.push("i.role = 'to_review'");
+        }
+        InboxView::Authored => {
+            sep(qb);
+            qb.push("i.role = 'authored'");
+        }
+    }
+
+    if let Some(ref repo_id) = params.repo_id {
+        sep(qb);
+        qb.push("i.repo_id = ");
+        qb.push_bind(repo_id.clone());
+    }
+
+    match params.triage {
+        InboxTriageFilter::Active => {
+            sep(qb);
+            qb.push(
+                "(i.triage_state = 'inbox' OR (i.triage_state = 'snoozed' AND i.snooze_until IS NOT NULL AND i.snooze_until <= ",
+            );
+            qb.push_bind(params.now_unix_secs);
+            qb.push("))");
+        }
+        InboxTriageFilter::Snoozed => {
+            sep(qb);
+            qb.push("(i.triage_state = 'snoozed' AND (i.snooze_until IS NULL OR i.snooze_until > ");
+            qb.push_bind(params.now_unix_secs);
+            qb.push("))");
+        }
+        InboxTriageFilter::Muted => {
+            sep(qb);
+            qb.push("i.triage_state = 'muted'");
+        }
+        InboxTriageFilter::Archived => {
+            sep(qb);
+            qb.push("i.triage_state = 'archived'");
+        }
+        InboxTriageFilter::All => {}
+    }
+}
+
+fn non_neg_u64(v: i64) -> u64 {
+    u64::try_from(v.max(0)).unwrap_or(0)
+}
+
+fn repo_from_row(row: sqlx::sqlite::SqliteRow) -> Result<RepositoryRecord, DbError> {
+    let protocol_raw: String = row.try_get("protocol")?;
+    Ok(RepositoryRecord {
+        id: row.try_get("id")?,
+        slug: row.try_get("slug")?,
+        display_name: row.try_get("display_name")?,
+        protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+        local_git_path: row.try_get("local_git_path")?,
+        pinned_slot: row.try_get("pinned_slot")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn subscription_from_row(row: sqlx::sqlite::SqliteRow) -> Result<SubscriptionRecord, DbError> {
+    let enabled: i64 = row.try_get("enabled")?;
+    Ok(SubscriptionRecord {
+        id: row.try_get("id")?,
+        repo_id: row.try_get("repo_id")?,
+        kind: row.try_get("kind")?,
+        query: row.try_get("query")?,
+        enabled: enabled != 0,
+        last_synced_at: row.try_get("last_synced_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbError> {
+    let protocol_raw: String = row.try_get("protocol")?;
+    let role_raw: String = row.try_get("role")?;
+    let triage_raw: String = row.try_get("triage_state")?;
+    Ok(InboxItemRow {
+        id: row.try_get("id")?,
+        repo_id: row.try_get("repo_id")?,
+        repo_slug: row.try_get("repo_slug")?,
+        repo_display_name: row.try_get("repo_display_name")?,
+        protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+        external_id: row.try_get("external_id")?,
+        role: ItemRole::from_str(&role_raw).map_err(DbError::InvalidData)?,
+        title: row.try_get("title")?,
+        author_name: row.try_get("author_name")?,
+        author_email: row.try_get("author_email")?,
+        latest_revision: row.try_get("latest_revision")?,
+        status: row.try_get("status")?,
+        triage_state: TriageState::from_str(&triage_raw).map_err(DbError::InvalidData)?,
+        snooze_until: row.try_get("snooze_until")?,
+        ci_summary: row.try_get("ci_summary")?,
+        message_or_comment_count: non_neg_u64(row.try_get("message_or_comment_count")?),
+        search_snippet: row.try_get("search_snippet")?,
+        search_score: row.try_get("search_score")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}

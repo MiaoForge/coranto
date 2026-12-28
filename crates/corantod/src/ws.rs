@@ -44,7 +44,8 @@ pub async fn ws_handler(State(state): State<AppState>, mut parts: Parts) -> Resp
 
     let shutdown = state.shutdown.clone();
     let expires_at = session.expires_at;
-    ws.on_upgrade(move |socket| handle_socket(socket, shutdown, expires_at))
+    let events_rx = state.events.subscribe();
+    ws.on_upgrade(move |socket| handle_socket(socket, shutdown, expires_at, events_rx))
 }
 
 enum SendOutcome {
@@ -54,7 +55,12 @@ enum SendOutcome {
     Closed,
 }
 
-async fn handle_socket(mut socket: WebSocket, shutdown: CancellationToken, expires_at: Instant) {
+async fn handle_socket(
+    mut socket: WebSocket,
+    shutdown: CancellationToken,
+    expires_at: Instant,
+    mut events_rx: tokio::sync::broadcast::Receiver<WsServerEvent>,
+) {
     let expiry = tokio::time::sleep_until(expires_at);
     tokio::pin!(expiry);
 
@@ -85,6 +91,30 @@ async fn handle_socket(mut socket: WebSocket, shutdown: CancellationToken, expir
             _ = &mut expiry => {
                 close_with_timeout(socket, 1008, "session expired").await;
                 break;
+            }
+            broadcast_res = events_rx.recv() => {
+                let event = match broadcast_res {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        WsServerEvent::Error {
+                            code: "events_lagged".to_owned(),
+                            message: format!("dropped {skipped} slow broadcast events"),
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                match send_event_interruptible(&mut socket, &event, &shutdown, &mut expiry).await {
+                    SendOutcome::Sent => {}
+                    SendOutcome::Shutdown => {
+                        close_with_timeout(socket, 1001, "daemon shutting down").await;
+                        break;
+                    }
+                    SendOutcome::Expired => {
+                        close_with_timeout(socket, 1008, "session expired").await;
+                        break;
+                    }
+                    SendOutcome::Closed => break,
+                }
             }
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else {
