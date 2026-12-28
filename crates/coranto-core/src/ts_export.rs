@@ -11,12 +11,13 @@ use crate::{
     DiffLineKind, ExportBuildRecipeDto, ExportDraftDto, ExportRepositoryDto, ExportRoleOverrideDto,
     ExportSubscriptionDto, ExportTriageOverrideDto, ExportViewedFileDto, FileLineRef,
     InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView, ItemDetailResponse,
-    ItemDiffResponse, ItemRole, MailTrailer, PinnedRepoTileDto, PinnedRepoTilesResponse,
-    ProtocolKind, RangeDiffEntryDto, RangeDiffEntryStatus, RangeDiffResponse, RepositoryDto,
-    SessionInfo, SetFileViewedRequest, SetFileViewedResponse, StateExportDto, SubscriptionDto,
-    SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest,
-    TriageMutationResponse, TriageState, UnavailableReason, UpdateItemRoleRequest,
-    UpdateRepositoryRequest, UpdateSubscriptionRequest, WsClientMessage, WsServerEvent,
+    ItemDiffResponse, ItemRole, MailTrailer, NavigationTargetDto, PinnedRepoTileDto,
+    PinnedRepoTilesResponse, ProtocolKind, RangeDiffEntryDto, RangeDiffEntryStatus,
+    RangeDiffResponse, RepositoryDto, SessionInfo, SetFileViewedRequest, SetFileViewedResponse,
+    StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
+    TriageActionRequest, TriageMutationResponse, TriageState, UnavailableReason,
+    UpdateItemRoleRequest, UpdateRepositoryRequest, UpdateSubscriptionRequest, WsClientMessage,
+    WsServerEvent,
 };
 
 fn export_dir() -> PathBuf {
@@ -93,6 +94,7 @@ fn export_ts_bindings() {
         ("ItemDiffResponse", ItemDiffResponse::export_all),
         ("ItemRole", ItemRole::export_all),
         ("MailTrailer", MailTrailer::export_all),
+        ("NavigationTargetDto", NavigationTargetDto::export_all),
         ("PinnedRepoTileDto", PinnedRepoTileDto::export_all),
         (
             "PinnedRepoTilesResponse",

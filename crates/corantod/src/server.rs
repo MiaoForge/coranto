@@ -291,7 +291,10 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
 pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
         .route("/health", get(health_handler))
-        .route("/auth/session", post(create_session_handler))
+        .route(
+            "/auth/session",
+            get(get_session_handler).post(create_session_handler),
+        )
         .route("/info", get(info_handler))
         .route("/confirm/check", post(confirm_check_handler))
         .route("/inbox", get(list_inbox_handler))
@@ -357,6 +360,21 @@ async fn health_handler() -> Json<DaemonHealth> {
         status: "ok".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
     })
+}
+
+async fn get_session_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SessionInfo>, HttpError> {
+    let session_id = require_session(&state, &headers)?;
+    let record = state
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| HttpError::unauthorized("unauthorized", "session is invalid or expired"))?;
+    Ok(Json(SessionInfo {
+        csrf_token: record.csrf_token,
+        expires_at_unix_secs: record.expires_at_unix_secs,
+    }))
 }
 
 async fn create_session_handler(

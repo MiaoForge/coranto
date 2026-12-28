@@ -2852,3 +2852,298 @@ JSON
     runner.shutdown().await;
     db.close().await;
 }
+
+#[tokio::test]
+async fn item_detail_returns_accurate_navigation_targets_for_mail_and_pr() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = start_server(test_config(dir.path().join("nav.db")))
+        .await
+        .expect("start");
+    let addr = handle.addr();
+    let (_origin, cookie, _csrf) = login(&handle).await;
+    let auth = [("Cookie", cookie.as_str())];
+
+    let mut tx = handle.db().begin().await.expect("begin");
+    coranto_db::store::upsert_repository_tx(
+        &mut tx,
+        &coranto_db::RepositoryRecord {
+            id: "r-ml-nav".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("ml repo");
+    coranto_db::store::upsert_repository_tx(
+        &mut tx,
+        &coranto_db::RepositoryRecord {
+            id: "r-gh-nav".to_owned(),
+            slug: "example/nav".to_owned(),
+            display_name: "Nav".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("gh repo");
+
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "ml-nav".to_owned(),
+            repo_id: "r-ml-nav".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "series:nav".to_owned(),
+            role: ItemRole::ToReview,
+            title: "[PATCH v2 0/2] nav series".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: Some("ada@example.org".to_owned()),
+            latest_revision: "v2".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("ml item");
+
+    let msgs = [
+        (
+            "m-v1-1",
+            "v1-1@e",
+            Some(1),
+            Some(1),
+            "[PATCH v1 1/1] old patch",
+            "diff --git a/old.c b/old.c\n--- a/old.c\n+++ b/old.c\n@@ -1 +1 @@\n-a\n+b\n",
+            r#"{"is_reply":false}"#,
+            100,
+        ),
+        (
+            "m-v2-0",
+            "v2-0@e",
+            Some(2),
+            Some(0),
+            "[PATCH v2 0/2] cover letter",
+            "Cover letter body without patch",
+            r#"{"is_reply":false}"#,
+            200,
+        ),
+        (
+            "m-v2-2",
+            "v2-2@e",
+            Some(2),
+            Some(2),
+            "[PATCH v2 2/2] second patch",
+            "diff --git a/b.c b/b.c\n--- a/b.c\n+++ b/b.c\n@@ -1 +1 @@\n-x\n+y\n",
+            r#"{"is_reply":false}"#,
+            202,
+        ),
+        (
+            "m-v2-1",
+            "v2-1@e",
+            Some(2),
+            Some(1),
+            "[PATCH v2 1/2] first patch",
+            "diff --git a/a.c b/a.c\n--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-1\n+2\n",
+            r#"{"is_reply":false}"#,
+            201,
+        ),
+        (
+            "m-rep-1",
+            "rep-1@e",
+            Some(2),
+            None,
+            "Re: [PATCH v2 1/2] first patch",
+            "Looks good!",
+            r#"{"is_reply":true}"#,
+            203,
+        ),
+        (
+            "m-rep-2",
+            "rep-2@e",
+            Some(2),
+            Some(1),
+            "Re: [PATCH v2 1/2] first patch",
+            "Reviewed-by: Bob <bob@example.org>",
+            r#"{"is_reply":true}"#,
+            204,
+        ),
+        (
+            "m-note",
+            "note@e",
+            Some(2),
+            None,
+            "FYI follow-up note",
+            "Plain prose with no diff hunks.",
+            r#"{"is_reply":false}"#,
+            205,
+        ),
+    ];
+    for (id, mid, ver, idx, subj, body, headers_json, ts) in msgs {
+        upsert_mail_message_tx(
+            &mut tx,
+            &MailMessageRecord {
+                id: id.to_owned(),
+                item_id: "ml-nav".to_owned(),
+                message_id: mid.to_owned(),
+                in_reply_to: None,
+                references_json: "[]".to_owned(),
+                series_version: ver,
+                patch_index: idx,
+                patch_total: ver.map(|_| 2),
+                from_name: "Ada".to_owned(),
+                from_addr: "ada@example.org".to_owned(),
+                to_json: "[]".to_owned(),
+                cc_json: "[]".to_owned(),
+                subject: subj.to_owned(),
+                body_text: body.to_owned(),
+                raw_headers_json: headers_json.to_owned(),
+                sent_at: ts,
+                created_at: ts,
+            },
+        )
+        .await
+        .expect("mail");
+    }
+
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "pr-nav".to_owned(),
+            repo_id: "r-gh-nav".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:7".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Multi-file PR".to_owned(),
+            author_name: "Grace".to_owned(),
+            author_email: None,
+            latest_revision: "sha-latest".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("pr item");
+    coranto_db::store::upsert_pr_diff_tx(
+        &mut tx,
+        &coranto_db::PrDiffRecord {
+            item_id: "pr-nav".to_owned(),
+            head_sha: "sha-latest".to_owned(),
+            base_sha: "sha-base".to_owned(),
+            base_ref: "main".to_owned(),
+            raw_diff: concat!(
+                "diff --git a/src/a.rs b/src/a.rs\n",
+                "--- a/src/a.rs\n",
+                "+++ b/src/a.rs\n",
+                "@@ -1,2 +1,2 @@\n",
+                "-old\n",
+                "+new\n",
+                " ctx\n",
+                "diff --git a/src/b.rs b/src/b.rs\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/src/b.rs\n",
+                "@@ -0,0 +1,2 @@\n",
+                "+line1\n",
+                "+line2\n",
+            )
+            .to_owned(),
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("pr diff");
+
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "pr-nodiff".to_owned(),
+            repo_id: "r-gh-nav".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:8".to_owned(),
+            role: ItemRole::ToReview,
+            title: "No Diff PR".to_owned(),
+            author_name: "Grace".to_owned(),
+            author_email: None,
+            latest_revision: "sha-none".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("pr nodiff");
+    tx.commit().await.expect("commit");
+
+    let ml_detail: ItemDetailResponse = serde_json::from_str(
+        &send_http(addr, "GET", "/api/v1/items/ml-nav", &auth, None)
+            .await
+            .body,
+    )
+    .expect("ml detail");
+    assert_eq!(ml_detail.mail_message_count, 7);
+    assert_eq!(ml_detail.navigation_targets.len(), 2);
+    assert_eq!(ml_detail.navigation_targets[0].patch_index, Some(1));
+    assert_eq!(
+        ml_detail.navigation_targets[0].message_id.as_deref(),
+        Some("v2-1@e")
+    );
+    assert_eq!(
+        ml_detail.navigation_targets[0].label,
+        "[PATCH v2 1/2] first patch"
+    );
+    assert_eq!(ml_detail.navigation_targets[1].patch_index, Some(2));
+    assert_eq!(
+        ml_detail.navigation_targets[1].message_id.as_deref(),
+        Some("v2-2@e")
+    );
+
+    let pr_detail: ItemDetailResponse = serde_json::from_str(
+        &send_http(addr, "GET", "/api/v1/items/pr-nav", &auth, None)
+            .await
+            .body,
+    )
+    .expect("pr detail");
+    assert_eq!(pr_detail.navigation_targets.len(), 2);
+    assert_eq!(
+        pr_detail.navigation_targets[0].file_path.as_deref(),
+        Some("src/a.rs")
+    );
+    assert_eq!(
+        pr_detail.navigation_targets[0].subtitle.as_deref(),
+        Some("+1 -1")
+    );
+    assert_eq!(
+        pr_detail.navigation_targets[1].file_path.as_deref(),
+        Some("src/b.rs")
+    );
+    assert_eq!(
+        pr_detail.navigation_targets[1].subtitle.as_deref(),
+        Some("+2 -0")
+    );
+
+    let nodiff_detail: ItemDetailResponse = serde_json::from_str(
+        &send_http(addr, "GET", "/api/v1/items/pr-nodiff", &auth, None)
+            .await
+            .body,
+    )
+    .expect("nodiff detail");
+    assert!(nodiff_detail.navigation_targets.is_empty());
+
+    handle.shutdown().await.expect("shutdown");
+}

@@ -1,0 +1,684 @@
+import type {
+  ApiErrorBody,
+  AuthorChecklistEntryDto,
+  AuthorFeedbackChecklistDto,
+  AuthorFeedbackKind,
+  DaemonHealth,
+  DaemonInfo,
+  ExportBuildRecipeDto,
+  ExportDraftDto,
+  ExportRepositoryDto,
+  ExportRoleOverrideDto,
+  ExportSubscriptionDto,
+  ExportTriageOverrideDto,
+  ExportViewedFileDto,
+  FileLineRef,
+  InboxItemSummaryDto,
+  InboxListResponse,
+  ItemDetailResponse,
+  ItemRole,
+  NavigationTargetDto,
+  PinnedRepoTileDto,
+  PinnedRepoTilesResponse,
+  ProtocolKind,
+  RepositoryDto,
+  SessionInfo,
+  StateExportDto,
+  SubscriptionDto,
+  SubscriptionKind,
+  SyncRunResultDto,
+  SyncStatus,
+  TriageMutationResponse,
+  TriageState,
+  WsServerEvent,
+} from "../generated";
+
+type JsonRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asRecord(value: unknown, label: string): JsonRecord {
+  if (!isRecord(value)) {
+    throw new Error(`Expected object for ${label}`);
+  }
+  return value;
+}
+
+function reqString(obj: JsonRecord, key: string, label: string): string {
+  const v = obj[key];
+  if (typeof v !== "string") {
+    throw new Error(`Expected string at ${label}.${key}`);
+  }
+  return v;
+}
+
+function optString(obj: JsonRecord, key: string, label: string): string | undefined {
+  const v = obj[key];
+  if (v === undefined || v === null) {
+    return undefined;
+  }
+  if (typeof v !== "string") {
+    throw new Error(`Expected optional string at ${label}.${key}`);
+  }
+  return v;
+}
+
+function reqNumber(obj: JsonRecord, key: string, label: string): number {
+  const v = obj[key];
+  if (typeof v !== "number" || !Number.isFinite(v)) {
+    throw new Error(`Expected finite number at ${label}.${key}`);
+  }
+  return v;
+}
+
+function optNumber(obj: JsonRecord, key: string, label: string): number | undefined {
+  const v = obj[key];
+  if (v === undefined || v === null) {
+    return undefined;
+  }
+  if (typeof v !== "number" || !Number.isFinite(v)) {
+    throw new Error(`Expected optional finite number at ${label}.${key}`);
+  }
+  return v;
+}
+
+function reqBoolean(obj: JsonRecord, key: string, label: string): boolean {
+  const v = obj[key];
+  if (typeof v !== "boolean") {
+    throw new Error(`Expected boolean at ${label}.${key}`);
+  }
+  return v;
+}
+
+function reqArray<T>(
+  value: unknown,
+  label: string,
+  decodeItem: (item: unknown, itemLabel: string) => T,
+): T[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`Expected array for ${label}`);
+  }
+  return value.map((item, idx) => decodeItem(item, `${label}[${idx}]`));
+}
+
+function decodeProtocolKind(value: unknown, label: string): ProtocolKind {
+  if (value === "mailing_list" || value === "github_pr") {
+    return value;
+  }
+  throw new Error(`Invalid ProtocolKind at ${label}`);
+}
+
+function decodeItemRole(value: unknown, label: string): ItemRole {
+  if (value === "to_review" || value === "authored" || value === "watching") {
+    return value;
+  }
+  throw new Error(`Invalid ItemRole at ${label}`);
+}
+
+function decodeTriageState(value: unknown, label: string): TriageState {
+  if (
+    value === "inbox" ||
+    value === "snoozed" ||
+    value === "muted" ||
+    value === "archived"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid TriageState at ${label}`);
+}
+
+function decodeSyncStatus(value: unknown, label: string): SyncStatus {
+  if (
+    value === "idle" ||
+    value === "running" ||
+    value === "succeeded" ||
+    value === "failed"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid SyncStatus at ${label}`);
+}
+
+function decodeSubscriptionKind(value: unknown, label: string): SubscriptionKind {
+  if (
+    value === "lei_query" ||
+    value === "b4_mbox" ||
+    value === "github_pr_query" ||
+    value === "github_pr_number"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid SubscriptionKind at ${label}`);
+}
+
+function decodeAuthorFeedbackKind(value: unknown, label: string): AuthorFeedbackKind {
+  if (
+    value === "failing_check" ||
+    value === "reviewer_comment" ||
+    value === "reviewer_reply"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid AuthorFeedbackKind at ${label}`);
+}
+
+export function isApiErrorBody(value: unknown): value is ApiErrorBody {
+  return (
+    isRecord(value) &&
+    typeof value.code === "string" &&
+    typeof value.message === "string"
+  );
+}
+
+export function decodeDaemonHealth(value: unknown): DaemonHealth {
+  const obj = asRecord(value, "DaemonHealth");
+  return {
+    status: reqString(obj, "status", "DaemonHealth"),
+    version: reqString(obj, "version", "DaemonHealth"),
+  };
+}
+
+export function decodeDaemonInfo(value: unknown): DaemonInfo {
+  const obj = asRecord(value, "DaemonInfo");
+  return {
+    name: reqString(obj, "name", "DaemonInfo"),
+    version: reqString(obj, "version", "DaemonInfo"),
+    api_version: reqString(obj, "api_version", "DaemonInfo"),
+    bind_addr: reqString(obj, "bind_addr", "DaemonInfo"),
+    static_assets_available: reqBoolean(obj, "static_assets_available", "DaemonInfo"),
+  };
+}
+
+export function decodeSessionInfo(value: unknown): SessionInfo {
+  const obj = asRecord(value, "SessionInfo");
+  return {
+    csrf_token: reqString(obj, "csrf_token", "SessionInfo"),
+    expires_at_unix_secs: reqNumber(obj, "expires_at_unix_secs", "SessionInfo"),
+  };
+}
+
+export function decodeInboxItemSummary(
+  value: unknown,
+  label = "InboxItemSummaryDto",
+): InboxItemSummaryDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    repo_slug: reqString(obj, "repo_slug", label),
+    repo_display_name: reqString(obj, "repo_display_name", label),
+    protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
+    external_id: reqString(obj, "external_id", label),
+    role: decodeItemRole(obj.role, `${label}.role`),
+    title: reqString(obj, "title", label),
+    author_name: reqString(obj, "author_name", label),
+    author_email: optString(obj, "author_email", label),
+    latest_revision: reqString(obj, "latest_revision", label),
+    status: reqString(obj, "status", label),
+    triage_state: decodeTriageState(obj.triage_state, `${label}.triage_state`),
+    snooze_until: optNumber(obj, "snooze_until", label),
+    ci_summary: optString(obj, "ci_summary", label),
+    message_or_comment_count: reqNumber(obj, "message_or_comment_count", label),
+    search_snippet: optString(obj, "search_snippet", label),
+    search_score: optNumber(obj, "search_score", label),
+    created_at: reqNumber(obj, "created_at", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+export function decodeInboxListResponse(value: unknown): InboxListResponse {
+  const obj = asRecord(value, "InboxListResponse");
+  return {
+    items: reqArray(obj.items, "InboxListResponse.items", decodeInboxItemSummary),
+    total: reqNumber(obj, "total", "InboxListResponse"),
+    limit: reqNumber(obj, "limit", "InboxListResponse"),
+    offset: reqNumber(obj, "offset", "InboxListResponse"),
+    has_more: reqBoolean(obj, "has_more", "InboxListResponse"),
+  };
+}
+
+function decodePinnedRepoTile(value: unknown, label: string): PinnedRepoTileDto {
+  const obj = asRecord(value, label);
+  return {
+    slot: reqNumber(obj, "slot", label),
+    repo_id: reqString(obj, "repo_id", label),
+    slug: reqString(obj, "slug", label),
+    display_name: reqString(obj, "display_name", label),
+    protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
+    to_review_count: reqNumber(obj, "to_review_count", label),
+    authored_count: reqNumber(obj, "authored_count", label),
+    active_count: reqNumber(obj, "active_count", label),
+    snoozed_count: reqNumber(obj, "snoozed_count", label),
+    archived_count: reqNumber(obj, "archived_count", label),
+    muted_count: reqNumber(obj, "muted_count", label),
+    failing_checks_count: reqNumber(obj, "failing_checks_count", label),
+    last_synced_at: optNumber(obj, "last_synced_at", label),
+    sync_status: decodeSyncStatus(obj.sync_status, `${label}.sync_status`),
+  };
+}
+
+export function decodePinnedRepoTilesResponse(value: unknown): PinnedRepoTilesResponse {
+  const obj = asRecord(value, "PinnedRepoTilesResponse");
+  return {
+    tiles: reqArray(obj.tiles, "PinnedRepoTilesResponse.tiles", decodePinnedRepoTile),
+  };
+}
+
+function decodeFileLineRef(value: unknown, label: string): FileLineRef {
+  const obj = asRecord(value, label);
+  return {
+    path: reqString(obj, "path", label),
+    start_line: reqNumber(obj, "start_line", label),
+    end_line: optNumber(obj, "end_line", label),
+  };
+}
+
+function decodeAuthorChecklistEntry(
+  value: unknown,
+  label: string,
+): AuthorChecklistEntryDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    kind: decodeAuthorFeedbackKind(obj.kind, `${label}.kind`),
+    title: reqString(obj, "title", label),
+    author: optString(obj, "author", label),
+    body: reqString(obj, "body", label),
+    source_id: reqString(obj, "source_id", label),
+    file_path: optString(obj, "file_path", label),
+    start_line: optNumber(obj, "start_line", label),
+    end_line: optNumber(obj, "end_line", label),
+    details_url: optString(obj, "details_url", label),
+    is_resolved: reqBoolean(obj, "is_resolved", label),
+    is_outdated: reqBoolean(obj, "is_outdated", label),
+    file_refs: reqArray(obj.file_refs, `${label}.file_refs`, decodeFileLineRef),
+    timestamp: reqNumber(obj, "timestamp", label),
+  };
+}
+
+function decodeAuthorFeedbackChecklist(
+  value: unknown,
+  label: string,
+): AuthorFeedbackChecklistDto {
+  const obj = asRecord(value, label);
+  return {
+    item_id: reqString(obj, "item_id", label),
+    protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
+    entries: reqArray(obj.entries, `${label}.entries`, decodeAuthorChecklistEntry),
+    failing_check_count: reqNumber(obj, "failing_check_count", label),
+    feedback_comment_count: reqNumber(obj, "feedback_comment_count", label),
+  };
+}
+
+function decodeNavigationTarget(
+  value: unknown,
+  label: string,
+): NavigationTargetDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    label: reqString(obj, "label", label),
+    subtitle: optString(obj, "subtitle", label),
+    patch_index: optNumber(obj, "patch_index", label),
+    message_id: optString(obj, "message_id", label),
+    file_path: optString(obj, "file_path", label),
+  };
+}
+
+export function decodeItemDetailResponse(value: unknown): ItemDetailResponse {
+  const obj = asRecord(value, "ItemDetailResponse");
+  const checklistRaw = obj.author_checklist;
+  return {
+    item: decodeInboxItemSummary(obj.item, "ItemDetailResponse.item"),
+    pr_body_markdown: optString(obj, "pr_body_markdown", "ItemDetailResponse"),
+    base_ref: optString(obj, "base_ref", "ItemDetailResponse"),
+    base_sha: optString(obj, "base_sha", "ItemDetailResponse"),
+    head_ref: optString(obj, "head_ref", "ItemDetailResponse"),
+    head_sha: optString(obj, "head_sha", "ItemDetailResponse"),
+    mergeable_state: optString(obj, "mergeable_state", "ItemDetailResponse"),
+    mail_message_count: reqNumber(obj, "mail_message_count", "ItemDetailResponse"),
+    pr_comment_count: reqNumber(obj, "pr_comment_count", "ItemDetailResponse"),
+    pr_check_count: reqNumber(obj, "pr_check_count", "ItemDetailResponse"),
+    author_checklist:
+      checklistRaw === undefined || checklistRaw === null
+        ? undefined
+        : decodeAuthorFeedbackChecklist(
+            checklistRaw,
+            "ItemDetailResponse.author_checklist",
+          ),
+    navigation_targets: reqArray(
+      obj.navigation_targets,
+      "ItemDetailResponse.navigation_targets",
+      decodeNavigationTarget,
+    ),
+  };
+}
+
+export function decodeTriageMutationResponse(value: unknown): TriageMutationResponse {
+  const obj = asRecord(value, "TriageMutationResponse");
+  return {
+    item: decodeInboxItemSummary(obj.item, "TriageMutationResponse.item"),
+  };
+}
+
+export function decodeRepository(value: unknown, label = "RepositoryDto"): RepositoryDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    slug: reqString(obj, "slug", label),
+    display_name: reqString(obj, "display_name", label),
+    protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
+    local_git_path: optString(obj, "local_git_path", label),
+    pinned_slot: optNumber(obj, "pinned_slot", label),
+    created_at: reqNumber(obj, "created_at", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+export function decodeRepositoryList(value: unknown): RepositoryDto[] {
+  return reqArray(value, "RepositoryDto[]", decodeRepository);
+}
+
+export function decodeSubscription(
+  value: unknown,
+  label = "SubscriptionDto",
+): SubscriptionDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    kind: decodeSubscriptionKind(obj.kind, `${label}.kind`),
+    query: reqString(obj, "query", label),
+    enabled: reqBoolean(obj, "enabled", label),
+    last_synced_at: optNumber(obj, "last_synced_at", label),
+    created_at: reqNumber(obj, "created_at", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+export function decodeSubscriptionList(value: unknown): SubscriptionDto[] {
+  return reqArray(value, "SubscriptionDto[]", decodeSubscription);
+}
+
+export function decodeSyncRunResult(value: unknown): SyncRunResultDto {
+  const obj = asRecord(value, "SyncRunResultDto");
+  return {
+    repo_id: reqString(obj, "repo_id", "SyncRunResultDto"),
+    subscription_id: optString(obj, "subscription_id", "SyncRunResultDto"),
+    status: decodeSyncStatus(obj.status, "SyncRunResultDto.status"),
+    items_touched: reqNumber(obj, "items_touched", "SyncRunResultDto"),
+    records_processed: reqNumber(obj, "records_processed", "SyncRunResultDto"),
+    error: optString(obj, "error", "SyncRunResultDto"),
+    synced_at: reqNumber(obj, "synced_at", "SyncRunResultDto"),
+  };
+}
+
+function decodeExportRepository(value: unknown, label: string): ExportRepositoryDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    slug: reqString(obj, "slug", label),
+    display_name: reqString(obj, "display_name", label),
+    protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
+    local_git_path: optString(obj, "local_git_path", label),
+    pinned_slot: optNumber(obj, "pinned_slot", label),
+  };
+}
+
+function decodeExportSubscription(value: unknown, label: string): ExportSubscriptionDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    kind: decodeSubscriptionKind(obj.kind, `${label}.kind`),
+    query: reqString(obj, "query", label),
+    enabled: reqBoolean(obj, "enabled", label),
+    last_synced_at: optNumber(obj, "last_synced_at", label),
+  };
+}
+
+function decodeExportDraft(value: unknown, label: string): ExportDraftDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    item_id: reqString(obj, "item_id", label),
+    protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
+    target_revision: optString(obj, "target_revision", label),
+    target_message_id: optString(obj, "target_message_id", label),
+    reply_to_addr: optString(obj, "reply_to_addr", label),
+    subject: optString(obj, "subject", label),
+    to_json: reqString(obj, "to_json", label),
+    cc_json: reqString(obj, "cc_json", label),
+    review_decision: optString(obj, "review_decision", label),
+    body_text: reqString(obj, "body_text", label),
+    inline_comments_json: reqString(obj, "inline_comments_json", label),
+    trim_context: reqBoolean(obj, "trim_context", label),
+    trailers_json: reqString(obj, "trailers_json", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+function decodeExportViewedFile(value: unknown, label: string): ExportViewedFileDto {
+  const obj = asRecord(value, label);
+  return {
+    item_id: reqString(obj, "item_id", label),
+    revision: reqString(obj, "revision", label),
+    file_path: reqString(obj, "file_path", label),
+    viewed: reqBoolean(obj, "viewed", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+function decodeExportTriageOverride(
+  value: unknown,
+  label: string,
+): ExportTriageOverrideDto {
+  const obj = asRecord(value, label);
+  return {
+    item_id: reqString(obj, "item_id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    external_id: reqString(obj, "external_id", label),
+    triage_state: decodeTriageState(obj.triage_state, `${label}.triage_state`),
+    snooze_until: optNumber(obj, "snooze_until", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+function decodeExportRoleOverride(value: unknown, label: string): ExportRoleOverrideDto {
+  const obj = asRecord(value, label);
+  return {
+    item_id: reqString(obj, "item_id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    external_id: reqString(obj, "external_id", label),
+    role: decodeItemRole(obj.role, `${label}.role`),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+function decodeExportBuildRecipe(value: unknown, label: string): ExportBuildRecipeDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    name: reqString(obj, "name", label),
+    command: reqString(obj, "command", label),
+  };
+}
+
+export function decodeStateExport(value: unknown): StateExportDto {
+  const obj = asRecord(value, "StateExportDto");
+  return {
+    schema_version: reqNumber(obj, "schema_version", "StateExportDto"),
+    repositories: reqArray(
+      obj.repositories,
+      "StateExportDto.repositories",
+      decodeExportRepository,
+    ),
+    subscriptions: reqArray(
+      obj.subscriptions,
+      "StateExportDto.subscriptions",
+      decodeExportSubscription,
+    ),
+    drafts: reqArray(obj.drafts, "StateExportDto.drafts", decodeExportDraft),
+    viewed_files: reqArray(
+      obj.viewed_files,
+      "StateExportDto.viewed_files",
+      decodeExportViewedFile,
+    ),
+    triage_overrides: reqArray(
+      obj.triage_overrides,
+      "StateExportDto.triage_overrides",
+      decodeExportTriageOverride,
+    ),
+    role_overrides: reqArray(
+      obj.role_overrides,
+      "StateExportDto.role_overrides",
+      decodeExportRoleOverride,
+    ),
+    build_recipes: reqArray(
+      obj.build_recipes,
+      "StateExportDto.build_recipes",
+      decodeExportBuildRecipe,
+    ),
+  };
+}
+
+/**
+ * Strictly validates an incoming WebSocket JSON frame against `WsServerEvent`.
+ * Returns `null` for malformed or unexpected payloads so invalid frames never
+ * crash the UI.
+ */
+export function decodeWsServerEvent(value: unknown): WsServerEvent | null {
+  try {
+    const obj = asRecord(value, "WsServerEvent");
+    const type = obj.type;
+    const payload = asRecord(obj.payload, "WsServerEvent.payload");
+
+    switch (type) {
+      case "ready":
+        return {
+          type,
+          payload: {
+            version: reqString(payload, "version", "ready.payload"),
+            api_version: reqString(payload, "api_version", "ready.payload"),
+          },
+        };
+      case "pong":
+        return {
+          type,
+          payload: {
+            nonce: optString(payload, "nonce", "pong.payload"),
+          },
+        };
+      case "triage_updated":
+        return {
+          type,
+          payload: {
+            item_id: reqString(payload, "item_id", "triage_updated.payload"),
+            repo_id: reqString(payload, "repo_id", "triage_updated.payload"),
+            triage_state: decodeTriageState(
+              payload.triage_state,
+              "triage_updated.payload.triage_state",
+            ),
+            snooze_until: optNumber(payload, "snooze_until", "triage_updated.payload"),
+            updated_at: reqNumber(payload, "updated_at", "triage_updated.payload"),
+          },
+        };
+      case "role_updated":
+        return {
+          type,
+          payload: {
+            item_id: reqString(payload, "item_id", "role_updated.payload"),
+            repo_id: reqString(payload, "repo_id", "role_updated.payload"),
+            role: decodeItemRole(payload.role, "role_updated.payload.role"),
+            updated_at: reqNumber(payload, "updated_at", "role_updated.payload"),
+          },
+        };
+      case "file_viewed_updated":
+        return {
+          type,
+          payload: {
+            item_id: reqString(payload, "item_id", "file_viewed_updated.payload"),
+            repo_id: reqString(payload, "repo_id", "file_viewed_updated.payload"),
+            revision: reqString(payload, "revision", "file_viewed_updated.payload"),
+            file_path: reqString(payload, "file_path", "file_viewed_updated.payload"),
+            viewed: reqBoolean(payload, "viewed", "file_viewed_updated.payload"),
+            updated_at: reqNumber(
+              payload,
+              "updated_at",
+              "file_viewed_updated.payload",
+            ),
+          },
+        };
+      case "repo_updated":
+        return {
+          type,
+          payload: {
+            repo_id: reqString(payload, "repo_id", "repo_updated.payload"),
+            action: reqString(payload, "action", "repo_updated.payload"),
+          },
+        };
+      case "subscription_updated":
+        return {
+          type,
+          payload: {
+            subscription_id: reqString(
+              payload,
+              "subscription_id",
+              "subscription_updated.payload",
+            ),
+            repo_id: reqString(payload, "repo_id", "subscription_updated.payload"),
+            action: reqString(payload, "action", "subscription_updated.payload"),
+          },
+        };
+      case "sync_progress":
+        return {
+          type,
+          payload: {
+            repo_id: reqString(payload, "repo_id", "sync_progress.payload"),
+            subscription_id: optString(
+              payload,
+              "subscription_id",
+              "sync_progress.payload",
+            ),
+            stage: reqString(payload, "stage", "sync_progress.payload"),
+            message: reqString(payload, "message", "sync_progress.payload"),
+          },
+        };
+      case "sync_completed":
+        return {
+          type,
+          payload: {
+            repo_id: reqString(payload, "repo_id", "sync_completed.payload"),
+            subscription_id: optString(
+              payload,
+              "subscription_id",
+              "sync_completed.payload",
+            ),
+            status: decodeSyncStatus(payload.status, "sync_completed.payload.status"),
+            items_touched: reqNumber(
+              payload,
+              "items_touched",
+              "sync_completed.payload",
+            ),
+            error: optString(payload, "error", "sync_completed.payload"),
+            synced_at: reqNumber(payload, "synced_at", "sync_completed.payload"),
+          },
+        };
+      case "error":
+        return {
+          type,
+          payload: {
+            code: reqString(payload, "code", "error.payload"),
+            message: reqString(payload, "message", "error.payload"),
+          },
+        };
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
