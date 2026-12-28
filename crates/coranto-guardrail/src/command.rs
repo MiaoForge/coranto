@@ -783,18 +783,27 @@ fn inspect_file_command_or_fallback(
 
         "sort" => inspect_sort_operands(args, canonical_worktree, resolved_cwd, raw_display),
 
-        // Archive / patch / compression tools: validate targets for write confinement + .git protection.
-        "tar" => inspect_tar_command(args, canonical_worktree, resolved_cwd, raw_display),
-        "zip" => inspect_zip_command(args, canonical_worktree, resolved_cwd, raw_display),
-        "patch" | "unzip" | "gzip" | "gunzip" | "bzip2" | "xz" | "split" => {
-            inspect_archive_command(
-                cmd_name,
-                args,
-                canonical_worktree,
-                resolved_cwd,
-                raw_display,
-            )
+        // Archive / patch / compression tools: validate targets and block unsafe extraction.
+        "tar" | "bsdtar" => {
+            inspect_tar_command(args, canonical_worktree, resolved_cwd, raw_display)
         }
+        "zip" => inspect_zip_command(args, canonical_worktree, resolved_cwd, raw_display),
+        "unzip" | "unrar" => Err(forbidden(
+            raw_display,
+            cmd_name,
+            "archive extraction is forbidden because member paths cannot be verified before extraction",
+        )),
+        "7z" | "7za" | "7zr" => inspect_7z_command(args, raw_display),
+        "cpio" => inspect_cpio_command(args, raw_display),
+        "ar" => inspect_ar_command(args, raw_display),
+        "pax" => inspect_pax_command(args, raw_display),
+        "patch" | "gzip" | "gunzip" | "bzip2" | "xz" | "split" => inspect_archive_command(
+            cmd_name,
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+        ),
 
         // Read-only search commands where first positional is a pattern unless `-e`/`-f` is given.
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => inspect_grep_operands(
@@ -1602,6 +1611,67 @@ fn inspect_sort_operands(
     Ok(())
 }
 
+fn inspect_7z_command(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    if args.iter().any(|a| a == "x" || a == "e") {
+        return Err(forbidden(
+            raw_display,
+            "7z extract",
+            "archive extraction via `7z x/e` is forbidden because member paths cannot be verified before extraction",
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_cpio_command(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--extract"
+            || arg == "-i"
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('i'))
+        {
+            return Err(forbidden(
+                raw_display,
+                "cpio -i/--extract",
+                "archive extraction via `cpio` is forbidden because member paths cannot be verified before extraction",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn inspect_ar_command(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    if let Some(op) = args.first() {
+        let stripped = op.trim_start_matches('-');
+        if op == "--extract" || stripped.contains('x') {
+            return Err(forbidden(
+                raw_display,
+                "ar x",
+                "archive extraction via `ar` is forbidden because member paths cannot be verified before extraction",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn inspect_pax_command(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "-r" || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('r'))
+        {
+            return Err(forbidden(
+                raw_display,
+                "pax -r",
+                "archive extraction via `pax -r` is forbidden because member paths cannot be verified before extraction",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn inspect_tar_command(
     args: &[String],
     canonical_worktree: &Path,
@@ -1612,6 +1682,29 @@ fn inspect_tar_command(
     let mut after_ddash = false;
     let mut i = 0usize;
 
+    // Reject old-style bundled tar options containing `x` (e.g. `tar xf payload.tar`).
+    if let Some(first) = args.first() {
+        if !first.starts_with('-') && first.contains('x') {
+            return Err(forbidden(
+                raw_display,
+                "tar x",
+                "archive extraction via `tar` is forbidden because member paths cannot be verified before extraction",
+            ));
+        }
+        if !first.starts_with('-') && first.contains('f') {
+            if let Some(archive) = args.get(1) {
+                check_tar_archive_path(
+                    archive,
+                    force_local,
+                    canonical_worktree,
+                    resolved_cwd,
+                    raw_display,
+                )?;
+                i = 2;
+            }
+        }
+    }
+
     while i < args.len() {
         let arg = &args[i];
         if !after_ddash && arg == "--" {
@@ -1620,6 +1713,14 @@ fn inspect_tar_command(
             continue;
         }
         if !after_ddash {
+            // Reject archive extraction fail-closed (member paths cannot be guaranteed).
+            if matches!(arg.as_str(), "-x" | "--extract" | "--get") {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("tar {arg}"),
+                    "archive extraction via `tar` is forbidden because member paths cannot be verified before extraction",
+                ));
+            }
             // Reject command-execution, remote-shell, and absolute-path options unconditionally.
             if matches!(
                 arg.as_str(),
@@ -1718,6 +1819,13 @@ fn inspect_tar_command(
                 let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
                 let mut skip_next = 0usize;
                 for (pos, ch) in chars {
+                    if ch == 'x' {
+                        return Err(forbidden(
+                            raw_display,
+                            "tar -x",
+                            "archive extraction via `tar` is forbidden because member paths cannot be verified before extraction",
+                        ));
+                    }
                     if matches!(ch, 'I' | 'F' | 'P') {
                         return Err(forbidden(
                             raw_display,
@@ -4069,14 +4177,228 @@ fn inspect_git(
             "git imap-send",
             "sending emails via git imap-send is forbidden for agents",
         )),
+        "worktree" | "submodule" | "replace" | "notes" => Err(forbidden(
+            raw_display,
+            &format!("git {subcmd}"),
+            &format!("`git {subcmd}` is forbidden for agents"),
+        )),
         "config" => inspect_git_config(sub_args, raw_display, canonical_worktree, &effective_cwd),
         "commit" => inspect_git_commit(sub_args, raw_display),
-        "tag" => inspect_git_tag(sub_args, raw_display),
-        "merge" | "rebase" | "am" | "commit-tree" | "cherry-pick" | "revert" => {
-            inspect_git_gpg_sign_flags(sub_args, subcmd, raw_display)
+        "tag" => {
+            inspect_git_tag(sub_args, raw_display)?;
+            inspect_git_subcmd_files(
+                subcmd,
+                sub_args,
+                raw_display,
+                canonical_worktree,
+                &effective_cwd,
+            )
         }
-        _ => Ok(()),
+        "merge" | "rebase" | "am" | "commit-tree" | "cherry-pick" | "revert" => {
+            inspect_git_gpg_sign_flags(sub_args, subcmd, raw_display)?;
+            inspect_git_subcmd_files(
+                subcmd,
+                sub_args,
+                raw_display,
+                canonical_worktree,
+                &effective_cwd,
+            )
+        }
+        _ => inspect_git_subcmd_files(
+            subcmd,
+            sub_args,
+            raw_display,
+            canonical_worktree,
+            &effective_cwd,
+        ),
     }
+}
+
+/// Validates filesystem options and path operands for allowed `git` subcommands
+/// (e.g. `git diff --output=.git HEAD`, `git diff --no-index /etc/passwd /dev/null`,
+/// `git grep --no-index root /etc/passwd`).
+fn inspect_git_subcmd_files(
+    subcmd: &str,
+    args: &[String],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    effective_cwd: &Path,
+) -> Result<(), GuardrailViolation> {
+    let mut has_no_index = false;
+    let mut has_explicit_pattern = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0usize;
+
+    let o_is_write_path = matches!(
+        subcmd,
+        "format-patch" | "archive" | "diff" | "log" | "show" | "bundle" | "apply"
+    );
+    let f_is_read_path = matches!(
+        subcmd,
+        "grep" | "blame" | "hash-object" | "am" | "apply" | "format-patch"
+    );
+
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash {
+            if matches!(arg.as_str(), "--ext-diff" | "--textconv") {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("git {subcmd} {arg}"),
+                    "external diff/textconv helpers are forbidden for agents",
+                ));
+            }
+            if arg == "--no-index" {
+                has_no_index = true;
+                i += 1;
+                continue;
+            }
+            if matches!(arg.as_str(), "--output" | "--output-directory") {
+                let Some(out) = args.get(i + 1) else {
+                    return Err(GuardrailViolation::InvalidCommand {
+                        command: raw_display.to_owned(),
+                        reason: format!("git {subcmd} `{arg}` requires a path argument"),
+                    });
+                };
+                let _ = validate_write_path(out, canonical_worktree, effective_cwd, raw_display)?;
+                i += 2;
+                continue;
+            }
+            if let Some(out) = arg
+                .strip_prefix("--output=")
+                .or_else(|| arg.strip_prefix("--output-directory="))
+            {
+                let _ = validate_write_path(out, canonical_worktree, effective_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
+            if o_is_write_path && arg == "-o" {
+                let Some(out) = args.get(i + 1) else {
+                    return Err(GuardrailViolation::InvalidCommand {
+                        command: raw_display.to_owned(),
+                        reason: format!("git {subcmd} `-o` requires a path argument"),
+                    });
+                };
+                let _ = validate_write_path(out, canonical_worktree, effective_cwd, raw_display)?;
+                i += 2;
+                continue;
+            }
+            if o_is_write_path {
+                if let Some(out) = arg.strip_prefix("-o") {
+                    if !out.is_empty() {
+                        let _ = validate_write_path(
+                            out,
+                            canonical_worktree,
+                            effective_cwd,
+                            raw_display,
+                        )?;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            if matches!(
+                arg.as_str(),
+                "--file" | "--exclude-from" | "--pathspec-from-file" | "--mailmap"
+            ) {
+                if let Some(path) = args.get(i + 1) {
+                    let _ =
+                        validate_read_path(path, canonical_worktree, effective_cwd, raw_display)?;
+                    if arg == "--file" {
+                        has_explicit_pattern = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(path) = arg
+                .strip_prefix("--file=")
+                .or_else(|| arg.strip_prefix("--exclude-from="))
+                .or_else(|| arg.strip_prefix("--pathspec-from-file="))
+                .or_else(|| arg.strip_prefix("--mailmap="))
+            {
+                let _ = validate_read_path(path, canonical_worktree, effective_cwd, raw_display)?;
+                if arg.starts_with("--file=") {
+                    has_explicit_pattern = true;
+                }
+                i += 1;
+                continue;
+            }
+            if f_is_read_path && arg == "-f" {
+                if let Some(path) = args.get(i + 1) {
+                    let _ =
+                        validate_read_path(path, canonical_worktree, effective_cwd, raw_display)?;
+                    has_explicit_pattern = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            if f_is_read_path {
+                if let Some(path) = arg.strip_prefix("-f") {
+                    if !path.is_empty() {
+                        let _ = validate_read_path(
+                            path,
+                            canonical_worktree,
+                            effective_cwd,
+                            raw_display,
+                        )?;
+                        has_explicit_pattern = true;
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+            if subcmd == "grep" && matches!(arg.as_str(), "-e" | "--regexp") {
+                has_explicit_pattern = true;
+                i += 2;
+                continue;
+            }
+            if subcmd == "grep" && arg.starts_with("--regexp=") {
+                has_explicit_pattern = true;
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                if let Some((_, val)) = arg.split_once('=') {
+                    if looks_like_path_operand(val) {
+                        check_fallback_operand(
+                            val,
+                            canonical_worktree,
+                            effective_cwd,
+                            raw_display,
+                        )?;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        positionals.push(arg.as_str());
+        i += 1;
+    }
+
+    if has_no_index {
+        let paths = if subcmd == "grep" && !has_explicit_pattern && !positionals.is_empty() {
+            &positionals[1..]
+        } else {
+            &positionals[..]
+        };
+        for p in paths {
+            let _ = validate_read_path(p, canonical_worktree, effective_cwd, raw_display)?;
+        }
+    } else {
+        for p in positionals {
+            check_fallback_operand(p, canonical_worktree, effective_cwd, raw_display)?;
+        }
+    }
+
+    Ok(())
 }
 
 fn check_git_config_env_spec(spec: &str, raw_display: &str) -> Result<(), GuardrailViolation> {

@@ -507,6 +507,8 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "sed --sandbox -n '1,5p' README.md",
         "awk '{print $1}' README.md",
         "tar -cf archive.tar README.md",
+        "tar -tf payload.tar",
+        "git diff --output=diff.patch HEAD",
         "sort README.md",
         "grep 'foo*' src/lib.rs",
         "rg \"bar[0-9]\" src/",
@@ -649,6 +651,11 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["rg", "--pre", "sh", "foo", "src/"],
         vec!["rg", "--pre=sh", "foo", "src/"],
         vec!["fd", "-x", "sh", "foo"],
+        vec!["tar", "-xf", "payload.tar"],
+        vec!["tar", "xf", "payload.tar"],
+        vec!["tar", "--extract", "-f", "payload.tar"],
+        vec!["unzip", "payload.zip"],
+        vec!["cpio", "-i"],
     ];
     for argv in direct_argv_sed_awk_denied {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
@@ -696,6 +703,12 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["cat", "-b", "/etc/passwd"],
         vec!["cat", "-sn", "/etc/passwd"],
         vec!["grep", "--color", "root", "/etc/passwd"],
+        vec!["git", "diff", "--output=.git", "HEAD"],
+        vec!["git", "diff", "--output", ".git", "HEAD"],
+        vec!["git", "log", "--output=.git"],
+        vec!["git", "show", "--output=/tmp/out"],
+        vec!["git", "diff", "--no-index", "/etc/passwd", "/dev/null"],
+        vec!["git", "grep", "--no-index", "root", "/etc/passwd"],
     ];
     for argv in direct_argv_find_escapes {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
@@ -890,6 +903,12 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "rg --pre sh foo src/",
         "rg --pre=sh foo src/",
         "fd -x sh -- echo",
+        // Codex PR #50 P1 findings (round 8): archive extraction blocked fail-closed
+        "tar -xf payload.tar",
+        "tar xf payload.tar",
+        "tar --extract -f payload.tar",
+        "unzip payload.zip",
+        "cpio -i",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -957,6 +976,13 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "cat -b /etc/passwd".to_owned(),
         "cat -sn /etc/passwd".to_owned(),
         "grep --color root /etc/passwd".to_owned(),
+        // Codex PR #50 P1 findings (round 8): git filesystem options & --no-index confinement
+        "git diff --output=.git HEAD".to_owned(),
+        "git diff --output .git HEAD".to_owned(),
+        "git log --output=.git".to_owned(),
+        "git show --output=/tmp/out".to_owned(),
+        "git diff --no-index /etc/passwd /dev/null".to_owned(),
+        "git grep --no-index root /etc/passwd".to_owned(),
     ];
     for cmd in r2_path_escapes {
         let req =
