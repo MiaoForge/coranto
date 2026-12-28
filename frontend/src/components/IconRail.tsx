@@ -103,7 +103,7 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
           type="button"
           className="rail-btn"
           aria-label="发包与 Cover Letter 编排"
-          title="发包与 Cover Letter 编排（M3）"
+          title="发包与 Cover Letter 编排"
           onClick={() => setPublishPlaceholderOpen(true)}
         >
           <PackageCheck className="w-[16px] h-[16px]" />

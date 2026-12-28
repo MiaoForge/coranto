@@ -9,6 +9,7 @@ pub mod mcp;
 pub mod outbound;
 pub mod reply;
 pub mod sandbox;
+pub mod series;
 pub mod worktree;
 pub mod ws;
 
@@ -74,6 +75,13 @@ pub use reply::{
     GetReplyDraftResponse, ReplyDraftDto, SaveReplyDraftRequest, SaveReplyDraftResponse,
 };
 pub use sandbox::{SandboxBackendKind, SandboxDiagnosticsDto};
+pub use series::{
+    CheckpatchDiagnosticDto, CheckpatchSeverity, CoverLetterDraftDto, SaveCoverLetterRequest,
+    SaveCoverLetterResponse, SeriesChangelogEntryDto, SeriesCheckpatchRequest,
+    SeriesCheckpatchResponse, SeriesCommitDto, SeriesMaintainersRequest, SeriesMaintainersResponse,
+    SeriesPreflightRequest, SeriesPreflightResponse, SeriesPrepResponse, SeriesRecipientDto,
+    SeriesReorderRequest, SeriesReorderResponse, SeriesToolAvailabilityDto, SeriesToolStatusDto,
+};
 pub use worktree::{
     PrepareWorktreeRequest, WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse,
     WorktreeStatus,

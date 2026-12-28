@@ -5,7 +5,6 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { X } from "lucide-react";
 import type {
   CreateBuildRecipeRequest,
   CreateRepositoryRequest,
@@ -24,6 +23,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { IconRail } from "./components/IconRail";
 import { MainCanvas } from "./components/MainCanvas";
 import { QueueDrawer } from "./components/QueueDrawer";
+import { SeriesPrepModal } from "./components/SeriesPrepModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Toast } from "./components/Toast";
@@ -38,50 +38,6 @@ import { normalizeRepoPath, resolveDiffAnchor } from "./utils/discussion";
 
 const INBOX_PAGE_SIZE = 50;
 
-function PublishPlaceholderModal() {
-  const open = useUiStore((s) => s.publishPlaceholderOpen);
-  const setOpen = useUiStore((s) => s.setPublishPlaceholderOpen);
-
-  if (!open) {
-    return null;
-  }
-
-  return (
-    <div
-      className="fixed inset-0 z-50 bg-black/[0.16] flex items-center justify-center p-4"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) {
-          setOpen(false);
-        }
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="发包与 Cover Letter 编排"
-        className="raycast-glass animate-pop w-full max-w-[440px] rounded-[14px] overflow-hidden"
-      >
-        <div className="px-5 py-3.5 hairline-b flex items-center justify-between">
-          <h2 className="text-[14px] font-semibold text-[#1D1D1F]">
-            发包与 Cover Letter 编排
-          </h2>
-          <button
-            type="button"
-            aria-label="关闭发包弹窗"
-            className="text-[#86868B] hover:text-[#1D1D1F] p-1 rounded-[6px] hover:bg-black/[0.04] cursor-pointer"
-            onClick={() => setOpen(false)}
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-        <div className="p-5 text-[13px] text-[#6E6E73] leading-[1.6]">
-          Patch 系列调序、`b4 trailers -u` 收集、Cover Letter 编写与 `checkpatch.pl --strict` 预检将在 M3 阶段接入。
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function App() {
   const queryClient = useQueryClient();
 
@@ -92,8 +48,10 @@ export function App() {
   const searchQuery = useUiStore((s) => s.searchQuery);
   const authenticated = useUiStore((s) => s.authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
+  const publishPlaceholderOpen = useUiStore((s) => s.publishPlaceholderOpen);
 
   const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
+  const setPublishPlaceholderOpen = useUiStore((s) => s.setPublishPlaceholderOpen);
   const setAuthenticated = useUiStore((s) => s.setAuthenticated);
   const setAuthPromptOpen = useUiStore((s) => s.setAuthPromptOpen);
   const setWsConnected = useUiStore((s) => s.setWsConnected);
@@ -979,7 +937,13 @@ export function App() {
 
       <CommandPalette items={orderedItems} repos={repos} onRefresh={handleRefresh} />
       <ShortcutsModal />
-      <PublishPlaceholderModal />
+      <SeriesPrepModal
+        key={selectedItem?.id ?? "none"}
+        open={publishPlaceholderOpen}
+        item={selectedItem}
+        onClose={() => setPublishPlaceholderOpen(false)}
+        onNotify={(msg) => setToastMessage(msg)}
+      />
       <SettingsModal
         repos={repos}
         subscriptions={subscriptions}

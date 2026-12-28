@@ -1171,3 +1171,140 @@ fn rejects_path_traversal_symlink_sensitive_file_overlap_and_invalid_cwd() {
         .expect_err("cwd outside worktree must be rejected");
     assert!(matches!(err, SandboxError::InvalidCwd { .. }));
 }
+
+#[tokio::test]
+async fn read_only_worktree_blocks_worktree_and_git_writes_while_allowing_temp_writes() {
+    let fx = TestFixture::new();
+    let original_git = "gitdir: /outside/repo/.git/worktrees/item-42\n";
+    let git_file = fx.worktree.join(".git");
+    fs::write(&git_file, original_git).expect("write .git");
+    let readable = fx.worktree.join("MAINTAINERS");
+    fs::write(&readable, "CORE\n").expect("write MAINTAINERS");
+    let temp_dir = tempfile::Builder::new()
+        .prefix("coranto-ro-wt-tmp-")
+        .tempdir_in(if Path::new("/var/tmp").is_dir() {
+            Path::new("/var/tmp")
+        } else {
+            Path::new("/tmp")
+        })
+        .expect("tempdir");
+
+    let runner = CliRunner::new();
+    for pref in [
+        BackendPreference::BwrapOnly,
+        BackendPreference::LandlockOnly,
+    ] {
+        let cfg = fx.base_config(pref);
+        if probe_sandbox(&cfg).backend.is_none() {
+            continue;
+        }
+        let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+            .temp_dir(temp_dir.path())
+            .read_only_worktree(true)
+            .prepare(
+                "/bin/sh",
+                [
+                    "-c",
+                    &format!(
+                        "cat \"{read}\" > \"{tmp}/read.out\" && \
+                         printf 'ok' > \"{tmp}/scratch.txt\" && \
+                         (printf 'pwn' > \"{git}\" 2>/dev/null && exit 10 || true) && \
+                         (printf 'pwn' > \"{wt}/extra.txt\" 2>/dev/null && exit 11 || true)",
+                        read = readable.display(),
+                        tmp = temp_dir.path().display(),
+                        git = git_file.display(),
+                        wt = fx.worktree.display(),
+                    ),
+                ],
+            )
+            .expect("prepare ro sandbox");
+
+        let out = runner
+            .run(&prepared.cli_spec)
+            .await
+            .expect("run ro sandbox");
+        assert!(
+            out.success(),
+            "backend={pref:?} exit={:?} stderr={}",
+            out.exit_code,
+            out.stderr_lossy()
+        );
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("read.out")).expect("read.out"),
+            "CORE\n"
+        );
+        assert_eq!(
+            fs::read_to_string(temp_dir.path().join("scratch.txt")).expect("scratch.txt"),
+            "ok"
+        );
+        assert_eq!(
+            fs::read_to_string(&git_file).expect("read .git"),
+            original_git
+        );
+        assert!(!fx.worktree.join("extra.txt").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_dir_in_tmp_is_readable_and_non_writable() {
+    let fx = TestFixture::new();
+    let ro_dir = tempfile::Builder::new()
+        .prefix("coranto-ro-dir-")
+        .tempdir_in("/tmp")
+        .expect("ro tempdir");
+    let ro_file = ro_dir.path().join("0001-patch.patch");
+    fs::write(&ro_file, "Subject: trusted patch\n").expect("write ro file");
+    let secret_dir = TempDir::new().expect("secret tempdir");
+    let secret_file = secret_dir.path().join("secret.txt");
+    fs::write(&secret_file, "SUPER_SECRET_KEY\n").expect("write secret");
+
+    let runner = CliRunner::new();
+    for pref in [
+        BackendPreference::BwrapOnly,
+        BackendPreference::LandlockOnly,
+    ] {
+        let cfg = fx.base_config(pref);
+        if probe_sandbox(&cfg).backend.is_none() {
+            continue;
+        }
+        let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+            .read_only_worktree(true)
+            .read_only_dir(ro_dir.path())
+            .prepare(
+                "/bin/sh",
+                [
+                    "-c",
+                    &format!(
+                        "grep -q 'trusted patch' \"{file}\" && \
+                         printf 'scratch' > \"$TMPDIR/ok.txt\" && \
+                         test \"$TMPDIR\" != \"{dir}\" && \
+                         (rm -f \"{file}\" 2>/dev/null && exit 10 || true) && \
+                         (ln -s \"{secret}\" \"{file}\" 2>/dev/null && exit 11 || true) && \
+                         (printf 'tamper' >> \"{file}\" 2>/dev/null && exit 12 || true)",
+                        file = ro_file.display(),
+                        dir = ro_dir.path().display(),
+                        secret = secret_file.display(),
+                    ),
+                ],
+            )
+            .expect("prepare ro_dir sandbox");
+
+        let out = runner
+            .run(&prepared.cli_spec)
+            .await
+            .expect("run ro_dir sandbox");
+        assert!(
+            out.success(),
+            "backend={pref:?} exit={:?} stderr={}",
+            out.exit_code,
+            out.stderr_lossy()
+        );
+        let meta = fs::symlink_metadata(&ro_file).expect("stat ro_file");
+        assert!(meta.is_file() && !meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(&ro_file).expect("read ro_file"),
+            "Subject: trusted patch\n"
+        );
+    }
+}

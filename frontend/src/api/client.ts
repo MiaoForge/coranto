@@ -26,8 +26,19 @@ import type {
   PrepareWorktreeRequest,
   RangeDiffResponse,
   RepositoryDto,
+  SaveCoverLetterRequest,
+  SaveCoverLetterResponse,
   SaveReplyDraftRequest,
   SaveReplyDraftResponse,
+  SeriesCheckpatchRequest,
+  SeriesCheckpatchResponse,
+  SeriesMaintainersRequest,
+  SeriesMaintainersResponse,
+  SeriesPreflightRequest,
+  SeriesPreflightResponse,
+  SeriesPrepResponse,
+  SeriesReorderRequest,
+  SeriesReorderResponse,
   SessionInfo,
   SetFileViewedRequest,
   SetFileViewedResponse,
@@ -69,7 +80,13 @@ import {
   decodeRangeDiffResponse,
   decodeRepository,
   decodeRepositoryList,
+  decodeSaveCoverLetterResponse,
   decodeSaveReplyDraftResponse,
+  decodeSeriesCheckpatchResponse,
+  decodeSeriesMaintainersResponse,
+  decodeSeriesPreflightResponse,
+  decodeSeriesPrepResponse,
+  decodeSeriesReorderResponse,
   decodeSessionInfo,
   decodeSetFileViewedResponse,
   decodeStateExport,
@@ -731,6 +748,74 @@ export class CorantoApiClient {
       "POST",
       `/items/${encodeURIComponent(itemId)}/worktree`,
       decodeWorktree,
+      payload,
+    );
+  }
+
+  getSeriesPrep(itemId: string): Promise<SeriesPrepResponse> {
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/series/prep`,
+      decodeSeriesPrepResponse,
+    );
+  }
+
+  saveCoverLetter(
+    itemId: string,
+    payload: SaveCoverLetterRequest,
+  ): Promise<SaveCoverLetterResponse> {
+    return this.requestJson(
+      "PUT",
+      `/items/${encodeURIComponent(itemId)}/series/cover-letter`,
+      decodeSaveCoverLetterResponse,
+      payload,
+    );
+  }
+
+  reorderSeries(
+    itemId: string,
+    payload: SeriesReorderRequest,
+  ): Promise<SeriesReorderResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/series/reorder`,
+      decodeSeriesReorderResponse,
+      payload,
+    );
+  }
+
+  runSeriesMaintainers(
+    itemId: string,
+    payload: SeriesMaintainersRequest = {},
+  ): Promise<SeriesMaintainersResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/series/maintainers`,
+      decodeSeriesMaintainersResponse,
+      payload,
+    );
+  }
+
+  runSeriesCheckpatch(
+    itemId: string,
+    payload: SeriesCheckpatchRequest = {},
+  ): Promise<SeriesCheckpatchResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/series/checkpatch`,
+      decodeSeriesCheckpatchResponse,
+      payload,
+    );
+  }
+
+  runSeriesPreflight(
+    itemId: string,
+    payload: SeriesPreflightRequest = {},
+  ): Promise<SeriesPreflightResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/series/preflight`,
+      decodeSeriesPreflightResponse,
       payload,
     );
   }

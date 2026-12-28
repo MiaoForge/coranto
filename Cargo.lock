@@ -482,6 +482,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "coranto-series"
+version = "0.1.0"
+dependencies = [
+ "coranto-approval",
+ "coranto-cli",
+ "coranto-core",
+ "coranto-db",
+ "coranto-sandbox",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "coranto-worktree"
 version = "0.1.0"
 dependencies = [
@@ -511,6 +528,7 @@ dependencies = [
  "coranto-mcp",
  "coranto-outbound-github",
  "coranto-pty",
+ "coranto-series",
  "coranto-worktree",
  "futures-util",
  "getrandom 0.3.4",

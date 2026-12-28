@@ -7,6 +7,7 @@ struct ParsedArgs {
     worktree: PathBuf,
     temp_dir: PathBuf,
     chdir: Option<PathBuf>,
+    ro_worktree: bool,
     program: OsString,
     args: Vec<OsString>,
 }
@@ -15,6 +16,7 @@ fn parse_args() -> Result<ParsedArgs, String> {
     let mut worktree: Option<PathBuf> = None;
     let mut temp_dir: Option<PathBuf> = None;
     let mut chdir: Option<PathBuf> = None;
+    let mut ro_worktree = false;
     let mut saw_separator = false;
     let mut iter = std::env::args_os().skip(1);
 
@@ -47,6 +49,12 @@ fn parse_args() -> Result<ParsedArgs, String> {
                     .ok_or_else(|| "missing value for --chdir".to_owned())?;
                 chdir = Some(PathBuf::from(val));
             }
+            Some("--ro-worktree") => {
+                if ro_worktree {
+                    return Err("duplicate --ro-worktree option".to_owned());
+                }
+                ro_worktree = true;
+            }
             Some("--") => {
                 saw_separator = true;
                 break;
@@ -73,6 +81,7 @@ fn parse_args() -> Result<ParsedArgs, String> {
         worktree: worktree.ok_or_else(|| "missing required --worktree option".to_owned())?,
         temp_dir: temp_dir.ok_or_else(|| "missing required --temp-dir option".to_owned())?,
         chdir,
+        ro_worktree,
         program,
         args,
     })
@@ -183,8 +192,12 @@ fn exec_confined(parsed: ParsedArgs) -> Result<(), String> {
     let target_cwd = validate_chdir(parsed.chdir.as_deref(), &worktree, &temp_dir)?;
 
     // Fail closed: apply Landlock BEFORE chdir/exec; never execute if confinement fails.
-    coranto_sandbox::landlock::apply_landlock_policy(&worktree, &temp_dir)
-        .map_err(|err| err.to_string())?;
+    coranto_sandbox::landlock::apply_landlock_policy_with_mode(
+        &worktree,
+        &temp_dir,
+        parsed.ro_worktree,
+    )
+    .map_err(|err| err.to_string())?;
 
     std::env::set_current_dir(&target_cwd)
         .map_err(|err| format!("failed to chdir to `{}`: {err}", target_cwd.display()))?;

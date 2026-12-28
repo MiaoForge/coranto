@@ -26,6 +26,7 @@ coranto-mail = { path = "../coranto-mail" }
 coranto-mcp = { path = "../coranto-mcp" }
 coranto-outbound-github = { path = "../coranto-outbound-github" }
 coranto-pty = { path = "../coranto-pty" }
+coranto-series = { path = "../coranto-series" }
 coranto-worktree = { path = "../coranto-worktree" }
 getrandom.workspace = true
 hex.workspace = true

@@ -33,6 +33,7 @@ export const queryKeys = {
     revision
       ? (["agent-suggestions", itemId, revision] as const)
       : (["agent-suggestions", itemId] as const),
+  seriesPrep: (itemId: string) => ["series-prep", itemId] as const,
 };
 
 export const MAX_LIVE_LOG_CHARS = 512 * 1024;

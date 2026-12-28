@@ -190,24 +190,24 @@ mod linux_impl {
 
     /// Enters a private unprivileged user + mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`)
     /// where every existing mountpoint is remounted read-only except dedicated RW
-    /// bind mounts at `worktree_dir` and `temp_dir`, then applies Landlock ABI v3+
-    /// as defense-in-depth.
+    /// bind mounts at `temp_dir` and (unless `read_only_worktree` is set) `worktree_dir`,
+    /// then applies Landlock ABI v3+ as defense-in-depth.
     ///
     /// This blocks writes, truncates, `chmod`, `chown`, and `xattr` mutations on
-    /// host paths outside `worktree_dir`/`temp_dir` with `EROFS`, while preserving
-    /// `chmod +x` and normal build workflows inside `worktree_dir` and `temp_dir`.
-    pub fn apply_landlock_policy(
+    /// host paths outside writable targets with `EROFS`, while preserving
+    /// `chmod +x` and normal workflows inside writable targets.
+    pub fn apply_landlock_policy_with_mode(
         worktree_dir: &Path,
         temp_dir: &Path,
+        read_only_worktree: bool,
     ) -> Result<u32, SandboxError> {
         let abi = probe_kernel_abi()
             .and_then(crate::landlock::validate_abi_supported)
             .map_err(SandboxError::Landlock)?;
 
         // Establish the read-only mount namespace FIRST so host paths outside
-        // `worktree_dir`/`temp_dir` reject `chmod`, `chown`, and `xattr` with `EROFS`
-        // while keeping those operations working inside `worktree_dir`/`temp_dir`.
-        mount_ns::isolate_readonly_except(worktree_dir, temp_dir)
+        // writable targets reject `chmod`, `chown`, and `xattr` with `EROFS`.
+        mount_ns::isolate_readonly_except(worktree_dir, temp_dir, read_only_worktree)
             .map_err(SandboxError::Landlock)?;
 
         let handled_fs = handled_fs_access_for_abi(abi);
@@ -250,9 +250,11 @@ mod linux_impl {
             }
         }
 
-        // Grant full read-write strictly inside the validated worktree and temp dirs.
-        add_path_rule(&ruleset_fd, worktree_dir, handled_fs, true)?;
-        if !temp_dir.starts_with(worktree_dir) {
+        // Grant full read-write strictly inside writable targets.
+        if !read_only_worktree {
+            add_path_rule(&ruleset_fd, worktree_dir, handled_fs, true)?;
+        }
+        if read_only_worktree || !temp_dir.starts_with(worktree_dir) {
             add_path_rule(&ruleset_fd, temp_dir, handled_fs, true)?;
         }
 
@@ -460,14 +462,17 @@ mod linux_impl {
         pub(super) fn isolate_readonly_except(
             worktree_dir: &Path,
             temp_dir: &Path,
+            read_only_worktree: bool,
         ) -> Result<(), String> {
             enter_user_and_mount_ns()?;
             let mounts = read_top_mounts()?;
 
-            // Bind `worktree_dir` and `temp_dir` onto themselves first so they keep
-            // independent RW mounts when their parent mountpoints are remounted RO.
-            bind_self(worktree_dir)?;
-            if !temp_dir.starts_with(worktree_dir) {
+            // Bind writable targets onto themselves first so they keep independent
+            // RW mounts when their parent mountpoints are remounted RO.
+            if !read_only_worktree {
+                bind_self(worktree_dir)?;
+            }
+            if read_only_worktree || !temp_dir.starts_with(worktree_dir) {
                 bind_self(temp_dir)?;
             }
 
@@ -475,7 +480,7 @@ mod linux_impl {
                 if (flags & libc::MS_RDONLY) != 0 {
                     continue;
                 }
-                if mp == worktree_dir || mp == temp_dir {
+                if (!read_only_worktree && mp == worktree_dir) || mp == temp_dir {
                     continue;
                 }
                 remount_ro(&mp, flags)?;
@@ -495,10 +500,32 @@ mod linux_impl {
     }
 }
 
+/// Applies Linux kernel Landlock write confinement to the current process,
+/// optionally keeping `worktree_dir` read-only.
+#[cfg(target_os = "linux")]
+pub fn apply_landlock_policy_with_mode(
+    worktree_dir: &Path,
+    temp_dir: &Path,
+    read_only_worktree: bool,
+) -> Result<u32, SandboxError> {
+    linux_impl::apply_landlock_policy_with_mode(worktree_dir, temp_dir, read_only_worktree)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_landlock_policy_with_mode(
+    _worktree_dir: &Path,
+    _temp_dir: &Path,
+    _read_only_worktree: bool,
+) -> Result<u32, SandboxError> {
+    Err(SandboxError::Landlock(
+        "Landlock is only supported on Linux".to_owned(),
+    ))
+}
+
 /// Applies Linux kernel Landlock write confinement to the current process.
 #[cfg(target_os = "linux")]
 pub fn apply_landlock_policy(worktree_dir: &Path, temp_dir: &Path) -> Result<u32, SandboxError> {
-    linux_impl::apply_landlock_policy(worktree_dir, temp_dir)
+    apply_landlock_policy_with_mode(worktree_dir, temp_dir, false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -715,6 +742,7 @@ pub fn build_landlock_cli_spec(
     helper_bin: &Path,
     paths: &ValidatedSandboxPaths,
     sanitized_env: &SanitizedEnv,
+    read_only_worktree: bool,
     program: &OsString,
     args: &[OsString],
 ) -> CliSpec {
@@ -732,9 +760,12 @@ pub fn build_landlock_cli_spec(
         paths.temp_dir.as_os_str().to_os_string(),
         OsString::from("--chdir"),
         paths.cwd.as_os_str().to_os_string(),
-        OsString::from("--"),
-        program.clone(),
     ]);
+    if read_only_worktree {
+        spec.args.push(OsString::from("--ro-worktree"));
+    }
+    spec.args.push(OsString::from("--"));
+    spec.args.push(program.clone());
     spec.args.extend(args.iter().cloned());
 
     spec
