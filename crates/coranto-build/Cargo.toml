@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 coranto-cli = { path = "../coranto-cli" }
 coranto-core = { path = "../coranto-core" }
+coranto-sandbox = { path = "../coranto-sandbox" }
 coranto-worktree = { path = "../coranto-worktree" }
 hex.workspace = true
 sha2.workspace = true

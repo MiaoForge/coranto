@@ -8,6 +8,7 @@ use coranto_core::{
     is_credential_env_key, BuildLogStream, BuildRecipeStepDto, VerificationRunStatus,
     VerificationStepStatus,
 };
+use coranto_sandbox::{SandboxConfig, SandboxSpec};
 use coranto_worktree::{normalize_lease_path, ActiveWorktreeLeases};
 use tokio_util::sync::CancellationToken;
 
@@ -354,7 +355,9 @@ pub struct BuildExecutionOutcome {
 pub struct RunRecipeParams {
     pub run_id: String,
     pub worktree_id: String,
+    pub wt_root: PathBuf,
     pub worktree_path: PathBuf,
+    pub sandbox: SandboxConfig,
     pub git_bin: PathBuf,
     pub git_timeout: Duration,
     pub initial_head_sha: String,
@@ -468,7 +471,49 @@ where
             started_at,
         });
 
-        let spec = build_step_spec(&params.worktree_path, step);
+        let inner_spec = build_step_spec(&params.worktree_path, step);
+        // Wrap EVERY recipe step with `coranto-sandbox` (fail-closed: never fall
+        // back to unsandboxed execution when Linux write confinement is unavailable).
+        let prepared = match SandboxSpec::new(
+            params.sandbox.clone(),
+            &params.wt_root,
+            &params.worktree_path,
+        )
+        .wrap_cli_spec(&inner_spec)
+        {
+            Ok(mut p) => {
+                // `SandboxSpec::wrap_cli_spec` preserves timeout/kill_grace; keep
+                // bounded per-stream output capture enforced on the wrapped spec.
+                p.cli_spec.max_output_bytes = inner_spec.max_output_bytes;
+                p
+            }
+            Err(sandbox_err) => {
+                let completed_at = unix_secs_i64();
+                let duration_ms =
+                    u64::try_from(started_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
+                saw_error = true;
+                let msg = format!("sandbox confinement failed: {sandbox_err}");
+                if failed_step_desc.is_none() {
+                    failed_step_desc = Some(format!("step '{}' error: {msg}", step.name));
+                }
+                callback(BuildExecutionEvent::StepFinished {
+                    step_index,
+                    step_id: step.id.clone(),
+                    status: VerificationStepStatus::Error,
+                    exit_code: None,
+                    duration_ms,
+                    stdout: String::new(),
+                    stderr: msg,
+                    started_at: Some(started_at),
+                    completed_at,
+                });
+                if !step.continue_on_error {
+                    aborted_early = true;
+                }
+                continue;
+            }
+        };
+
         let cb_log = Arc::clone(&callback);
         let step_id_for_log = step.id.clone();
         let forwarders = Arc::new(Mutex::new((
@@ -500,8 +545,11 @@ where
         });
 
         let step_result = runner
-            .run_with_cancel_streaming(&spec, cancel.child_token(), Some(log_cb))
+            .run_with_cancel_streaming(&prepared.cli_spec, cancel.child_token(), Some(log_cb))
             .await;
+        // Keep `prepared` (private temp_dir + bwrap ro mask file) alive for the
+        // entire subprocess execution and clean it up immediately after exit.
+        drop(prepared);
 
         // Flush any trailing buffered multi-byte UTF-8 fragments.
         {
@@ -731,7 +779,9 @@ fn build_step_spec(worktree_path: &Path, step: &BuildRecipeStepDto) -> CliSpec {
     );
     for (key, value) in &step.env {
         // Never allow recipes to re-inject stripped credentials into build subprocesses.
-        if is_credential_env_key(key) {
+        if is_credential_env_key(key)
+            || coranto_sandbox::is_sensitive_env_key(std::ffi::OsStr::new(key))
+        {
             continue;
         }
         spec = spec.env(key, value);

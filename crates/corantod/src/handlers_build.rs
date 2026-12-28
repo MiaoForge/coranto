@@ -8,6 +8,7 @@ use axum::Json;
 use coranto_build::{
     compute_worktree_fingerprint, execute_recipe_steps, validate_recipe_name,
     validate_recipe_steps, ActiveBuildRegistry, BuildError, BuildExecutionEvent, RunRecipeParams,
+    SandboxConfig,
 };
 use coranto_core::{
     evaluate_tested_by_eligibility, AuditEventKind, BuildLogStream, BuildRecipeDto,
@@ -51,6 +52,9 @@ fn map_build_err(err: BuildError) -> HttpError {
     match err {
         BuildError::InvalidRecipe(msg) => HttpError::bad_request("invalid_build_recipe", msg),
         BuildError::Worktree(wt_err) => HttpError::conflict("worktree_busy", wt_err.to_string()),
+        BuildError::Sandbox(sbx_err) => {
+            HttpError::service_unavailable("sandbox_unavailable", sbx_err.to_string())
+        }
         BuildError::DigestFailed(msg) => HttpError::conflict("worktree_digest_failed", msg),
         BuildError::Io(io_err) => HttpError::internal("io_error", io_err.to_string()),
     }
@@ -897,13 +901,28 @@ async fn run_build_background(
     let tx_cb = tx.clone();
     let row_ids_cb = step_row_ids;
 
+    let wt_root = state.worktrees.root().to_path_buf();
+    let coranto_home = wt_root
+        .parent()
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()) == Some(".coranto")
+                || p.join("coranto.db").is_file()
+        })
+        .map(Path::to_path_buf);
+    let sandbox = SandboxConfig {
+        coranto_home,
+        ..SandboxConfig::default()
+    };
+
     let exec_result = execute_recipe_steps(
         &state.cli_runner,
         state.worktrees.leases(),
         &RunRecipeParams {
             run_id: run_id.clone(),
             worktree_id,
+            wt_root,
             worktree_path: worktree_path.clone(),
+            sandbox,
             git_bin: state.git_bin.clone(),
             git_timeout: state.cli_timeout,
             initial_head_sha,

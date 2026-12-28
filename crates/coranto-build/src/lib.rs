@@ -2,6 +2,7 @@ pub mod digest;
 pub mod error;
 pub mod runner;
 
+pub use coranto_sandbox::{probe_sandbox, BackendPreference, SandboxConfig, SandboxError};
 pub use digest::{
     compute_worktree_fingerprint, parse_porcelain_z_paths, parse_porcelain_z_raw_paths,
     strip_credentials, WorktreeFingerprint,

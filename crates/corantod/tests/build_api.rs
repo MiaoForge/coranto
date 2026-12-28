@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use coranto_build::{probe_sandbox, SandboxConfig};
 use coranto_core::{
     BuildRecipeDto, BuildRecipeKind, BuildRecipeStepDto, BuildRunListResponse,
     CreateBuildRecipeRequest, CreateSessionRequest, ItemRole, PrepareWorktreeRequest, ProtocolKind,
@@ -180,6 +181,26 @@ fn init_pr_repo(dir: &Path) -> (PathBuf, String) {
     .trim()
     .to_owned();
     (repo, sha)
+}
+
+fn new_var_tmp_dir() -> tempfile::TempDir {
+    let parent = if Path::new("/var/tmp").is_dir() {
+        Path::new("/var/tmp")
+    } else {
+        Path::new("/tmp")
+    };
+    tempfile::Builder::new()
+        .prefix("coranto-build-api-")
+        .tempdir_in(parent)
+        .expect("tempdir")
+}
+
+fn sandbox_available_for_dir(dir: &Path) -> bool {
+    let cfg = SandboxConfig {
+        coranto_home: Some(dir.to_path_buf()),
+        ..SandboxConfig::default()
+    };
+    probe_sandbox(&cfg).backend.is_some()
 }
 
 async fn start_test_daemon(dir: &Path) -> DaemonHandle {
@@ -467,9 +488,14 @@ async fn recipe_crud_and_export_redact_sensitive_env_and_urls() {
 
 #[tokio::test]
 async fn build_lifecycle_streaming_invalidation_and_untrusted_source_rejection() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = new_var_tmp_dir();
+    if !sandbox_available_for_dir(dir.path()) {
+        eprintln!("skipping live build_api test (no Linux confinement backend available)");
+        return;
+    }
     let (repo, sha) = init_pr_repo(dir.path());
-    let scripts_dir = dir.path().join("scripts");
+    let scripts_tmp = new_var_tmp_dir();
+    let scripts_dir = scripts_tmp.path().join("scripts");
     fs::create_dir_all(&scripts_dir).expect("scripts dir");
     let pass_script = scripts_dir.join("pass.sh");
     write_exec_script(
@@ -785,9 +811,14 @@ async fn build_lifecycle_streaming_invalidation_and_untrusted_source_rejection()
 
 #[tokio::test]
 async fn active_build_blocks_worktree_delete_and_cancel_cleans_up_process_group() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = new_var_tmp_dir();
+    if !sandbox_available_for_dir(dir.path()) {
+        eprintln!("skipping live build_api cancel test (no Linux confinement backend available)");
+        return;
+    }
     let (repo, sha) = init_pr_repo(dir.path());
-    let scripts_dir = dir.path().join("scripts");
+    let scripts_tmp = new_var_tmp_dir();
+    let scripts_dir = scripts_tmp.path().join("scripts");
     fs::create_dir_all(&scripts_dir).expect("scripts dir");
     let slow_script = scripts_dir.join("slow.sh");
     // Spawn a grandchild holding stdout open, emit ready marker, then block until signalled.
@@ -1036,9 +1067,14 @@ wait
 
 #[tokio::test]
 async fn mid_build_worktree_edit_preserves_pre_digest_and_invalidates_tested_by() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = new_var_tmp_dir();
+    if !sandbox_available_for_dir(dir.path()) {
+        eprintln!("skipping live build_api mutation test (no Linux confinement backend available)");
+        return;
+    }
     let (repo, sha) = init_pr_repo(dir.path());
-    let scripts_dir = dir.path().join("scripts");
+    let scripts_tmp = new_var_tmp_dir();
+    let scripts_dir = scripts_tmp.path().join("scripts");
     fs::create_dir_all(&scripts_dir).expect("scripts dir");
     let mutator = scripts_dir.join("mutator.sh");
     write_exec_script(&mutator, "#!/bin/sh\necho 'dirty' >> main.c\nexit 0\n");

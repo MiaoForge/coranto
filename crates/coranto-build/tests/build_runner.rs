@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use coranto_build::{
-    compute_worktree_fingerprint, execute_recipe_steps, parse_porcelain_z_paths,
-    validate_recipe_steps, BuildExecutionEvent, RunRecipeParams, StreamingUtf8Decoder,
-    MAX_CAPTURED_LOG_BYTES, MAX_RECIPE_STEPS,
+    compute_worktree_fingerprint, execute_recipe_steps, parse_porcelain_z_paths, probe_sandbox,
+    validate_recipe_steps, BackendPreference, BuildExecutionEvent, RunRecipeParams, SandboxConfig,
+    StreamingUtf8Decoder, MAX_CAPTURED_LOG_BYTES, MAX_RECIPE_STEPS,
 };
 use coranto_cli::CliRunner;
 use coranto_core::{BuildRecipeStepDto, VerificationRunStatus, VerificationStepStatus};
@@ -34,9 +34,23 @@ fn write_exec_script(path: &Path, body: &str) {
     assert!(status.success(), "script creation failed");
 }
 
-fn init_temp_git_repo() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let root = dir.path().to_path_buf();
+fn new_var_tmp_dir() -> tempfile::TempDir {
+    let parent = if Path::new("/var/tmp").is_dir() {
+        Path::new("/var/tmp")
+    } else {
+        Path::new("/tmp")
+    };
+    tempfile::Builder::new()
+        .prefix("coranto-build-test-")
+        .tempdir_in(parent)
+        .expect("tempdir")
+}
+
+fn init_temp_git_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = new_var_tmp_dir();
+    let wt_root = dir.path().join("wt");
+    let root = wt_root.join("demo").join("item-1");
+    fs::create_dir_all(&root).expect("mkdir worktree");
     for args in [
         vec!["init", "-b", "main"],
         vec!["config", "user.email", "test@example.org"],
@@ -58,7 +72,14 @@ fn init_temp_git_repo() -> (tempfile::TempDir, PathBuf) {
             .expect("git commit");
         assert!(out.status.success(), "git {args:?} failed");
     }
-    (dir, root)
+    (dir, wt_root, root)
+}
+
+fn test_sandbox_config(wt_root: &Path) -> SandboxConfig {
+    SandboxConfig {
+        coranto_home: wt_root.parent().map(Path::to_path_buf),
+        ..SandboxConfig::default()
+    }
 }
 
 #[test]
@@ -74,7 +95,7 @@ fn parses_porcelain_z_rename_and_untracked_records() {
 
 #[tokio::test]
 async fn worktree_digest_is_deterministic_and_sensitive_to_edits() {
-    let (_dir, repo) = init_temp_git_repo();
+    let (_dir, _wt_root, repo) = init_temp_git_repo();
     let runner = CliRunner::new();
     let git_bin = Path::new("git");
 
@@ -140,8 +161,13 @@ async fn worktree_digest_is_deterministic_and_sensitive_to_edits() {
 
 #[tokio::test]
 async fn executes_steps_strips_credentials_and_holds_worktree_lease() {
-    let (_dir, repo) = init_temp_git_repo();
-    let scripts_dir = tempfile::tempdir().expect("scripts dir");
+    let (_dir, wt_root, repo) = init_temp_git_repo();
+    let sandbox = test_sandbox_config(&wt_root);
+    if probe_sandbox(&sandbox).backend.is_none() {
+        eprintln!("skipping sandboxed build test (no Linux confinement backend available)");
+        return;
+    }
+    let scripts_dir = new_var_tmp_dir();
     let check_env = scripts_dir.path().join("check-env.sh");
     write_exec_script(
         &check_env,
@@ -191,7 +217,9 @@ echo "warn line" >&2
         &RunRecipeParams {
             run_id: "run-1".to_owned(),
             worktree_id: "wt-1".to_owned(),
+            wt_root: wt_root.clone(),
             worktree_path: repo.clone(),
+            sandbox,
             git_bin: PathBuf::from("git"),
             git_timeout: Duration::from_secs(10),
             initial_head_sha: initial.head_sha,
@@ -258,7 +286,7 @@ echo "warn line" >&2
 
 #[tokio::test]
 async fn digest_detects_staged_index_only_edits_and_never_follows_intermediate_symlinks() {
-    let (_dir, repo) = init_temp_git_repo();
+    let (_dir, _wt_root, repo) = init_temp_git_repo();
     let outside_dir = tempfile::tempdir().expect("outside dir");
     let secret_file = outside_dir.path().join("secret.txt");
     fs::write(&secret_file, "SECRET_V1").expect("write secret");
@@ -368,8 +396,13 @@ async fn digest_detects_staged_index_only_edits_and_never_follows_intermediate_s
 
 #[tokio::test]
 async fn step_output_is_bounded_and_mid_build_mutation_flags_run() {
-    let (_dir, repo) = init_temp_git_repo();
-    let scripts_dir = tempfile::tempdir().expect("scripts dir");
+    let (_dir, wt_root, repo) = init_temp_git_repo();
+    let sandbox = test_sandbox_config(&wt_root);
+    if probe_sandbox(&sandbox).backend.is_none() {
+        eprintln!("skipping sandboxed build test (no Linux confinement backend available)");
+        return;
+    }
+    let scripts_dir = new_var_tmp_dir();
     let noisy_and_mutating = scripts_dir.path().join("noisy.sh");
     // Emit > MAX_CAPTURED_LOG_BYTES (640 KiB) and mutate a tracked file, then exit 0.
     write_exec_script(
@@ -407,7 +440,9 @@ echo "FINAL_TAIL_MARKER"
         &RunRecipeParams {
             run_id: "run-noisy".to_owned(),
             worktree_id: "wt-1".to_owned(),
+            wt_root,
             worktree_path: repo.clone(),
+            sandbox,
             git_bin: PathBuf::from("git"),
             git_timeout: Duration::from_secs(10),
             initial_head_sha: initial.head_sha,
@@ -525,4 +560,163 @@ fn streaming_utf8_decoder_preserves_split_multibyte_chars_and_validation_rejects
         })
         .collect();
     assert!(validate_recipe_steps(&too_many).is_err());
+}
+
+#[tokio::test]
+async fn sandbox_fails_closed_without_executing_step_when_backend_unavailable() {
+    let (dir, wt_root, repo) = init_temp_git_repo();
+    let scripts_dir = new_var_tmp_dir();
+    let sentinel = dir.path().join("must-not-exist.txt");
+    let script = scripts_dir.path().join("write-sentinel.sh");
+    write_exec_script(
+        &script,
+        &format!("#!/bin/sh\ntouch '{}'\n", sentinel.display()),
+    );
+
+    let runner = CliRunner::new();
+    let leases = ActiveWorktreeLeases::new();
+    let initial = compute_worktree_fingerprint(
+        &runner,
+        Path::new("git"),
+        &repo,
+        Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("initial");
+
+    let unavailable_sandbox = SandboxConfig {
+        preference: BackendPreference::BwrapOnly,
+        bwrap_bin: PathBuf::from("/nonexistent/coranto-missing-bwrap"),
+        coranto_home: wt_root.parent().map(Path::to_path_buf),
+        ..SandboxConfig::default()
+    };
+
+    let events: Arc<Mutex<Vec<BuildExecutionEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = Arc::clone(&events);
+
+    let outcome = execute_recipe_steps(
+        &runner,
+        &leases,
+        &RunRecipeParams {
+            run_id: "run-fail-closed".to_owned(),
+            worktree_id: "wt-1".to_owned(),
+            wt_root,
+            worktree_path: repo,
+            sandbox: unavailable_sandbox,
+            git_bin: PathBuf::from("git"),
+            git_timeout: Duration::from_secs(10),
+            initial_head_sha: initial.head_sha,
+            initial_tree_digest: initial.tree_digest,
+            steps: vec![BuildRecipeStepDto {
+                id: "s1".to_owned(),
+                name: "Must not run".to_owned(),
+                program: script.display().to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                timeout_secs: 15,
+                continue_on_error: false,
+            }],
+        },
+        CancellationToken::new(),
+        move |ev| {
+            events_cb.lock().expect("lock").push(ev);
+        },
+    )
+    .await
+    .expect("execute returns outcome");
+
+    assert_eq!(outcome.status, VerificationRunStatus::Error);
+    assert!(
+        !sentinel.exists(),
+        "unsandboxed step must NEVER execute when sandbox is unavailable"
+    );
+    let stderr = events
+        .lock()
+        .expect("lock")
+        .iter()
+        .find_map(|ev| match ev {
+            BuildExecutionEvent::StepFinished { stderr, .. } => Some(stderr.clone()),
+            _ => None,
+        })
+        .expect("StepFinished stderr");
+    assert!(
+        stderr.contains("sandbox confinement failed"),
+        "expected sandbox error message, got: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn sandbox_confines_recipe_writes_to_worktree() {
+    let (dir, wt_root, repo) = init_temp_git_repo();
+    let sandbox = test_sandbox_config(&wt_root);
+    if probe_sandbox(&sandbox).backend.is_none() {
+        eprintln!("skipping live sandbox confinement test (no Linux backend available)");
+        return;
+    }
+
+    let outside_file = dir.path().join("outside.txt");
+    fs::write(&outside_file, "UNTOUCHED").expect("write outside");
+
+    let scripts_dir = new_var_tmp_dir();
+    let escape_script = scripts_dir.path().join("escape.sh");
+    write_exec_script(
+        &escape_script,
+        &format!(
+            "#!/bin/sh\necho ok > inside.txt\necho pwned > '{}'\n",
+            outside_file.display()
+        ),
+    );
+
+    let runner = CliRunner::new();
+    let leases = ActiveWorktreeLeases::new();
+    let initial = compute_worktree_fingerprint(
+        &runner,
+        Path::new("git"),
+        &repo,
+        Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("initial");
+
+    let outcome = execute_recipe_steps(
+        &runner,
+        &leases,
+        &RunRecipeParams {
+            run_id: "run-escape".to_owned(),
+            worktree_id: "wt-1".to_owned(),
+            wt_root,
+            worktree_path: repo.clone(),
+            sandbox,
+            git_bin: PathBuf::from("git"),
+            git_timeout: Duration::from_secs(10),
+            initial_head_sha: initial.head_sha,
+            initial_tree_digest: initial.tree_digest,
+            steps: vec![BuildRecipeStepDto {
+                id: "escape".to_owned(),
+                name: "Attempt escape".to_owned(),
+                program: escape_script.display().to_string(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                timeout_secs: 15,
+                continue_on_error: false,
+            }],
+        },
+        CancellationToken::new(),
+        |_| {},
+    )
+    .await
+    .expect("execute");
+
+    assert_eq!(outcome.status, VerificationRunStatus::Failed);
+    assert!(
+        repo.join("inside.txt").exists(),
+        "in-worktree write allowed"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_file).expect("read outside"),
+        "UNTOUCHED",
+        "outside write must be denied by sandbox"
+    );
 }
