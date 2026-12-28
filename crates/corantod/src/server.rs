@@ -33,7 +33,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::broadcast::EventBus;
-use crate::config::{default_pty_root, DaemonConfig};
+use crate::config::{default_pty_root, DaemonConfig, EnsembleProviderRegistry};
 use crate::error::{DaemonError, HttpError};
 use crate::handlers::{
     create_repo_handler, create_subscription_handler, delete_repo_handler,
@@ -58,6 +58,11 @@ use crate::handlers_diff::{
     set_file_viewed_handler,
 };
 use crate::handlers_discussion::get_item_discussion_handler;
+use crate::handlers_ensemble::{
+    cancel_ensemble_run_handler, list_ensemble_runs_handler,
+    record_ensemble_cluster_decision_handler, start_ensemble_run_handler, ActiveEnsembleRuns,
+    EnsembleTaskTracker,
+};
 use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handler};
 use crate::handlers_outbound_github::{
     list_github_review_submissions_handler, submit_github_pr_review_handler,
@@ -108,6 +113,9 @@ pub struct AppState {
     pub github_review_submitter: GithubReviewSubmitter,
     pub mcp_server: Arc<McpServer>,
     pub agent_coordinator: Arc<AgentSessionCoordinator>,
+    pub ensemble_providers: EnsembleProviderRegistry,
+    pub active_ensemble_runs: ActiveEnsembleRuns,
+    pub ensemble_tasks: EnsembleTaskTracker,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
@@ -123,6 +131,7 @@ pub struct DaemonHandle {
     worktrees: WorktreeManager,
     build_tasks: BuildTaskTracker,
     agent_coordinator: Arc<AgentSessionCoordinator>,
+    ensemble_tasks: EnsembleTaskTracker,
     server_task: JoinHandle<Result<(), std::io::Error>>,
 }
 
@@ -187,7 +196,10 @@ impl DaemonHandle {
         self.agent_coordinator.shutdown().await;
         self.cli_runner.shutdown().await;
         self.build_tasks.wait_all().await;
-        // Close database pool only after HTTP/WS handlers and agent tasks have drained.
+        // Drain background Ensemble tasks after HTTP handlers stop spawning new
+        // ones so every in-flight run writes its terminal state before DB close.
+        self.ensemble_tasks.shutdown().await;
+        // Close database pool only after HTTP/WS handlers and background tasks have drained.
         self.db.close().await;
         server_res
     }
@@ -285,6 +297,17 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         build_mcp_components(db.clone(), events.clone(), config.agent_transport_factory);
     agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
 
+    let ensemble_providers = if config.ensemble_providers.is_empty() {
+        EnsembleProviderRegistry::with_default_acp_providers(
+            db.clone(),
+            worktrees.root().to_path_buf(),
+            worktrees.leases().clone(),
+            coranto_sandbox::SandboxConfig::default(),
+        )
+    } else {
+        config.ensemble_providers
+    };
+    let ensemble_tasks = EnsembleTaskTracker::new();
     let state = AppState {
         bind_addr: local_addr,
         allowed_bind_ip,
@@ -310,6 +333,9 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         github_review_submitter,
         mcp_server,
         agent_coordinator: Arc::clone(&agent_coordinator),
+        ensemble_providers,
+        active_ensemble_runs: ActiveEnsembleRuns::new(),
+        ensemble_tasks: ensemble_tasks.clone(),
     };
 
     let router = build_router(state);
@@ -331,6 +357,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         worktrees,
         build_tasks,
         agent_coordinator,
+        ensemble_tasks,
         server_task,
     })
 }
@@ -504,6 +531,22 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/items/:item_id/series/preflight",
             post(run_series_preflight_handler),
+        )
+        .route(
+            "/items/:item_id/ensemble/run",
+            post(start_ensemble_run_handler),
+        )
+        .route(
+            "/items/:item_id/ensemble/runs",
+            get(list_ensemble_runs_handler),
+        )
+        .route(
+            "/ensemble/runs/:run_id/cancel",
+            post(cancel_ensemble_run_handler),
+        )
+        .route(
+            "/ensemble/runs/:run_id/clusters/:cluster_id/decision",
+            post(record_ensemble_cluster_decision_handler),
         )
         .route("/worktrees", get(list_worktrees_handler))
         .route("/worktrees/:worktree_id", delete(delete_worktree_handler))

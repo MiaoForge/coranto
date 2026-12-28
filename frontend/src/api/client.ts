@@ -3,6 +3,7 @@ import type {
   AgentSuggestionsResponse,
   BuildRecipeDto,
   BuildRunListResponse,
+  CancelEnsembleRunResponse,
   ContextExpandDirection,
   CreateBuildRecipeRequest,
   CreateRepositoryRequest,
@@ -16,6 +17,10 @@ import type {
   DraftDryRunRequest,
   DraftDryRunResponse,
   GetReplyDraftResponse,
+  EnsembleClusterDecisionRequest,
+  EnsembleClusterDecisionResponse,
+  EnsembleRunListResponse,
+  EnsembleRunRecordDto,
   InboxListResponse,
   InboxTriageFilter,
   InboxView,
@@ -44,6 +49,7 @@ import type {
   SetFileViewedResponse,
   StartAgentRunRequest,
   StartBuildRequest,
+  StartEnsembleRunRequest,
   StateExportDto,
   SubscriptionDto,
   SyncRunResultDto,
@@ -66,12 +72,16 @@ import {
   decodeBuildRecipe,
   decodeBuildRecipeList,
   decodeBuildRunListResponse,
+  decodeCancelEnsembleRunResponse,
   decodeDaemonHealth,
   decodeDaemonInfo,
   decodeDeleteReplyDraftResponse,
   decodeDiffContextResponse,
   decodeDraftDryRunResponse,
   decodeGetReplyDraftResponse,
+  decodeEnsembleClusterDecisionResponse,
+  decodeEnsembleRunListResponse,
+  decodeEnsembleRunRecord,
   decodeInboxListResponse,
   decodeItemDetailResponse,
   decodeItemDiffResponse,
@@ -816,6 +826,51 @@ export class CorantoApiClient {
       "POST",
       `/items/${encodeURIComponent(itemId)}/series/preflight`,
       decodeSeriesPreflightResponse,
+      payload,
+    );
+  }
+
+  runEnsemble(
+    itemId: string,
+    payload: StartEnsembleRunRequest,
+  ): Promise<EnsembleRunRecordDto> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/ensemble/run`,
+      decodeEnsembleRunRecord,
+      payload,
+    );
+  }
+
+  listEnsembleRuns(
+    itemId: string,
+    revision?: string,
+  ): Promise<EnsembleRunListResponse> {
+    const query = buildQuery([["revision", revision]]);
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/ensemble/runs${query}`,
+      decodeEnsembleRunListResponse,
+    );
+  }
+
+  cancelEnsembleRun(runId: string): Promise<CancelEnsembleRunResponse> {
+    return this.requestJson(
+      "POST",
+      `/ensemble/runs/${encodeURIComponent(runId)}/cancel`,
+      decodeCancelEnsembleRunResponse,
+    );
+  }
+
+  recordEnsembleClusterDecision(
+    runId: string,
+    clusterId: string,
+    payload: EnsembleClusterDecisionRequest,
+  ): Promise<EnsembleClusterDecisionResponse> {
+    return this.requestJson(
+      "POST",
+      `/ensemble/runs/${encodeURIComponent(runId)}/clusters/${encodeURIComponent(clusterId)}/decision`,
+      decodeEnsembleClusterDecisionResponse,
       payload,
     );
   }

@@ -1,6 +1,7 @@
 pub mod broadcast;
 pub mod config;
 pub mod diff_parser;
+pub mod ensemble_acp;
 pub mod error;
 pub mod git_read;
 pub mod handlers;
@@ -8,6 +9,7 @@ pub mod handlers_agent;
 pub mod handlers_build;
 pub mod handlers_diff;
 pub mod handlers_discussion;
+pub mod handlers_ensemble;
 pub mod handlers_outbound;
 pub mod handlers_outbound_github;
 pub mod handlers_reply;
@@ -23,8 +25,8 @@ pub mod ws;
 
 pub use broadcast::EventBus;
 pub use config::{
-    default_pty_root, DaemonConfig, DEFAULT_BIND_ADDR, DEFAULT_CLI_TIMEOUT, DEFAULT_SESSION_TTL,
-    DEFAULT_STATIC_DIR,
+    default_pty_root, DaemonConfig, EnsembleProviderRegistry, DEFAULT_BIND_ADDR,
+    DEFAULT_CLI_TIMEOUT, DEFAULT_SESSION_TTL, DEFAULT_STATIC_DIR,
 };
 pub use error::{DaemonError, HttpError};
 pub use secret_file::{default_bootstrap_secret_path, ensure_private_dir, write_secret_file};

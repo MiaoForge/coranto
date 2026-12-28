@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   ChevronRight,
@@ -9,12 +9,14 @@ import {
   Folder,
   FolderOpen,
   GitCompare,
+  Layers,
   PanelLeft,
   Plus,
   X,
 } from "lucide-react";
 import type {
   DiffFileDto,
+  EnsembleRunListResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
   NavigationTargetDto,
@@ -56,6 +58,7 @@ import {
   InlineDraftCard,
   MarginCard,
 } from "./MarginOverlays";
+import { EnsemblePanel, type EnsembleAdoptionEvent } from "./EnsemblePanel";
 
 const FALLBACK_WINDOW_SIZE = 120;
 const EMPTY_DRAFTS: MarginCommentDraft[] = [];
@@ -596,6 +599,92 @@ export function DiffTab({
   const syncActivePatchIndex = useUiStore((s) => s.syncActivePatchIndex);
   const clearPendingCodeJump = useUiStore((s) => s.clearPendingCodeJump);
   const setCodeJumpNotice = useUiStore((s) => s.setCodeJumpNotice);
+  const jumpToCodeAnchor = useUiStore((s) => s.jumpToCodeAnchor);
+
+  const queryClient = useQueryClient();
+  const [ensembleOpen, setEnsembleOpen] = useState(false);
+  const [ensembleActionError, setEnsembleActionError] = useState<string | null>(
+    null,
+  );
+  const revisionForEnsemble = diff?.revision ?? "";
+
+  const ensembleRunsQuery = useQuery({
+    queryKey: queryKeys.ensembleRuns(itemId, revisionForEnsemble || null),
+    queryFn: () =>
+      apiClient.listEnsembleRuns(
+        itemId,
+        revisionForEnsemble || undefined,
+      ),
+    enabled: ensembleOpen && revisionForEnsemble.length > 0,
+  });
+
+  useEffect(() => {
+    setEnsembleActionError(null);
+  }, [itemId, revisionForEnsemble]);
+
+  const startEnsembleMutation = useMutation({
+    mutationFn: (providers: string[]) =>
+      apiClient.runEnsemble(itemId, {
+        providers,
+        revision: revisionForEnsemble || undefined,
+      }),
+    onMutate: () => setEnsembleActionError(null),
+    onSuccess: (createdRun) => {
+      // Immediately surface the newly accepted (202) run ID in cache so the
+      // Cancel button always targets the in-flight run rather than a prior run.
+      const key = queryKeys.ensembleRuns(itemId, revisionForEnsemble || null);
+      queryClient.setQueryData<EnsembleRunListResponse>(key, (prev) => {
+        const existingRuns = prev?.runs ?? [];
+        const deduped = existingRuns.filter((r) => r.id !== createdRun.id);
+        return {
+          item_id: itemId,
+          revision: revisionForEnsemble || undefined,
+          runs: [createdRun, ...deduped],
+        };
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.ensembleRuns(itemId),
+      });
+    },
+    onError: (err) => {
+      setEnsembleActionError(
+        err instanceof Error ? err.message : "聚合评审启动失败",
+      );
+    },
+  });
+
+  const cancelEnsembleMutation = useMutation({
+    mutationFn: (runId: string) => apiClient.cancelEnsembleRun(runId),
+    onMutate: () => setEnsembleActionError(null),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.ensembleRuns(itemId),
+      });
+    },
+    onError: (err) => {
+      setEnsembleActionError(
+        err instanceof Error ? err.message : "取消聚合评审失败",
+      );
+    },
+  });
+
+  const decisionEnsembleMutation = useMutation({
+    mutationFn: (event: EnsembleAdoptionEvent) =>
+      apiClient.recordEnsembleClusterDecision(event.runId, event.clusterId, {
+        decision: event.decision,
+        stance: event.stance,
+      }),
+    onMutate: () => setEnsembleActionError(null),
+    onError: (err) => {
+      setEnsembleActionError(
+        err instanceof Error ? err.message : "记录采纳/退回决策失败",
+      );
+    },
+  });
+
+  const ensembleRuns = ensembleRunsQuery.data?.runs ?? [];
+  const latestEnsembleClusterCount =
+    ensembleRuns[0]?.result?.clusters.length ?? 0;
 
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(new Set());
   // Tracks explicit user collapse/expand overrides relative to `file.viewed`.
@@ -1885,6 +1974,24 @@ export function DiffTab({
               </div>
             </div>
           )}
+          <button
+            type="button"
+            aria-pressed={ensembleOpen}
+            onClick={() => setEnsembleOpen((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-[12px] font-medium border transition-colors cursor-pointer ${
+              ensembleOpen
+                ? "bg-[#0071E3]/10 border-[#0071E3]/30 text-[#0058B3]"
+                : "bg-white border-black/[0.08] text-[#6E6E73] hover:text-[#1D1D1F]"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>聚合评审</span>
+            {latestEnsembleClusterCount > 0 && (
+              <span className="font-mono-code text-[10.5px] px-1 rounded-[4px] bg-[#0071E3]/12 text-[#0058B3]">
+                {latestEnsembleClusterCount}
+              </span>
+            )}
+          </button>
         </div>
 
         {activeTarget && (
@@ -2094,6 +2201,28 @@ export function DiffTab({
             )}
           </div>
         </div>
+      )}
+
+      {ensembleOpen && (
+        <EnsemblePanel
+          itemId={itemId}
+          revision={revisionForEnsemble}
+          runs={ensembleRuns}
+          isLoading={ensembleRunsQuery.isLoading}
+          isRunning={startEnsembleMutation.isPending}
+          errorMessage={
+            ensembleActionError ??
+            (ensembleRunsQuery.error instanceof Error
+              ? ensembleRunsQuery.error.message
+              : null)
+          }
+          onStartRun={(providers) => startEnsembleMutation.mutate(providers)}
+          onCancelRun={(runId) => cancelEnsembleMutation.mutate(runId)}
+          onClusterDecision={async (event) => {
+            await decisionEnsembleMutation.mutateAsync(event);
+          }}
+          onJumpToAnchor={(anchor) => jumpToCodeAnchor(anchor)}
+        />
       )}
     </section>
   );

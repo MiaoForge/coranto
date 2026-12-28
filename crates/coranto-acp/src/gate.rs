@@ -390,6 +390,12 @@ pub struct SandboxedCommand {
     pub program: OsString,
     pub args: Vec<OsString>,
     pub extra_env_remove: Vec<OsString>,
+    /// When `true`, clears the inherited process environment before applying
+    /// `extra_env_set` (required for `coranto-sandbox` isolation invariants).
+    pub env_clear: bool,
+    /// Non-secret environment variables enforced by the sandbox wrapper
+    /// (e.g., `HOME`, `TMPDIR`, `GIT_CONFIG_GLOBAL=/dev/null`, Landlock vars).
+    pub extra_env_set: Vec<(OsString, OsString)>,
 }
 
 /// Hook implemented by `M2.3` (`bwrap` / Landlock sandbox crate) to confine

@@ -200,8 +200,8 @@ pub async fn update_repository_tx(
 }
 
 /// Returns `true` if `repo_id` carries local user state (`drafts`,
-/// `file_viewed_states`, non-default triage overrides, human role overrides,
-/// `build_recipes`, `verification_runs`, or persisted GitHub review submissions).
+/// `file_viewed_states`, `build_recipes`, `verification_runs`, `ensemble_runs`,
+/// persisted GitHub review submissions, non-default triage overrides, or human role overrides).
 pub async fn repo_has_local_user_state_tx(
     tx: &mut Transaction<'_, Sqlite>,
     repo_id: &str,
@@ -217,6 +217,7 @@ pub async fn repo_has_local_user_state_tx(
             OR EXISTS (SELECT 1 FROM drafts d WHERE d.item_id = i.id)
             OR EXISTS (SELECT 1 FROM file_viewed_states v WHERE v.item_id = i.id)
             OR EXISTS (SELECT 1 FROM github_review_submissions g WHERE g.item_id = i.id)
+            OR EXISTS (SELECT 1 FROM ensemble_runs e WHERE e.item_id = i.id)
             OR EXISTS (
               SELECT 1 FROM audit_log a
               WHERE a.item_id = i.id

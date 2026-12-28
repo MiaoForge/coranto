@@ -40,9 +40,12 @@ pub use diff::{
 };
 pub use domain::{AuditEventKind, FileLineRef, ItemRole, MailTrailer, ProtocolKind, TriageState};
 pub use ensemble::{
-    EnsembleClusterDto, EnsembleClusterKind, EnsembleFindingCategory, EnsembleFindingDto,
-    EnsembleFindingSeverity, EnsembleProviderAttributionDto, EnsembleProviderOutcomeDto,
-    EnsembleProviderStatus, EnsembleRunResultDto, EnsembleStance, EnsembleStanceGroupDto,
+    CancelEnsembleRunResponse, EnsembleClusterDecisionKind, EnsembleClusterDecisionRequest,
+    EnsembleClusterDecisionResponse, EnsembleClusterDto, EnsembleClusterKind,
+    EnsembleFindingCategory, EnsembleFindingDto, EnsembleFindingSeverity,
+    EnsembleProviderAttributionDto, EnsembleProviderOutcomeDto, EnsembleProviderStatus,
+    EnsembleRunListResponse, EnsembleRunRecordDto, EnsembleRunResultDto, EnsembleRunStatus,
+    EnsembleStance, EnsembleStanceGroupDto, StartEnsembleRunRequest,
 };
 pub use inbox::{
     AuthorChecklistEntryDto, AuthorFeedbackChecklistDto, AuthorFeedbackKind,

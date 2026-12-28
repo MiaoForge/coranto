@@ -1,5 +1,56 @@
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+
+/// Lifecycle status of a persisted Multi-Agent Ensemble run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EnsembleRunStatus {
+    Running,
+    Completed,
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+impl EnsembleRunStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Running)
+    }
+}
+
+impl fmt::Display for EnsembleRunStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EnsembleRunStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "partial" => Ok(Self::Partial),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(format!("unknown ensemble run status `{other}`")),
+        }
+    }
+}
 
 /// Execution outcome status for a single provider participating in an Ensemble run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -220,4 +271,91 @@ pub struct EnsembleRunResultDto {
     pub low_signal_noise_count: u32,
     #[ts(type = "number")]
     pub raw_finding_count: u32,
+}
+
+/// Request payload for `POST /api/v1/items/:item_id/ensemble/run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct StartEnsembleRunRequest {
+    pub providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub timeout_secs: Option<u64>,
+}
+
+/// Persisted Multi-Agent Ensemble run record returned by the daemon API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EnsembleRunRecordDto {
+    pub id: String,
+    pub item_id: String,
+    pub revision: String,
+    pub status: EnsembleRunStatus,
+    pub providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub result: Option<EnsembleRunResultDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error_message: Option<String>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub completed_at: Option<i64>,
+}
+
+/// Response payload for `GET /api/v1/items/:item_id/ensemble/runs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EnsembleRunListResponse {
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    pub runs: Vec<EnsembleRunRecordDto>,
+}
+
+/// Response payload for `POST /api/v1/ensemble/runs/:run_id/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CancelEnsembleRunResponse {
+    pub run_id: String,
+    pub item_id: String,
+    pub status: EnsembleRunStatus,
+    pub cancelled: bool,
+}
+
+/// Human decision applied to a persisted Ensemble cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum EnsembleClusterDecisionKind {
+    Adopt,
+    Return,
+}
+
+/// Request payload for `POST /api/v1/ensemble/runs/:run_id/clusters/:cluster_id/decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EnsembleClusterDecisionRequest {
+    pub decision: EnsembleClusterDecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stance: Option<EnsembleStance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
+}
+
+/// Response payload for `POST /api/v1/ensemble/runs/:run_id/clusters/:cluster_id/decision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EnsembleClusterDecisionResponse {
+    #[ts(type = "number")]
+    pub audit_id: i64,
+    pub run_id: String,
+    pub cluster_id: String,
+    pub decision: EnsembleClusterDecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stance: Option<EnsembleStance>,
+    #[ts(type = "number")]
+    pub recorded_at: i64,
 }

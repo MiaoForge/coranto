@@ -34,6 +34,10 @@ export const queryKeys = {
       ? (["agent-suggestions", itemId, revision] as const)
       : (["agent-suggestions", itemId] as const),
   seriesPrep: (itemId: string) => ["series-prep", itemId] as const,
+  ensembleRuns: (itemId: string, revision?: string | null) =>
+    revision
+      ? (["ensemble-runs", itemId, revision] as const)
+      : (["ensemble-runs", itemId] as const),
 };
 
 export const MAX_LIVE_LOG_CHARS = 512 * 1024;
@@ -241,6 +245,11 @@ export function invalidateQueriesForWsEvent(
     case "build_step_log":
       applyBuildStepLogToCache(queryClient, event);
       break;
+    case "ensemble_run_updated":
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.ensembleRuns(event.payload.item_id),
+      });
+      break;
     case "ready":
       if (options?.isReconnectReady) {
         void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
@@ -254,6 +263,9 @@ export function invalidateQueriesForWsEvent(
           });
           void queryClient.invalidateQueries({
             queryKey: queryKeys.itemDiff(options.activeItemId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.ensembleRuns(options.activeItemId),
           });
         }
       }
@@ -287,6 +299,9 @@ export function invalidateQueriesForWsEvent(
           });
           void queryClient.invalidateQueries({
             queryKey: queryKeys.itemDiff(options.activeItemId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.ensembleRuns(options.activeItemId),
           });
         }
       }
