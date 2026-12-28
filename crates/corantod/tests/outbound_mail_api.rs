@@ -15,6 +15,7 @@ use coranto_core::{
 use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
 use coranto_db::worktree::upsert_worktree_tx;
 use coranto_db::{ItemRecord, RepositoryRecord, WorktreeRecord};
+use coranto_outbound_mail::format_mailing_list_messages;
 use corantod::{start_server, DaemonConfig, DaemonHandle};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -271,26 +272,64 @@ echo "git sent $n"
             calls_log.display()
         ),
     );
-    // Strict mock b4 rejects git send-email flags and .eml positional args.
-    let mock_b4 = write_mock_script(
-        script_dir.path(),
-        "mock-b4",
-        &format!(
-            r#"
-for arg in "$@"; do
-  case "$arg" in
-    --confirm=*|--suppress-cc=*|--to=*|--cc=*|*.eml|--)
-      echo "forbidden git send-email flag: $arg" >&2
-      exit 65
-      ;;
-  esac
-done
-echo "b4 $@" >> "{0}"
-echo "b4 sent ok"
+    // Strict Python mock b4 supports `-o <dir>` series rendering and requires
+    // `\n` on stdin for `input('Press Enter to proceed or Ctrl-C to abort')`.
+    let mock_b4 = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = script_dir.path().join("mock-b4");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+out_dir = None
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg.startswith(("--confirm=", "--suppress-cc=", "--to=", "--cc=")) or arg == "--" or arg.endswith(".eml"):
+        print(f"forbidden git send-email flag: {{arg}}", file=sys.stderr)
+        sys.exit(65)
+    if arg == "-o":
+        out_dir = Path(args[i + 1])
+        i += 2
+        continue
+    i += 1
+
+if out_dir is not None:
+    series = json.loads((Path.cwd() / "b4_series.json").read_text())
+    for idx, msg in enumerate(series):
+        eml = [f"Message-ID: <b4-{{idx}}@coranto.invalid>"]
+        if msg.get("to"):
+            eml.append("To: " + ", ".join(msg["to"]))
+        if msg.get("cc"):
+            eml.append("Cc: " + ", ".join(msg["cc"]))
+        eml.append("Subject: " + msg["subject"])
+        eml.append("MIME-Version: 1.0")
+        eml.append("Content-Type: text/plain; charset=UTF-8")
+        eml.append("")
+        eml.append(msg["body"])
+        (out_dir / f"{{idx:04d}}-patch.eml").write_text("\n".join(eml))
+    sys.exit(0)
+
+try:
+    answer = input("Press Enter to proceed or Ctrl-C to abort")
+except EOFError:
+    print("EOF waiting for confirmation", file=sys.stderr)
+    sys.exit(1)
+if answer != "":
+    sys.exit(1)
+
+with open({calls_log:?}, "a", encoding="utf-8") as f:
+    f.write("b4 " + " ".join(args) + "\n")
+print("b4 sent ok")
 "#,
-            calls_log.display()
-        ),
-    );
+            calls_log = calls_log.to_string_lossy()
+        );
+        fs::write(&path, script).expect("write python mock b4");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+        path
+    };
 
     let (_dir, handle) = start_daemon(mock_git, mock_b4).await;
     let addr = handle.addr();
@@ -575,7 +614,7 @@ echo "b4 sent ok"
     let b4_body = serde_json::to_string(&SendOutboundMailRequest {
         approval_token: b4_tok.approval_token.clone(),
         transport: OutboundMailTransport::B4Send,
-        payload: b4_series,
+        payload: b4_series.clone(),
         options: PreSendValidationOptionsDto::default(),
     })
     .expect("serialize");
@@ -603,6 +642,25 @@ echo "b4 sent ok"
     // 8b. Register a valid depth-2 worktree inside worktree_root and verify b4_send succeeds.
     let wt_dir = handle.worktrees().root().join("repo-ml").join("item-ml-1");
     fs::create_dir_all(&wt_dir).expect("mkdir wt");
+    let b4_fixture: Vec<serde_json::Value> =
+        format_mailing_list_messages(&b4_series, "b4-http-fixture")
+            .expect("format fixture")
+            .iter()
+            .map(|m| {
+                let body = m.raw_eml.split_once("\n\n").expect("sep").1;
+                serde_json::json!({
+                    "to": m.to,
+                    "cc": m.cc,
+                    "subject": m.subject,
+                    "body": body,
+                })
+            })
+            .collect();
+    fs::write(
+        wt_dir.join("b4_series.json"),
+        serde_json::to_string_pretty(&b4_fixture).expect("json"),
+    )
+    .expect("write fixture");
     let mut tx = handle.db().begin().await.expect("begin tx");
     upsert_worktree_tx(
         &mut tx,

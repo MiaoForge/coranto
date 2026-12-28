@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 
+use crate::b4_verify::verify_b4_generated_series;
 use crate::error::OutboundMailError;
 use crate::format::{
     derive_cover_letter_subject_and_body, ensure_mailing_list_action, format_mailing_list_messages,
@@ -272,6 +273,41 @@ impl OutboundMailSender {
         let total_messages = u32::try_from(prepared.len()).map_err(|_| {
             OutboundMailError::MessageFormatting("too many messages in delivery".to_owned())
         })?;
+
+        // 4b. For `b4_send`, render the prepared branch series with `b4 send -o`
+        //     and strictly verify count, order, Subject, To/Cc, no Bcc,
+        //     In-Reply-To, and body against the approved payload BEFORE
+        //     consuming the approval token.
+        if input.transport == OutboundMailTransport::B4Send {
+            if let Some(wt_dir) = input.b4_worktree_dir {
+                if let Err(err) = verify_b4_generated_series(
+                    &self.config,
+                    wt_dir,
+                    input.payload,
+                    &prepared,
+                    &self.cli_runner,
+                    input.cancel.clone(),
+                )
+                .await
+                {
+                    self.record_blocked(
+                        now,
+                        input.actor,
+                        Some(item_id),
+                        serde_json::json!({
+                            "reason": "b4_series_payload_mismatch",
+                            "action_kind": action_kind,
+                            "transport": input.transport,
+                            "payload_sha256": payload_sha256,
+                            "dry_run_audit_id": dry_run.dry_run_audit_id,
+                            "detail": err.to_string(),
+                        }),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
 
         // 5. Atomic gate: duplicate check + token consumption + ledger creation.
         let mut conn = self.db.pool().acquire().await.map_err(DbError::from)?;

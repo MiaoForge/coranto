@@ -483,6 +483,7 @@ dependencies = [
  "coranto-core",
  "coranto-db",
  "hex",
+ "mail-parser",
  "serde",
  "serde_json",
  "sha2",

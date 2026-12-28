@@ -88,6 +88,9 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
         OutboundMailError::UnsupportedTransportForRawEml(msg) => {
             HttpError::bad_request("unsupported_transport_for_raw_eml", msg).into_response()
         }
+        OutboundMailError::B4SeriesMismatch(msg) => {
+            HttpError::conflict("b4_series_payload_mismatch", msg).into_response()
+        }
         OutboundMailError::ValidationFailed(report) => {
             let body = serde_json::json!({
                 "code": "pre_send_validation_failed",

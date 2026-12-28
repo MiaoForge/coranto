@@ -383,39 +383,117 @@ echo "Message sent ok ($n)"
 }
 
 #[cfg(unix)]
+fn write_python_mock_b4(dir: &Path, name: &str, log_dir: &Path, fail_live_send: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    let fail_flag = if fail_live_send { "True" } else { "False" };
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if not args or args[0] != "send":
+    print("expected subcommand send", file=sys.stderr)
+    sys.exit(64)
+
+out_dir = None
+i = 1
+while i < len(args):
+    arg = args[i]
+    if arg.startswith(("--confirm=", "--suppress-cc=", "--to=", "--cc=")) or arg == "--" or arg.endswith(".eml"):
+        print(f"forbidden git send-email arg passed to b4 send: {{arg}}", file=sys.stderr)
+        sys.exit(65)
+    if arg == "-o":
+        out_dir = Path(args[i + 1])
+        i += 2
+        continue
+    i += 1
+
+cwd = Path.cwd()
+log_dir = Path({log_dir:?})
+if out_dir is not None:
+    series = json.loads((cwd / "b4_series.json").read_text())
+    cover_mid = "<b4-0@coranto.invalid>" if series and series[0].get("subject", "").find(" 0/") != -1 else None
+    for idx, msg in enumerate(series):
+        eml = [f"Message-ID: <b4-{{idx}}@coranto.invalid>"]
+        if msg.get("to"):
+            eml.append("To: " + ", ".join(msg["to"]))
+        if msg.get("cc"):
+            eml.append("Cc: " + ", ".join(msg["cc"]))
+        if msg.get("bcc"):
+            eml.append("Bcc: " + ", ".join(msg["bcc"]))
+        eml.append("Subject: " + msg["subject"])
+        if msg.get("in_reply_to"):
+            irt = cover_mid if (idx > 0 and cover_mid is not None and msg["in_reply_to"].startswith("<b4-fixture.")) else msg["in_reply_to"]
+            eml.append("In-Reply-To: " + irt)
+        eml.append("MIME-Version: 1.0")
+        eml.append("Content-Type: text/plain; charset=UTF-8")
+        eml.append("")
+        eml.append(msg["body"])
+        (out_dir / f"{{idx:04d}}-patch.eml").write_text("\n".join(eml))
+    print(f"Wrote {{len(series)}} messages to {{out_dir}}")
+    sys.exit(0)
+
+# Real b4 ez.py calls input('Press Enter to proceed or Ctrl-C to abort')
+try:
+    answer = input("Press Enter to proceed or Ctrl-C to abort")
+except EOFError:
+    print("aborted on EOFError waiting for confirmation", file=sys.stderr)
+    sys.exit(1)
+
+if answer != "":
+    print(f"unexpected confirmation input: {{answer!r}}", file=sys.stderr)
+    sys.exit(1)
+
+(log_dir / "cwd.txt").write_text(str(cwd))
+(log_dir / "args.txt").write_text("\n".join(args) + "\n")
+if {fail_flag}:
+    print("partial SMTP failure", file=sys.stderr)
+    sys.exit(1)
+print("b4 series sent ok")
+"#,
+        log_dir = log_dir.to_string_lossy(),
+        fail_flag = fail_flag
+    );
+    fs::write(&path, script).expect("write python mock b4");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    path
+}
+
+#[cfg(unix)]
+fn write_b4_series_fixture(wt_dir: &Path, payload: &OutboundPayloadDto) {
+    let msgs = format_mailing_list_messages(payload, "b4-fixture").expect("format fixture");
+    let entries: Vec<serde_json::Value> = msgs
+        .iter()
+        .map(|m| {
+            let body = m.raw_eml.split_once("\n\n").expect("sep").1;
+            serde_json::json!({
+                "to": m.to,
+                "cc": m.cc,
+                "subject": m.subject,
+                "in_reply_to": m.in_reply_to,
+                "body": body,
+            })
+        })
+        .collect();
+    fs::write(
+        wt_dir.join("b4_series.json"),
+        serde_json::to_string_pretty(&entries).expect("json"),
+    )
+    .expect("write b4_series.json");
+}
+
+#[cfg(unix)]
 #[tokio::test]
-async fn b4_send_rejects_replies_and_missing_worktree_and_uses_real_flags_in_worktree() {
+async fn b4_send_binds_generated_series_handles_input_prompt_and_fails_closed_on_drift() {
     let (dir, db) = setup_db_and_item().await;
     let log_dir = dir.path().join("b4-logs");
     let wt_dir = dir.path().join("prep-wt");
     fs::create_dir_all(&log_dir).expect("mkdir b4 logs");
     fs::create_dir_all(&wt_dir).expect("mkdir wt");
 
-    // Strict mock b4 rejects git send-email flags and .eml positional args.
-    let mock_b4 = write_mock_script(
-        dir.path(),
-        "mock-b4",
-        &format!(
-            r#"
-if [ "$1" != "send" ]; then
-  echo "expected subcommand send" >&2
-  exit 64
-fi
-for arg in "$@"; do
-  case "$arg" in
-    --confirm=*|--suppress-cc=*|--to=*|--cc=*|*.eml|--)
-      echo "forbidden git send-email arg passed to b4 send: $arg" >&2
-      exit 65
-      ;;
-  esac
-done
-pwd > "{0}/cwd.txt"
-printf '%s\n' "$@" > "{0}/args.txt"
-echo "b4 series sent ok"
-"#,
-            log_dir.display()
-        ),
-    );
+    let mock_b4 = write_python_mock_b4(dir.path(), "mock-b4", &log_dir, false);
 
     let sender = OutboundMailSender::new(
         db.clone(),
@@ -472,7 +550,75 @@ echo "b4 series sent ok"
         OutboundMailError::UnsupportedTransportForRawEml(_)
     ));
 
-    // 3. Series succeeds on b4_send WITH prepared worktree using real flags.
+    // 3. Drifted worktree series (extra recipient / Bcc / body mismatch) fails
+    //    closed with B4SeriesMismatch BEFORE consuming the approval_token!
+    write_b4_series_fixture(&wt_dir, &series);
+    let mut drifted: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(wt_dir.join("b4_series.json")).unwrap()).unwrap();
+    drifted[0]["cc"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("evil@example.org"));
+    fs::write(
+        wt_dir.join("b4_series.json"),
+        serde_json::to_string(&drifted).unwrap(),
+    )
+    .unwrap();
+    let drift_err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_series,
+            transport: OutboundMailTransport::B4Send,
+            payload: &series,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: Some(&wt_dir),
+            actor: "human",
+            now_unix_secs: 3000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("drifted recipient must fail closed");
+    assert!(matches!(drift_err, OutboundMailError::B4SeriesMismatch(_)));
+    assert!(
+        !log_dir.join("args.txt").exists(),
+        "live b4 send must not run on drifted series"
+    );
+
+    // 3b. Partial/resumed subset payload rejected by b4_send without consuming token.
+    write_b4_series_fixture(&wt_dir, &series);
+    let mut subset = series.clone();
+    if let OutboundPayloadDto::MailingListSeries {
+        cover_letter,
+        patches,
+        total_patches,
+        ..
+    } = &mut subset
+    {
+        *cover_letter = None;
+        patches.remove(0);
+        *total_patches = Some(2);
+    }
+    let tok_subset = issue_token(&store, &subset, 3000, 300).await;
+    let subset_err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_subset,
+            transport: OutboundMailTransport::B4Send,
+            payload: &subset,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: Some(&wt_dir),
+            actor: "human",
+            now_unix_secs: 3000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("partial resume subset must fail closed on b4_send");
+    assert!(
+        matches!(subset_err, OutboundMailError::B4SeriesMismatch(ref m) if m.contains("git_send_email"))
+    );
+
+    // 4. Matching worktree succeeds with original unconsumed `tok_series` and
+    //    confirms Python's `input()` prompt via stdin `\n`!
     let outcome = sender
         .send_with_approval(SendOutboundMailInput {
             raw_token: &tok_series,
@@ -486,7 +632,7 @@ echo "b4 series sent ok"
             cancel: CancellationToken::new(),
         })
         .await
-        .expect("b4_send with prepared worktree succeeds");
+        .expect("b4_send with matching worktree and stdin newline succeeds");
     assert_eq!(outcome.delivery.status, OutboundMailDeliveryStatus::Sent);
     assert_eq!(outcome.delivery.sent_count, 3);
     assert_eq!(
@@ -500,12 +646,8 @@ echo "b4 series sent ok"
         "send\n--no-sign\n--no-trailer-to-cc\n"
     );
 
-    // 4. Multi-message b4 send failure finalizes as PartialFailure (blocking blind retry).
-    let fail_b4 = write_mock_script(
-        dir.path(),
-        "mock-b4-fail",
-        "echo 'partial SMTP failure' >&2\nexit 1",
-    );
+    // 5. Multi-message b4 send failure finalizes as PartialFailure (blocking blind retry).
+    let fail_b4 = write_python_mock_b4(dir.path(), "mock-b4-fail", &log_dir, true);
     let fail_sender = OutboundMailSender::new(
         db.clone(),
         CliRunner::new(),
@@ -522,6 +664,7 @@ echo "b4 series sent ok"
     {
         *target_revision = Some("v3".to_owned());
     }
+    write_b4_series_fixture(&wt_dir, &series_fail);
     let tok_fail = issue_token(&store, &series_fail, 3002, 300).await;
     let fail_outcome = fail_sender
         .send_with_approval(SendOutboundMailInput {

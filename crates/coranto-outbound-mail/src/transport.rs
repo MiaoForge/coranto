@@ -123,7 +123,10 @@ pub fn build_transport_spec(
 /// `b4 prep` worktree directory.
 ///
 /// Never passes `git send-email` flags (`--confirm=never`, `--suppress-cc=all`,
-/// `--to=`, `--cc=`) or raw `.eml` paths to `b4 send`.
+/// `--to=`, `--cc=`) or raw `.eml` paths to `b4 send`. Supplies `b"\n"` on stdin
+/// so `b4 v0.14.x`'s `input('Press Enter to proceed or Ctrl-C to abort')`
+/// confirmation prompt completes cleanly in unattended daemon execution AFTER
+/// Coranto's own human-confirmed `approval_token` has been consumed.
 pub fn build_b4_send_spec(
     config: &OutboundMailConfig,
     worktree_dir: &Path,
@@ -137,6 +140,34 @@ pub fn build_b4_send_spec(
     Ok(CliSpec::new(&config.b4_bin)
         .cwd(worktree_dir)
         .args(["send", "--no-sign", "--no-trailer-to-cc"])
+        .stdin_bytes(b"\n")
+        .timeout(config.timeout))
+}
+
+/// Builds a [`CliSpec`] for `b4 send -o <output_dir>` inside a prepared
+/// `b4 prep` worktree directory so generated RFC 2822 messages can be strictly
+/// compared against the approved payload BEFORE consuming the `approval_token`.
+pub fn build_b4_output_spec(
+    config: &OutboundMailConfig,
+    worktree_dir: &Path,
+    output_dir: &Path,
+) -> Result<CliSpec, OutboundMailError> {
+    if !worktree_dir.is_dir() {
+        return Err(OutboundMailError::UnsupportedTransportForRawEml(format!(
+            "prepared b4 worktree directory `{}` does not exist or is not a directory",
+            worktree_dir.display()
+        )));
+    }
+    if !output_dir.is_dir() {
+        return Err(OutboundMailError::MessageFormatting(format!(
+            "b4 output directory `{}` does not exist or is not a directory",
+            output_dir.display()
+        )));
+    }
+    Ok(CliSpec::new(&config.b4_bin)
+        .cwd(worktree_dir)
+        .args(["send", "--no-sign", "--no-trailer-to-cc", "-o"])
+        .arg(output_dir.as_os_str())
         .timeout(config.timeout))
 }
 

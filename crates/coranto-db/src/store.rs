@@ -434,6 +434,14 @@ pub async fn merge_items_tx(
         .execute(&mut **tx)
         .await?;
 
+    // Preserve outbound mailing list delivery history across thread/series merges
+    // before deleting the secondary item (FK is ON DELETE RESTRICT).
+    sqlx::query("UPDATE outbound_mail_deliveries SET item_id = ?1 WHERE item_id = ?2")
+        .bind(primary_item_id)
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
     sqlx::query(
         r#"
         INSERT INTO file_viewed_states (item_id, revision, file_path, viewed, updated_at)

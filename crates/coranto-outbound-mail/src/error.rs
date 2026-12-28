@@ -21,6 +21,8 @@ pub enum OutboundMailError {
     UnsupportedTransportForAction,
     #[error("transport `b4_send` requires a prepared b4 worktree branch and cannot send raw .eml files: {0}")]
     UnsupportedTransportForRawEml(String),
+    #[error("generated b4 series does not match the approved payload: {0}")]
+    B4SeriesMismatch(String),
     #[error("outbound mailing list payload failed pre-send validation")]
     ValidationFailed(PreSendValidationReport),
     #[error("header or CLI flag injection rejected in `{field}`: {reason}")]

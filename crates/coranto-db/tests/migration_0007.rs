@@ -6,7 +6,7 @@ use coranto_db::inbox::repo_has_local_user_state_tx;
 use coranto_db::outbound_mail::{
     insert_delivery_message_tx, insert_delivery_tx, list_deliveries_for_item,
 };
-use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
+use coranto_db::store::{merge_items_tx, upsert_item_tx, upsert_repository_tx};
 use coranto_db::{
     Database, ItemRecord, OutboundMailDeliveryMessageRecord, OutboundMailDeliveryRecord,
     RepositoryRecord,
@@ -339,6 +339,133 @@ async fn forward_migration_0001_to_0007_preserves_data_and_enforces_constraints(
         .await
         .expect("list deliveries");
     assert!(list.is_empty());
+
+    db.close().await;
+}
+
+#[tokio::test]
+async fn merge_items_tx_reparents_outbound_mail_deliveries_without_data_loss() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&dir.path().join("merge-deliveries.db"))
+        .await
+        .expect("open db");
+
+    let mut tx = db.begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux RISC-V".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: Some(0),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("upsert repo");
+    for (id, ext, created_at) in [
+        ("item-cover", "ml:cover", 100),
+        ("item-patch", "ml:patch", 200),
+    ] {
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: id.to_owned(),
+                repo_id: "repo-ml".to_owned(),
+                protocol: ProtocolKind::MailingList,
+                external_id: ext.to_owned(),
+                role: ItemRole::ToReview,
+                title: "riscv: series".to_owned(),
+                author_name: "Alice".to_owned(),
+                author_email: Some("alice@example.org".to_owned()),
+                latest_revision: "v1".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at,
+                updated_at: created_at,
+            },
+        )
+        .await
+        .expect("upsert item");
+    }
+    tx.commit().await.expect("commit seed");
+
+    sqlx::query(
+        r#"
+        INSERT INTO approval_tokens (
+          id, token_hash, item_id, protocol, action_kind, payload_sha256,
+          created_at, expires_at, consumed_at, created_by_session_id
+        ) VALUES ('atok-merge', 'hash-merge', 'item-patch', 'mailing_list', 'mailing_list_reply', 'sha-merge', 200, 999, 210, 'sess')
+        "#,
+    )
+    .execute(db.pool())
+    .await
+    .expect("seed token");
+
+    let mut tx = db.begin().await.expect("begin delivery tx");
+    insert_delivery_tx(
+        &mut tx,
+        &OutboundMailDeliveryRecord {
+            id: "dlv-merge".to_owned(),
+            item_id: "item-patch".to_owned(),
+            action_kind: OutboundActionKind::MailingListReply,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload_sha256: "sha-merge".to_owned(),
+            approval_token_id: "atok-merge".to_owned(),
+            status: OutboundMailDeliveryStatus::Sent,
+            total_messages: 1,
+            sent_count: 1,
+            failed_count: 0,
+            error_summary: None,
+            created_at: 210,
+            updated_at: 210,
+        },
+    )
+    .await
+    .expect("insert delivery on secondary");
+    insert_delivery_message_tx(
+        &mut tx,
+        &OutboundMailDeliveryMessageRecord {
+            id: "dlv-merge-m0".to_owned(),
+            delivery_id: "dlv-merge".to_owned(),
+            sequence_index: 0,
+            label: "reply".to_owned(),
+            message_id: Some("<dlv-merge.0@coranto.invalid>".to_owned()),
+            subject: "Re: [PATCH] riscv: series".to_owned(),
+            recipients_json: r#"["alice@example.org"]"#.to_owned(),
+            status: OutboundMailMessageStatus::Sent,
+            transport_output: Some("sent ok".to_owned()),
+            error_message: None,
+            sent_at: Some(210),
+        },
+    )
+    .await
+    .expect("insert delivery message on secondary");
+    tx.commit().await.expect("commit delivery");
+
+    let mut tx = db.begin().await.expect("begin merge tx");
+    merge_items_tx(&mut tx, "item-cover", "item-patch", 300)
+        .await
+        .expect("merge must reparent outbound_mail_deliveries without FK error");
+    tx.commit().await.expect("commit merge");
+
+    assert!(db
+        .get_item("item-patch")
+        .await
+        .expect("get secondary")
+        .is_none());
+    let primary_deliveries = list_deliveries_for_item(db.pool(), "item-cover")
+        .await
+        .expect("list primary deliveries");
+    assert_eq!(primary_deliveries.len(), 1);
+    assert_eq!(primary_deliveries[0].0.id, "dlv-merge");
+    assert_eq!(primary_deliveries[0].0.item_id, "item-cover");
+    assert_eq!(primary_deliveries[0].1.len(), 1);
+    assert_eq!(primary_deliveries[0].1[0].id, "dlv-merge-m0");
 
     db.close().await;
 }
