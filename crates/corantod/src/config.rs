@@ -1,0 +1,82 @@
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::error::DaemonError;
+use crate::security::parse_trusted_origin;
+
+/// Default loopback bind address for `corantod`.
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3737";
+
+/// Default runtime path checked for built frontend assets.
+pub const DEFAULT_STATIC_DIR: &str = "frontend/dist";
+
+/// Default lifetime of an authenticated local browser session.
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Runtime configuration for starting `corantod`.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub bind_addr: SocketAddr,
+    pub allow_non_loopback: bool,
+    pub static_dir: PathBuf,
+    pub bootstrap_secret: Option<String>,
+    pub session_ttl: Duration,
+    /// Additional explicitly trusted origins (e.g., Vite dev proxy rewriting
+    /// `Host`, or Tauri shell origins such as `tauri://localhost`).
+    /// By default empty: requests with an `Origin` header must match the
+    /// request `Host` and effective port exactly.
+    pub trusted_origins: Vec<String>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 3737)),
+            allow_non_loopback: false,
+            static_dir: PathBuf::from(DEFAULT_STATIC_DIR),
+            bootstrap_secret: None,
+            session_ttl: DEFAULT_SESSION_TTL,
+            trusted_origins: Vec::new(),
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// Validates bind address policy, bootstrap secret, and trusted origins.
+    pub fn validate(&self) -> Result<(), DaemonError> {
+        if !self.bind_addr.ip().is_loopback() && !self.allow_non_loopback {
+            return Err(DaemonError::NonLoopbackBindRefused(self.bind_addr));
+        }
+        if let Some(secret) = &self.bootstrap_secret {
+            if secret.trim().is_empty() {
+                return Err(DaemonError::InvalidConfig(
+                    "bootstrap secret must not be empty".to_owned(),
+                ));
+            }
+        }
+        for origin in &self.trusted_origins {
+            if parse_trusted_origin(origin).is_none() {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "invalid trusted origin `{origin}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Extra bind IP allowed in the HTTP `Host` header only when non-loopback
+    /// binding has been explicitly opted into.
+    pub fn allowed_non_loopback_ip(&self) -> Option<IpAddr> {
+        if self.allow_non_loopback && !self.bind_addr.ip().is_loopback() {
+            Some(self.bind_addr.ip())
+        } else {
+            None
+        }
+    }
+
+    /// Runtime check for whether static frontend assets exist on disk.
+    pub fn static_assets_available(&self) -> bool {
+        self.static_dir.join("index.html").is_file()
+    }
+}
