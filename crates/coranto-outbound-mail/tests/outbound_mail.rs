@@ -701,7 +701,7 @@ async fn b4_send_binds_generated_series_handles_input_prompt_and_fails_closed_on
         "send\n--no-sign\n--no-trailer-to-cc\n"
     );
 
-    // 5. Multi-message b4 send failure finalizes as PartialFailure (blocking blind retry).
+    // 5. Multi-message b4 send failure finalizes as Indeterminate (blocking blind retry).
     let fail_b4 = write_python_mock_b4(dir.path(), "mock-b4-fail", &log_dir, true);
     let fail_sender = OutboundMailSender::new(
         db.clone(),
@@ -2512,4 +2512,81 @@ out_dir = Path(args[args.index("-o") + 1])
         ),
         "b4_verify must reject patch whose CR bytes were stripped"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupted_git_and_single_patch_b4_failures_block_retry() {
+    for transport in [
+        OutboundMailTransport::B4Send,
+        OutboundMailTransport::GitSendEmail,
+    ] {
+        let (dir, db) = setup_db_and_item().await;
+        let wt = dir.path();
+        let mut payload = sample_series("item-1");
+        if let OutboundPayloadDto::MailingListSeries {
+            cover_letter,
+            patches,
+            ..
+        } = &mut payload
+        {
+            *cover_letter = None;
+            patches.truncate(1);
+            patches[0].subject = "[PATCH v2 1/1] riscv: add helper".into();
+        }
+        write_b4_series_fixture(wt, &payload);
+        let sender = OutboundMailSender::new(
+            db.clone(),
+            CliRunner::new(),
+            OutboundMailConfig {
+                git_bin: write_mock_script(
+                    wt,
+                    "git-interrupted",
+                    r#"
+if [ "$1" = config ]; then exit 1; fi
+kill -TERM "$$"
+"#,
+                ),
+                b4_bin: write_python_mock_b4(wt, "b4-late-failure", wt, true),
+                timeout: Duration::from_secs(10),
+            },
+        );
+        let store = ApprovalTokenStore::new(db.clone());
+        for attempt in 0..2 {
+            let now = 8000 + attempt;
+            let token = issue_token(&store, &payload, now, 300).await;
+            let result = sender
+                .send_with_approval(SendOutboundMailInput {
+                    raw_token: &token,
+                    transport,
+                    payload: &payload,
+                    options: PreSendValidationOptionsDto::default(),
+                    verified_build_evidence: None,
+                    b4_worktree_dir: Some(wt),
+                    actor: "human",
+                    now_unix_secs: now,
+                    cancel: CancellationToken::new(),
+                })
+                .await;
+            if attempt == 0 {
+                let outcome = result.expect("delivery ledger");
+                assert_eq!(
+                    outcome.delivery.status,
+                    OutboundMailDeliveryStatus::Indeterminate,
+                    "{transport:?}"
+                );
+                assert_eq!(
+                    outcome.messages[0].status,
+                    OutboundMailMessageStatus::Indeterminate
+                );
+                assert!(resume_unsent_payload(&payload, &outcome.messages).is_err());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(OutboundMailError::DuplicateOrPartialDelivery { .. })
+                ));
+            }
+        }
+        db.close().await;
+    }
 }

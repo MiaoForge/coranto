@@ -541,35 +541,20 @@ impl OutboundMailSender {
                                     output.exit_code, output.signal
                                 )
                             };
-                            if total_messages > 1 {
-                                has_indeterminate = true;
-                                self.record_all_indeterminate(
-                                    &mut message_records,
-                                    out_opt,
-                                    err_msg,
-                                    &mut error_summary,
-                                )
-                                .await;
-                            } else {
-                                self.record_failure_and_skip_rest(
-                                    &delivery_id,
-                                    &mut message_records,
-                                    0,
-                                    OutboundMailMessageStatus::Failed,
-                                    out_opt,
-                                    err_msg,
-                                    &mut failed_count,
-                                    &mut error_summary,
-                                )
-                                .await;
-                            }
+                            // b4 rerolls the branch after sending. A nonzero exit
+                            // cannot establish non-delivery, even for one patch.
+                            has_indeterminate = true;
+                            self.record_all_indeterminate(
+                                &mut message_records,
+                                out_opt,
+                                err_msg,
+                                &mut error_summary,
+                            )
+                            .await;
                         }
                         Err(cli_err) => {
-                            let (out_opt, err_msg, is_indeterminate) = classify_cli_error(&cli_err);
-                            if is_indeterminate
-                                || (total_messages > 1
-                                    && !matches!(cli_err, coranto_cli::CliError::Spawn { .. }))
-                            {
+                            let (out_opt, err_msg, _) = classify_cli_error(&cli_err);
+                            if !matches!(cli_err, CliError::Spawn { .. }) {
                                 has_indeterminate = true;
                                 self.record_all_indeterminate(
                                     &mut message_records,
@@ -877,11 +862,18 @@ impl OutboundMailSender {
                                     output.exit_code, output.signal
                                 )
                             };
+                            // Signal termination can occur after SMTP acceptance.
+                            let status = if output.signal.is_some() || output.exit_code.is_none() {
+                                has_indeterminate = true;
+                                OutboundMailMessageStatus::Indeterminate
+                            } else {
+                                OutboundMailMessageStatus::Failed
+                            };
                             self.record_failure_and_skip_rest(
                                 &delivery_id,
                                 &mut message_records,
                                 idx,
-                                OutboundMailMessageStatus::Failed,
+                                status,
                                 out_opt,
                                 err_msg,
                                 &mut failed_count,
@@ -920,13 +912,7 @@ impl OutboundMailSender {
         }
 
         // 7. Always attempt to finalize delivery ledger & append outcome audit entry.
-        //    For `b4_send`, a failure on a multi-message series may have already
-        //    transmitted earlier patches, so mark `PartialFailure` to keep blind
-        //    retries blocked by `idx_outbound_mail_deliveries_active_payload`.
         let finished_at = current_unix_secs(now);
-        let b4_ambiguous_multi_failure = input.transport == OutboundMailTransport::B4Send
-            && failed_count > 0
-            && total_messages > 1;
         let (final_status, audit_kind) = if has_indeterminate {
             (
                 OutboundMailDeliveryStatus::Indeterminate,
@@ -944,7 +930,7 @@ impl OutboundMailSender {
                     AuditEventKind::OutboundDeliveryCompleted,
                 )
             }
-        } else if sent_count > 0 || b4_ambiguous_multi_failure {
+        } else if sent_count > 0 {
             (
                 OutboundMailDeliveryStatus::PartialFailure,
                 AuditEventKind::OutboundDeliveryPartialFailure,
@@ -1379,13 +1365,13 @@ fn classify_cli_error(err: &CliError) -> (Option<String>, String, bool) {
             (
                 out_opt,
                 format!("transport exited with code {exit_code:?}, signal {signal:?}"),
-                false,
+                signal.is_some() || exit_code.is_none(),
             )
         }
         other => (
             None,
             sanitize_transport_output(other.to_string().as_bytes()),
-            false,
+            matches!(other, CliError::Io { .. }),
         ),
     }
 }
