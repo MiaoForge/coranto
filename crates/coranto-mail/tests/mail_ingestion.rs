@@ -2071,3 +2071,119 @@ async fn mismatched_subscription_repo_rolls_back_sync_transaction() {
     );
     db.close().await;
 }
+
+#[tokio::test]
+async fn external_id_conflict_merge_retargets_queued_group_and_preserves_higher_revision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&dir.path().join("coranto.db"))
+        .await
+        .expect("open db");
+
+    let mut tx = db.begin().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux RISC-V".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: Some(0),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo");
+    tx.commit().await.expect("commit");
+
+    // Seed Item A (v1, old-name) and independent Item B (v5, new-name).
+    let item_a_v1 = concat!(
+        "From ada@example.org Mon Dec 28 00:00:00 2026\n",
+        "Message-ID: <a-v1-0@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 00:00:00 +0000\n",
+        "Subject: [PATCH v1 0/1] old-name\n",
+        "\n",
+        "Cover v1.\n",
+    );
+    let item_b_v5 = concat!(
+        "From ada@example.org Mon Dec 28 01:00:00 2026\n",
+        "Message-ID: <b-v5-0@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 01:00:00 +0000\n",
+        "Subject: [PATCH v5 0/1] new-name\n",
+        "\n",
+        "Cover v5.\n",
+    );
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-ml".to_owned(),
+            subscription_id: None,
+            synced_at: 200,
+        },
+        &parse_mbox(item_a_v1.as_bytes()).expect("parse a"),
+    )
+    .await
+    .expect("ingest a");
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-ml".to_owned(),
+            subscription_id: None,
+            synced_at: 250,
+        },
+        &parse_mbox(item_b_v5.as_bytes()).expect("parse b"),
+    )
+    .await
+    .expect("ingest b");
+    assert_eq!(db.list_items(None).await.expect("items").len(), 2);
+
+    // Single batch contains both:
+    // 1. A linked renamed v2 cover for Item A whose promoted external_id collides with Item B.
+    // 2. A separate reply targeting Item B (queued as its own ExistingItem group).
+    let combined_batch = concat!(
+        "From ada@example.org Mon Dec 28 02:00:00 2026\n",
+        "Message-ID: <a-v2-0@example.org>\n",
+        "In-Reply-To: <a-v1-0@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 02:00:00 +0000\n",
+        "Subject: [PATCH v2 0/1] new-name\n",
+        "\n",
+        "Renamed v2 cover.\n",
+        "\n",
+        "From bob@example.org Mon Dec 28 02:05:00 2026\n",
+        "Message-ID: <b-v5-reply@example.org>\n",
+        "In-Reply-To: <b-v5-0@example.org>\n",
+        "From: Bob <bob@example.org>\n",
+        "Date: Mon, 28 Dec 2026 02:05:00 +0000\n",
+        "Subject: Re: [PATCH v5 0/1] new-name\n",
+        "\n",
+        "Looks good on v5.\n",
+    );
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-ml".to_owned(),
+            subscription_id: None,
+            synced_at: 300,
+        },
+        &parse_mbox(combined_batch.as_bytes()).expect("parse combined"),
+    )
+    .await
+    .expect("combined batch must retarget queued Item B reply without FK failure");
+
+    let items = db.list_items(None).await.expect("final items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].latest_revision, "v5",
+        "merging v5 conflict item must not be overwritten back to v2"
+    );
+    let msgs = db.list_mail_messages(&items[0].id).await.expect("msgs");
+    assert_eq!(msgs.len(), 4);
+    assert!(msgs
+        .iter()
+        .any(|m| m.message_id == "b-v5-reply@example.org"));
+    db.close().await;
+}

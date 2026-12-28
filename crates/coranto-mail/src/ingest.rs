@@ -135,6 +135,7 @@ impl MailIngestor {
         let mut items_touched = 0usize;
         let mut messages_inserted = 0usize;
         let mut messages_skipped = 0usize;
+        let mut merged_into: HashMap<String, String> = HashMap::new();
 
         for (target, mut group_msgs) in groups {
             group_msgs.sort_by(|a, b| {
@@ -153,14 +154,20 @@ impl MailIngestor {
                 .unwrap_or(1);
 
             let persisted_item_id = match target {
-                GroupTarget::ExistingItem(existing_id) => {
-                    let existing = get_item_tx(&mut tx, &existing_id).await?;
-                    let (title, author_name, author_email, latest_revision, should_refresh) =
-                        merge_item_metadata(
-                            existing.as_ref(),
-                            representative,
-                            incoming_max_version,
-                        );
+                GroupTarget::ExistingItem(raw_existing_id) => {
+                    let existing_id = resolve_merged_id(&merged_into, &raw_existing_id);
+                    let mut existing = get_item_tx(&mut tx, &existing_id).await?;
+                    let (
+                        mut title,
+                        mut author_name,
+                        mut author_email,
+                        mut latest_revision,
+                        should_refresh,
+                    ) = merge_item_metadata(
+                        existing.as_ref(),
+                        representative,
+                        incoming_max_version,
+                    );
                     // Promote `external_id` using the exact same monotonic version guard
                     // as title/author updates so replaying an older cover never downgrades
                     // `external_id` back to an old series key.
@@ -187,6 +194,19 @@ impl MailIngestor {
                             if conflict.id != existing_id {
                                 merge_items_tx(&mut tx, &existing_id, &conflict.id, req.synced_at)
                                     .await?;
+                                merged_into.insert(conflict.id.clone(), existing_id.clone());
+                                // Reload the merged item so its preserved revision/title (e.g. a
+                                // higher vN from `conflict`) is not overwritten by pre-merge values.
+                                existing = get_item_tx(&mut tx, &existing_id).await?;
+                                let recomputed = merge_item_metadata(
+                                    existing.as_ref(),
+                                    representative,
+                                    incoming_max_version,
+                                );
+                                title = recomputed.0;
+                                author_name = recomputed.1;
+                                author_email = recomputed.2;
+                                latest_revision = recomputed.3;
                             }
                         }
                     }
@@ -517,6 +537,17 @@ fn merge_item_metadata(
             true,
         )
     }
+}
+
+fn resolve_merged_id(merged_into: &HashMap<String, String>, id: &str) -> String {
+    let mut cur = id;
+    while let Some(next) = merged_into.get(cur) {
+        if next == cur {
+            break;
+        }
+        cur = next.as_str();
+    }
+    cur.to_owned()
 }
 
 fn format_external_id(prefix: &str, raw_key: &str) -> String {
