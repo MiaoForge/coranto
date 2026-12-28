@@ -944,3 +944,293 @@ async fn worktree_api_rejects_depth1_and_mismatched_sibling_paths_and_handles_un
     assert!(wt_root.is_dir());
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn worktree_api_rejects_incomplete_or_duplicate_numbered_series_until_complete() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    let db_path = tmp.path().join("coranto.db");
+    let (_base_sha, _pr_sha) = init_test_repo(&repo_dir);
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path),
+        worktree_root: Some(wt_root),
+        static_dir: tmp.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-series".to_owned(),
+            display_name: "Linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: Some(0),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("ml repo");
+    for (item_id, ext_id) in [
+        ("item-pair", "series:pair"),
+        ("item-dup", "series:dup"),
+        ("item-gap", "series:gap"),
+    ] {
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: item_id.to_owned(),
+                repo_id: "repo-ml".to_owned(),
+                protocol: ProtocolKind::MailingList,
+                external_id: ext_id.to_owned(),
+                role: ItemRole::ToReview,
+                title: ext_id.to_owned(),
+                author_name: "Ada".to_owned(),
+                author_email: Some("ada@example.org".to_owned()),
+                latest_revision: "v1".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("insert item");
+    }
+
+    let make_patch_body = |filename: &str, content: &str| {
+        format!(
+            concat!(
+                "Add {file}.\n",
+                "---\n",
+                " {file} | 1 +\n",
+                " 1 file changed, 1 insertion(+)\n",
+                " create mode 100644 {file}\n",
+                "\n",
+                "diff --git a/{file} b/{file}\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/{file}\n",
+                "@@ -0,0 +1 @@\n",
+                "+{content}\n",
+                "-- \n",
+                "2.45.0\n",
+            ),
+            file = filename,
+            content = content
+        )
+    };
+
+    // item-pair: only 1/2 ingested initially.
+    upsert_mail_message_tx(
+        &mut tx,
+        &MailMessageRecord {
+            id: "pair-1".to_owned(),
+            item_id: "item-pair".to_owned(),
+            message_id: "<pair-1@example.org>".to_owned(),
+            in_reply_to: None,
+            references_json: "[]".to_owned(),
+            series_version: Some(1),
+            patch_index: Some(1),
+            patch_total: Some(2),
+            from_name: "Ada".to_owned(),
+            from_addr: "ada@example.org".to_owned(),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            subject: "[PATCH v1 1/2] add part1".to_owned(),
+            body_text: make_patch_body("part1.txt", "one"),
+            raw_headers_json: r#"{"is_reply":false,"is_cover_letter":false,"has_diff_hunk":true}"#
+                .to_owned(),
+            sent_at: 100,
+            created_at: 100,
+        },
+    )
+    .await
+    .expect("pair-1");
+
+    // item-dup: duplicate 1/2 messages.
+    for (id, msg_id) in [
+        ("dup-1a", "<dup-1a@example.org>"),
+        ("dup-1b", "<dup-1b@example.org>"),
+    ] {
+        upsert_mail_message_tx(
+            &mut tx,
+            &MailMessageRecord {
+                id: id.to_owned(),
+                item_id: "item-dup".to_owned(),
+                message_id: msg_id.to_owned(),
+                in_reply_to: None,
+                references_json: "[]".to_owned(),
+                series_version: Some(1),
+                patch_index: Some(1),
+                patch_total: Some(2),
+                from_name: "Ada".to_owned(),
+                from_addr: "ada@example.org".to_owned(),
+                to_json: "[]".to_owned(),
+                cc_json: "[]".to_owned(),
+                subject: "[PATCH v1 1/2] dup".to_owned(),
+                body_text: make_patch_body("dup.txt", "dup"),
+                raw_headers_json:
+                    r#"{"is_reply":false,"is_cover_letter":false,"has_diff_hunk":true}"#.to_owned(),
+                sent_at: 100,
+                created_at: 100,
+            },
+        )
+        .await
+        .expect("dup msg");
+    }
+
+    // item-gap: 1/3 and 3/3 present, missing 2/3.
+    for (id, idx, file) in [("gap-1", 1, "g1.txt"), ("gap-3", 3, "g3.txt")] {
+        upsert_mail_message_tx(
+            &mut tx,
+            &MailMessageRecord {
+                id: id.to_owned(),
+                item_id: "item-gap".to_owned(),
+                message_id: format!("<{id}@example.org>"),
+                in_reply_to: None,
+                references_json: "[]".to_owned(),
+                series_version: Some(1),
+                patch_index: Some(idx),
+                patch_total: Some(3),
+                from_name: "Ada".to_owned(),
+                from_addr: "ada@example.org".to_owned(),
+                to_json: "[]".to_owned(),
+                cc_json: "[]".to_owned(),
+                subject: format!("[PATCH v1 {idx}/3] add {file}"),
+                body_text: make_patch_body(file, id),
+                raw_headers_json:
+                    r#"{"is_reply":false,"is_cover_letter":false,"has_diff_hunk":true}"#.to_owned(),
+                sent_at: 100 + idx,
+                created_at: 100 + idx,
+            },
+        )
+        .await
+        .expect("gap msg");
+    }
+    tx.commit().await.expect("commit seed");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+
+    // 1. Only 1/2 present -> 409 incomplete_patch_series and no DB worktree row created.
+    let pair_incomplete = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pair/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(pair_incomplete.status, 409, "body={}", pair_incomplete.body);
+    assert!(pair_incomplete.body.contains("incomplete_patch_series"));
+    assert!(pair_incomplete.body.contains("2/2"));
+    assert!(handle
+        .db()
+        .get_worktree_by_item("item-pair")
+        .await
+        .expect("query")
+        .is_none());
+
+    // 2. Duplicate 1/2 -> 409 incomplete_patch_series.
+    let dup_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-dup/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(dup_resp.status, 409, "body={}", dup_resp.body);
+    assert!(dup_resp.body.contains("incomplete_patch_series"));
+    assert!(dup_resp.body.contains("duplicate"));
+
+    // 3. Missing 2/3 -> 409 incomplete_patch_series.
+    let gap_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-gap/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(gap_resp.status, 409, "body={}", gap_resp.body);
+    assert!(gap_resp.body.contains("incomplete_patch_series"));
+    assert!(gap_resp.body.contains("2/3"));
+
+    // 4. Once 2/2 arrives, prepare succeeds cleanly and applies both patches.
+    let mut tx2 = handle.db().begin().await.expect("begin tx2");
+    upsert_mail_message_tx(
+        &mut tx2,
+        &MailMessageRecord {
+            id: "pair-2".to_owned(),
+            item_id: "item-pair".to_owned(),
+            message_id: "<pair-2@example.org>".to_owned(),
+            in_reply_to: Some("<pair-1@example.org>".to_owned()),
+            references_json: "[]".to_owned(),
+            series_version: Some(1),
+            patch_index: Some(2),
+            patch_total: Some(2),
+            from_name: "Ada".to_owned(),
+            from_addr: "ada@example.org".to_owned(),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            subject: "[PATCH v1 2/2] add part2".to_owned(),
+            body_text: make_patch_body("part2.txt", "two"),
+            raw_headers_json: r#"{"is_reply":false,"is_cover_letter":false,"has_diff_hunk":true}"#
+                .to_owned(),
+            sent_at: 101,
+            created_at: 101,
+        },
+    )
+    .await
+    .expect("pair-2");
+    tx2.commit().await.expect("commit pair-2");
+
+    let pair_ok = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pair/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(pair_ok.status, 200, "body={}", pair_ok.body);
+    let wt: WorktreeDto = serde_json::from_str(&pair_ok.body).expect("wt dto");
+    assert_eq!(wt.status, WorktreeStatus::Ready);
+    assert_eq!(
+        fs::read_to_string(Path::new(&wt.path).join("part1.txt")).expect("part1"),
+        "one\n"
+    );
+    assert_eq!(
+        fs::read_to_string(Path::new(&wt.path).join("part2.txt")).expect("part2"),
+        "two\n"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}

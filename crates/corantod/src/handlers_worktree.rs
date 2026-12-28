@@ -247,6 +247,28 @@ fn select_mail_patch_messages(
         ));
     }
 
+    // Collect non-reply cover-letter totals for the same revision so a series
+    // whose cover letter declared `0/N` is validated even if a patch lacks `patch_total`.
+    let revision_totals: BTreeSet<i64> = messages
+        .iter()
+        .filter(|m| {
+            let meta: StoredMailPatchFlags =
+                serde_json::from_str(&m.raw_headers_json).unwrap_or_default();
+            let same_rev = if versions.is_empty() {
+                m.series_version.is_none()
+            } else {
+                revision
+                    .strip_prefix('v')
+                    .and_then(|d| d.parse::<i64>().ok())
+                    .is_some_and(|v| m.series_version == Some(v))
+            };
+            same_rev && !meta.is_reply
+        })
+        .filter_map(|m| m.patch_total)
+        .collect();
+
+    validate_numbered_patch_series(&revision, &patch_msgs, &revision_totals)?;
+
     let patches = patch_msgs
         .into_iter()
         .map(|m| PatchEmail {
@@ -259,6 +281,115 @@ fn select_mail_patch_messages(
         })
         .collect();
     Ok((revision, patches))
+}
+
+fn validate_numbered_patch_series(
+    revision: &str,
+    patch_msgs: &[&MailMessageRecord],
+    revision_totals: &BTreeSet<i64>,
+) -> Result<(), HttpError> {
+    if !revision_totals.is_empty() {
+        if revision_totals.len() > 1 {
+            return Err(HttpError::conflict(
+                "incomplete_patch_series",
+                format!(
+                    "revision `{revision}` has conflicting patch_total values: {revision_totals:?}"
+                ),
+            ));
+        }
+        let expected_total = *revision_totals.iter().next().unwrap_or(&0);
+        if expected_total < 1 {
+            return Err(HttpError::conflict(
+                "incomplete_patch_series",
+                format!("revision `{revision}` has invalid patch_total `{expected_total}`"),
+            ));
+        }
+
+        let mut seen = BTreeSet::new();
+        for msg in patch_msgs {
+            if let Some(total) = msg.patch_total {
+                if total != expected_total {
+                    return Err(HttpError::conflict(
+                        "incomplete_patch_series",
+                        format!(
+                            "revision `{revision}` has conflicting patch_total `{total}` (expected `{expected_total}`)"
+                        ),
+                    ));
+                }
+            } else if expected_total > 1 {
+                return Err(HttpError::conflict(
+                    "incomplete_patch_series",
+                    format!(
+                        "revision `{revision}` mixes numbered and unnumbered patches (expected {expected_total})"
+                    ),
+                ));
+            }
+            let Some(idx) = msg.patch_index else {
+                if expected_total == 1 && patch_msgs.len() == 1 {
+                    return Ok(());
+                }
+                return Err(HttpError::conflict(
+                    "incomplete_patch_series",
+                    format!(
+                        "revision `{revision}` has a patch missing patch_index in a {expected_total}-patch series"
+                    ),
+                ));
+            };
+            if idx < 1 || idx > expected_total {
+                return Err(HttpError::conflict(
+                    "incomplete_patch_series",
+                    format!(
+                        "revision `{revision}` has out-of-range patch index {idx}/{expected_total}"
+                    ),
+                ));
+            }
+            if !seen.insert(idx) {
+                return Err(HttpError::conflict(
+                    "incomplete_patch_series",
+                    format!(
+                        "revision `{revision}` has duplicate patch index {idx}/{expected_total}"
+                    ),
+                ));
+            }
+        }
+
+        let missing: Vec<String> = (1..=expected_total)
+            .filter(|idx| !seen.contains(idx))
+            .map(|idx| format!("{idx}/{expected_total}"))
+            .collect();
+        if !missing.is_empty() {
+            return Err(HttpError::conflict(
+                "incomplete_patch_series",
+                format!(
+                    "revision `{revision}` is incomplete; missing patch(es): {}",
+                    missing.join(", ")
+                ),
+            ));
+        }
+        return Ok(());
+    }
+
+    // No `patch_total` declared anywhere in this revision: allow a single
+    // unnumbered patch (`[PATCH]`), or reject duplicates / missing indices if
+    // multiple patches declare `patch_index`.
+    if patch_msgs.len() > 1 && patch_msgs.iter().any(|m| m.patch_index.is_some()) {
+        let mut seen = BTreeSet::new();
+        for msg in patch_msgs {
+            let Some(idx) = msg.patch_index else {
+                return Err(HttpError::conflict(
+                    "incomplete_patch_series",
+                    format!("revision `{revision}` mixes indexed and unindexed patches"),
+                ));
+            };
+            if idx < 1 || !seen.insert(idx) {
+                return Err(HttpError::conflict(
+                    "incomplete_patch_series",
+                    format!("revision `{revision}` has invalid or duplicate patch index `{idx}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `GET /api/v1/worktrees`
