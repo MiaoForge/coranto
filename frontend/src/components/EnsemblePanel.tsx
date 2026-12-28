@@ -26,6 +26,15 @@ import type {
   EnsembleStanceGroupDto,
 } from "../generated";
 import type { CodeAnchor } from "../store/uiStore";
+import { useMarginStore } from "../store/marginStore";
+import {
+  marginScopeKey,
+  type AiSuggestionFixture,
+  type MarginCommentDraft,
+} from "../utils/marginLayout";
+import { ensembleSuggestionId } from "../utils/ensemble";
+
+const EMPTY_DRAFTS: MarginCommentDraft[] = [];
 
 const KNOWN_PROVIDERS: ReadonlyArray<{ id: string; label: string }> = [
   { id: "codex", label: "Codex" },
@@ -53,7 +62,7 @@ export interface EnsemblePanelProps {
   onStartRun?: (providers: string[]) => void;
   onCancelRun?: (runId: string) => void;
   onJumpToAnchor?: (anchor: CodeAnchor) => void;
-  onClusterDecision?: (event: EnsembleAdoptionEvent) => void;
+  onClusterDecision?: (event: EnsembleAdoptionEvent) => Promise<void> | void;
   onDismissCluster?: (clusterId: string) => void;
 }
 
@@ -215,6 +224,60 @@ function adoptionKey(clusterId: string, stance?: EnsembleStance): string {
   return stance ? `${clusterId}:${stance}` : clusterId;
 }
 
+function buildMarginSuggestion(
+  itemId: string,
+  revision: string,
+  runId: string,
+  cluster: EnsembleClusterDto,
+  stance?: EnsembleStance,
+): AiSuggestionFixture {
+  const suggestionId = ensembleSuggestionId(runId, cluster.cluster_id, stance);
+  const matchingGroup = stance
+    ? cluster.opposing_stances.find((g) => g.stance === stance)
+    : undefined;
+  const attrs = matchingGroup ? matchingGroup.attributions : cluster.attributions;
+  const providerList = matchingGroup
+    ? matchingGroup.providers.map(providerDisplayName).join(" + ")
+    : cluster.agreeing_providers.length > 0
+      ? cluster.agreeing_providers.map(providerDisplayName).join(" + ")
+      : attrs.map((a) => providerDisplayName(a.provider)).join(" + ");
+  const sourceLabel = stance
+    ? `Ensemble · ${stanceMeta(stance).label} (${providerList})`
+    : providerList
+      ? `Ensemble · ${providerList}`
+      : "Ensemble";
+  const detailLines = attrs.map(
+    (a) => `${providerDisplayName(a.provider)}: ${a.rationale}`,
+  );
+  const evidence =
+    attrs.find((a) => a.evidence_snippet)?.evidence_snippet ??
+    attrs.find((a) => a.evidence_symbol)?.evidence_symbol ??
+    "";
+  const title = stance
+    ? `[${categoryLabel(cluster.category)}] ${stanceMeta(stance).label}`
+    : cluster.adjudication_summary;
+  const detail =
+    detailLines.length > 0 ? detailLines.join("\n") : cluster.adjudication_summary;
+
+  return {
+    id: suggestionId,
+    itemId,
+    revision,
+    filePath: cluster.file_path,
+    side: "new",
+    startLine: cluster.start_line,
+    endLine: cluster.end_line,
+    severity:
+      cluster.severity === "critical" || cluster.severity === "high"
+        ? "high"
+        : "note",
+    sourceLabel,
+    title,
+    evidence,
+    detail,
+  };
+}
+
 function ProviderOutcomeChip({
   outcome,
 }: {
@@ -258,12 +321,31 @@ export function EnsemblePanel({
     "omp",
     "agy",
   ]);
-  const [adoptedKeys, setAdoptedKeys] = useState<Set<string>>(() => new Set());
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
   const [expandedDisagreements, setExpandedDisagreements] = useState<Set<string>>(
     () => new Set(),
   );
+  const [pendingDecisionKeys, setPendingDecisionKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [localDecisionError, setLocalDecisionError] = useState<string | null>(
+    null,
+  );
   const [showNoise, setShowNoise] = useState(false);
+
+  const marginKey = marginScopeKey(itemId, revision);
+  const marginDrafts = useMarginStore(
+    (s) => s.draftsByScope[marginKey] ?? EMPTY_DRAFTS,
+  );
+  const adoptedSuggestionIds = useMemo(() => {
+    const out = new Set<string>();
+    for (const draft of marginDrafts) {
+      if (draft.sourceSuggestionId) {
+        out.add(draft.sourceSuggestionId);
+      }
+    }
+    return out;
+  }, [marginDrafts]);
 
   const latestRun = runs[0] ?? null;
   const runningRun = latestRun?.status === "running" ? latestRun : null;
@@ -271,9 +353,10 @@ export function EnsemblePanel({
   const scopeKey = `${itemId}:${revision}:${latestRun?.id ?? ""}`;
 
   useEffect(() => {
-    setAdoptedKeys(new Set());
     setDismissedIds(new Set());
     setExpandedDisagreements(new Set());
+    setPendingDecisionKeys(new Set());
+    setLocalDecisionError(null);
     setShowNoise(false);
   }, [scopeKey]);
 
@@ -319,31 +402,35 @@ export function EnsemblePanel({
     });
   };
 
-  const toggleAdopt = (cluster: EnsembleClusterDto, stance?: EnsembleStance) => {
-    const key = adoptionKey(cluster.cluster_id, stance);
-    const wasAdopted = adoptedKeys.has(key);
-    const decision: EnsembleClusterDecisionKind = wasAdopted ? "return" : "adopt";
+  const toggleAdopt = async (
+    cluster: EnsembleClusterDto,
+    stance?: EnsembleStance,
+  ) => {
+    if (!latestRun) {
+      return;
+    }
+    const suggestionId = ensembleSuggestionId(
+      latestRun.id,
+      cluster.cluster_id,
+      stance,
+    );
+    if (pendingDecisionKeys.has(suggestionId)) {
+      return;
+    }
+    const wasAdopted = adoptedSuggestionIds.has(suggestionId);
+    const decision: EnsembleClusterDecisionKind = wasAdopted
+      ? "return"
+      : "adopt";
 
-    setAdoptedKeys((prev) => {
+    setLocalDecisionError(null);
+    setPendingDecisionKeys((prev) => {
       const next = new Set(prev);
-      if (wasAdopted) {
-        next.delete(key);
-      } else {
-        next.add(key);
-      }
+      next.add(suggestionId);
       return next;
     });
 
-    if (!wasAdopted && dismissedIds.has(cluster.cluster_id)) {
-      setDismissedIds((prev) => {
-        const next = new Set(prev);
-        next.delete(cluster.cluster_id);
-        return next;
-      });
-    }
-
-    if (latestRun) {
-      onClusterDecision?.({
+    try {
+      await onClusterDecision?.({
         runId: latestRun.id,
         clusterId: cluster.cluster_id,
         decision,
@@ -351,6 +438,43 @@ export function EnsemblePanel({
         filePath: cluster.file_path,
         startLine: cluster.start_line,
         endLine: cluster.end_line,
+      });
+
+      const marginState = useMarginStore.getState();
+      if (decision === "adopt") {
+        marginState.adoptSuggestion(
+          buildMarginSuggestion(
+            itemId,
+            revision,
+            latestRun.id,
+            cluster,
+            stance,
+          ),
+        );
+        if (dismissedIds.has(cluster.cluster_id)) {
+          setDismissedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(cluster.cluster_id);
+            return next;
+          });
+        }
+      } else {
+        const existingDraft = (marginState.draftsByScope[marginKey] ?? []).find(
+          (d) => d.sourceSuggestionId === suggestionId,
+        );
+        if (existingDraft) {
+          marginState.returnDraftToMargin(marginKey, existingDraft.id);
+        }
+      }
+    } catch (err) {
+      setLocalDecisionError(
+        err instanceof Error ? err.message : "记录采纳/退回决策失败",
+      );
+    } finally {
+      setPendingDecisionKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(suggestionId);
+        return next;
       });
     }
   };
@@ -398,8 +522,11 @@ export function EnsemblePanel({
     group: EnsembleStanceGroupDto,
   ) => {
     const meta = stanceMeta(group.stance);
-    const key = adoptionKey(cluster.cluster_id, group.stance);
-    const isAdopted = adoptedKeys.has(key);
+    const suggestionId = latestRun
+      ? ensembleSuggestionId(latestRun.id, cluster.cluster_id, group.stance)
+      : adoptionKey(cluster.cluster_id, group.stance);
+    const isAdopted = adoptedSuggestionIds.has(suggestionId);
+    const isPending = pendingDecisionKeys.has(suggestionId);
 
     return (
       <div
@@ -426,8 +553,9 @@ export function EnsemblePanel({
 
           <button
             type="button"
-            onClick={() => toggleAdopt(cluster, group.stance)}
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium transition-colors cursor-pointer ${
+            disabled={isPending}
+            onClick={() => void toggleAdopt(cluster, group.stance)}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-60 ${
               isAdopted
                 ? "bg-[#34C759]/14 text-[#1A7F37] hover:bg-[#34C759]/20"
                 : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"
@@ -544,12 +672,12 @@ export function EnsemblePanel({
       </div>
 
       <div className="p-4 space-y-4">
-        {errorMessage && (
+        {(errorMessage || localDecisionError) && (
           <div
             role="alert"
             className="px-3.5 py-2.5 rounded-[8px] bg-[#FFF3F2] border border-[#CF222E]/20 text-[12px] text-[#7C1D24]"
           >
-            {errorMessage}
+            {localDecisionError ?? errorMessage}
           </div>
         )}
 
@@ -597,7 +725,12 @@ export function EnsemblePanel({
                   高置信共识 ({consensusClusters.length})
                 </h4>
                 {consensusClusters.map((cluster) => {
-                  const isAdopted = adoptedKeys.has(cluster.cluster_id);
+                  const suggestionId = ensembleSuggestionId(
+                    latestRun.id,
+                    cluster.cluster_id,
+                  );
+                  const isAdopted = adoptedSuggestionIds.has(suggestionId);
+                  const isPending = pendingDecisionKeys.has(suggestionId);
                   const isDismissed = dismissedIds.has(cluster.cluster_id);
                   const sev = severityMeta(cluster.severity);
                   const ratio =
@@ -676,8 +809,9 @@ export function EnsemblePanel({
                       <div className="flex items-center gap-2 pt-0.5">
                         <button
                           type="button"
-                          onClick={() => toggleAdopt(cluster)}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-colors ${
+                          disabled={isPending}
+                          onClick={() => void toggleAdopt(cluster)}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-colors disabled:opacity-60 ${
                             isAdopted
                               ? "bg-[#34C759]/16 text-[#1A7F37] hover:bg-[#34C759]/24"
                               : "bg-[#0071E3] text-white hover:bg-[#0062C4]"
@@ -801,7 +935,12 @@ export function EnsemblePanel({
                   单方建议 ({singleClusters.length})
                 </h4>
                 {singleClusters.map((cluster) => {
-                  const isAdopted = adoptedKeys.has(cluster.cluster_id);
+                  const suggestionId = ensembleSuggestionId(
+                    latestRun.id,
+                    cluster.cluster_id,
+                  );
+                  const isAdopted = adoptedSuggestionIds.has(suggestionId);
+                  const isPending = pendingDecisionKeys.has(suggestionId);
                   const isDismissed = dismissedIds.has(cluster.cluster_id);
                   const sev = severityMeta(cluster.severity);
                   return (
@@ -848,8 +987,9 @@ export function EnsemblePanel({
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => toggleAdopt(cluster)}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[11px] font-medium cursor-pointer ${
+                          disabled={isPending}
+                          onClick={() => void toggleAdopt(cluster)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-[5px] text-[11px] font-medium cursor-pointer disabled:opacity-60 ${
                             isAdopted
                               ? "bg-[#34C759]/15 text-[#1A7F37]"
                               : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"

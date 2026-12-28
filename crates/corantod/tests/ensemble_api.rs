@@ -920,3 +920,67 @@ async fn enforces_auth_csrf_origin_and_strict_revision_validation() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn default_server_populates_all_four_canonical_acp_ensemble_providers() {
+    let (_dir, handle) = start_daemon(Vec::new()).await;
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = authenticate(addr, handle.bootstrap_secret()).await;
+
+    // With empty `DaemonConfig::ensemble_providers`, `start_server` wires the
+    // default production ACP adapters (`codex`, `omp`, `agy`, `generic_acp`).
+    // Requesting `codex` without a ready worktree fails closed inside the
+    // provider (`202 Accepted` -> `failed`), NOT `503 provider_unavailable`!
+    let run_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-1/ensemble/run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(r#"{"providers":["codex","omp","agy","generic_acp"],"revision":"v2"}"#),
+    )
+    .await;
+    assert_eq!(
+        run_resp.status, 202,
+        "expected default ACP registry to accept all 4 providers: {}",
+        run_resp.body
+    );
+    let accepted: EnsembleRunRecordDto = serde_json::from_str(&run_resp.body).expect("accepted");
+    assert_eq!(
+        accepted.providers,
+        vec!["codex", "omp", "agy", "generic_acp"]
+    );
+
+    let mut ws = connect_ws(addr, &origin, &cookie).await;
+    // Wait briefly or poll DB until the fail-closed worktree check finishes.
+    let finished = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(row) = handle
+                .db()
+                .get_ensemble_run(&accepted.id)
+                .await
+                .expect("get run")
+            {
+                if row.status.is_terminal() {
+                    return row;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for fail-closed completion");
+    assert_eq!(finished.status, EnsembleRunStatus::Failed);
+    let err = finished.error_message.unwrap_or_default();
+    assert!(
+        err.contains("no ready isolated worktree"),
+        "expected fail-closed worktree error, got: {err}"
+    );
+
+    let _ = ws.close(None).await;
+    handle.shutdown().await.expect("shutdown");
+}

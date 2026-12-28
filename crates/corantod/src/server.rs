@@ -297,6 +297,16 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         build_mcp_components(db.clone(), events.clone(), config.agent_transport_factory);
     agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
 
+    let ensemble_providers = if config.ensemble_providers.is_empty() {
+        EnsembleProviderRegistry::with_default_acp_providers(
+            db.clone(),
+            worktrees.root().to_path_buf(),
+            worktrees.leases().clone(),
+            coranto_sandbox::SandboxConfig::default(),
+        )
+    } else {
+        config.ensemble_providers
+    };
     let ensemble_tasks = EnsembleTaskTracker::new();
     let state = AppState {
         bind_addr: local_addr,
@@ -323,7 +333,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         github_review_submitter,
         mcp_server,
         agent_coordinator: Arc::clone(&agent_coordinator),
-        ensemble_providers: config.ensemble_providers,
+        ensemble_providers,
         active_ensemble_runs: ActiveEnsembleRuns::new(),
         ensemble_tasks: ensemble_tasks.clone(),
     };

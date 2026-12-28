@@ -1,6 +1,7 @@
 pub mod broadcast;
 pub mod config;
 pub mod diff_parser;
+pub mod ensemble_acp;
 pub mod error;
 pub mod git_read;
 pub mod handlers;

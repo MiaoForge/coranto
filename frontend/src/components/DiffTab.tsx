@@ -2218,7 +2218,9 @@ export function DiffTab({
           }
           onStartRun={(providers) => startEnsembleMutation.mutate(providers)}
           onCancelRun={(runId) => cancelEnsembleMutation.mutate(runId)}
-          onClusterDecision={(event) => decisionEnsembleMutation.mutate(event)}
+          onClusterDecision={async (event) => {
+            await decisionEnsembleMutation.mutateAsync(event);
+          }}
           onJumpToAnchor={(anchor) => jumpToCodeAnchor(anchor)}
         />
       )}

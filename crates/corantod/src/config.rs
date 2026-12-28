@@ -45,6 +45,26 @@ impl EnsembleProviderRegistry {
         keys.sort();
         keys
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    /// Populates all four canonical production ACP adapters (`codex`, `omp`,
+    /// `agy`, `generic_acp`) confined to the daemon's isolated worktree root.
+    pub fn with_default_acp_providers(
+        db: coranto_db::Database,
+        worktree_root: PathBuf,
+        worktree_leases: coranto_worktree::ActiveWorktreeLeases,
+        sandbox_config: coranto_sandbox::SandboxConfig,
+    ) -> Self {
+        Self::from_providers(crate::ensemble_acp::default_acp_ensemble_providers(
+            db,
+            worktree_root,
+            worktree_leases,
+            sandbox_config,
+        ))
+    }
 }
 
 impl fmt::Debug for EnsembleProviderRegistry {

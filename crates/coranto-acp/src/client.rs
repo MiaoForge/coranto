@@ -169,8 +169,19 @@ impl AcpClient {
             validated.worktree().worktree_path(),
         )?;
 
-        // Reject any driver-supplied env key that attempts to re-inject scrubbed
-        // credentials or keys explicitly removed by the sandbox wrapper.
+        // Reject any driver-supplied or sandbox-supplied env key that attempts
+        // to re-inject scrubbed credentials or keys removed by the sandbox wrapper.
+        for (key, _) in &sandboxed.extra_env_set {
+            if key.to_str().is_some_and(is_scrubbed_env_key) {
+                return Err(AcpError::ExecutionGateBlocked {
+                    missing: vec!["credential_stripping".to_owned()],
+                    reason: format!(
+                        "sandbox extra_env_set attempted to set forbidden key `{}`",
+                        key.to_string_lossy()
+                    ),
+                });
+            }
+        }
         for key in launch.env_set.keys() {
             let forbidden_by_scrubber = key.to_str().is_some_and(is_scrubbed_env_key);
             let forbidden_by_sandbox = sandboxed.extra_env_remove.iter().any(|k| k == key);
@@ -192,9 +203,16 @@ impl AcpClient {
         cmd.args(&sandboxed.args);
         cmd.current_dir(validated.worktree().worktree_path());
 
-        // Apply driver env first, then scrub credentials and sandbox removals so
-        // nothing can re-inject secrets after scrubbing.
+        // Clear inherited env when requested by the sandbox wrapper, apply driver
+        // and sandbox isolation variables, then unconditionally scrub credentials
+        // and sandbox removals so nothing can re-inject secrets.
+        if sandboxed.env_clear {
+            cmd.env_clear();
+        }
         for (key, value) in &launch.env_set {
+            cmd.env(key, value);
+        }
+        for (key, value) in &sandboxed.extra_env_set {
             cmd.env(key, value);
         }
         scrub_agent_env(&mut cmd);

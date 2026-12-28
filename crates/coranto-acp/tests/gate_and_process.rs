@@ -48,6 +48,8 @@ impl SandboxWrapper for StubSandbox {
             program: program.to_owned(),
             args: args.to_vec(),
             extra_env_remove: Vec::new(),
+            env_clear: false,
+            extra_env_set: Vec::new(),
         })
     }
 }

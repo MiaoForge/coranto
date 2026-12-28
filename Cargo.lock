@@ -529,6 +529,7 @@ dependencies = [
  "coranto-mcp",
  "coranto-outbound-github",
  "coranto-pty",
+ "coranto-sandbox",
  "coranto-series",
  "coranto-worktree",
  "futures-util",

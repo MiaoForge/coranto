@@ -1,9 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { EnsembleRunRecordDto } from "../generated";
 import { EnsemblePanel } from "../components/EnsemblePanel";
+import { useMarginStore } from "../store/marginStore";
+import { ensembleSuggestionId } from "../utils/ensemble";
+import { marginScopeKey } from "../utils/marginLayout";
 
 function makePartialRunFixture(): EnsembleRunRecordDto {
   return {
@@ -186,6 +189,10 @@ function renderPanel(props: Parameters<typeof EnsemblePanel>[0]) {
 }
 
 describe("EnsemblePanel", () => {
+  beforeEach(() => {
+    useMarginStore.getState().resetAll();
+  });
+
   it("renders partial timeout banner and provider status chips", () => {
     renderPanel({
       itemId: "item-1",
@@ -281,6 +288,73 @@ describe("EnsemblePanel", () => {
       startLine: 42,
       endLine: 43,
     });
+  });
+
+  it("persists adopted draft in useMarginStore across unmount and reverts only on API success", async () => {
+    const user = userEvent.setup();
+    const onClusterDecision = vi.fn().mockResolvedValue(undefined);
+    const run = makePartialRunFixture();
+    const scope = marginScopeKey("item-1", "v2");
+    const expectedSuggestionId = ensembleSuggestionId(run.id, "cl-consensus");
+
+    const firstRender = renderPanel({
+      itemId: "item-1",
+      revision: "v2",
+      runs: [run],
+      onClusterDecision,
+    });
+
+    const consensusCard = document.querySelector<HTMLElement>(
+      '[data-cluster-kind="consensus"]',
+    );
+    await user.click(
+      within(consensusCard!).getByRole("button", { name: "采纳到草稿" }),
+    );
+
+    const draftsAfterAdopt = useMarginStore.getState().draftsByScope[scope] ?? [];
+    expect(draftsAfterAdopt).toHaveLength(1);
+    expect(draftsAfterAdopt[0]?.sourceSuggestionId).toBe(expectedSuggestionId);
+    expect(draftsAfterAdopt[0]?.origin).toBe("ai");
+    expect(draftsAfterAdopt[0]?.filePath).toBe("mm/tlb.c");
+    expect(draftsAfterAdopt[0]?.startLine).toBe(42);
+
+    // Simulate closing and reopening the Ensemble panel.
+    firstRender.unmount();
+    renderPanel({
+      itemId: "item-1",
+      revision: "v2",
+      runs: [run],
+      onClusterDecision,
+    });
+
+    const reopenedCard = document.querySelector<HTMLElement>(
+      '[data-cluster-kind="consensus"]',
+    );
+    const undoBtn = within(reopenedCard!).getByRole("button", {
+      name: "撤回采纳",
+    });
+    expect(undoBtn).toBeInTheDocument();
+
+    // Failing API return must NOT remove the draft or flip button state.
+    onClusterDecision.mockRejectedValueOnce(new Error("audit write failed"));
+    await user.click(undoBtn);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "audit write failed",
+    );
+    expect(useMarginStore.getState().draftsByScope[scope] ?? []).toHaveLength(1);
+    expect(
+      within(reopenedCard!).getByRole("button", { name: "撤回采纳" }),
+    ).toBeInTheDocument();
+
+    // Successful API return removes the draft from useMarginStore.
+    onClusterDecision.mockResolvedValueOnce(undefined);
+    await user.click(
+      within(reopenedCard!).getByRole("button", { name: "撤回采纳" }),
+    );
+    expect(useMarginStore.getState().draftsByScope[scope] ?? []).toHaveLength(0);
+    expect(
+      within(reopenedCard!).getByRole("button", { name: "采纳到草稿" }),
+    ).toBeInTheDocument();
   });
 
   it("expands stance-grouped Divergence comparison with per-stance Adopt", async () => {

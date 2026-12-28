@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 axum.workspace = true
 clap.workspace = true
+coranto-acp = { path = "../coranto-acp" }
 coranto-approval = { path = "../coranto-approval" }
 coranto-build = { path = "../coranto-build" }
 coranto-cli = { path = "../coranto-cli" }
@@ -27,6 +28,7 @@ coranto-mail = { path = "../coranto-mail" }
 coranto-mcp = { path = "../coranto-mcp" }
 coranto-outbound-github = { path = "../coranto-outbound-github" }
 coranto-pty = { path = "../coranto-pty" }
+coranto-sandbox = { path = "../coranto-sandbox" }
 coranto-series = { path = "../coranto-series" }
 coranto-worktree = { path = "../coranto-worktree" }
 getrandom.workspace = true
@@ -38,6 +40,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -52,6 +55,5 @@ libc.workspace = true
 [dev-dependencies]
 coranto-acp = { path = "../coranto-acp" }
 futures-util.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
