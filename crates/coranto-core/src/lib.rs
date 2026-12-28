@@ -54,7 +54,7 @@ pub use worktree::{
     PrepareWorktreeRequest, WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse,
     WorktreeStatus,
 };
-pub use ws::{WsClientMessage, WsServerEvent};
+pub use ws::{PtyClientFrame, PtyServerFrame, WsClientMessage, WsServerEvent};
 
 /// Core domain error shared across Coranto crates.
 #[derive(Debug, thiserror::Error)]

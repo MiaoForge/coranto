@@ -48,7 +48,7 @@ pub async fn ws_handler(State(state): State<AppState>, mut parts: Parts) -> Resp
     ws.on_upgrade(move |socket| handle_socket(socket, shutdown, expires_at, events_rx))
 }
 
-enum SendOutcome {
+pub(crate) enum SendOutcome {
     Sent,
     Shutdown,
     Expired,
@@ -184,7 +184,7 @@ async fn send_event_interruptible(
     send_message_interruptible(socket, Message::Text(payload), shutdown, expiry).await
 }
 
-async fn send_message_interruptible(
+pub(crate) async fn send_message_interruptible(
     socket: &mut WebSocket,
     message: Message,
     shutdown: &CancellationToken,
@@ -204,7 +204,7 @@ async fn send_message_interruptible(
     }
 }
 
-async fn close_with_timeout(mut socket: WebSocket, code: u16, reason: &'static str) {
+pub(crate) async fn close_with_timeout(mut socket: WebSocket, code: u16, reason: &'static str) {
     let _ = tokio::time::timeout(CLOSE_WRITE_TIMEOUT, async move {
         let _ = socket
             .send(Message::Close(Some(CloseFrame {

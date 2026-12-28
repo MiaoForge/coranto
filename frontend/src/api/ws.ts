@@ -1,6 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
-import type { WsClientMessage, WsServerEvent } from "../generated";
-import { decodeWsServerEvent } from "./decoders";
+import type { PtyServerFrame, WsClientMessage, WsServerEvent } from "../generated";
+import { decodePtyServerFrame, decodeWsServerEvent } from "./decoders";
 
 export const queryKeys = {
   session: ["auth-session"] as const,
@@ -32,6 +32,46 @@ export function buildWebSocketUrl(
 ): string {
   const wsProtocol = loc.protocol === "https:" ? "wss:" : "ws:";
   return `${wsProtocol}//${loc.host}/api/v1/ws`;
+}
+
+export interface PtyWsUrlOptions {
+  cwd?: string;
+  cols?: number;
+  rows?: number;
+}
+
+/**
+ * Derives the same-origin human-only PTY WebSocket URL from `window.location`,
+ * preserving Host/Origin parity across direct localhost, Vite dev proxy, HTTPS
+ * reverse proxies, and SSH local port forwarding.
+ */
+export function buildPtyWebSocketUrl(
+  options?: PtyWsUrlOptions,
+  loc: Pick<Location, "protocol" | "host"> = window.location,
+): string {
+  const wsProtocol = loc.protocol === "https:" ? "wss:" : "ws:";
+  const params = new URLSearchParams();
+  if (options?.cwd) {
+    params.set("cwd", options.cwd);
+  }
+  if (options?.cols !== undefined && Number.isFinite(options.cols)) {
+    params.set("cols", String(Math.round(options.cols)));
+  }
+  if (options?.rows !== undefined && Number.isFinite(options.rows)) {
+    params.set("rows", String(Math.round(options.rows)));
+  }
+  const query = params.toString();
+  return `${wsProtocol}//${loc.host}/api/v1/pty/ws${query ? `?${query}` : ""}`;
+}
+
+export function parsePtyServerFrame(raw: string): PtyServerFrame | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  return decodePtyServerFrame(parsed);
 }
 
 export function parseWsServerEvent(raw: string): WsServerEvent | null {
