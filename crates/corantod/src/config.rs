@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use coranto_author::VerifyHook;
 use coranto_ensemble::EnsembleProvider;
 use coranto_mcp::AgentTransportFactory;
 
 use crate::error::DaemonError;
+use crate::handlers_author::AuthorAgentFactory;
 use crate::security::parse_trusted_origin;
 
 /// Thread-safe registry of configured Ensemble review providers keyed by
@@ -91,7 +93,6 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 pub const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runtime configuration for starting `corantod`.
-#[derive(Clone)]
 pub struct DaemonConfig {
     pub bind_addr: SocketAddr,
     pub allow_non_loopback: bool,
@@ -137,6 +138,20 @@ pub struct DaemonConfig {
     /// Injectable Multi-Agent Ensemble provider registry (allows deterministic
     /// mock/fixture providers in offline tests without contacting live networks).
     pub ensemble_providers: EnsembleProviderRegistry,
+    /// Rust-only local verification command hook executed inside isolated worktrees during author iteration.
+    pub author_verify_hook: VerifyHook,
+    /// Optional injectable ACP agent factory for author iteration (fail-closed by default).
+    pub author_agent_factory: Option<Arc<dyn AuthorAgentFactory>>,
+}
+
+/// Resolves the default worktree root (`~/.coranto/wt`) used to confine human PTY sessions.
+pub fn default_pty_root() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".coranto").join("wt");
+        }
+    }
+    PathBuf::from(".coranto").join("wt")
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -170,18 +185,44 @@ impl std::fmt::Debug for DaemonConfig {
                 &self.agent_transport_factory.is_some(),
             )
             .field("ensemble_providers", &self.ensemble_providers)
+            .field("author_verify_hook", &self.author_verify_hook)
+            .field(
+                "has_author_agent_factory",
+                &self.author_agent_factory.is_some(),
+            )
             .finish()
     }
 }
 
-/// Resolves the default worktree root (`~/.coranto/wt`) used to confine human PTY sessions.
-pub fn default_pty_root() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".coranto").join("wt");
+impl Clone for DaemonConfig {
+    fn clone(&self) -> Self {
+        Self {
+            bind_addr: self.bind_addr,
+            allow_non_loopback: self.allow_non_loopback,
+            static_dir: self.static_dir.clone(),
+            bootstrap_secret: self.bootstrap_secret.clone(),
+            session_ttl: self.session_ttl,
+            shutdown_grace: self.shutdown_grace,
+            db_path: self.db_path.clone(),
+            worktree_root: self.worktree_root.clone(),
+            trusted_origins: self.trusted_origins.clone(),
+            lei_bin: self.lei_bin.clone(),
+            b4_bin: self.b4_bin.clone(),
+            gh_bin: self.gh_bin.clone(),
+            git_bin: self.git_bin.clone(),
+            cli_timeout: self.cli_timeout,
+            github_logins: self.github_logins.clone(),
+            mail_addresses: self.mail_addresses.clone(),
+            pty_root: self.pty_root.clone(),
+            pty_shell: self.pty_shell.clone(),
+            pty_max_sessions: self.pty_max_sessions,
+            pty_kill_grace: self.pty_kill_grace,
+            agent_transport_factory: self.agent_transport_factory.clone(),
+            ensemble_providers: self.ensemble_providers.clone(),
+            author_verify_hook: self.author_verify_hook.clone(),
+            author_agent_factory: self.author_agent_factory.clone(),
         }
     }
-    PathBuf::from(".coranto").join("wt")
 }
 
 impl Default for DaemonConfig {
@@ -209,6 +250,8 @@ impl Default for DaemonConfig {
             pty_kill_grace: coranto_pty::DEFAULT_KILL_GRACE,
             agent_transport_factory: None,
             ensemble_providers: EnsembleProviderRegistry::default(),
+            author_verify_hook: VerifyHook::None,
+            author_agent_factory: None,
         }
     }
 }

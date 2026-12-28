@@ -352,6 +352,7 @@ pub struct SandboxSpec {
     env: Option<SanitizedEnv>,
     read_only_worktree: bool,
     read_only_dirs: Vec<PathBuf>,
+    ro_binds: Vec<PathBuf>,
 }
 
 impl SandboxSpec {
@@ -369,6 +370,7 @@ impl SandboxSpec {
             env: None,
             read_only_worktree: false,
             read_only_dirs: Vec::new(),
+            ro_binds: Vec::new(),
         }
     }
 
@@ -384,6 +386,14 @@ impl SandboxSpec {
     /// read-only tmpfs) and must remain readable without granting write access.
     pub fn read_only_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.read_only_dirs.push(dir.into());
+        self
+    }
+
+    /// Adds a read-only directory bind mount for `bwrap` (for example, a trusted
+    /// pre-agent gitdir/commondir located under `/tmp`). Credential directories
+    /// and files are rejected fail-closed.
+    pub fn ro_bind(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ro_binds.push(dir.into());
         self
     }
 
@@ -464,6 +474,32 @@ impl SandboxSpec {
         let (cli_spec, owned_mask_file) = match &backend {
             SandboxBackend::Bwrap { bwrap_bin, .. } => {
                 let sensitive = discover_sensitive_paths_with_roots(roots);
+                let mut extra_ro_binds = Vec::new();
+                for dir in &self.ro_binds {
+                    let canon = fs::canonicalize(dir).map_err(|err| SandboxError::InvalidCwd {
+                        path: dir.clone(),
+                        reason: format!("failed to canonicalize read-only bind directory: {err}"),
+                    })?;
+                    if !canon.is_dir() {
+                        return Err(SandboxError::InvalidCwd {
+                            path: canon,
+                            reason: "read-only bind target must be a directory".to_owned(),
+                        });
+                    }
+                    let overlaps_sensitive = sensitive
+                        .dirs
+                        .iter()
+                        .chain(sensitive.coranto_homes.iter())
+                        .any(|s| canon.starts_with(s) || s.starts_with(&canon))
+                        || sensitive.files.iter().any(|f| f.starts_with(&canon));
+                    if overlaps_sensitive {
+                        return Err(SandboxError::InvalidCwd {
+                            path: canon,
+                            reason: "read-only bind overlaps sensitive credential path".to_owned(),
+                        });
+                    }
+                    extra_ro_binds.push(canon);
+                }
                 let mask_file = if sensitive.files.is_empty() {
                     None
                 } else {
@@ -481,6 +517,7 @@ impl SandboxSpec {
                     unshare_net: self.config.unshare_net,
                     read_only_worktree: self.read_only_worktree,
                     read_only_dirs: &canon_read_only_dirs,
+                    extra_ro_binds: &extra_ro_binds,
                     program: &program_os,
                     args: &args_os,
                 });
@@ -544,6 +581,7 @@ impl SandboxSpec {
         if let Some(cwd) = &inner.cwd {
             builder = builder.cwd(cwd.clone());
         }
+        // `extra_ro_binds` were already preserved inside `self.ro_binds` via `self.env(env)`.
         let mut prepared = builder.prepare(inner.program.clone(), inner.args.clone())?;
         prepared.cli_spec.timeout = inner.timeout;
         prepared.cli_spec.kill_grace = inner.kill_grace;

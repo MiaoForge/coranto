@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -9,16 +10,24 @@ import {
   GitPullRequest,
   ListTree,
   MessageSquare,
+  RefreshCw,
   Reply,
   RotateCw,
+  ShieldCheck,
+  Sparkles,
 } from "lucide-react";
 import type {
   AuthorChecklistEntryDto,
+  AuthorIterationResultDto,
+  B4TrailersUpdateResponse,
+  CollectedTrailerDto,
   DiscussionMessageDto,
   ItemDetailResponse,
   ItemDiscussionResponse,
   ProtocolKind,
+  TrailerProvenance,
 } from "../generated";
+import { apiClient } from "../api/client";
 import {
   type CodeAnchor,
   type ReplyTarget,
@@ -104,6 +113,47 @@ function checklistKindLabel(kind: AuthorChecklistEntryDto["kind"]): string {
   }
 }
 
+function provenanceBadge(provenance: TrailerProvenance): {
+  label: string;
+  className: string;
+} {
+  switch (provenance) {
+    case "community_collected_via_b4":
+      return {
+        label: "社区回填",
+        className:
+          "bg-[#0071E3]/[0.09] text-[#0058B0] border border-[#0071E3]/20",
+      };
+    case "local_daemon_verified":
+      return {
+        label: "本地验证",
+        className:
+          "bg-[#1A7F37]/[0.10] text-[#116329] border border-[#1A7F37]/20",
+      };
+    case "human_manual":
+      return {
+        label: "人工填写",
+        className: "bg-black/[0.05] text-[#4B4B50] border border-black/[0.08]",
+      };
+  }
+}
+
+function mergeDistinctTrailers(
+  a: ReadonlyArray<CollectedTrailerDto>,
+  b: ReadonlyArray<CollectedTrailerDto>,
+): CollectedTrailerDto[] {
+  const seen = new Set<string>();
+  const out: CollectedTrailerDto[] = [];
+  for (const t of [...a, ...b]) {
+    const key = `${t.key.toLowerCase()}|${t.value.trim()}|${t.provenance}|${t.commit_sha ?? ""}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
 export function DiscussionTab({
   protocol,
   itemId,
@@ -168,6 +218,175 @@ export function DiscussionTab({
   const checklist =
     detail?.item.role === "authored" ? detail.author_checklist : undefined;
 
+  const [selectedFeedbackIds, setSelectedFeedbackIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [extraInstruction, setExtraInstruction] = useState("");
+  const [iteratingItemId, setIteratingItemId] = useState<string | null>(null);
+  const [syncingTrailersItemId, setSyncingTrailersItemId] = useState<
+    string | null
+  >(null);
+  const [authorError, setAuthorError] = useState<string | null>(null);
+  const [iterationResult, setIterationResult] =
+    useState<AuthorIterationResultDto | null>(null);
+  const [editableChangelog, setEditableChangelog] = useState("");
+  const [trailerResult, setTrailerResult] =
+    useState<B4TrailersUpdateResponse | null>(null);
+
+  const activeItemIdRef = useRef(itemId);
+  const iterationSeqRef = useRef(0);
+  const trailersSeqRef = useRef(0);
+  const lastChecklistKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeItemIdRef.current = itemId;
+  }, [itemId]);
+
+  const checklistEntryIds = useMemo(
+    () => checklist?.entries.map((e) => e.id) ?? [],
+    [checklist?.entries],
+  );
+  const checklistEntryKey = `${itemId}:${checklistEntryIds.join(",")}`;
+
+  useEffect(() => {
+    if (lastChecklistKeyRef.current === checklistEntryKey) {
+      return;
+    }
+    lastChecklistKeyRef.current = checklistEntryKey;
+    const ids = checklist?.entries.map((e) => e.id) ?? [];
+    setSelectedFeedbackIds(new Set(ids));
+  }, [checklistEntryKey, checklist?.entries]);
+
+  useEffect(() => {
+    iterationSeqRef.current += 1;
+    trailersSeqRef.current += 1;
+    setIterationResult(null);
+    setEditableChangelog("");
+    setTrailerResult(null);
+    setAuthorError(null);
+    setExtraInstruction("");
+    setIteratingItemId(null);
+    setSyncingTrailersItemId(null);
+  }, [itemId]);
+
+  const isIterating = iteratingItemId === itemId;
+  const isSyncingTrailers = syncingTrailersItemId === itemId;
+
+  const toggleFeedbackSelection = (entryId: string) => {
+    setSelectedFeedbackIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(entryId)) {
+        next.delete(entryId);
+      } else {
+        next.add(entryId);
+      }
+      return next;
+    });
+  };
+
+  const handleRunIteration = async () => {
+    if (isIterating || isSyncingTrailers) {
+      return;
+    }
+    const ids = checklistEntryIds.filter((id) => selectedFeedbackIds.has(id));
+    if (ids.length === 0 && extraInstruction.trim().length === 0) {
+      setAuthorError("请至少勾选一项审稿意见，或填写补充修改指令。");
+      return;
+    }
+    const reqItemId = itemId;
+    const reqSeq = (iterationSeqRef.current += 1);
+    setAuthorError(null);
+    setIteratingItemId(reqItemId);
+    try {
+      const result = await apiClient.iterateAuthor(reqItemId, {
+        selected_feedback_ids: ids,
+        extra_instruction: extraInstruction.trim() || undefined,
+        explicit_confirm: false,
+      });
+      if (
+        activeItemIdRef.current !== reqItemId ||
+        iterationSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      setIterationResult(result);
+      setEditableChangelog(result.changelog_text);
+    } catch (err) {
+      if (
+        activeItemIdRef.current !== reqItemId ||
+        iterationSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      setAuthorError(
+        err instanceof Error ? err.message : "Agent 修改并升版失败",
+      );
+    } finally {
+      if (
+        activeItemIdRef.current === reqItemId &&
+        iterationSeqRef.current === reqSeq
+      ) {
+        setIteratingItemId(null);
+      }
+    }
+  };
+
+  const handleSyncTrailers = async () => {
+    if (isSyncingTrailers || isIterating) {
+      return;
+    }
+    const reqItemId = itemId;
+    const reqSeq = (trailersSeqRef.current += 1);
+    setAuthorError(null);
+    setSyncingTrailersItemId(reqItemId);
+    try {
+      const result = await apiClient.syncB4Trailers(reqItemId, {
+        explicit_confirm: false,
+      });
+      if (
+        activeItemIdRef.current !== reqItemId ||
+        trailersSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      setTrailerResult(result);
+    } catch (err) {
+      if (
+        activeItemIdRef.current !== reqItemId ||
+        trailersSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      setAuthorError(
+        err instanceof Error ? err.message : "b4 trailers -u 同步失败",
+      );
+    } finally {
+      if (
+        activeItemIdRef.current === reqItemId &&
+        trailersSeqRef.current === reqSeq
+      ) {
+        setSyncingTrailersItemId(null);
+      }
+    }
+  };
+
+  const combinedTrailers = useMemo(
+    () =>
+      mergeDistinctTrailers(
+        trailerResult?.trailers ?? [],
+        iterationResult?.trailers ?? [],
+      ),
+    [iterationResult?.trailers, trailerResult?.trailers],
+  );
+
+  const selectedCount = checklistEntryIds.filter((id) =>
+    selectedFeedbackIds.has(id),
+  ).length;
+  const canIterate =
+    !isIterating &&
+    !isSyncingTrailers &&
+    (selectedCount > 0 || extraInstruction.trim().length > 0);
+
   return (
     <div className="space-y-5">
       {checklist && (
@@ -186,8 +405,9 @@ export function DiscussionTab({
                 {checklist.feedback_comment_count} 条审稿意见
               </span>
             </div>
-            <span className="text-[11px] text-[#86868B]">
-              只读汇总 · Agent 自动改代码升版将在 M3.2 接入
+            <span className="inline-flex items-center gap-1 text-[11px] text-[#6E6E73]">
+              <ShieldCheck className="w-3.5 h-3.5 text-[#1A7F37]" />
+              M3.2 · 仅本地修改，绝不自动推送或发信
             </span>
           </div>
 
@@ -198,6 +418,7 @@ export function DiscussionTab({
           ) : (
             <ul className="divide-y divide-black/[0.05]">
               {checklist.entries.map((entry) => {
+                const isChecked = selectedFeedbackIds.has(entry.id);
                 const entryAnchor: CodeAnchor | null =
                   entry.file_path && entry.start_line !== undefined
                     ? {
@@ -214,6 +435,13 @@ export function DiscussionTab({
                     className="px-4 py-3 flex items-start justify-between gap-3 bg-white/60"
                   >
                     <div className="flex items-start gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        aria-label={`选择意见：${entry.title}`}
+                        checked={isChecked}
+                        onChange={() => toggleFeedbackSelection(entry.id)}
+                        className="mt-[3px] h-3.5 w-3.5 rounded accent-[#0071E3] cursor-pointer shrink-0"
+                      />
                       <AlertCircle
                         className={`w-3.5 h-3.5 mt-[3px] shrink-0 ${
                           entry.kind === "failing_check"
@@ -281,6 +509,158 @@ export function DiscussionTab({
               })}
             </ul>
           )}
+
+          <div className="px-4 py-3 border-t border-black/[0.06] bg-white/80 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                aria-label="补充修改指令"
+                value={extraInstruction}
+                onChange={(e) => setExtraInstruction(e.target.value)}
+                placeholder="可选：补充给 Agent 的本地修改说明…"
+                className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-[7px] text-[12px] bg-white border border-black/[0.10] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none focus:border-[#0071E3]"
+              />
+              <button
+                type="button"
+                disabled={!canIterate}
+                onClick={() => void handleRunIteration()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {isIterating
+                  ? "Agent 修改中…"
+                  : "Let Agent fix per feedback & bump version"}
+              </button>
+              <button
+                type="button"
+                disabled={isSyncingTrailers || isIterating}
+                onClick={() => void handleSyncTrailers()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-[#1D1D1F] bg-black/[0.05] hover:bg-black/[0.09] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isSyncingTrailers ? "animate-spin" : ""}`}
+                />
+                {isSyncingTrailers
+                  ? "同步 Trailers…"
+                  : "Sync community trailers (b4 trailers -u)"}
+              </button>
+            </div>
+
+            {authorError && (
+              <div
+                role="alert"
+                className="px-3 py-2 rounded-[7px] bg-[#FFF3F2] border border-[#CF222E]/20 text-[12px] text-[#7C1D24]"
+              >
+                {authorError}
+              </div>
+            )}
+
+            {iterationResult && (
+              <div
+                aria-label="作者迭代结果"
+                className="rounded-[8px] bg-[#FBFBFD] border border-black/[0.08] p-3 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono-code font-semibold text-[#1D1D1F] inline-flex items-center gap-1">
+                      {iterationResult.version_bump.previous_revision}
+                      <ArrowRight className="w-3 h-3 text-[#86868B]" />
+                      {iterationResult.version_bump.next_revision}
+                    </span>
+                    {iterationResult.verification && (
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] font-medium ${
+                          provenanceBadge(
+                            iterationResult.verification.provenance,
+                          ).className
+                        }`}
+                      >
+                        {
+                          provenanceBadge(
+                            iterationResult.verification.provenance,
+                          ).label
+                        }
+                        ·{" "}
+                        {iterationResult.verification.passed
+                          ? "验证通过"
+                          : "验证失败"}
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-[#6E6E73]">
+                    已预填至草稿 {iterationResult.draft_id} · 未推送/未发信
+                  </span>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="text-[11.5px] font-medium text-[#6E6E73]">
+                    生成的 Changelog（可编辑）
+                  </span>
+                  <textarea
+                    aria-label="生成的 Changelog"
+                    value={editableChangelog}
+                    onChange={(e) => setEditableChangelog(e.target.value)}
+                    rows={5}
+                    className="w-full font-mono-code text-[11.5px] leading-[1.5] p-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3]"
+                  />
+                </label>
+
+                {iterationResult.modified_files.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6E6E73]">
+                    <span>修改文件：</span>
+                    {iterationResult.modified_files.map((path) => (
+                      <span
+                        key={path}
+                        className="font-mono-code bg-black/[0.04] px-1.5 py-0.5 rounded-[4px]"
+                      >
+                        {path}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {combinedTrailers.length > 0 && (
+              <div
+                aria-label="已收集的 Trailers"
+                className="rounded-[8px] bg-[#FBFBFD] border border-black/[0.08] p-3 space-y-2"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#6E6E73]">
+                  <span className="font-medium text-[#1D1D1F]">
+                    已收集的 Trailers（共 {combinedTrailers.length} 条）
+                  </span>
+                  {trailerResult && (
+                    <span>
+                      社区回填 {trailerResult.community_count} · 本地验证{" "}
+                      {trailerResult.local_verified_count} · 人工填写{" "}
+                      {trailerResult.human_manual_count}
+                    </span>
+                  )}
+                </div>
+                <ul className="space-y-1.5">
+                  {combinedTrailers.map((trailer, idx) => {
+                    const badge = provenanceBadge(trailer.provenance);
+                    return (
+                      <li
+                        key={`${trailer.key}-${trailer.value}-${trailer.provenance}-${idx}`}
+                        className="flex flex-wrap items-center justify-between gap-2 text-[12px] bg-white rounded-[6px] px-2.5 py-1.5 border border-black/[0.06]"
+                      >
+                        <span className="font-mono-code text-[#1D1D1F] break-all">
+                          {trailer.key}: {trailer.value}
+                        </span>
+                        <span
+                          className={`px-1.5 py-0.5 rounded-[5px] text-[10.5px] font-medium shrink-0 ${badge.className}`}
+                        >
+                          {badge.label}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
+          </div>
         </section>
       )}
 

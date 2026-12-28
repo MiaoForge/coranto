@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -62,7 +63,7 @@ pub enum MockRpcFault {
 ///
 /// Designed to be reused across `M2.4a`, `M2.4b`, `M2.5a`, and `M3.1` with zero
 /// network access, zero live credentials, and zero wall-clock sleeps.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MockAcpTransport {
     pub agent_name: String,
     pub agent_version: String,
@@ -72,6 +73,25 @@ pub struct MockAcpTransport {
     pub session_new_fault: MockRpcFault,
     pub prompt_fault: MockRpcFault,
     pub prompt_steps: Vec<MockPromptStep>,
+    /// Optional callback invoked when `session/prompt` arrives (e.g., simulating
+    /// mid-session agent edits on an initially clean detached worktree).
+    pub on_prompt: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl fmt::Debug for MockAcpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockAcpTransport")
+            .field("agent_name", &self.agent_name)
+            .field("agent_version", &self.agent_version)
+            .field("session_id", &self.session_id)
+            .field("stop_reason", &self.stop_reason)
+            .field("initialize_fault", &self.initialize_fault)
+            .field("session_new_fault", &self.session_new_fault)
+            .field("prompt_fault", &self.prompt_fault)
+            .field("prompt_steps", &self.prompt_steps)
+            .field("has_on_prompt", &self.on_prompt.is_some())
+            .finish()
+    }
 }
 
 impl Default for MockAcpTransport {
@@ -85,6 +105,7 @@ impl Default for MockAcpTransport {
             session_new_fault: MockRpcFault::None,
             prompt_fault: MockRpcFault::None,
             prompt_steps: Vec::new(),
+            on_prompt: None,
         }
     }
 }
@@ -114,6 +135,11 @@ impl MockAcpTransport {
 
     pub fn with_prompt_fault(mut self, fault: MockRpcFault) -> Self {
         self.prompt_fault = fault;
+        self
+    }
+
+    pub fn with_on_prompt(mut self, callback: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_prompt = Some(callback);
         self
     }
 
@@ -210,6 +236,9 @@ impl MockAcpTransport {
                         let Some(id) = id else { continue };
                         if handle_fault(&mut write_half, &id, &self.prompt_fault).await {
                             return;
+                        }
+                        if let Some(ref callback) = self.on_prompt {
+                            callback();
                         }
                         let mut waited_for_cancel = false;
                         for step in &self.prompt_steps {

@@ -214,6 +214,7 @@ pub struct BwrapInvocation<'a> {
     pub unshare_net: bool,
     pub read_only_worktree: bool,
     pub read_only_dirs: &'a [PathBuf],
+    pub extra_ro_binds: &'a [PathBuf],
     pub program: &'a OsString,
     pub args: &'a [OsString],
 }
@@ -233,6 +234,7 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         unshare_net,
         read_only_worktree,
         read_only_dirs,
+        extra_ro_binds,
         program,
         args,
     } = *inv;
@@ -274,7 +276,8 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         let canon_tmp = std::fs::canonicalize(tmp_root).unwrap_or_else(|_| tmp_root.to_path_buf());
         let contains_bound = paths.worktree_dir.starts_with(&canon_tmp)
             || paths.temp_dir.starts_with(&canon_tmp)
-            || read_only_dirs.iter().any(|d| d.starts_with(&canon_tmp));
+            || read_only_dirs.iter().any(|d| d.starts_with(&canon_tmp))
+            || extra_ro_binds.iter().any(|r| r.starts_with(&canon_tmp));
         spec.args.extend([
             OsString::from("--tmpfs"),
             canon_tmp.as_os_str().to_os_string(),
@@ -353,10 +356,12 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         ]);
     }
 
-    // Bind caller-requested read-only directories AFTER writable binds so even
-    // overlapping paths stay strictly read-only, and BEFORE deferred remount-ro
-    // and credential file masks so no bind can unmask sensitive files.
-    for ro_dir in read_only_dirs {
+    // Bind caller-requested read-only directories (including trusted gitdir/commondir
+    // when a repo lives under `/tmp` which is hidden by `--tmpfs /tmp`) AFTER writable
+    // binds so even overlapping paths stay strictly read-only, and BEFORE deferred
+    // remount-ro and credential file masks so bwrap can create mountpoints without
+    // unmasking sensitive files.
+    for ro_dir in read_only_dirs.iter().chain(extra_ro_binds.iter()) {
         spec.args.extend([
             OsString::from("--ro-bind"),
             ro_dir.as_os_str().to_os_string(),
@@ -371,7 +376,7 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         ]);
     }
 
-    // Defense-in-depth: apply credential file masks AFTER RW binds so no bind
+    // Defense-in-depth: apply credential file masks AFTER RW/RO binds so no bind
     // can ever unmask a sensitive file (paths.rs also rejects any overlap).
     let file_mask_source = mask_file.unwrap_or_else(|| Path::new("/dev/null"));
     for file in &sensitive.files {

@@ -48,6 +48,10 @@ use crate::handlers_agent::{
     build_mcp_components, list_agent_suggestions_handler, mcp_rpc_handler, start_agent_run_handler,
     stop_agent_run_handler, translate_draft_handler, update_agent_suggestion_decision_handler,
 };
+use crate::handlers_author::{
+    author_iterate_handler, b4_trailers_update_handler, default_author_agent_factory,
+    AuthorAgentFactory,
+};
 use crate::handlers_build::{
     build_registry, cancel_build_handler, create_recipe_handler, delete_recipe_handler,
     get_build_run_handler, list_item_builds_handler, list_recipes_handler, start_build_handler,
@@ -99,9 +103,11 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
-    pub git_bin: PathBuf,
     pub b4_bin: PathBuf,
+    pub git_bin: PathBuf,
     pub cli_timeout: Duration,
+    pub author_verify_hook: coranto_author::VerifyHook,
+    pub author_agent_factory: Arc<dyn AuthorAgentFactory>,
     pub db: Database,
     pub approval_tokens: ApprovalTokenStore,
     pub events: EventBus,
@@ -319,9 +325,13 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sessions: SessionStore::new(),
         shutdown: shutdown.clone(),
         cli_runner: cli_runner.clone(),
-        git_bin: config.git_bin,
         b4_bin: config.b4_bin,
+        git_bin: config.git_bin,
         cli_timeout: config.cli_timeout,
+        author_verify_hook: config.author_verify_hook,
+        author_agent_factory: config
+            .author_agent_factory
+            .unwrap_or_else(default_author_agent_factory),
         db: db.clone(),
         approval_tokens: ApprovalTokenStore::new(db.clone()),
         events,
@@ -466,6 +476,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/items/:item_id", get(get_item_detail_handler))
         .route("/items/:item_id/checklist", get(get_item_checklist_handler))
+        .route(
+            "/items/:item_id/author/iterate",
+            post(author_iterate_handler),
+        )
+        .route(
+            "/items/:item_id/author/trailers/update",
+            post(b4_trailers_update_handler),
+        )
         .route(
             "/items/:item_id/discussion",
             get(get_item_discussion_handler),

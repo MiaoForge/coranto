@@ -1,0 +1,24 @@
+[package]
+name = "coranto-author"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+coranto-acp = { path = "../coranto-acp" }
+coranto-cli = { path = "../coranto-cli" }
+coranto-core = { path = "../coranto-core" }
+coranto-sandbox = { path = "../coranto-sandbox" }
+coranto-worktree = { path = "../coranto-worktree" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

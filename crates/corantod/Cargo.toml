@@ -18,6 +18,7 @@ axum.workspace = true
 clap.workspace = true
 coranto-acp = { path = "../coranto-acp" }
 coranto-approval = { path = "../coranto-approval" }
+coranto-author = { path = "../coranto-author" }
 coranto-build = { path = "../coranto-build" }
 coranto-cli = { path = "../coranto-cli" }
 coranto-core = { path = "../coranto-core" }
