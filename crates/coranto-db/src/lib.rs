@@ -10,13 +10,14 @@ pub mod inbox;
 pub mod models;
 pub mod search;
 pub mod store;
+pub mod worktree;
 
 pub use error::DbError;
 pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow};
 pub use models::{
     AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
     NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
-    RepositoryRecord, SearchHit, SubscriptionRecord,
+    RepositoryRecord, SearchHit, SubscriptionRecord, WorktreeRecord,
 };
 pub use search::sanitize_fts_query;
 pub use store::{sha256_bytes_hex, sha256_hex};
@@ -264,6 +265,21 @@ impl Database {
 
     pub async fn list_audit_logs(&self) -> Result<Vec<AuditLogRecord>, DbError> {
         store::list_audit_logs(&self.pool).await
+    }
+
+    pub async fn list_worktrees(&self) -> Result<Vec<WorktreeRecord>, DbError> {
+        worktree::list_worktrees(&self.pool).await
+    }
+
+    pub async fn get_worktree(&self, worktree_id: &str) -> Result<Option<WorktreeRecord>, DbError> {
+        worktree::get_worktree(&self.pool, worktree_id).await
+    }
+
+    pub async fn get_worktree_by_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Option<WorktreeRecord>, DbError> {
+        worktree::get_worktree_by_item(&self.pool, item_id).await
     }
 
     pub async fn save_draft_with_audit(

@@ -38,6 +38,10 @@ struct CliArgs {
     #[arg(long, env = "CORANTO_DB_PATH")]
     db_path: Option<PathBuf>,
 
+    /// Isolated detached worktree root directory (defaults to `~/.coranto/wt`).
+    #[arg(long, env = "CORANTO_WORKTREE_ROOT")]
+    worktree_root: Option<PathBuf>,
+
     /// Additional trusted origins allowed to access the daemon across ports/schemes
     /// (e.g., `http://localhost:5173` for a Host-rewriting Vite proxy or `tauri://localhost`).
     #[arg(
@@ -103,6 +107,7 @@ async fn run() -> Result<(), DaemonError> {
         static_dir: args.static_dir,
         bootstrap_secret: args.bootstrap_secret,
         db_path: args.db_path,
+        worktree_root: args.worktree_root,
         trusted_origins: args.trusted_origins,
         lei_bin: args.lei_bin,
         b4_bin: args.b4_bin,

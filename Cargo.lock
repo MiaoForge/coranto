@@ -352,6 +352,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "coranto-worktree"
+version = "0.1.0"
+dependencies = [
+ "coranto-cli",
+ "hex",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "corantod"
 version = "0.1.0"
 dependencies = [
@@ -362,6 +375,7 @@ dependencies = [
  "coranto-db",
  "coranto-github",
  "coranto-mail",
+ "coranto-worktree",
  "futures-util",
  "getrandom 0.3.4",
  "hex",
