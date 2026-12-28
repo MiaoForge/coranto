@@ -103,7 +103,8 @@ def evaluate(comments, sha):
 
 
 def evaluate_findings(threads, sha, unresolved_reported):
-    blocking = 0
+    current_blockers = 0
+    prior_blockers = 0
     ignored = 0
     resolved_on_head = False
     for thread in threads:
@@ -135,11 +136,15 @@ def evaluate_findings(threads, sha, unresolved_reported):
         if severity is None:
             return "failure", "Unrecognized Codex finding severity"
         if severity <= MAX_BLOCKING_SEVERITY:
-            blocking += 1
+            if original and original != sha:
+                prior_blockers += 1
+            else:
+                current_blockers += 1
         else:
             ignored += 1
-    if blocking:
-        return "failure", f"{blocking} blocking Codex code review finding(s) (P0-P1)"
+    if current_blockers or prior_blockers:
+        return "failure", (f"Blocking Codex P0-P1 findings: {current_blockers} current, "
+                           f"{prior_blockers} prior")
     if ignored:
         return "success", f"Codex code review passed ({ignored} below-P1 finding(s) ignored)"
     if unresolved_reported and not resolved_on_head:
@@ -205,7 +210,7 @@ query($id: ID!) {
         nodes {
           author { ... on Bot { databaseId } }
           editor { ... on Bot { databaseId } }
-          lastEditedAt body originalCommit { oid }
+          fullDatabaseId lastEditedAt body originalCommit { oid }
         }
       }
     }
@@ -218,6 +223,16 @@ mutation($id: ID!) {
   resolveReviewThread(input: {threadId: $id}) { thread { isResolved } }
 }
 """
+
+
+def manually_confirmed(root, sha):
+    # Dispatch is restricted to main. Never replay approvals on job reruns.
+    if (os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch"
+            or os.getenv("GITHUB_RUN_ATTEMPT") != "1"
+            or os.getenv("CONFIRMED_HEAD") != sha):
+        return False
+    ids = os.getenv("CONFIRMED_COMMENTS", "").replace(",", " ").split()
+    return bool(root.get("fullDatabaseId")) and str(root["fullDatabaseId"]) in ids
 
 
 def eligible(thread, sha, *, clean_review=True):
@@ -234,10 +249,20 @@ def eligible(thread, sha, *, clean_review=True):
             return False
     root = comments[0]
     original = (root["originalCommit"] or {}).get("oid")
-    if clean_review:
-        return bool(original and original != sha and FINDING_MARKER in root["body"])
     severity = finding_severity(root["body"])
-    return severity is not None and severity > MAX_BLOCKING_SEVERITY
+    if severity is not None and severity > MAX_BLOCKING_SEVERITY:
+        return True
+    if not original or original == sha or FINDING_MARKER not in root["body"]:
+        return False
+    if clean_review and len(comments) == 1:
+        return True
+    # A mixed review says nothing about which prior findings were fixed.
+    # Only the last trusted reply can confirm this specific revision.
+    if severity is None:
+        return False
+    return manually_confirmed(root, sha) or (
+        len(comments) > 1 and comments[-1]["body"].strip() == f"Verified fixed at {sha}"
+    )
 
 
 def current(pr, sha):
@@ -284,6 +309,9 @@ def reconcile(repo, number, sha):
             if not current(thread["pullRequest"], sha):
                 return "pending", "Pull request changed during review"
             if not eligible(thread, sha, clean_review=policy == "clean"):
+                nodes = thread["comments"]["nodes"]
+                if nodes and (nodes[0]["author"] or {}).get("databaseId") == BOT_ID:
+                    print("Retained Codex comment", nodes[0].get("fullDatabaseId"), "on", sha)
                 continue
             # The viewer hint can be false for Actions. Let GitHub authorize
             # the mutation after checking the full thread and current head.
