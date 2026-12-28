@@ -2269,3 +2269,60 @@ fn gate1_requires_confined_cd_and_explicit_sort_options() {
         }
     }
 }
+
+#[test]
+fn filter_options_preserve_file_roles_in_shell_and_argv() {
+    let (_tmp, wt, _) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    for (cmd, allowed) in [
+        ("jq -nf ../outside/secret.txt", false),
+        ("jq -rnf src/lib.rs input", true),
+        ("jq -f../outside/secret.txt", false),
+        ("jq -nf src/lib.rs ../outside/secret.txt", false),
+        ("jq -L ../outside .", false),
+        ("jq -Lsrc . input", true),
+        ("jq --library-path ../outside .", false),
+        ("jq --from-file ../outside/secret.txt", false),
+        ("jq --argfile data ../outside/secret.txt .", false),
+        ("jq --slurpfile data ../outside/secret.txt .", false),
+        ("jq --rawfile data ../outside/secret.txt .", false),
+        (
+            "jq --rawfile data src/lib.rs --arg name value -cr . input",
+            true,
+        ),
+        ("jq --unknown .", false),
+        ("jq -nf", false),
+        ("jq --slurpfile data", false),
+        ("grep -rnF pattern src", true),
+        ("grep -Ef ../outside/secret.txt src", false),
+        ("egrep -if../outside/secret.txt src", false),
+        ("fgrep -ne pattern ../outside/secret.txt", false),
+        ("rg -if ../outside/secret.txt src", false),
+        ("rg -ne pattern ../outside/secret.txt", false),
+        ("fd -HI pattern ../outside", false),
+        ("sed -nf ../outside/secret.txt", false),
+        ("awk -f../outside/secret.txt", false),
+        ("cut -sf1 ../outside/secret.txt", false),
+        ("diff -iu src/lib.rs ../outside/secret.txt", false),
+        ("find ../outside -type f", false),
+        ("find src -newer src/lib.rs", true),
+        ("find src -samefile ../outside/secret.txt", false),
+        ("diff --unified src/lib.rs input", true),
+        ("diff -iXsrc/lib.rs input output", true),
+        ("grep -nf", false),
+        ("grep --file=src/lib.rs input", true),
+        ("jq --library-path src --from-file src/lib.rs input", true),
+        ("tr -ds a b", true),
+    ] {
+        for invocation in [
+            CommandInvocation::from_shell(cmd, wt.clone()),
+            CommandInvocation::from_argv(
+                cmd.split_whitespace().map(str::to_owned).collect(),
+                wt.clone(),
+            ),
+        ] {
+            let decision = engine.evaluate(&PermissionRequest::Command(invocation));
+            assert_eq!(decision.is_allowed(), allowed, "{cmd}: {decision:?}");
+        }
+    }
+}

@@ -779,7 +779,6 @@ fn inspect_argv(
             );
         }
         "awk" | "gawk" | "mawk" | "nawk" => {
-            inspect_awk(rest, raw_display)?;
             return inspect_awk_operands(rest, canonical_worktree, resolved_cwd, raw_display);
         }
         name if is_python_binary(name) => {
@@ -880,12 +879,16 @@ fn inspect_file_command_or_fallback(
             "--count",
             "--recursive",
             "--hidden",
+            "--regexp",
+            "--file",
+            "--exclude-from",
+            "--ignore-file",
         ]),
         "chmod" | "chown" | "chgrp" | "cp" | "mv" | "ln" | "install" | "mktemp" | "tar"
         | "bsdtar" | "shuf" | "split" | "csplit" | "iconv" | "fd" | "rsync" | "gzip" | "gunzip"
         | "xz" | "unxz" | "bzip2" | "bunzip2" | "zstd" | "unzstd" | "lz4" | "unlz4" | "lzma"
         | "unlzma" | "compress" | "uncompress" | "link" | "dd" | "zip" | "7z" | "7za" | "7zr"
-        | "ar" | "pax" | "xxd" | "dos2unix" | "unix2dos" | "tr" | "jq" | "yq" => Some(&[]),
+        | "ar" | "pax" | "xxd" | "dos2unix" | "unix2dos" | "tr" => Some(&[]),
         _ => None,
     };
     if let Some(allowed) = long_options {
@@ -1031,10 +1034,9 @@ fn inspect_file_command_or_fallback(
             raw_display,
         ),
 
-        // Filter/expression tools where the first positional is an expression unless `-f` is used.
-        "tr" | "jq" | "yq" => {
-            inspect_expr_file_operands(args, canonical_worktree, resolved_cwd, raw_display)
-        }
+        // Only jq-style filters can replace an inline expression with a file.
+        "tr" => Ok(()), // Both sets are literals. Input and output use shell redirections.
+        "jq" | "yq" => inspect_filter_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
 
         "test" | "[" => inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
 
@@ -1713,7 +1715,8 @@ fn inspect_sed_operands(
                         }
                         break;
                     }
-                    _ => {}
+                    'n' | 'E' | 'r' | 's' | 'u' | 'z' | 'b' => {}
+                    _ => return Err(forbidden(raw_display, "sed", "unsupported short option")),
                 }
             }
             i += 1;
@@ -2551,6 +2554,13 @@ fn inspect_awk_operands(
             continue;
         }
         if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
+            if !arg.starts_with("-F") && !arg.starts_with("-v") {
+                return Err(forbidden(
+                    raw_display,
+                    "awk",
+                    "only field separators and variable assignments are supported",
+                ));
+            }
             i += 1;
             continue;
         }
@@ -2725,19 +2735,19 @@ fn inspect_fd_operands(
                 ));
             }
             if arg.starts_with('-') && arg.len() > 1 {
-                if !arg.starts_with("--") && (arg[1..].contains('x') || arg[1..].contains('X')) {
-                    return Err(forbidden(
-                        raw_display,
-                        "fd -x/-X",
-                        "executing commands via `fd -x/-X` is forbidden for agents",
-                    ));
-                }
-                if !arg.starts_with("--") && arg[1..].contains('L') {
-                    return Err(forbidden(
-                        raw_display,
-                        "fd -L",
-                        "following symlinks via `fd -L/--follow` is forbidden for agents",
-                    ));
+                for (offset, flag) in arg[1..].char_indices() {
+                    if "eEtdScj".contains(flag) {
+                        if offset + 2 == arg.len() {
+                            i += 1;
+                            if i == args.len() {
+                                return Err(forbidden(raw_display, "fd", "missing option value"));
+                            }
+                        }
+                        break;
+                    }
+                    if !"HIusigFp0lahV".contains(flag) {
+                        return Err(forbidden(raw_display, "fd", "unsupported search option"));
+                    }
                 }
                 i += 1;
                 continue;
@@ -2803,6 +2813,16 @@ fn inspect_grep_operands(
                 raw_display,
                 "grep --dereference-recursive",
                 "symlink-following recursive search via `grep -R/--dereference-recursive` is forbidden for agents",
+            ));
+        }
+        if !after_ddash
+            && matches!(arg.as_str(), "-e" | "--regexp" | "-f" | "--file")
+            && args.get(i + 1).is_none()
+        {
+            return Err(forbidden(
+                raw_display,
+                cmd_name,
+                "missing pattern or pattern file",
             ));
         }
         if !after_ddash && matches!(arg.as_str(), "-e" | "--regexp") {
@@ -2929,25 +2949,17 @@ fn inspect_grep_operands(
                         break;
                     }
                     if ch == 'f' {
-                        // In grep/rg `-f` takes a pattern file (never mistake `-F` fixed-strings).
                         has_explicit_pattern = true;
-                        let inline = &arg[1 + pos + ch.len_utf8()..];
-                        if !inline.is_empty() {
-                            let _ = validate_read_path(
-                                inline,
-                                canonical_worktree,
-                                resolved_cwd,
-                                raw_display,
-                            )?;
-                        } else if let Some(pfile) = args.get(i + 1) {
-                            let _ = validate_read_path(
-                                pfile,
-                                canonical_worktree,
-                                resolved_cwd,
-                                raw_display,
-                            )?;
+                        let tail = &arg[1 + pos + ch.len_utf8()..];
+                        let path = if tail.is_empty() {
                             i += 1;
-                        }
+                            args.get(i).ok_or_else(|| {
+                                forbidden(raw_display, cmd_name, "missing pattern file")
+                            })?
+                        } else {
+                            tail
+                        };
+                        validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
                         break;
                     }
                     let val_short = if is_rg {
@@ -2958,6 +2970,20 @@ fn inspect_grep_operands(
                     } else {
                         matches!(ch, 'm' | 'A' | 'B' | 'C' | 'd' | 'D')
                     };
+                    if !val_short
+                        && !(if is_rg {
+                            "abBcEFhiIlnoNpPqsSuUvVwxz"
+                        } else {
+                            "abBcEFGhHiIJlLnoPqrsUuvVwxZz"
+                        })
+                        .contains(ch)
+                    {
+                        return Err(forbidden(
+                            raw_display,
+                            cmd_name,
+                            "unsupported short search option",
+                        ));
+                    }
                     if val_short {
                         if 1 + pos + ch.len_utf8() == arg.len() {
                             i += 1;
@@ -3086,13 +3112,7 @@ fn read_cmd_option_spec(
         ),
         "diff" => (
             &['U', 'C', 'L', 'I', 'x', 'D'],
-            &[
-                "--unified",
-                "--context",
-                "--label",
-                "--ignore-matching-lines",
-                "--exclude",
-            ],
+            &["--label", "--ignore-matching-lines", "--exclude"],
             &["-X", "--exclude-from"],
             &[],
         ),
@@ -3236,7 +3256,7 @@ fn inspect_read_operands(
                     (cmd_name, name),
                     (
                         "diff",
-                        "--no-dereference" | "--unified" | "--brief" | "--recursive"
+                        "--no-dereference" | "--unified" | "--context" | "--brief" | "--recursive"
                     ) | ("ls", "--color" | "--all" | "--almost-all" | "--long")
                         | ("wc", "--lines" | "--bytes" | "--words" | "--chars")
                         | ("cat", "--number" | "--show-all")
@@ -3645,47 +3665,91 @@ fn inspect_newline_conv_operands(
     Ok(())
 }
 
-fn inspect_expr_file_operands(
+fn inspect_filter_operands(
+    cmd: &str,
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
-    let mut has_expr_file = false;
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut after_ddash = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_ddash && arg == "--" {
-            after_ddash = true;
-            i += 1;
-            continue;
+    let invalid = || forbidden(raw_display, cmd, "unsupported or incomplete filter option");
+    let read = |path: &str| {
+        if path.is_empty() {
+            return Err(invalid());
         }
-        if !after_ddash && matches!(arg.as_str(), "-f" | "--from-file") {
-            has_expr_file = true;
-            if let Some(f) = args.get(i + 1) {
-                let _ = validate_read_path(f, canonical_worktree, resolved_cwd, raw_display)?;
-            }
-            i += 2;
-            continue;
-        }
-        if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
-            i += 1;
-            continue;
-        }
-        positionals.push(arg.as_str());
-        i += 1;
-    }
-    let files = if has_expr_file {
-        &positionals[..]
-    } else if !positionals.is_empty() {
-        &positionals[1..]
-    } else {
-        &[]
+        validate_read_path(path, canonical_worktree, resolved_cwd, raw_display).map(|_| ())
     };
-    for file in files {
-        let _ = validate_read_path(file, canonical_worktree, resolved_cwd, raw_display)?;
+    // A file filter replaces the inline expression. Decide which positional
+    // arguments are files only after accounting for every option and its values.
+    let mut file_filter = false;
+    let mut positional = Vec::new();
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => {
+                positional.extend(args);
+                break;
+            }
+            "-" => positional.push(arg),
+            "--from-file" | "--library-path" => {
+                file_filter |= arg == "--from-file";
+                read(args.next().ok_or_else(invalid)?)?;
+            }
+            "--argfile" | "--slurpfile" | "--rawfile" | "--arg" | "--argjson" if cmd == "jq" => {
+                args.next().ok_or_else(invalid)?;
+                let value = args.next().ok_or_else(invalid)?;
+                if arg.ends_with("file") {
+                    read(value)?;
+                }
+            }
+            "--indent" if cmd == "jq" => {
+                args.next().ok_or_else(invalid)?;
+            }
+            "--null-input"
+            | "--raw-input"
+            | "--slurp"
+            | "--compact-output"
+            | "--raw-output"
+            | "--raw-output0"
+            | "--join-output"
+            | "--ascii-output"
+            | "--sort-keys"
+            | "--color-output"
+            | "--monochrome-output"
+            | "--tab"
+            | "--unbuffered"
+            | "--stream"
+            | "--stream-errors"
+            | "--seq"
+            | "--exit-status"
+            | "--args"
+            | "--jsonargs"
+                if cmd == "jq" => {}
+            _ if arg.starts_with("--") => return Err(invalid()),
+            _ if arg.starts_with('-') => {
+                for (offset, flag) in arg[1..].char_indices() {
+                    match flag {
+                        'f' | 'L' => {
+                            file_filter |= flag == 'f';
+                            let tail = &arg[offset + 2..];
+                            let path = if tail.is_empty() {
+                                args.next().ok_or_else(invalid)?
+                            } else {
+                                tail
+                            };
+                            read(path)?;
+                            break;
+                        }
+                        'n' | 'R' | 's' | 'c' | 'r' | 'j' | 'a' | 'S' | 'C' | 'M' | 'e' => {}
+                        _ => return Err(invalid()),
+                    }
+                }
+            }
+            _ => positional.push(arg),
+        }
+    }
+    for path in positional.into_iter().skip(usize::from(!file_filter)) {
+        read(path)?;
     }
     Ok(())
 }
@@ -4598,6 +4662,16 @@ fn inspect_find(
                 "following symlinks in `find` can traverse outside the worktree",
             ));
         }
+        if matches!(arg.as_str(), "-anewer" | "-cnewer" | "-newer" | "-samefile")
+            || (arg.starts_with("-newer") && !arg.ends_with('t'))
+        {
+            let path = args
+                .get(i + 1)
+                .ok_or_else(|| forbidden(raw_display, "find", "missing reference file"))?;
+            validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 2;
+            continue;
+        }
         if matches!(arg.as_str(), "-fls" | "-fprint" | "-fprint0" | "-fprintf") {
             let Some(out_path) = args.get(i + 1) else {
                 return Err(GuardrailViolation::InvalidCommand {
@@ -4879,56 +4953,6 @@ fn inspect_node(args: &[String], raw_display: &str) -> Result<(), GuardrailViola
             } else {
                 i += 1;
             }
-            continue;
-        }
-        break;
-    }
-    Ok(())
-}
-
-fn inspect_awk(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
-    let mut after_ddash = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_ddash && arg == "--" {
-            after_ddash = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash
-            && (matches!(
-                arg.as_str(),
-                "-f" | "--file" | "-i" | "--include" | "-l" | "--load" | "-E" | "--exec"
-            ) || arg.starts_with("--file=")
-                || arg.starts_with("--include=")
-                || arg.starts_with("--load=")
-                || arg.starts_with("--exec="))
-        {
-            return Err(forbidden(
-                raw_display,
-                &format!("awk {arg}"),
-                "loading external scripts or extensions in awk is forbidden for agents",
-            ));
-        }
-        if !after_ddash && matches!(arg.as_str(), "-F" | "-v" | "--field-separator" | "--assign") {
-            i += 2;
-            continue;
-        }
-        if !after_ddash && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            for ch in arg[1..].chars() {
-                if matches!(ch, 'f' | 'i' | 'l' | 'E') {
-                    return Err(forbidden(
-                        raw_display,
-                        &format!("awk -{ch}"),
-                        "loading external scripts or extensions in awk is forbidden for agents",
-                    ));
-                }
-                if matches!(ch, 'F' | 'v') {
-                    break;
-                }
-            }
-            i += 1;
             continue;
         }
         break;
