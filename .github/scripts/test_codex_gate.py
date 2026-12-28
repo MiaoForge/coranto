@@ -193,6 +193,39 @@ class SeverityFilterTest(unittest.TestCase):
             status, _ = gate.reconcile("org/repo", 36, "head")
         return status, resolved
 
+    def test_confirmed_prior_fix_is_independent_of_new_blocker(self):
+        old = finding_thread("P1", "orange", orig="old")
+        old["comments"]["nodes"].append(dict(author=dict(databaseId=gate.BOT_ID),
+                                             lastEditedAt=None, body="Verified fixed at head"))
+        current = finding_thread("P0", "red")
+        unverified = finding_thread("P1", "orange", orig="older")
+        threads = dict(old=old, current=current, unverified=unverified)
+        self.assertEqual(self.reconcile_threads(threads), ("failure", ["old"]))
+        self.assertEqual(gate.evaluate_findings(list(threads.values()), "head", True),
+                         ("failure", "Blocking Codex P0-P1 findings: 1 current, 1 prior"))
+
+    def test_fix_confirmation_must_be_latest_trusted_and_for_this_head(self):
+        for reply in (dict(author=None), dict(body="Verified fixed at old"),
+                      dict(lastEditedAt="today", editor=None), dict(body="Still broken")):
+            old = finding_thread("P1", "orange", orig="old")
+            confirmation = dict(author=dict(databaseId=gate.BOT_ID), lastEditedAt=None,
+                                body="Verified fixed at head")
+            old["comments"]["nodes"].extend([confirmation, dict(confirmation, **reply)])
+            self.assertEqual(self.reconcile_threads(dict(old=old)), ("failure", []))
+
+    @patch.dict(gate.os.environ, GITHUB_EVENT_NAME="workflow_dispatch",
+                CONFIRMED_HEAD="head", CONFIRMED_COMMENTS="5000000123, 456", GITHUB_RUN_ATTEMPT="1")
+    def test_dispatch_targets_only_confirmed_prior_bot_comments(self):
+        old = finding_thread("P1", "orange", orig="old")
+        old["comments"]["nodes"][0]["fullDatabaseId"] = "5000000123"
+        current = finding_thread("P1", "orange")
+        current["comments"]["nodes"][0]["fullDatabaseId"] = 456
+        for change in (dict(CONFIRMED_HEAD="older"), dict(GITHUB_RUN_ATTEMPT="2"),
+                       dict(GITHUB_EVENT_NAME="issue_comment"), dict(CONFIRMED_COMMENTS="50000001234")):
+            with patch.dict(gate.os.environ, change):
+                self.assertEqual(self.reconcile_threads(dict(old=old)), ("failure", []))
+        self.assertEqual(self.reconcile_threads(dict(old=old, current=current)), ("failure", ["old"]))
+
     def test_resolved_prior_blockers_on_head_override_stale_summary(self):
         threads = {level: finding_thread(level, color, orig="old", resolved=True)
                    for level, color in (("P0", "red"), ("P1", "orange"))}

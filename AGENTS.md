@@ -97,6 +97,10 @@ agent processes. Preserve all four gates.
   trigger even when the diff is outdated.
 - Resolve or reopen only Codex-started threads when permitted. Resolve verified fixes and
   reopen regressions. Leave human and other bots' thread statuses unchanged.
+- If a prior Codex P0 or P1 is verified fixed but you cannot resolve it directly,
+  reply in that bot-only thread with exactly `Verified fixed at <sha>`, replacing
+  `<sha>` with the full current PR head SHA. Never infer a fix from an outdated diff
+  or the absence of a repeated finding.
 - For persistent issues, reply in the existing thread with new evidence. Avoid duplicates
   and never claim a thread update that did not succeed.
 

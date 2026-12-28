@@ -16,6 +16,12 @@ on:
         description: Pull request number to recheck
         required: true
         type: number
+      confirmed_head:
+        description: Full PR head SHA where you verified the fixes (optional)
+        type: string
+      confirmed_comments:
+        description: Comma-separated numeric root comment IDs of verified prior fixes (optional)
+        type: string
 
 permissions: {}
 
@@ -45,6 +51,8 @@ jobs:
       - name: Resolve prior Codex findings and publish review status
         env:
           GH_TOKEN: ${{ github.token }}
+          CONFIRMED_HEAD: ${{ inputs.confirmed_head }}
+          CONFIRMED_COMMENTS: ${{ inputs.confirmed_comments }}
           # Optional dedicated bot credential for repositories where Actions
           # cannot resolve threads. Only the resolve mutation uses it.
           CODEX_RESOLVE_TOKEN: ${{ secrets.CODEX_RESOLVE_TOKEN }}
