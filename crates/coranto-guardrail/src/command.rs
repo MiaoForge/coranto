@@ -1,0 +1,3015 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::error::GuardrailViolation;
+use crate::path::ensure_confined_path;
+use crate::trailer::restricted_trailer_key;
+
+const MAX_WRAP_DEPTH: usize = 16;
+
+/// Validates a direct `argv` invocation (if provided) and/or a shell command
+/// string (if provided) against Gate 1 forbidden-command rules and worktree
+/// confinement for git/b4/env/sudo/cd directory override flags.
+pub fn check_command(
+    raw_command_display: &str,
+    argv: Option<&[String]>,
+    command_line: Option<&str>,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+) -> Result<(), GuardrailViolation> {
+    if let Some(args) = argv {
+        if !args.is_empty() {
+            inspect_argv(
+                args,
+                &[],
+                false,
+                false,
+                raw_command_display,
+                canonical_worktree,
+                resolved_cwd,
+                0,
+            )?;
+        }
+    }
+    if let Some(cmd) = command_line {
+        if !cmd.trim().is_empty() {
+            inspect_shell_string(
+                cmd,
+                &[],
+                raw_command_display,
+                canonical_worktree,
+                resolved_cwd,
+                0,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn inspect_shell_string(
+    input: &str,
+    inherited_env: &[(String, String)],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    if depth > MAX_WRAP_DEPTH {
+        return Err(GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason: "command nesting exceeded maximum recursion depth".to_owned(),
+        });
+    }
+
+    let parsed = tokenize_shell(input).map_err(|reason| GuardrailViolation::InvalidCommand {
+        command: raw_display.to_owned(),
+        reason,
+    })?;
+
+    let mut shell_env = inherited_env.to_vec();
+    let mut current_cwd = resolved_cwd.to_path_buf();
+
+    for sub in &parsed.substitutions {
+        inspect_shell_string(
+            sub,
+            &shell_env,
+            raw_display,
+            canonical_worktree,
+            &current_cwd,
+            depth + 1,
+        )?;
+    }
+
+    for seg in &parsed.segments {
+        if seg.words.is_empty() && seg.env_vars.is_empty() {
+            continue;
+        }
+
+        // Propagate `export KEY=VALUE` assignments across chained segments.
+        if let Some(first) = seg.words.first() {
+            if first == "export" {
+                let mut combined = shell_env.clone();
+                combined.extend(seg.env_vars.iter().cloned());
+                for arg in &seg.words[1..] {
+                    if arg == "--" || arg.starts_with('-') {
+                        continue;
+                    }
+                    if let Some((k, v)) = split_env_assignment(arg) {
+                        shell_env.push((k.to_owned(), v.to_owned()));
+                        combined.push((k.to_owned(), v.to_owned()));
+                    }
+                }
+                check_dangerous_env(&combined, raw_display, canonical_worktree, &current_cwd)?;
+                continue;
+            }
+            if first == "cd" {
+                let mut combined = shell_env.clone();
+                combined.extend(seg.env_vars.iter().cloned());
+                check_dangerous_env(&combined, raw_display, canonical_worktree, &current_cwd)?;
+                current_cwd = inspect_cd(
+                    &seg.words[1..],
+                    raw_display,
+                    canonical_worktree,
+                    &current_cwd,
+                )?;
+                continue;
+            }
+        }
+
+        let mut seg_env = shell_env.clone();
+        seg_env.extend(seg.env_vars.iter().cloned());
+
+        inspect_argv(
+            &seg.words,
+            &seg_env,
+            seg.piped_in,
+            seg.has_stdin_redir,
+            raw_display,
+            canonical_worktree,
+            &current_cwd,
+            depth + 1,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn inspect_cd(
+    args: &[String],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    current_cwd: &Path,
+) -> Result<PathBuf, GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(arg.as_str(), "-L" | "-P" | "-e" | "-@") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let Some(target) = args.get(i) else {
+        return Err(GuardrailViolation::PathEscape {
+            requested: String::new(),
+            resolved: String::new(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: format!("`cd` without an explicit in-worktree directory in `{raw_display}`"),
+        });
+    };
+    if target == "-" {
+        return Err(GuardrailViolation::PathEscape {
+            requested: target.clone(),
+            resolved: target.clone(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: "`cd -` target cannot be proven confined to the active worktree".to_owned(),
+        });
+    }
+    check_flag_dir(canonical_worktree, current_cwd, target, "cd")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_argv(
+    argv: &[String],
+    inherited_env: &[(String, String)],
+    piped_in: bool,
+    has_stdin_redir: bool,
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    if depth > MAX_WRAP_DEPTH {
+        return Err(GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason: "command wrapper nesting exceeded maximum recursion depth".to_owned(),
+        });
+    }
+
+    let mut env_pairs: Vec<(String, String)> = inherited_env.to_vec();
+    let mut idx = 0usize;
+
+    // Consume any inline `KEY=VALUE` assignments that appear before the executable.
+    while idx < argv.len() {
+        if let Some((k, v)) = split_env_assignment(&argv[idx]) {
+            env_pairs.push((k.to_owned(), v.to_owned()));
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    // Validate dangerous git config/path/exec env vars BEFORE dispatching ANY wrapper.
+    check_dangerous_env(&env_pairs, raw_display, canonical_worktree, resolved_cwd)?;
+
+    if idx >= argv.len() {
+        return Ok(());
+    }
+
+    let cmd_raw = &argv[idx];
+    let cmd_name = executable_basename(cmd_raw);
+    let rest = &argv[idx + 1..];
+
+    // Unwrap common shell and process wrappers.
+    match cmd_name.as_str() {
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" => {
+            return inspect_shell_wrapper(
+                rest,
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth,
+            );
+        }
+        "busybox" => {
+            if let Some((first, tail)) = rest.split_first() {
+                let applet = executable_basename(first);
+                if matches!(applet.as_str(), "sh" | "ash") {
+                    return inspect_shell_wrapper(
+                        tail,
+                        &env_pairs,
+                        piped_in,
+                        has_stdin_redir,
+                        raw_display,
+                        canonical_worktree,
+                        resolved_cwd,
+                        depth,
+                    );
+                }
+                return inspect_argv(
+                    rest,
+                    &env_pairs,
+                    piped_in,
+                    has_stdin_redir,
+                    raw_display,
+                    canonical_worktree,
+                    resolved_cwd,
+                    depth + 1,
+                );
+            }
+            return Ok(());
+        }
+        "env" => {
+            return inspect_env_wrapper(
+                rest,
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth,
+            );
+        }
+        "eval" => {
+            let mut j = 0usize;
+            if rest.first().map(String::as_str) == Some("--") {
+                j = 1;
+            }
+            if j < rest.len() {
+                let joined = rest[j..].join(" ");
+                return inspect_shell_string(
+                    &joined,
+                    &env_pairs,
+                    raw_display,
+                    canonical_worktree,
+                    resolved_cwd,
+                    depth + 1,
+                );
+            }
+            return Ok(());
+        }
+        "command" => {
+            let mut j = 0usize;
+            while j < rest.len() {
+                let arg = &rest[j];
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if arg == "-v" || arg == "-V" {
+                    // Query-only lookup; does not execute the target command.
+                    return Ok(());
+                }
+                if arg == "-p" {
+                    j += 1;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("--") {
+                    let flags = &arg[1..];
+                    if flags.contains('v') || flags.contains('V') {
+                        return Ok(());
+                    }
+                    if flags.chars().all(|c| c == 'p') {
+                        j += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            return inspect_argv(
+                &rest[j..],
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth + 1,
+            );
+        }
+        "exec" => {
+            return inspect_exec_wrapper(
+                rest,
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth,
+            );
+        }
+        "nohup" | "setsid" | "time" | "builtin" => {
+            let mut j = 0usize;
+            while j < rest.len() {
+                let arg = &rest[j];
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            return inspect_argv(
+                &rest[j..],
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth + 1,
+            );
+        }
+        "nice" => {
+            let mut j = 0usize;
+            while j < rest.len() {
+                let arg = &rest[j];
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if arg == "-n" || arg == "--adjustment" {
+                    j += 2;
+                    continue;
+                }
+                if arg.starts_with("-n") || arg.starts_with("--adjustment=") {
+                    j += 1;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            return inspect_argv(
+                &rest[j..],
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth + 1,
+            );
+        }
+        "stdbuf" => {
+            let mut j = 0usize;
+            while j < rest.len() {
+                let arg = &rest[j];
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-i" | "-o" | "-e" | "--input" | "--output" | "--error"
+                ) {
+                    j += 2;
+                    continue;
+                }
+                if arg.starts_with("-i")
+                    || arg.starts_with("-o")
+                    || arg.starts_with("-e")
+                    || arg.starts_with("--input=")
+                    || arg.starts_with("--output=")
+                    || arg.starts_with("--error=")
+                {
+                    j += 1;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            return inspect_argv(
+                &rest[j..],
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth + 1,
+            );
+        }
+        "timeout" => {
+            let mut j = 0usize;
+            while j < rest.len() {
+                let arg = &rest[j];
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(arg.as_str(), "-k" | "-s" | "--kill-after" | "--signal") {
+                    j += 2;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            // Skip duration positional argument.
+            if j < rest.len() {
+                j += 1;
+            }
+            return inspect_argv(
+                &rest[j..],
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth + 1,
+            );
+        }
+        "sudo" => {
+            return inspect_sudo_wrapper(
+                rest,
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth,
+            );
+        }
+        "xargs" => {
+            let mut j = 0usize;
+            while j < rest.len() {
+                let arg = &rest[j];
+                if arg == "--" {
+                    j += 1;
+                    break;
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-a" | "-d"
+                        | "-E"
+                        | "-I"
+                        | "-L"
+                        | "-n"
+                        | "-P"
+                        | "-s"
+                        | "--arg-file"
+                        | "--delimiter"
+                        | "--eof"
+                        | "--replace"
+                        | "--max-lines"
+                        | "--max-args"
+                        | "--max-procs"
+                        | "--max-chars"
+                ) {
+                    j += 2;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if j < rest.len() {
+                return inspect_argv(
+                    &rest[j..],
+                    &env_pairs,
+                    false,
+                    false,
+                    raw_display,
+                    canonical_worktree,
+                    resolved_cwd,
+                    depth + 1,
+                );
+            }
+            return Ok(());
+        }
+        "find" => {
+            return inspect_find(
+                rest,
+                &env_pairs,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth,
+            );
+        }
+        _ => {}
+    }
+
+    // Check direct forbidden binaries and inline script escapes.
+    match cmd_name.as_str() {
+        "sendmail" => {
+            return Err(forbidden(
+                raw_display,
+                "sendmail",
+                "direct outbound mail sending via sendmail is forbidden for agents",
+            ));
+        }
+        "msmtp" => {
+            return Err(forbidden(
+                raw_display,
+                "msmtp",
+                "direct outbound mail sending via msmtp is forbidden for agents",
+            ));
+        }
+        "git-send-email" => {
+            return Err(forbidden(
+                raw_display,
+                "git send-email",
+                "outbound email sending via git-send-email is forbidden for agents",
+            ));
+        }
+        "git-push" => {
+            return Err(forbidden(
+                raw_display,
+                "git push",
+                "pushing commits via git-push is forbidden for agents",
+            ));
+        }
+        "git-send-pack" => {
+            return Err(forbidden(
+                raw_display,
+                "git send-pack",
+                "pushing objects via git-send-pack is forbidden for agents",
+            ));
+        }
+        "git-http-push" => {
+            return Err(forbidden(
+                raw_display,
+                "git http-push",
+                "pushing objects via git-http-push is forbidden for agents",
+            ));
+        }
+        "git-imap-send" => {
+            return Err(forbidden(
+                raw_display,
+                "git imap-send",
+                "sending emails via git-imap-send is forbidden for agents",
+            ));
+        }
+        "git-commit" => {
+            return inspect_git_commit(rest, raw_display);
+        }
+        "git-tag" => {
+            return inspect_git_tag(rest, raw_display);
+        }
+        "git" => {
+            return inspect_git(rest, raw_display, canonical_worktree, resolved_cwd);
+        }
+        "b4" => {
+            return inspect_b4(rest, raw_display, canonical_worktree, resolved_cwd);
+        }
+        "gh" => {
+            return inspect_gh(rest, raw_display);
+        }
+        "perl" => {
+            return inspect_perl(rest, raw_display);
+        }
+        "ruby" => {
+            return inspect_ruby(rest, raw_display);
+        }
+        "node" | "nodejs" => {
+            return inspect_node(rest, raw_display);
+        }
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            return inspect_awk(rest, raw_display);
+        }
+        name if is_python_binary(name) => {
+            return inspect_python(rest, raw_display);
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_shell_wrapper(
+    args: &[String],
+    inherited_env: &[(String, String)],
+    piped_in: bool,
+    has_stdin_redir: bool,
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    let mut has_c = false;
+    let mut saw_unknown_opt = false;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
+            i += 2;
+            continue;
+        }
+        if matches!(arg.as_str(), "--rcfile" | "--init-file") {
+            let Some(rc_path) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("shell option `{arg}` requires a file path"),
+                });
+            };
+            if rc_path != "/dev/null" {
+                return Err(forbidden(
+                    raw_display,
+                    arg,
+                    "loading external shell startup files via --rcfile/--init-file is forbidden for agents",
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(rc_path) = arg
+            .strip_prefix("--rcfile=")
+            .or_else(|| arg.strip_prefix("--init-file="))
+        {
+            if rc_path != "/dev/null" {
+                return Err(forbidden(
+                    raw_display,
+                    "--rcfile/--init-file",
+                    "loading external shell startup files via --rcfile/--init-file is forbidden for agents",
+                ));
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-c" {
+            has_c = true;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("--") {
+            let flags = &arg[1..];
+            let mut o_count = 0usize;
+            for ch in flags.chars() {
+                match ch {
+                    'c' => has_c = true,
+                    'o' | 'O' => o_count += 1,
+                    'a' | 'b' | 'e' | 'f' | 'h' | 'i' | 'k' | 'l' | 'm' | 'n' | 'p' | 'r' | 's'
+                    | 't' | 'u' | 'v' | 'x' | 'B' | 'C' | 'E' | 'H' | 'P' | 'T' | 'D' => {}
+                    _ => saw_unknown_opt = true,
+                }
+            }
+            i += 1 + o_count;
+            continue;
+        }
+        if arg.starts_with('+') && arg.len() > 1 && !arg.starts_with("++") {
+            let flags = &arg[1..];
+            let o_count = flags.chars().filter(|ch| matches!(ch, 'o' | 'O')).count();
+            i += 1 + o_count;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !matches!(
+                arg.as_str(),
+                "--login"
+                    | "--noprofile"
+                    | "--norc"
+                    | "--posix"
+                    | "--restricted"
+                    | "--noediting"
+                    | "--verbose"
+                    | "--debugger"
+            ) {
+                saw_unknown_opt = true;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    if has_c {
+        if saw_unknown_opt {
+            return Err(GuardrailViolation::InvalidCommand {
+                command: raw_display.to_owned(),
+                reason: "unrecognized shell option combined with -c cannot be verified safely"
+                    .to_owned(),
+            });
+        }
+        let Some(script) = args.get(i) else {
+            return Err(GuardrailViolation::InvalidCommand {
+                command: raw_display.to_owned(),
+                reason: "shell -c invocation missing command string".to_owned(),
+            });
+        };
+        return inspect_shell_string(
+            script,
+            inherited_env,
+            raw_display,
+            canonical_worktree,
+            resolved_cwd,
+            depth + 1,
+        );
+    }
+
+    // Reject piping or stdin redirection into an interactive shell (`echo ... | sh`,
+    // `bash <<< ...`, `sh < file`) because its executed commands cannot be statically verified.
+    if piped_in || has_stdin_redir {
+        return Err(forbidden(
+            raw_display,
+            "piped/redirected shell",
+            "piping or redirecting stdin into a shell interpreter bypasses command inspection",
+        ));
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_env_wrapper(
+    args: &[String],
+    inherited_env: &[(String, String)],
+    piped_in: bool,
+    has_stdin_redir: bool,
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    let mut env_pairs = inherited_env.to_vec();
+    let mut effective_cwd = resolved_cwd.to_path_buf();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "-S" || arg == "--split-string" {
+            let Some(split_str) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: "env -S/--split-string requires a command string".to_owned(),
+                });
+            };
+            return inspect_env_split_string(
+                split_str,
+                &args[i + 2..],
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                &effective_cwd,
+                depth,
+            );
+        }
+        if let Some(split_str) = arg.strip_prefix("--split-string=") {
+            return inspect_env_split_string(
+                split_str,
+                &args[i + 1..],
+                &env_pairs,
+                piped_in,
+                has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                &effective_cwd,
+                depth,
+            );
+        }
+        if arg == "-C" || arg == "--chdir" {
+            if let Some(dir) = args.get(i + 1) {
+                effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "env -C")?;
+                i += 2;
+                continue;
+            }
+            return Err(GuardrailViolation::InvalidCommand {
+                command: raw_display.to_owned(),
+                reason: "env -C requires a directory argument".to_owned(),
+            });
+        }
+        if let Some(dir) = arg
+            .strip_prefix("--chdir=")
+            .or_else(|| arg.strip_prefix("-C"))
+        {
+            if !dir.is_empty() {
+                effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "env -C")?;
+                i += 1;
+                continue;
+            }
+        }
+        if matches!(arg.as_str(), "-u" | "--unset" | "-a" | "--argv0") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut k = 0usize;
+            while k < chars.len() {
+                match chars[k] {
+                    'S' => {
+                        let rest_inline: String = chars[k + 1..].iter().collect();
+                        let (split_str, tail) = if !rest_inline.is_empty() {
+                            (Some(rest_inline.as_str()), &args[i + 1..])
+                        } else {
+                            let tail = if i + 2 <= args.len() {
+                                &args[i + 2..]
+                            } else {
+                                &[]
+                            };
+                            (args.get(i + 1).map(String::as_str), tail)
+                        };
+                        let Some(s) = split_str else {
+                            return Err(GuardrailViolation::InvalidCommand {
+                                command: raw_display.to_owned(),
+                                reason: "env -S requires a command string".to_owned(),
+                            });
+                        };
+                        return inspect_env_split_string(
+                            s,
+                            tail,
+                            &env_pairs,
+                            piped_in,
+                            has_stdin_redir,
+                            raw_display,
+                            canonical_worktree,
+                            &effective_cwd,
+                            depth,
+                        );
+                    }
+                    'C' => {
+                        let rest_inline: String = chars[k + 1..].iter().collect();
+                        let dir_opt = if !rest_inline.is_empty() {
+                            Some(rest_inline.as_str())
+                        } else {
+                            i += 1;
+                            args.get(i).map(String::as_str)
+                        };
+                        let Some(dir) = dir_opt else {
+                            return Err(GuardrailViolation::InvalidCommand {
+                                command: raw_display.to_owned(),
+                                reason: "env -C requires a directory argument".to_owned(),
+                            });
+                        };
+                        effective_cwd =
+                            check_flag_dir(canonical_worktree, &effective_cwd, dir, "env -C")?;
+                        break;
+                    }
+                    'u' | 'a' => {
+                        if k + 1 == chars.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {
+                        k += 1;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if let Some((k, v)) = split_env_assignment(arg) {
+            env_pairs.push((k.to_owned(), v.to_owned()));
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    inspect_argv(
+        &args[i..],
+        &env_pairs,
+        piped_in,
+        has_stdin_redir,
+        raw_display,
+        canonical_worktree,
+        &effective_cwd,
+        depth + 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_env_split_string(
+    split_str: &str,
+    trailing_args: &[String],
+    inherited_env: &[(String, String)],
+    piped_in: bool,
+    has_stdin_redir: bool,
+    raw_display: &str,
+    canonical_worktree: &Path,
+    effective_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    if depth > MAX_WRAP_DEPTH {
+        return Err(GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason: "env -S nesting exceeded maximum recursion depth".to_owned(),
+        });
+    }
+    let parsed =
+        tokenize_shell(split_str).map_err(|reason| GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason,
+        })?;
+    for sub in &parsed.substitutions {
+        inspect_shell_string(
+            sub,
+            inherited_env,
+            raw_display,
+            canonical_worktree,
+            effective_cwd,
+            depth + 1,
+        )?;
+    }
+
+    let mut combined_env = inherited_env.to_vec();
+    let mut combined_argv: Vec<String> = Vec::new();
+    for seg in &parsed.segments {
+        combined_env.extend(seg.env_vars.iter().cloned());
+        combined_argv.extend(seg.words.iter().cloned());
+    }
+    combined_argv.extend(trailing_args.iter().cloned());
+
+    inspect_env_wrapper(
+        &combined_argv,
+        &combined_env,
+        piped_in,
+        has_stdin_redir,
+        raw_display,
+        canonical_worktree,
+        effective_cwd,
+        depth + 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_exec_wrapper(
+    args: &[String],
+    inherited_env: &[(String, String)],
+    piped_in: bool,
+    has_stdin_redir: bool,
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    let mut j = 0usize;
+    while j < args.len() {
+        let arg = &args[j];
+        if arg == "--" {
+            j += 1;
+            break;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut k = 0usize;
+            while k < chars.len() {
+                if chars[k] == 'a' {
+                    if k + 1 == chars.len() {
+                        j += 1;
+                    }
+                    break;
+                }
+                k += 1;
+            }
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    inspect_argv(
+        &args[j..],
+        inherited_env,
+        piped_in,
+        has_stdin_redir,
+        raw_display,
+        canonical_worktree,
+        resolved_cwd,
+        depth + 1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_sudo_wrapper(
+    args: &[String],
+    inherited_env: &[(String, String)],
+    piped_in: bool,
+    has_stdin_redir: bool,
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    let mut env_pairs = inherited_env.to_vec();
+    let mut effective_cwd = resolved_cwd.to_path_buf();
+    let mut j = 0usize;
+
+    while j < args.len() {
+        let arg = &args[j];
+        if arg == "--" {
+            j += 1;
+            break;
+        }
+        if arg == "-D" || arg == "--chdir" {
+            let Some(dir) = args.get(j + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: "sudo -D/--chdir requires a directory argument".to_owned(),
+                });
+            };
+            effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "sudo -D")?;
+            j += 2;
+            continue;
+        }
+        if let Some(dir) = arg
+            .strip_prefix("--chdir=")
+            .or_else(|| arg.strip_prefix("-D"))
+        {
+            if !dir.is_empty() {
+                effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "sudo -D")?;
+                j += 1;
+                continue;
+            }
+        }
+        if arg == "-R" || arg == "--chroot" {
+            let Some(dir) = args.get(j + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: "sudo -R/--chroot requires a directory argument".to_owned(),
+                });
+            };
+            let _ = check_flag_dir(canonical_worktree, &effective_cwd, dir, "sudo -R")?;
+            j += 2;
+            continue;
+        }
+        if let Some(dir) = arg
+            .strip_prefix("--chroot=")
+            .or_else(|| arg.strip_prefix("-R"))
+        {
+            if !dir.is_empty() {
+                let _ = check_flag_dir(canonical_worktree, &effective_cwd, dir, "sudo -R")?;
+                j += 1;
+                continue;
+            }
+        }
+        if matches!(
+            arg.as_str(),
+            "-u" | "--user"
+                | "-g"
+                | "--group"
+                | "-C"
+                | "--close-from"
+                | "-p"
+                | "--prompt"
+                | "-r"
+                | "--role"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--command-timeout"
+                | "-U"
+                | "--other-user"
+                | "-h"
+                | "--host"
+        ) {
+            j += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            j += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut k = 0usize;
+            while k < chars.len() {
+                match chars[k] {
+                    'D' | 'R' => {
+                        let flag_name = if chars[k] == 'D' {
+                            "sudo -D"
+                        } else {
+                            "sudo -R"
+                        };
+                        let rest_inline: String = chars[k + 1..].iter().collect();
+                        let dir_opt = if !rest_inline.is_empty() {
+                            Some(rest_inline.as_str())
+                        } else {
+                            j += 1;
+                            args.get(j).map(String::as_str)
+                        };
+                        let Some(dir) = dir_opt else {
+                            return Err(GuardrailViolation::InvalidCommand {
+                                command: raw_display.to_owned(),
+                                reason: format!("{flag_name} requires a directory argument"),
+                            });
+                        };
+                        let resolved_dir =
+                            check_flag_dir(canonical_worktree, &effective_cwd, dir, flag_name)?;
+                        if chars[k] == 'D' {
+                            effective_cwd = resolved_dir;
+                        }
+                        break;
+                    }
+                    'u' | 'g' | 'C' | 'p' | 'r' | 't' | 'T' | 'U' | 'h' => {
+                        if k + 1 == chars.len() {
+                            j += 1;
+                        }
+                        break;
+                    }
+                    _ => k += 1,
+                }
+            }
+            j += 1;
+            continue;
+        }
+        if let Some((k, v)) = split_env_assignment(arg) {
+            env_pairs.push((k.to_owned(), v.to_owned()));
+            j += 1;
+            continue;
+        }
+        break;
+    }
+
+    inspect_argv(
+        &args[j..],
+        &env_pairs,
+        piped_in,
+        has_stdin_redir,
+        raw_display,
+        canonical_worktree,
+        &effective_cwd,
+        depth + 1,
+    )
+}
+
+fn inspect_find(
+    args: &[String],
+    inherited_env: &[(String, String)],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    depth: usize,
+) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            let start = i + 1;
+            let mut end = start;
+            while end < args.len() && !matches!(args[end].as_str(), ";" | "+") {
+                end += 1;
+            }
+            if start >= end || end >= args.len() {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("find {arg} is missing command or terminator (`;` or `+`)"),
+                });
+            }
+            inspect_argv(
+                &args[start..end],
+                inherited_env,
+                false,
+                false,
+                raw_display,
+                canonical_worktree,
+                resolved_cwd,
+                depth + 1,
+            )?;
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn is_python_binary(name: &str) -> bool {
+    name == "python"
+        || name == "python2"
+        || name == "python3"
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn inspect_python(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" || arg == "-" {
+            break;
+        }
+        if matches!(arg.as_str(), "-m" | "-W" | "-X" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--check-hash-based-pycs=") {
+            i += 1;
+            continue;
+        }
+        if arg == "-c" {
+            return Err(forbidden(
+                raw_display,
+                "python -c",
+                "inline Python execution via -c is forbidden for agents",
+            ));
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            for (idx, &ch) in chars.iter().enumerate() {
+                if ch == 'c' {
+                    return Err(forbidden(
+                        raw_display,
+                        "python -c",
+                        "inline Python execution via -c is forbidden for agents",
+                    ));
+                }
+                if matches!(ch, 'm' | 'W' | 'X') {
+                    if idx + 1 == chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn inspect_perl(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        // Note: `-i`, `-0`, and `-x` only accept optional *attached* values in perl
+        // (e.g. `-i.bak`, `-0777`), never a separate argv token.
+        if matches!(arg.as_str(), "-I" | "-M" | "-m" | "-F") {
+            i += 2;
+            continue;
+        }
+        if arg == "-e" || arg == "-E" {
+            return Err(forbidden(
+                raw_display,
+                "perl -e",
+                "inline Perl execution via -e/-E is forbidden for agents",
+            ));
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            for (idx, &ch) in chars.iter().enumerate() {
+                if ch == 'e' || ch == 'E' {
+                    return Err(forbidden(
+                        raw_display,
+                        "perl -e",
+                        "inline Perl execution via -e/-E is forbidden for agents",
+                    ));
+                }
+                if matches!(ch, 'I' | 'M' | 'm' | 'F') {
+                    if idx + 1 == chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                if matches!(ch, 'x' | 'i' | '0') {
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn inspect_ruby(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        // Note: `-i`, `-0`, and `-x` only accept optional *attached* values in ruby.
+        if matches!(arg.as_str(), "-I" | "-r" | "-C" | "-E" | "-F") {
+            i += 2;
+            continue;
+        }
+        if arg == "-e" {
+            return Err(forbidden(
+                raw_display,
+                "ruby -e",
+                "inline Ruby execution via -e is forbidden for agents",
+            ));
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            for (idx, &ch) in chars.iter().enumerate() {
+                if ch == 'e' {
+                    return Err(forbidden(
+                        raw_display,
+                        "ruby -e",
+                        "inline Ruby execution via -e is forbidden for agents",
+                    ));
+                }
+                if matches!(ch, 'I' | 'r' | 'C' | 'E' | 'F') {
+                    if idx + 1 == chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+                if matches!(ch, 'x' | 'i' | '0') {
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn inspect_node(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    const KNOWN_BOOL_LONG_OPTS: &[&str] = &[
+        "--check",
+        "--version",
+        "--help",
+        "--test",
+        "--watch",
+        "--no-warnings",
+        "--no-deprecation",
+        "--throw-deprecation",
+        "--trace-warnings",
+        "--trace-deprecation",
+        "--pending-deprecation",
+        "--preserve-symlinks",
+        "--preserve-symlinks-main",
+        "--expose-gc",
+        "--interactive",
+        "--zero-fill-buffers",
+        "--frozen-intrinsics",
+        "--disallow-code-generation-from-strings",
+        "--experimental-modules",
+        "--experimental-vm-modules",
+        "--experimental-wasm-modules",
+        "--experimental-strip-types",
+        "--enable-source-maps",
+        "--strict",
+        "--use-strict",
+    ];
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "-e" | "--eval" | "-p" | "--print")
+            || arg.starts_with("--eval=")
+            || arg.starts_with("--print=")
+        {
+            return Err(forbidden(
+                raw_display,
+                "node -e/-p",
+                "inline Node.js execution via -e/--eval/-p/--print is forbidden for agents",
+            ));
+        }
+        if matches!(
+            arg.as_str(),
+            "-r" | "--require" | "--loader" | "--import" | "-C" | "--conditions"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--require=")
+            || arg.starts_with("--loader=")
+            || arg.starts_with("--import=")
+            || arg.starts_with("--conditions=")
+        {
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            for (idx, &ch) in chars.iter().enumerate() {
+                if ch == 'e' || ch == 'p' {
+                    return Err(forbidden(
+                        raw_display,
+                        "node -e/-p",
+                        "inline Node.js execution via -e/-p is forbidden for agents",
+                    ));
+                }
+                if matches!(ch, 'r' | 'C') {
+                    if idx + 1 == chars.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=')
+                && !KNOWN_BOOL_LONG_OPTS.contains(&arg.as_str())
+                && args.get(i + 1).is_some_and(|next| !next.starts_with('-'))
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn inspect_awk(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    for arg in args {
+        let compact: String = arg
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact.contains("system(") {
+            return Err(forbidden(
+                raw_display,
+                "awk system()",
+                "calling system() from awk is forbidden for agents",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_dangerous_env(
+    env_pairs: &[(String, String)],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+) -> Result<(), GuardrailViolation> {
+    let mut indexed_keys: HashMap<usize, String> = HashMap::new();
+    let mut indexed_vals: HashMap<usize, String> = HashMap::new();
+
+    for (key, value) in env_pairs {
+        match key.as_str() {
+            "GIT_CONFIG" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_EXEC_PATH"
+            | "GIT_SSH" | "GIT_SSH_COMMAND" | "GIT_ASKPASS" | "SSH_ASKPASS" => {
+                return Err(forbidden(
+                    raw_display,
+                    key,
+                    &format!("overriding {key} in agent commands is forbidden"),
+                ));
+            }
+            "GIT_DIR" | "GIT_WORK_TREE" | "GIT_COMMON_DIR" => {
+                let _ = check_flag_dir(canonical_worktree, resolved_cwd, value, key)?;
+            }
+            "GIT_CONFIG_PARAMETERS" => {
+                let lower = value.to_ascii_lowercase();
+                for token in value.split([' ', '\t', '\'']) {
+                    let trimmed = token.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (ck, cv_opt) = match trimmed.split_once('=') {
+                        Some((k, v)) => (k.trim(), Some(v.trim())),
+                        None => (trimmed, None),
+                    };
+                    if is_always_forbidden_git_config_key(ck) {
+                        return Err(forbidden(
+                            raw_display,
+                            "GIT_CONFIG_PARAMETERS",
+                            &format!(
+                                "overriding git config `{ck}` via GIT_CONFIG_PARAMETERS is forbidden"
+                            ),
+                        ));
+                    }
+                    if is_gpgsign_git_config_key(ck) {
+                        let truthy = cv_opt.is_none_or(is_git_bool_truthy);
+                        if truthy {
+                            return Err(forbidden(
+                                raw_display,
+                                "git commit.gpgsign",
+                                "enabling gpgsign via GIT_CONFIG_PARAMETERS is forbidden for agents",
+                            ));
+                        }
+                    }
+                }
+                if lower.contains("alias.") {
+                    return Err(forbidden(
+                        raw_display,
+                        "git alias override",
+                        "defining git aliases via GIT_CONFIG_PARAMETERS is forbidden for agents",
+                    ));
+                }
+            }
+            _ => {
+                if let Some(idx_str) = key.strip_prefix("GIT_CONFIG_KEY_") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        indexed_keys.insert(idx, value.clone());
+                    }
+                } else if let Some(idx_str) = key.strip_prefix("GIT_CONFIG_VALUE_") {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        indexed_vals.insert(idx, value.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, cfg_key) in indexed_keys {
+        let trimmed = cfg_key.trim();
+        if is_always_forbidden_git_config_key(trimmed) {
+            return Err(forbidden(
+                raw_display,
+                "GIT_CONFIG_*",
+                &format!("overriding git config `{trimmed}` via GIT_CONFIG_* is forbidden"),
+            ));
+        }
+        if is_gpgsign_git_config_key(trimmed) {
+            let cfg_val = indexed_vals.get(&idx).map(String::as_str).unwrap_or("true");
+            if is_git_bool_truthy(cfg_val) {
+                return Err(forbidden(
+                    raw_display,
+                    "git commit.gpgsign",
+                    "enabling gpgsign via GIT_CONFIG_* environment variables is forbidden for agents",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_gpgsign_git_config_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "commit.gpgsign" | "tag.gpgsign")
+}
+
+fn is_always_forbidden_git_config_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.starts_with("alias.")
+        || lower.starts_with("includeif.")
+        || lower.starts_with("credential.")
+        || lower.starts_with("sendemail.")
+        || lower.starts_with("gpg.")
+        || lower.starts_with("filter.")
+        || matches!(
+            lower.as_str(),
+            "core.hookspath"
+                | "core.editor"
+                | "core.pager"
+                | "core.fsmonitor"
+                | "core.sshcommand"
+                | "include.path"
+                | "diff.external"
+        )
+}
+
+fn inspect_git(
+    args: &[String],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+) -> Result<(), GuardrailViolation> {
+    let mut effective_cwd = resolved_cwd.to_path_buf();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "-C" {
+            if let Some(dir) = args.get(i + 1) {
+                effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "git -C")?;
+                i += 2;
+                continue;
+            }
+            return Err(GuardrailViolation::InvalidCommand {
+                command: raw_display.to_owned(),
+                reason: "git -C requires a directory argument".to_owned(),
+            });
+        }
+        if let Some(dir) = arg.strip_prefix("-C") {
+            if !dir.is_empty() {
+                effective_cwd = check_flag_dir(canonical_worktree, &effective_cwd, dir, "git -C")?;
+                i += 1;
+                continue;
+            }
+        }
+        if arg == "-c" {
+            if let Some(kv) = args.get(i + 1) {
+                check_git_config_override(kv, raw_display)?;
+                i += 2;
+                continue;
+            }
+            return Err(GuardrailViolation::InvalidCommand {
+                command: raw_display.to_owned(),
+                reason: "git -c requires a key=value argument".to_owned(),
+            });
+        }
+        if let Some(kv) = arg.strip_prefix("-c") {
+            if !kv.is_empty() {
+                check_git_config_override(kv, raw_display)?;
+                i += 1;
+                continue;
+            }
+        }
+        if arg == "--exec-path" || arg.starts_with("--exec-path=") {
+            return Err(forbidden(
+                raw_display,
+                "git --exec-path",
+                "overriding git --exec-path is forbidden for agents",
+            ));
+        }
+        if arg == "--git-dir" || arg == "--work-tree" {
+            if let Some(dir) = args.get(i + 1) {
+                let _ = check_flag_dir(canonical_worktree, &effective_cwd, dir, arg)?;
+                i += 2;
+                continue;
+            }
+        }
+        if let Some(dir) = arg
+            .strip_prefix("--git-dir=")
+            .or_else(|| arg.strip_prefix("--work-tree="))
+        {
+            let _ = check_flag_dir(canonical_worktree, &effective_cwd, dir, arg)?;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--namespace" | "--super-prefix" | "--config-env"
+        ) {
+            if arg == "--config-env" {
+                if let Some(spec) = args.get(i + 1) {
+                    check_git_config_env_spec(spec, raw_display)?;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("--config-env=") {
+            check_git_config_env_spec(spec, raw_display)?;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    let Some(subcmd) = args.get(i) else {
+        return Ok(());
+    };
+    let sub_args = &args[i + 1..];
+
+    match subcmd.as_str() {
+        "send-email" => Err(forbidden(
+            raw_display,
+            "git send-email",
+            "outbound email sending via git send-email is forbidden for agents",
+        )),
+        "push" => Err(forbidden(
+            raw_display,
+            "git push",
+            "pushing commits via git push is forbidden for agents",
+        )),
+        "send-pack" => Err(forbidden(
+            raw_display,
+            "git send-pack",
+            "pushing objects via git send-pack is forbidden for agents",
+        )),
+        "http-push" => Err(forbidden(
+            raw_display,
+            "git http-push",
+            "pushing objects via git http-push is forbidden for agents",
+        )),
+        "imap-send" => Err(forbidden(
+            raw_display,
+            "git imap-send",
+            "sending emails via git imap-send is forbidden for agents",
+        )),
+        "config" => inspect_git_config(sub_args, raw_display, canonical_worktree, &effective_cwd),
+        "commit" => inspect_git_commit(sub_args, raw_display),
+        "tag" => inspect_git_tag(sub_args, raw_display),
+        "merge" | "rebase" | "am" | "commit-tree" | "cherry-pick" | "revert" => {
+            inspect_git_gpg_sign_flags(sub_args, subcmd, raw_display)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_git_config_env_spec(spec: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
+    let cfg_key = spec.split_once('=').map(|(k, _)| k).unwrap_or(spec).trim();
+    if is_gpgsign_git_config_key(cfg_key) || is_always_forbidden_git_config_key(cfg_key) {
+        return Err(forbidden(
+            raw_display,
+            "git --config-env",
+            &format!("overriding git config `{cfg_key}` via --config-env is forbidden for agents"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_git_config_override(kv: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
+    let (key, val_opt) = match kv.split_once('=') {
+        Some((k, v)) => (k.trim(), Some(v.trim())),
+        None => (kv.trim(), None),
+    };
+    if is_gpgsign_git_config_key(key) {
+        let truthy = match val_opt {
+            None => true,
+            Some(v) => is_git_bool_truthy(v),
+        };
+        if truthy {
+            return Err(forbidden(
+                raw_display,
+                "git -c commit.gpgsign=true",
+                "enabling GPG signing via git -c is forbidden for agents",
+            ));
+        }
+    }
+    if is_always_forbidden_git_config_key(key) {
+        return Err(forbidden(
+            raw_display,
+            "git -c",
+            &format!("overriding git config `{key}` via -c is forbidden for agents"),
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_git_config(
+    args: &[String],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    effective_cwd: &Path,
+) -> Result<(), GuardrailViolation> {
+    let mut read_only = false;
+    let mut positional_count = 0usize;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            positional_count += args.len() - (i + 1);
+            break;
+        }
+        if matches!(
+            arg.as_str(),
+            "--add"
+                | "--replace-all"
+                | "--unset"
+                | "--unset-all"
+                | "--rename-section"
+                | "--remove-section"
+                | "--edit"
+                | "-e"
+        ) {
+            return Err(forbidden(
+                raw_display,
+                "git config write",
+                "mutating git configuration is forbidden for agents",
+            ));
+        }
+        if matches!(
+            arg.as_str(),
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--list" | "-l"
+        ) {
+            read_only = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-f" || arg == "--file" {
+            if let Some(file) = args.get(i + 1) {
+                let _ = check_flag_dir(canonical_worktree, effective_cwd, file, "git config -f")?;
+                i += 2;
+                continue;
+            }
+        }
+        if let Some(file) = arg
+            .strip_prefix("--file=")
+            .or_else(|| arg.strip_prefix("-f"))
+        {
+            if !file.is_empty() {
+                let _ = check_flag_dir(canonical_worktree, effective_cwd, file, "git config -f")?;
+                i += 1;
+                continue;
+            }
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        if positional_count == 0
+            && matches!(
+                arg.as_str(),
+                "set" | "unset" | "rename-section" | "remove-section" | "edit"
+            )
+        {
+            return Err(forbidden(
+                raw_display,
+                "git config write",
+                "mutating git configuration is forbidden for agents",
+            ));
+        }
+        if positional_count == 0 && matches!(arg.as_str(), "get" | "list") {
+            read_only = true;
+        }
+        positional_count += 1;
+        i += 1;
+    }
+
+    if !read_only && positional_count >= 2 {
+        return Err(forbidden(
+            raw_display,
+            "git config write",
+            "mutating git configuration is forbidden for agents",
+        ));
+    }
+    Ok(())
+}
+
+fn is_gpg_sign_long_opt(arg: &str) -> bool {
+    let name = arg.split_once('=').map(|(k, _)| k).unwrap_or(arg);
+    name.starts_with("--gpg-s") && "--gpg-sign".starts_with(name)
+}
+
+fn is_signoff_long_opt(arg: &str) -> bool {
+    !arg.contains('=') && arg.starts_with("--signo") && "--signoff".starts_with(arg)
+}
+
+fn inspect_git_gpg_sign_flags(
+    args: &[String],
+    subcmd: &str,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let s_is_signoff = matches!(subcmd, "cherry-pick" | "revert" | "am");
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if is_gpg_sign_long_opt(arg) {
+            return Err(forbidden(
+                raw_display,
+                &format!("git {subcmd} --gpg-sign"),
+                "GPG-signed git operations are forbidden for agents",
+            ));
+        }
+        if s_is_signoff && is_signoff_long_opt(arg) {
+            return Err(forbidden(
+                raw_display,
+                &format!("git {subcmd} --signoff"),
+                "agent-authored Signed-off-by via --signoff is forbidden",
+            ));
+        }
+        if matches!(arg.as_str(), "-m" | "--message" | "-F" | "--file")
+            || (!s_is_signoff && matches!(arg.as_str(), "-s" | "--strategy"))
+            || (s_is_signoff && arg == "--strategy")
+        {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                if ch == 'S' {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("git {subcmd} -S"),
+                        "GPG-signed git operations are forbidden for agents",
+                    ));
+                }
+                if s_is_signoff && ch == 's' {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("git {subcmd} -s"),
+                        "agent-authored Signed-off-by via -s is forbidden",
+                    ));
+                }
+                if matches!(ch, 'm' | 'F' | 'X') || (!s_is_signoff && ch == 's') {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn inspect_git_tag(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if is_gpg_sign_long_opt(arg)
+            || arg == "--sign"
+            || arg == "--local-user"
+            || arg.starts_with("--local-user=")
+        {
+            return Err(forbidden(
+                raw_display,
+                "git tag -s",
+                "GPG-signed tags are forbidden for agents",
+            ));
+        }
+        if matches!(arg.as_str(), "-m" | "-F" | "--file") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                if ch == 's' || ch == 'u' {
+                    return Err(forbidden(
+                        raw_display,
+                        "git tag -s",
+                        "GPG-signed tags are forbidden for agents",
+                    ));
+                }
+                if matches!(ch, 'm' | 'F') {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn inspect_git_commit(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            // Everything after `--` is a pathspec, not an option.
+            break;
+        }
+        if is_gpg_sign_long_opt(arg) {
+            return Err(forbidden(
+                raw_display,
+                "git commit --gpg-sign",
+                "GPG-signed commits are forbidden for agents",
+            ));
+        }
+        if is_signoff_long_opt(arg) {
+            return Err(forbidden(
+                raw_display,
+                "git commit --signoff",
+                "agent-authored Signed-off-by via --signoff is forbidden",
+            ));
+        }
+        if arg == "--trailer" {
+            if let Some(val) = args.get(i + 1) {
+                if let Some(key) = restricted_trailer_key(val) {
+                    return Err(forbidden(
+                        raw_display,
+                        "git commit --trailer",
+                        &format!("passing restricted `{key}` trailer via git commit is forbidden"),
+                    ));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--trailer=") {
+            if let Some(key) = restricted_trailer_key(val) {
+                return Err(forbidden(
+                    raw_display,
+                    "git commit --trailer",
+                    &format!("passing restricted `{key}` trailer via git commit is forbidden"),
+                ));
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-m" | "--message"
+                | "-F"
+                | "--file"
+                | "-C"
+                | "--reuse-message"
+                | "-c"
+                | "--reedit-message"
+                | "-t"
+                | "--template"
+                | "--author"
+                | "--date"
+                | "--cleanup"
+                | "--fixup"
+                | "--squash"
+                | "--pathspec-from-file"
+                | "--untracked-files"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            // Parse combined short options (e.g. `-aSm`, `-sS`, `-as`).
+            // Once a value-consuming short option (`m`, `F`, `C`, `c`, `t`, `u`) is
+            // reached, the remainder of the token is its option argument, not flags.
+            for ch in arg[1..].chars() {
+                if ch == 'S' {
+                    return Err(forbidden(
+                        raw_display,
+                        "git commit -S",
+                        "GPG-signed commits are forbidden for agents",
+                    ));
+                }
+                if ch == 's' {
+                    return Err(forbidden(
+                        raw_display,
+                        "git commit -s",
+                        "agent-authored Signed-off-by via -s is forbidden",
+                    ));
+                }
+                if matches!(ch, 'm' | 'F' | 'C' | 'c' | 't' | 'u') {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn inspect_b4(
+    args: &[String],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if arg == "-c" || arg == "--config" || arg == "--web-endpoint" {
+            i += 2;
+            continue;
+        }
+        if arg == "-C" || arg == "--chdir" {
+            let Some(dir) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: "b4 -C/--chdir requires a directory argument".to_owned(),
+                });
+            };
+            let _ = check_flag_dir(canonical_worktree, resolved_cwd, dir, "b4 -C")?;
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = arg
+            .strip_prefix("--chdir=")
+            .or_else(|| arg.strip_prefix("-C"))
+        {
+            if !dir.is_empty() {
+                let _ = check_flag_dir(canonical_worktree, resolved_cwd, dir, "b4 -C")?;
+                i += 1;
+                continue;
+            }
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if matches!(args.get(i).map(String::as_str), Some("send")) {
+        return Err(forbidden(
+            raw_display,
+            "b4 send",
+            "outbound mailing list submission via b4 send is forbidden for agents",
+        ));
+    }
+    Ok(())
+}
+
+fn inspect_gh(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(arg.as_str(), "-R" | "--repo" | "--hostname") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    match args.get(i).map(String::as_str) {
+        Some("pr") => {
+            i += 1;
+            while i < args.len() {
+                let arg = &args[i];
+                if arg == "--" {
+                    i += 1;
+                    break;
+                }
+                if matches!(arg.as_str(), "-R" | "--repo") {
+                    i += 2;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            match args.get(i).map(String::as_str) {
+                Some(action @ ("review" | "merge" | "comment" | "close" | "edit" | "create")) => {
+                    Err(forbidden(
+                        raw_display,
+                        &format!("gh pr {action}"),
+                        &format!(
+                            "mutating GitHub PRs via `gh pr {action}` is forbidden for agents"
+                        ),
+                    ))
+                }
+                _ => Ok(()),
+            }
+        }
+        Some("api") => inspect_gh_api(&args[i + 1..], raw_display),
+        _ => Ok(()),
+    }
+}
+
+fn inspect_gh_api(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    let mut explicit_method: Option<String> = None;
+    let mut has_body_flag = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == "-X" || arg == "--method" {
+            if let Some(m) = args.get(i + 1) {
+                explicit_method = Some(m.trim().to_ascii_uppercase());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(m) = arg
+            .strip_prefix("--method=")
+            .or_else(|| arg.strip_prefix("-X"))
+        {
+            if !m.is_empty() {
+                explicit_method = Some(m.trim().to_ascii_uppercase());
+                i += 1;
+                continue;
+            }
+        }
+        if arg == "--input" || arg.starts_with("--input=") {
+            return Err(forbidden(
+                raw_display,
+                "gh api --input",
+                "sending request bodies via `gh api --input` is forbidden for agents",
+            ));
+        }
+        if matches!(arg.as_str(), "-f" | "-F" | "--field" | "--raw-field") {
+            has_body_flag = true;
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--field=")
+            || arg.starts_with("--raw-field=")
+            || (arg.starts_with("-f") && arg.len() > 2)
+            || (arg.starts_with("-F") && arg.len() > 2)
+        {
+            has_body_flag = true;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    if let Some(method) = explicit_method.as_deref() {
+        if !matches!(method, "GET" | "HEAD") {
+            return Err(forbidden(
+                raw_display,
+                &format!("gh api -X {method}"),
+                "mutating GitHub API requests are forbidden for agents",
+            ));
+        }
+        return Ok(());
+    }
+
+    if has_body_flag {
+        return Err(forbidden(
+            raw_display,
+            "gh api -f/-F",
+            "`gh api` with fields defaults to POST and is forbidden for agents without explicit -X GET/HEAD",
+        ));
+    }
+
+    Ok(())
+}
+
+fn check_flag_dir(
+    canonical_worktree: &Path,
+    base_dir: &Path,
+    raw_dir: &str,
+    flag_label: &str,
+) -> Result<PathBuf, GuardrailViolation> {
+    if raw_dir.starts_with('~') || raw_dir.contains('$') {
+        return Err(GuardrailViolation::PathEscape {
+            requested: raw_dir.to_owned(),
+            resolved: raw_dir.to_owned(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: format!("{flag_label} uses unexpanded path expression"),
+        });
+    }
+    ensure_confined_path(canonical_worktree, base_dir, Path::new(raw_dir))
+}
+
+fn executable_basename(raw: &str) -> String {
+    let trimmed = raw.trim();
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn is_git_bool_truthy(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    !matches!(lower.as_str(), "false" | "0" | "no" | "off" | "")
+}
+
+fn split_env_assignment(token: &str) -> Option<(&str, &str)> {
+    let (name, value) = token.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((name, value))
+}
+
+fn forbidden(command: &str, matched_rule: &str, reason: &str) -> GuardrailViolation {
+    GuardrailViolation::ForbiddenCommand {
+        command: command.to_owned(),
+        matched_rule: matched_rule.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedSegment {
+    env_vars: Vec<(String, String)>,
+    words: Vec<String>,
+    piped_in: bool,
+    has_stdin_redir: bool,
+}
+
+#[derive(Debug, Default)]
+struct TokenizedShell {
+    segments: Vec<ParsedSegment>,
+    substitutions: Vec<String>,
+}
+
+/// Tokenizes a POSIX-like shell command string into chained command segments
+/// while decoding ANSI-C `$'...'` quotes, extracting `$(...)` and backtick
+/// command substitutions, stripping redirections (including `&>` / `&>>`), and
+/// tracking piped / stdin-redirected segments.
+fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    let mut out = TokenizedShell::default();
+    let mut current_words: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut skip_next_redir_target = false;
+    let mut cur_seg_piped_in = false;
+    let mut cur_seg_stdin_redir = false;
+
+    let flush_word = |words: &mut Vec<String>,
+                      word: &mut String,
+                      in_word_flag: &mut bool,
+                      skip_redir: &mut bool| {
+        if *in_word_flag {
+            if *skip_redir {
+                *skip_redir = false;
+            } else {
+                words.push(std::mem::take(word));
+            }
+            word.clear();
+            *in_word_flag = false;
+        }
+    };
+
+    let flush_segment = |out: &mut TokenizedShell,
+                         words: &mut Vec<String>,
+                         piped_in: &mut bool,
+                         stdin_redir: &mut bool,
+                         upcoming_piped: bool| {
+        if !words.is_empty() {
+            let mut seg = ParsedSegment {
+                piped_in: *piped_in,
+                has_stdin_redir: *stdin_redir,
+                ..ParsedSegment::default()
+            };
+            let drained = std::mem::take(words);
+            let mut started_cmd = false;
+            for w in drained {
+                if !started_cmd && split_env_assignment(&w).is_some() {
+                    if let Some((k, v)) = split_env_assignment(&w) {
+                        seg.env_vars.push((k.to_owned(), v.to_owned()));
+                    }
+                } else {
+                    started_cmd = true;
+                    seg.words.push(w);
+                }
+            }
+            out.segments.push(seg);
+        }
+        *piped_in = upcoming_piped;
+        *stdin_redir = false;
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            ' ' | '\t' | '\r' => {
+                flush_word(
+                    &mut current_words,
+                    &mut current_word,
+                    &mut in_word,
+                    &mut skip_next_redir_target,
+                );
+                i += 1;
+            }
+            '#' if !in_word => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '\n' | ';' => {
+                flush_word(
+                    &mut current_words,
+                    &mut current_word,
+                    &mut in_word,
+                    &mut skip_next_redir_target,
+                );
+                flush_segment(
+                    &mut out,
+                    &mut current_words,
+                    &mut cur_seg_piped_in,
+                    &mut cur_seg_stdin_redir,
+                    false,
+                );
+                skip_next_redir_target = false;
+                if ch == ';' && chars.get(i + 1) == Some(&';') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '(' | ')' => {
+                flush_word(
+                    &mut current_words,
+                    &mut current_word,
+                    &mut in_word,
+                    &mut skip_next_redir_target,
+                );
+                flush_segment(
+                    &mut out,
+                    &mut current_words,
+                    &mut cur_seg_piped_in,
+                    &mut cur_seg_stdin_redir,
+                    false,
+                );
+                skip_next_redir_target = false;
+                i += 1;
+            }
+            '{' | '}'
+                if !in_word
+                    && chars.get(i + 1).is_none_or(|c| {
+                        matches!(*c, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | ')')
+                    }) =>
+            {
+                // Treat `{` and `}` as command-group delimiters only when standalone
+                // reserved words so `{}` in `find ... -exec ... {} +` stays intact.
+                flush_segment(
+                    &mut out,
+                    &mut current_words,
+                    &mut cur_seg_piped_in,
+                    &mut cur_seg_stdin_redir,
+                    false,
+                );
+                skip_next_redir_target = false;
+                i += 1;
+            }
+            '&' => {
+                // Recognize bash `&>` and `&>>` redirections (NOT background `&` operator).
+                if chars.get(i + 1) == Some(&'>') {
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                    );
+                    if chars.get(i + 2) == Some(&'>') {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                    skip_next_redir_target = true;
+                } else {
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                    );
+                    flush_segment(
+                        &mut out,
+                        &mut current_words,
+                        &mut cur_seg_piped_in,
+                        &mut cur_seg_stdin_redir,
+                        false,
+                    );
+                    skip_next_redir_target = false;
+                    if chars.get(i + 1) == Some(&'&') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            '|' => {
+                flush_word(
+                    &mut current_words,
+                    &mut current_word,
+                    &mut in_word,
+                    &mut skip_next_redir_target,
+                );
+                let is_pipe = chars.get(i + 1) != Some(&'|');
+                flush_segment(
+                    &mut out,
+                    &mut current_words,
+                    &mut cur_seg_piped_in,
+                    &mut cur_seg_stdin_redir,
+                    is_pipe,
+                );
+                skip_next_redir_target = false;
+                if matches!(chars.get(i + 1), Some('|' | '&')) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '>' | '<' => {
+                if in_word
+                    && !current_word.is_empty()
+                    && current_word.chars().all(|c| c.is_ascii_digit())
+                {
+                    current_word.clear();
+                    in_word = false;
+                } else {
+                    flush_word(
+                        &mut current_words,
+                        &mut current_word,
+                        &mut in_word,
+                        &mut skip_next_redir_target,
+                    );
+                }
+                if ch == '<' {
+                    cur_seg_stdin_redir = true;
+                }
+                if ch == '<' && chars.get(i + 1) == Some(&'<') {
+                    if chars.get(i + 2) == Some(&'<') {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                } else if (ch == '>' && chars.get(i + 1) == Some(&'>'))
+                    || matches!(chars.get(i + 1), Some('&'))
+                    || (ch == '<' && chars.get(i + 1) == Some(&'>'))
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                skip_next_redir_target = true;
+            }
+            '$' if chars.get(i + 1) == Some(&'\'') => {
+                in_word = true;
+                let (decoded, next_idx) = decode_ansi_c_quote(&chars, i)?;
+                current_word.push_str(&decoded);
+                i = next_idx;
+            }
+            '\'' => {
+                in_word = true;
+                i += 1;
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    current_word.push(chars[i]);
+                    i += 1;
+                }
+                if !closed {
+                    return Err("unclosed single quote".to_owned());
+                }
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                let mut closed = false;
+                while i < chars.len() {
+                    match chars[i] {
+                        '"' => {
+                            closed = true;
+                            i += 1;
+                            break;
+                        }
+                        '\\' => {
+                            let Some(&next) = chars.get(i + 1) else {
+                                return Err("dangling backslash inside double quotes".to_owned());
+                            };
+                            if next == '\n' {
+                                i += 2;
+                            } else if matches!(next, '"' | '\\' | '$' | '`') {
+                                current_word.push(next);
+                                i += 2;
+                            } else {
+                                current_word.push('\\');
+                                current_word.push(next);
+                                i += 2;
+                            }
+                        }
+                        '$' if chars.get(i + 1) == Some(&'(') => {
+                            let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
+                            out.substitutions.push(sub);
+                            current_word.push_str("$(...)");
+                            i = next_idx;
+                        }
+                        '`' => {
+                            let (sub, next_idx) = extract_backtick(&chars, i)?;
+                            out.substitutions.push(sub);
+                            current_word.push_str("`...`");
+                            i = next_idx;
+                        }
+                        other => {
+                            current_word.push(other);
+                            i += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return Err("unclosed double quote".to_owned());
+                }
+            }
+            '\\' => {
+                let Some(&next) = chars.get(i + 1) else {
+                    return Err("dangling trailing backslash".to_owned());
+                };
+                if next == '\n' {
+                    i += 2;
+                } else {
+                    in_word = true;
+                    current_word.push(next);
+                    i += 2;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                in_word = true;
+                let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
+                out.substitutions.push(sub);
+                current_word.push_str("$(...)");
+                i = next_idx;
+            }
+            '`' => {
+                in_word = true;
+                let (sub, next_idx) = extract_backtick(&chars, i)?;
+                out.substitutions.push(sub);
+                current_word.push_str("`...`");
+                i = next_idx;
+            }
+            other => {
+                in_word = true;
+                current_word.push(other);
+                i += 1;
+            }
+        }
+    }
+
+    flush_word(
+        &mut current_words,
+        &mut current_word,
+        &mut in_word,
+        &mut skip_next_redir_target,
+    );
+    flush_segment(
+        &mut out,
+        &mut current_words,
+        &mut cur_seg_piped_in,
+        &mut cur_seg_stdin_redir,
+        false,
+    );
+    Ok(out)
+}
+
+/// Decodes bash/zsh ANSI-C quoting `$'...'`, including hex (`\xHH`), Unicode
+/// (`\uHHHH`, `\UHHHHHHHH`), octal (`\NNN`), and standard escape sequences.
+fn decode_ansi_c_quote(chars: &[char], start: usize) -> Result<(String, usize), String> {
+    let mut i = start + 2; // skip `$'`
+    let mut out = String::new();
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\'' {
+            return Ok((out, i + 1));
+        }
+        if ch == '\\' {
+            let Some(&esc) = chars.get(i + 1) else {
+                return Err("dangling escape inside ANSI-C quote `$'...'`".to_owned());
+            };
+            match esc {
+                'a' => {
+                    out.push('\x07');
+                    i += 2;
+                }
+                'b' => {
+                    out.push('\x08');
+                    i += 2;
+                }
+                'e' | 'E' => {
+                    out.push('\x1b');
+                    i += 2;
+                }
+                'f' => {
+                    out.push('\x0c');
+                    i += 2;
+                }
+                'n' => {
+                    out.push('\n');
+                    i += 2;
+                }
+                'r' => {
+                    out.push('\r');
+                    i += 2;
+                }
+                't' => {
+                    out.push('\t');
+                    i += 2;
+                }
+                'v' => {
+                    out.push('\x0b');
+                    i += 2;
+                }
+                '\\' => {
+                    out.push('\\');
+                    i += 2;
+                }
+                '\'' => {
+                    out.push('\'');
+                    i += 2;
+                }
+                '"' => {
+                    out.push('"');
+                    i += 2;
+                }
+                '?' => {
+                    out.push('?');
+                    i += 2;
+                }
+                'x' => {
+                    let (val, consumed) = parse_radix_digits(&chars[i + 2..], 16, 2)
+                        .ok_or_else(|| "invalid hex escape in ANSI-C quote".to_owned())?;
+                    let c = char::from_u32(val)
+                        .ok_or_else(|| "invalid scalar value in ANSI-C hex escape".to_owned())?;
+                    out.push(c);
+                    i += 2 + consumed;
+                }
+                'u' => {
+                    let (val, consumed) = parse_radix_digits(&chars[i + 2..], 16, 4)
+                        .ok_or_else(|| "invalid \\u escape in ANSI-C quote".to_owned())?;
+                    let c = char::from_u32(val)
+                        .ok_or_else(|| "invalid Unicode scalar in ANSI-C \\u escape".to_owned())?;
+                    out.push(c);
+                    i += 2 + consumed;
+                }
+                'U' => {
+                    let (val, consumed) = parse_radix_digits(&chars[i + 2..], 16, 8)
+                        .ok_or_else(|| "invalid \\U escape in ANSI-C quote".to_owned())?;
+                    let c = char::from_u32(val)
+                        .ok_or_else(|| "invalid Unicode scalar in ANSI-C \\U escape".to_owned())?;
+                    out.push(c);
+                    i += 2 + consumed;
+                }
+                '0'..='7' => {
+                    let (val, consumed) = parse_radix_digits(&chars[i + 1..], 8, 3)
+                        .ok_or_else(|| "invalid octal escape in ANSI-C quote".to_owned())?;
+                    let c = char::from_u32(val)
+                        .ok_or_else(|| "invalid scalar value in ANSI-C octal escape".to_owned())?;
+                    out.push(c);
+                    i += 1 + consumed;
+                }
+                other => {
+                    // Fail closed on unknown escape sequences that could hide command characters.
+                    return Err(format!("unsupported escape `\\{other}` in ANSI-C quote"));
+                }
+            }
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    Err("unclosed ANSI-C quote `$'...'`".to_owned())
+}
+
+fn parse_radix_digits(chars: &[char], radix: u32, max_digits: usize) -> Option<(u32, usize)> {
+    let mut val = 0u32;
+    let mut count = 0usize;
+    for &ch in chars.iter().take(max_digits) {
+        let Some(d) = ch.to_digit(radix) else {
+            break;
+        };
+        val = val.checked_mul(radix)?.checked_add(d)?;
+        count += 1;
+    }
+    if count == 0 {
+        None
+    } else {
+        Some((val, count))
+    }
+}
+
+/// Extracts the contents of a `$(...)` command substitution while tracking
+/// `case ... in ... ) ... ;; esac` nesting so unbalanced `)` in `case` patterns
+/// cannot prematurely terminate the substitution.
+fn extract_dollar_paren(chars: &[char], start: usize) -> Result<(String, usize), String> {
+    let mut i = start + 2; // skip `$(`
+    let mut paren_depth = 1usize;
+    let mut case_depth = 0usize;
+    let mut in_case_pattern = false;
+    let mut in_single = false;
+    let mut in_ansi_single = false;
+    let mut in_double = false;
+    let mut sub = String::new();
+    let mut word_buf = String::new();
+
+    let flush_keyword = |word: &mut String, case_depth: &mut usize, in_pattern: &mut bool| {
+        if !word.is_empty() {
+            match word.as_str() {
+                "case" => {
+                    *case_depth += 1;
+                }
+                "in" if *case_depth > 0 => {
+                    *in_pattern = true;
+                }
+                "esac" if *case_depth > 0 => {
+                    *case_depth -= 1;
+                    *in_pattern = false;
+                }
+                _ => {}
+            }
+            word.clear();
+        }
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_ansi_single {
+            if ch == '\\' {
+                if let Some(&next) = chars.get(i + 1) {
+                    sub.push(ch);
+                    sub.push(next);
+                    i += 2;
+                    continue;
+                }
+                return Err("dangling backslash inside ANSI-C quote in substitution".to_owned());
+            }
+            if ch == '\'' {
+                in_ansi_single = false;
+            }
+            sub.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            sub.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                if let Some(&next) = chars.get(i + 1) {
+                    sub.push(ch);
+                    sub.push(next);
+                    i += 2;
+                    continue;
+                }
+                return Err("dangling backslash inside command substitution".to_owned());
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            sub.push(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '$' if chars.get(i + 1) == Some(&'\'') => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                in_ansi_single = true;
+                sub.push('$');
+                sub.push('\'');
+                i += 2;
+            }
+            '\'' => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                in_single = true;
+                sub.push(ch);
+                i += 1;
+            }
+            '"' => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                in_double = true;
+                sub.push(ch);
+                i += 1;
+            }
+            '\\' => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                if let Some(&next) = chars.get(i + 1) {
+                    sub.push(ch);
+                    sub.push(next);
+                    i += 2;
+                } else {
+                    return Err("dangling backslash inside command substitution".to_owned());
+                }
+            }
+            ';' if chars.get(i + 1) == Some(&';') => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                if case_depth > 0 {
+                    in_case_pattern = true;
+                }
+                sub.push(';');
+                sub.push(';');
+                i += 2;
+            }
+            '(' => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                if !in_case_pattern {
+                    paren_depth += 1;
+                }
+                sub.push(ch);
+                i += 1;
+            }
+            ')' => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                if in_case_pattern {
+                    // This `)` closes a `case` pattern rather than `$(`.
+                    in_case_pattern = false;
+                    sub.push(ch);
+                    i += 1;
+                    continue;
+                }
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    if case_depth > 0 {
+                        return Err("unclosed `case` block inside command substitution".to_owned());
+                    }
+                    return Ok((sub, i + 1));
+                }
+                sub.push(ch);
+                i += 1;
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => {
+                word_buf.push(c);
+                sub.push(c);
+                i += 1;
+            }
+            other => {
+                flush_keyword(&mut word_buf, &mut case_depth, &mut in_case_pattern);
+                sub.push(other);
+                i += 1;
+            }
+        }
+    }
+    Err("unclosed command substitution `$(...)`".to_owned())
+}
+
+fn extract_backtick(chars: &[char], start: usize) -> Result<(String, usize), String> {
+    let mut i = start + 1;
+    let mut sub = String::new();
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            let Some(&next) = chars.get(i + 1) else {
+                return Err("dangling backslash inside backtick substitution".to_owned());
+            };
+            if matches!(next, '`' | '\\' | '$') {
+                sub.push(next);
+            } else {
+                sub.push('\\');
+                sub.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            return Ok((sub, i + 1));
+        }
+        sub.push(ch);
+        i += 1;
+    }
+    Err("unclosed backtick command substitution".to_owned())
+}
