@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod api;
 pub mod diff;
 pub mod domain;
@@ -9,6 +10,10 @@ pub mod ws;
 
 #[cfg(test)]
 mod ts_export;
+
+pub use acp::{
+    AcpPermissionDecision, AcpSessionEvent, ProviderAuthState, ProviderKind, ProviderStatusDto,
+};
 
 pub use api::{
     ApiErrorBody, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo,
