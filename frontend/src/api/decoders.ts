@@ -5,6 +5,12 @@ import type {
   AuthorFeedbackKind,
   DaemonHealth,
   DaemonInfo,
+  DiffFileDto,
+  DiffFileStatus,
+  DiffHunkDto,
+  DiffLineDto,
+  DiffLineKind,
+  DiscussionMessageDto,
   ExportBuildRecipeDto,
   ExportDraftDto,
   ExportRepositoryDto,
@@ -16,6 +22,8 @@ import type {
   InboxItemSummaryDto,
   InboxListResponse,
   ItemDetailResponse,
+  ItemDiffResponse,
+  ItemDiscussionResponse,
   ItemRole,
   NavigationTargetDto,
   PinnedRepoTileDto,
@@ -352,6 +360,140 @@ export function decodeItemDetailResponse(value: unknown): ItemDetailResponse {
       obj.navigation_targets,
       "ItemDetailResponse.navigation_targets",
       decodeNavigationTarget,
+    ),
+  };
+}
+
+function decodeDiscussionMessage(
+  value: unknown,
+  label: string,
+): DiscussionMessageDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    message_id: optString(obj, "message_id", label),
+    parent_id: optString(obj, "parent_id", label),
+    depth: reqNumber(obj, "depth", label),
+    author_name: reqString(obj, "author_name", label),
+    author_address: optString(obj, "author_address", label),
+    author_login: optString(obj, "author_login", label),
+    subject: optString(obj, "subject", label),
+    body: reqString(obj, "body", label),
+    sent_at: reqNumber(obj, "sent_at", label),
+    revision: optString(obj, "revision", label),
+    patch_index: optNumber(obj, "patch_index", label),
+    is_reply: reqBoolean(obj, "is_reply", label),
+    thread_id: optString(obj, "thread_id", label),
+    file_path: optString(obj, "file_path", label),
+    diff_side: optString(obj, "diff_side", label),
+    start_line: optNumber(obj, "start_line", label),
+    end_line: optNumber(obj, "end_line", label),
+    is_resolved: reqBoolean(obj, "is_resolved", label),
+    is_outdated: reqBoolean(obj, "is_outdated", label),
+    file_refs: reqArray(obj.file_refs, `${label}.file_refs`, decodeFileLineRef),
+  };
+}
+
+function decodeDiffFileStatus(value: unknown, label: string): DiffFileStatus {
+  if (
+    value === "added" ||
+    value === "modified" ||
+    value === "deleted" ||
+    value === "renamed" ||
+    value === "binary"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid DiffFileStatus at ${label}`);
+}
+
+function decodeDiffLineKind(value: unknown, label: string): DiffLineKind {
+  if (value === "context" || value === "deletion" || value === "addition") {
+    return value;
+  }
+  throw new Error(`Invalid DiffLineKind at ${label}`);
+}
+
+function decodeDiffLine(value: unknown, label: string): DiffLineDto {
+  const obj = asRecord(value, label);
+  return {
+    kind: decodeDiffLineKind(obj.kind, `${label}.kind`),
+    old_line: optNumber(obj, "old_line", label),
+    new_line: optNumber(obj, "new_line", label),
+    content: reqString(obj, "content", label),
+    no_newline_at_eof: reqBoolean(obj, "no_newline_at_eof", label),
+  };
+}
+
+function decodeDiffHunk(value: unknown, label: string): DiffHunkDto {
+  const obj = asRecord(value, label);
+  return {
+    header: reqString(obj, "header", label),
+    old_start: reqNumber(obj, "old_start", label),
+    old_lines: reqNumber(obj, "old_lines", label),
+    new_start: reqNumber(obj, "new_start", label),
+    new_lines: reqNumber(obj, "new_lines", label),
+    lines: reqArray(obj.lines, `${label}.lines`, decodeDiffLine),
+  };
+}
+
+function decodeDiffFile(value: unknown, label: string): DiffFileDto {
+  const obj = asRecord(value, label);
+  return {
+    old_path: optString(obj, "old_path", label),
+    new_path: optString(obj, "new_path", label),
+    display_path: reqString(obj, "display_path", label),
+    status: decodeDiffFileStatus(obj.status, `${label}.status`),
+    additions: reqNumber(obj, "additions", label),
+    deletions: reqNumber(obj, "deletions", label),
+    viewed: reqBoolean(obj, "viewed", label),
+    old_oid: optString(obj, "old_oid", label),
+    new_oid: optString(obj, "new_oid", label),
+    patch_index: optNumber(obj, "patch_index", label),
+    message_id: optString(obj, "message_id", label),
+    hunks: reqArray(obj.hunks, `${label}.hunks`, decodeDiffHunk),
+  };
+}
+
+function decodeStringItem(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new Error(`Expected string at ${label}`);
+  }
+  return value;
+}
+
+export function decodeItemDiffResponse(value: unknown): ItemDiffResponse {
+  const obj = asRecord(value, "ItemDiffResponse");
+  return {
+    item_id: reqString(obj, "item_id", "ItemDiffResponse"),
+    protocol: decodeProtocolKind(obj.protocol, "ItemDiffResponse.protocol"),
+    revision: reqString(obj, "revision", "ItemDiffResponse"),
+    available_revisions: reqArray(
+      obj.available_revisions,
+      "ItemDiffResponse.available_revisions",
+      decodeStringItem,
+    ),
+    files: reqArray(obj.files, "ItemDiffResponse.files", decodeDiffFile),
+    total_additions: reqNumber(obj, "total_additions", "ItemDiffResponse"),
+    total_deletions: reqNumber(obj, "total_deletions", "ItemDiffResponse"),
+    viewed_count: reqNumber(obj, "viewed_count", "ItemDiffResponse"),
+  };
+}
+
+export function decodeItemDiscussionResponse(
+  value: unknown,
+): ItemDiscussionResponse {
+  const obj = asRecord(value, "ItemDiscussionResponse");
+  return {
+    item_id: reqString(obj, "item_id", "ItemDiscussionResponse"),
+    protocol: decodeProtocolKind(
+      obj.protocol,
+      "ItemDiscussionResponse.protocol",
+    ),
+    messages: reqArray(
+      obj.messages,
+      "ItemDiscussionResponse.messages",
+      decodeDiscussionMessage,
     ),
   };
 }

@@ -20,13 +20,14 @@ pub use diff::{
 pub use domain::{AuditEventKind, FileLineRef, ItemRole, MailTrailer, ProtocolKind, TriageState};
 pub use inbox::{
     AuthorChecklistEntryDto, AuthorFeedbackChecklistDto, AuthorFeedbackKind,
-    CreateRepositoryRequest, CreateSubscriptionRequest, ExportBuildRecipeDto, ExportDraftDto,
-    ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto,
-    ExportViewedFileDto, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView,
-    ItemDetailResponse, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse,
-    RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus,
-    TriageAction, TriageActionRequest, TriageMutationResponse, UpdateItemRoleRequest,
-    UpdateRepositoryRequest, UpdateSubscriptionRequest,
+    CreateRepositoryRequest, CreateSubscriptionRequest, DiscussionMessageDto, ExportBuildRecipeDto,
+    ExportDraftDto, ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto,
+    ExportTriageOverrideDto, ExportViewedFileDto, InboxItemSummaryDto, InboxListResponse,
+    InboxTriageFilter, InboxView, ItemDetailResponse, ItemDiscussionResponse, NavigationTargetDto,
+    PinnedRepoTileDto, PinnedRepoTilesResponse, RepositoryDto, StateExportDto, SubscriptionDto,
+    SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest,
+    TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
+    UpdateSubscriptionRequest,
 };
 pub use ws::{WsClientMessage, WsServerEvent};
 

@@ -251,6 +251,34 @@ function installFetchMock(options?: {
       });
     }
 
+    if (url.startsWith("/api/v1/items/") && url.includes("/diff")) {
+      const pathname = new URL(url, "http://localhost").pathname;
+      const parts = pathname.split("/");
+      const itemId = parts[parts.length - 2] ?? "item-1";
+      const item = SAMPLE_ITEMS.find((i) => i.id === itemId) ?? SAMPLE_ITEMS[1]!;
+      return jsonResponse({
+        item_id: item.id,
+        protocol: item.protocol,
+        revision: item.latest_revision,
+        available_revisions: [item.latest_revision],
+        files: [],
+        total_additions: 0,
+        total_deletions: 0,
+        viewed_count: 0,
+      });
+    }
+
+    if (url.startsWith("/api/v1/items/") && url.endsWith("/discussion")) {
+      const parts = url.split("/");
+      const itemId = parts[parts.length - 2] ?? "item-1";
+      const item = SAMPLE_ITEMS.find((i) => i.id === itemId) ?? SAMPLE_ITEMS[1]!;
+      return jsonResponse({
+        item_id: item.id,
+        protocol: item.protocol,
+        messages: [],
+      });
+    }
+
     if (url.startsWith("/api/v1/items/")) {
       const itemId = url.split("/").pop() ?? "item-1";
       const item = SAMPLE_ITEMS.find((i) => i.id === itemId) ?? SAMPLE_ITEMS[1]!;

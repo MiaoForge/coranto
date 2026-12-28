@@ -856,10 +856,27 @@ pub async fn upsert_mail_message_tx(
     Ok(())
 }
 
+pub async fn list_mail_messages_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+) -> Result<Vec<MailMessageRecord>, DbError> {
+    list_mail_messages_exec(&mut **tx, item_id).await
+}
+
 pub async fn list_mail_messages(
     pool: &SqlitePool,
     item_id: &str,
 ) -> Result<Vec<MailMessageRecord>, DbError> {
+    list_mail_messages_exec(pool, item_id).await
+}
+
+async fn list_mail_messages_exec<'e, E>(
+    executor: E,
+    item_id: &str,
+) -> Result<Vec<MailMessageRecord>, DbError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     let rows = sqlx::query(
         r#"
         SELECT id, item_id, message_id, in_reply_to, references_json, series_version,
@@ -871,7 +888,7 @@ pub async fn list_mail_messages(
         "#,
     )
     .bind(item_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());
@@ -938,7 +955,21 @@ pub async fn upsert_pr_record_tx(
     Ok(())
 }
 
+pub async fn get_pr_record_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+) -> Result<Option<PrRecord>, DbError> {
+    get_pr_record_exec(&mut **tx, item_id).await
+}
+
 pub async fn get_pr_record(pool: &SqlitePool, item_id: &str) -> Result<Option<PrRecord>, DbError> {
+    get_pr_record_exec(pool, item_id).await
+}
+
+async fn get_pr_record_exec<'e, E>(executor: E, item_id: &str) -> Result<Option<PrRecord>, DbError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     let row = sqlx::query(
         r#"
         SELECT item_id, pr_number, author_login, base_ref, base_sha, head_ref, head_sha,
@@ -948,7 +979,7 @@ pub async fn get_pr_record(pool: &SqlitePool, item_id: &str) -> Result<Option<Pr
         "#,
     )
     .bind(item_id)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await?;
 
     match row {
@@ -1016,10 +1047,27 @@ pub async fn upsert_pr_comment_tx(
     Ok(())
 }
 
+pub async fn list_pr_comments_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+) -> Result<Vec<PrCommentRecord>, DbError> {
+    list_pr_comments_exec(&mut **tx, item_id).await
+}
+
 pub async fn list_pr_comments(
     pool: &SqlitePool,
     item_id: &str,
 ) -> Result<Vec<PrCommentRecord>, DbError> {
+    list_pr_comments_exec(pool, item_id).await
+}
+
+async fn list_pr_comments_exec<'e, E>(
+    executor: E,
+    item_id: &str,
+) -> Result<Vec<PrCommentRecord>, DbError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
     let rows = sqlx::query(
         r#"
         SELECT id, item_id, external_comment_id, thread_id, in_reply_to_id, author_login,
@@ -1031,7 +1079,7 @@ pub async fn list_pr_comments(
         "#,
     )
     .bind(item_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
 
     let mut out = Vec::with_capacity(rows.len());

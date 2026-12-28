@@ -1,8 +1,50 @@
 import { create } from "zustand";
-import type { InboxItemSummaryDto, InboxView } from "../generated";
+import type { InboxItemSummaryDto, InboxView, ProtocolKind } from "../generated";
 
 export type WorkspaceTab = "thread" | "diff" | "reply" | "build";
 export type QueueTriageFilter = "active" | "snoozed" | "muted" | "archived";
+export type DiscussionViewMode = "tree" | "chronological";
+
+/**
+ * Canonical code location anchor shared across Discussion, Diff, and Reply.
+ */
+export interface CodeAnchor {
+  itemId: string;
+  revision: string;
+  sourceRevision?: string;
+  filePath: string;
+  side?: "old" | "new";
+  startLine: number;
+  endLine?: number;
+  messageId?: string;
+  threadId?: string;
+  patchIndex?: number;
+}
+
+/**
+ * Canonical targeted reply state preserving exact participant identity per protocol.
+ */
+export interface ReplyTarget {
+  protocol: ProtocolKind;
+  itemId: string;
+  revision: string;
+  floorId: string;
+  authorLabel: string;
+  targetMessageId?: string;
+  replyToAddress?: string;
+  subject?: string;
+  threadId?: string;
+  authorLogin?: string;
+  filePath?: string;
+  side?: "old" | "new";
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface PendingCodeJump {
+  anchor: CodeAnchor;
+  nonce: number;
+}
 
 /**
  * Returns items in the exact visual order rendered by `QueueDrawer` so `j`/`k`
@@ -27,6 +69,8 @@ export const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; ke
   { id: "build", label: "构建", keyHint: "4" },
 ];
 
+let nextJumpNonce = 1;
+
 export interface UiState {
   selectedView: InboxView;
   triageFilter: QueueTriageFilter;
@@ -35,6 +79,10 @@ export interface UiState {
   selectedItemId: string | null;
   activePatchIndex: number;
   activeTab: WorkspaceTab;
+  discussionViewMode: DiscussionViewMode;
+  pendingCodeJump: PendingCodeJump | null;
+  codeJumpNotice: string | null;
+  replyTarget: ReplyTarget | null;
   drawerCollapsed: boolean;
   commandPaletteOpen: boolean;
   shortcutsOpen: boolean;
@@ -55,7 +103,15 @@ export interface UiState {
   clearRepoFilter: () => void;
   setSelectedItemId: (itemId: string | null) => void;
   setActivePatchIndex: (index: number) => void;
+  syncActivePatchIndex: (index: number) => void;
+  clearStaleItemState: () => void;
   setActiveTab: (tab: WorkspaceTab) => void;
+  setDiscussionViewMode: (mode: DiscussionViewMode) => void;
+  jumpToCodeAnchor: (anchor: CodeAnchor) => void;
+  clearPendingCodeJump: () => void;
+  setCodeJumpNotice: (notice: string | null) => void;
+  setReplyTarget: (target: ReplyTarget | null) => void;
+  clearReplyTarget: () => void;
   setDrawerCollapsed: (collapsed: boolean) => void;
   toggleDrawer: () => void;
   setCommandPaletteOpen: (open: boolean) => void;
@@ -79,6 +135,10 @@ export const useUiStore = create<UiState>((set) => ({
   selectedItemId: null,
   activePatchIndex: 0,
   activeTab: "diff",
+  discussionViewMode: "tree",
+  pendingCodeJump: null,
+  codeJumpNotice: null,
+  replyTarget: null,
   drawerCollapsed: false,
   commandPaletteOpen: false,
   shortcutsOpen: false,
@@ -111,10 +171,44 @@ export const useUiStore = create<UiState>((set) => ({
     set((state) =>
       state.selectedItemId === itemId
         ? state
-        : { selectedItemId: itemId, activePatchIndex: 0 },
+        : {
+            selectedItemId: itemId,
+            activePatchIndex: 0,
+            pendingCodeJump: null,
+            codeJumpNotice: null,
+            replyTarget: null,
+          },
     ),
-  setActivePatchIndex: (index) => set({ activePatchIndex: Math.max(0, index) }),
+  setActivePatchIndex: (index) =>
+    set({
+      activePatchIndex: Math.max(0, index),
+      pendingCodeJump: null,
+      codeJumpNotice: null,
+    }),
+  syncActivePatchIndex: (index) =>
+    set({
+      activePatchIndex: Math.max(0, index),
+    }),
+  clearStaleItemState: () =>
+    set({
+      pendingCodeJump: null,
+      codeJumpNotice: null,
+      replyTarget: null,
+    }),
   setActiveTab: (tab) => set({ activeTab: tab }),
+  setDiscussionViewMode: (mode) => set({ discussionViewMode: mode }),
+  jumpToCodeAnchor: (anchor) => {
+    const nonce = nextJumpNonce++;
+    set({
+      pendingCodeJump: { anchor, nonce },
+      codeJumpNotice: null,
+      activeTab: "diff",
+    });
+  },
+  clearPendingCodeJump: () => set({ pendingCodeJump: null }),
+  setCodeJumpNotice: (notice) => set({ codeJumpNotice: notice }),
+  setReplyTarget: (target) => set({ replyTarget: target }),
+  clearReplyTarget: () => set({ replyTarget: null }),
   setDrawerCollapsed: (collapsed) => set({ drawerCollapsed: collapsed }),
   toggleDrawer: () =>
     set((state) => ({ drawerCollapsed: !state.drawerCollapsed })),
