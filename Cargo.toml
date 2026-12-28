@@ -5,6 +5,7 @@ members = [
   "crates/coranto-cli",
   "crates/coranto-db",
   "crates/coranto-mail",
+  "crates/coranto-github",
   "crates/corantod",
 ]
 

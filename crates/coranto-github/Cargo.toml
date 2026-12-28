@@ -1,0 +1,23 @@
+[package]
+name = "coranto-github"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+coranto-cli = { path = "../coranto-cli" }
+coranto-core = { path = "../coranto-core" }
+coranto-db = { path = "../coranto-db" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

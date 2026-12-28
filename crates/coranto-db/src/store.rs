@@ -8,8 +8,8 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use crate::error::DbError;
 use crate::models::{
     AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
-    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrRecord, RepositoryRecord,
-    SubscriptionRecord,
+    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
+    RepositoryRecord, SubscriptionRecord,
 };
 
 /// Computes lowercase hex SHA-256 of arbitrary raw bytes.
@@ -885,12 +885,13 @@ pub async fn upsert_pr_record_tx(
     sqlx::query(
         r#"
         INSERT INTO pr_records (
-          item_id, pr_number, base_ref, head_ref, head_sha,
+          item_id, pr_number, base_ref, base_sha, head_ref, head_sha,
           mergeable_state, ci_summary, body_markdown, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
         ON CONFLICT(item_id) DO UPDATE SET
           pr_number = excluded.pr_number,
           base_ref = excluded.base_ref,
+          base_sha = excluded.base_sha,
           head_ref = excluded.head_ref,
           head_sha = excluded.head_sha,
           mergeable_state = excluded.mergeable_state,
@@ -902,6 +903,7 @@ pub async fn upsert_pr_record_tx(
     .bind(&pr.item_id)
     .bind(pr.pr_number)
     .bind(&pr.base_ref)
+    .bind(&pr.base_sha)
     .bind(&pr.head_ref)
     .bind(&pr.head_sha)
     .bind(&pr.mergeable_state)
@@ -916,7 +918,7 @@ pub async fn upsert_pr_record_tx(
 pub async fn get_pr_record(pool: &SqlitePool, item_id: &str) -> Result<Option<PrRecord>, DbError> {
     let row = sqlx::query(
         r#"
-        SELECT item_id, pr_number, base_ref, head_ref, head_sha,
+        SELECT item_id, pr_number, base_ref, base_sha, head_ref, head_sha,
                mergeable_state, ci_summary, body_markdown, updated_at
         FROM pr_records
         WHERE item_id = ?1
@@ -931,6 +933,7 @@ pub async fn get_pr_record(pool: &SqlitePool, item_id: &str) -> Result<Option<Pr
             item_id: row.try_get("item_id")?,
             pr_number: row.try_get("pr_number")?,
             base_ref: row.try_get("base_ref")?,
+            base_sha: row.try_get("base_sha")?,
             head_ref: row.try_get("head_ref")?,
             head_sha: row.try_get("head_sha")?,
             mergeable_state: row.try_get("mergeable_state")?,
@@ -1311,6 +1314,349 @@ pub async fn save_draft_with_audit(
     .await?;
     tx.commit().await?;
     Ok(audit_id)
+}
+
+/// Fetches a repository record inside an active transaction.
+pub async fn get_repository_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+) -> Result<Option<RepositoryRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
+        FROM repositories
+        WHERE id = ?1
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    match row {
+        Some(row) => {
+            let protocol_raw: String = row.try_get("protocol")?;
+            Ok(Some(RepositoryRecord {
+                id: row.try_get("id")?,
+                slug: row.try_get("slug")?,
+                display_name: row.try_get("display_name")?,
+                protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+                local_git_path: row.try_get("local_git_path")?,
+                pinned_slot: row.try_get("pinned_slot")?,
+                created_at: row.try_get("created_at")?,
+                updated_at: row.try_get("updated_at")?,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Sync-safe GitHub PR item upsert keyed by `(repo_id, external_id)`.
+///
+/// Preserves existing local user state (`id`, `role`, `triage_state`,
+/// `snooze_until`, `created_at`) on conflict and returns the persisted item ID.
+pub async fn upsert_synced_pr_item_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item: &ItemRecord,
+) -> Result<String, DbError> {
+    let persisted_id: String = sqlx::query_scalar(
+        r#"
+        INSERT INTO items (
+          id, repo_id, protocol, external_id, role, title, author_name, author_email,
+          latest_revision, status, triage_state, snooze_until, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ON CONFLICT(repo_id, external_id) DO UPDATE SET
+          protocol = excluded.protocol,
+          title = excluded.title,
+          author_name = excluded.author_name,
+          author_email = excluded.author_email,
+          latest_revision = excluded.latest_revision,
+          status = excluded.status,
+          updated_at = excluded.updated_at
+        RETURNING id
+        "#,
+    )
+    .bind(&item.id)
+    .bind(&item.repo_id)
+    .bind(item.protocol.as_str())
+    .bind(&item.external_id)
+    .bind(item.role.as_str())
+    .bind(&item.title)
+    .bind(&item.author_name)
+    .bind(&item.author_email)
+    .bind(&item.latest_revision)
+    .bind(&item.status)
+    .bind(item.triage_state.as_str())
+    .bind(item.snooze_until)
+    .bind(item.created_at)
+    .bind(item.updated_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(persisted_id)
+}
+
+/// Sync-safe GitHub PR comment upsert keyed by `(item_id, external_comment_id)`.
+/// Edits, thread resolution, and outdated flags update in place without duplicates.
+pub async fn upsert_synced_pr_comment_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    comment: &PrCommentRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO pr_comments (
+          id, item_id, external_comment_id, thread_id, in_reply_to_id, author_login,
+          file_path, diff_side, start_line, end_line, body_markdown,
+          is_resolved, is_outdated, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ON CONFLICT(item_id, external_comment_id) DO UPDATE SET
+          thread_id = excluded.thread_id,
+          in_reply_to_id = excluded.in_reply_to_id,
+          author_login = excluded.author_login,
+          file_path = excluded.file_path,
+          diff_side = excluded.diff_side,
+          start_line = excluded.start_line,
+          end_line = excluded.end_line,
+          body_markdown = excluded.body_markdown,
+          is_resolved = excluded.is_resolved,
+          is_outdated = excluded.is_outdated,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&comment.id)
+    .bind(&comment.item_id)
+    .bind(&comment.external_comment_id)
+    .bind(&comment.thread_id)
+    .bind(&comment.in_reply_to_id)
+    .bind(&comment.author_login)
+    .bind(&comment.file_path)
+    .bind(&comment.diff_side)
+    .bind(comment.start_line)
+    .bind(comment.end_line)
+    .bind(&comment.body_markdown)
+    .bind(i64::from(comment.is_resolved))
+    .bind(i64::from(comment.is_outdated))
+    .bind(comment.created_at)
+    .bind(comment.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Sync-safe GitHub PR check upsert keyed by `(item_id, external_check_id)`.
+pub async fn upsert_synced_pr_check_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    check: &PrCheckRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO pr_checks (
+          id, item_id, external_check_id, name, status, conclusion, details_url, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        ON CONFLICT(item_id, external_check_id) DO UPDATE SET
+          name = excluded.name,
+          status = excluded.status,
+          conclusion = excluded.conclusion,
+          details_url = excluded.details_url,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&check.id)
+    .bind(&check.item_id)
+    .bind(&check.external_check_id)
+    .bind(&check.name)
+    .bind(&check.status)
+    .bind(&check.conclusion)
+    .bind(&check.details_url)
+    .bind(check.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Removes stale `pr_comments` rows for `item_id` not present in the latest snapshot.
+/// Deleting rows automatically fires the FTS5 delete trigger on `pr_comments`.
+pub async fn prune_stale_pr_comments_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+    keep_ids_json: &str,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM pr_comments
+        WHERE item_id = ?1
+          AND external_comment_id NOT IN (SELECT value FROM json_each(?2))
+        "#,
+    )
+    .bind(item_id)
+    .bind(keep_ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Removes stale `pr_checks` rows for `item_id` not present in the latest snapshot.
+pub async fn prune_stale_pr_checks_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+    keep_ids_json: &str,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        DELETE FROM pr_checks
+        WHERE item_id = ?1
+          AND external_check_id NOT IN (SELECT value FROM json_each(?2))
+        "#,
+    )
+    .bind(item_id)
+    .bind(keep_ids_json)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Replaces the ordered commit list for `item_id` atomically within `tx`.
+pub async fn replace_pr_commits_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+    commits: &[PrCommitRecord],
+) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM pr_commits WHERE item_id = ?1")
+        .bind(item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    for commit in commits {
+        sqlx::query(
+            r#"
+            INSERT INTO pr_commits (
+              item_id, commit_sha, position, author_name, author_email,
+              message_headline, message_body, committed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+        )
+        .bind(item_id)
+        .bind(&commit.commit_sha)
+        .bind(commit.position)
+        .bind(&commit.author_name)
+        .bind(&commit.author_email)
+        .bind(&commit.message_headline)
+        .bind(&commit.message_body)
+        .bind(commit.committed_at)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn list_pr_commits(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Vec<PrCommitRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT item_id, commit_sha, position, author_name, author_email,
+               message_headline, message_body, committed_at
+        FROM pr_commits
+        WHERE item_id = ?1
+        ORDER BY position ASC, commit_sha ASC
+        "#,
+    )
+    .bind(item_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(PrCommitRecord {
+            item_id: row.try_get("item_id")?,
+            commit_sha: row.try_get("commit_sha")?,
+            position: row.try_get("position")?,
+            author_name: row.try_get("author_name")?,
+            author_email: row.try_get("author_email")?,
+            message_headline: row.try_get("message_headline")?,
+            message_body: row.try_get("message_body")?,
+            committed_at: row.try_get("committed_at")?,
+        });
+    }
+    Ok(out)
+}
+
+/// Upserts a PR raw unified diff snapshot keyed by `(item_id, head_sha)`.
+pub async fn upsert_pr_diff_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    diff: &PrDiffRecord,
+) -> Result<(), DbError> {
+    sqlx::query(
+        r#"
+        INSERT INTO pr_diffs (item_id, head_sha, base_sha, base_ref, raw_diff, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(item_id, head_sha) DO UPDATE SET
+          base_sha = excluded.base_sha,
+          base_ref = excluded.base_ref,
+          raw_diff = excluded.raw_diff,
+          updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(&diff.item_id)
+    .bind(&diff.head_sha)
+    .bind(&diff.base_sha)
+    .bind(&diff.base_ref)
+    .bind(&diff.raw_diff)
+    .bind(diff.updated_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_pr_diff(
+    pool: &SqlitePool,
+    item_id: &str,
+    head_sha: &str,
+) -> Result<Option<PrDiffRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT item_id, head_sha, base_sha, base_ref, raw_diff, updated_at
+        FROM pr_diffs
+        WHERE item_id = ?1 AND head_sha = ?2
+        "#,
+    )
+    .bind(item_id)
+    .bind(head_sha)
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some(row) => Ok(Some(PrDiffRecord {
+            item_id: row.try_get("item_id")?,
+            head_sha: row.try_get("head_sha")?,
+            base_sha: row.try_get("base_sha")?,
+            base_ref: row.try_get("base_ref")?,
+            raw_diff: row.try_get("raw_diff")?,
+            updated_at: row.try_get("updated_at")?,
+        })),
+        None => Ok(None),
+    }
+}
+
+/// Updates `subscriptions.last_synced_at` scoped to `repo_id` for GitHub PR syncs.
+pub async fn mark_github_subscription_synced_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    subscription_id: &str,
+    synced_at: i64,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE subscriptions
+        SET last_synced_at = ?1, updated_at = ?1
+        WHERE id = ?2 AND repo_id = ?3
+        "#,
+    )
+    .bind(synced_at)
+    .bind(subscription_id)
+    .bind(repo_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 fn item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ItemRecord, DbError> {
