@@ -386,6 +386,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "coranto-sandbox"
+version = "0.1.0"
+dependencies = [
+ "coranto-cli",
+ "coranto-core",
+ "libc",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+]
+
+[[package]]
 name = "coranto-worktree"
 version = "0.1.0"
 dependencies = [

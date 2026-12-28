@@ -77,6 +77,8 @@ export type { RangeDiffEntryDto } from "./RangeDiffEntryDto";
 export type { RangeDiffEntryStatus } from "./RangeDiffEntryStatus";
 export type { RangeDiffResponse } from "./RangeDiffResponse";
 export type { RepositoryDto } from "./RepositoryDto";
+export type { SandboxBackendKind } from "./SandboxBackendKind";
+export type { SandboxDiagnosticsDto } from "./SandboxDiagnosticsDto";
 export type { SessionInfo } from "./SessionInfo";
 export type { SetFileViewedRequest } from "./SetFileViewedRequest";
 export type { SetFileViewedResponse } from "./SetFileViewedResponse";

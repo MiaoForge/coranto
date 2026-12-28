@@ -4,6 +4,7 @@ members = [
   "crates/coranto-core",
   "crates/coranto-cli",
   "crates/coranto-acp",
+  "crates/coranto-sandbox",
   "crates/coranto-db",
   "crates/coranto-ensemble",
   "crates/coranto-mail",

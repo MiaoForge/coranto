@@ -1,0 +1,234 @@
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
+
+struct ParsedArgs {
+    worktree: PathBuf,
+    temp_dir: PathBuf,
+    chdir: Option<PathBuf>,
+    program: OsString,
+    args: Vec<OsString>,
+}
+
+fn parse_args() -> Result<ParsedArgs, String> {
+    let mut worktree: Option<PathBuf> = None;
+    let mut temp_dir: Option<PathBuf> = None;
+    let mut chdir: Option<PathBuf> = None;
+    let mut saw_separator = false;
+    let mut iter = std::env::args_os().skip(1);
+
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--worktree") => {
+                if worktree.is_some() {
+                    return Err("duplicate --worktree option".to_owned());
+                }
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --worktree".to_owned())?;
+                worktree = Some(PathBuf::from(val));
+            }
+            Some("--temp-dir") => {
+                if temp_dir.is_some() {
+                    return Err("duplicate --temp-dir option".to_owned());
+                }
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --temp-dir".to_owned())?;
+                temp_dir = Some(PathBuf::from(val));
+            }
+            Some("--chdir") => {
+                if chdir.is_some() {
+                    return Err("duplicate --chdir option".to_owned());
+                }
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --chdir".to_owned())?;
+                chdir = Some(PathBuf::from(val));
+            }
+            Some("--") => {
+                saw_separator = true;
+                break;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected option `{}`",
+                    other.unwrap_or("<non-utf8>")
+                ));
+            }
+        }
+    }
+
+    if !saw_separator {
+        return Err("missing `--` separator before target command".to_owned());
+    }
+
+    let program = iter
+        .next()
+        .ok_or_else(|| "missing target command after `--`".to_owned())?;
+    let args: Vec<OsString> = iter.collect();
+
+    Ok(ParsedArgs {
+        worktree: worktree.ok_or_else(|| "missing required --worktree option".to_owned())?,
+        temp_dir: temp_dir.ok_or_else(|| "missing required --temp-dir option".to_owned())?,
+        chdir,
+        program,
+        args,
+    })
+}
+
+fn validate_confined_dir(path: &Path, label: &str) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if path.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(format!("{label} must not contain NUL bytes"));
+    }
+    if !path.is_absolute() {
+        return Err(format!("{label} `{}` must be absolute", path.display()));
+    }
+
+    let mut cur = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => cur.push(component),
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = fs::symlink_metadata(&cur).map_err(|err| {
+                    format!("{label} component `{}` inaccessible: {err}", cur.display())
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "{label} component `{}` must not be a symlink",
+                        cur.display()
+                    ));
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "{label} `{}` must not contain `..` traversal components",
+                    path.display()
+                ));
+            }
+            Component::Prefix(_) => {
+                return Err(format!(
+                    "unsupported path prefix in {label} `{}`",
+                    path.display()
+                ));
+            }
+        }
+    }
+
+    let meta = fs::symlink_metadata(path)
+        .map_err(|err| format!("{label} `{}` inaccessible: {err}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "{label} `{}` must be a real directory (not a symlink)",
+            path.display()
+        ));
+    }
+
+    let canon = fs::canonicalize(path)
+        .map_err(|err| format!("failed to canonicalize {label} `{}`: {err}", path.display()))?;
+
+    if canon == Path::new("/") || canon == Path::new("/tmp") || canon == Path::new("/var/tmp") {
+        return Err(format!(
+            "{label} `{}` must be an isolated subdirectory, not `/`, `/tmp`, or `/var/tmp`",
+            canon.display()
+        ));
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Ok(canon_home) = fs::canonicalize(&home) {
+            if canon == canon_home || canon_home.starts_with(&canon) {
+                return Err(format!(
+                    "{label} `{}` cannot be or contain HOME",
+                    canon.display()
+                ));
+            }
+        }
+    }
+
+    Ok(canon)
+}
+
+fn validate_chdir(
+    chdir: Option<&Path>,
+    canon_worktree: &Path,
+    canon_temp_dir: &Path,
+) -> Result<PathBuf, String> {
+    let Some(requested) = chdir else {
+        return Ok(canon_worktree.to_path_buf());
+    };
+    let canon = validate_confined_dir(requested, "--chdir")?;
+    if !canon.starts_with(canon_worktree) && !canon.starts_with(canon_temp_dir) {
+        return Err(format!(
+            "--chdir `{}` must be inside --worktree `{}` or --temp-dir `{}`",
+            canon.display(),
+            canon_worktree.display(),
+            canon_temp_dir.display()
+        ));
+    }
+    Ok(canon)
+}
+
+#[cfg(unix)]
+fn exec_confined(parsed: ParsedArgs) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let worktree = validate_confined_dir(&parsed.worktree, "--worktree")?;
+    let temp_dir = validate_confined_dir(&parsed.temp_dir, "--temp-dir")?;
+    let target_cwd = validate_chdir(parsed.chdir.as_deref(), &worktree, &temp_dir)?;
+
+    // Fail closed: apply Landlock BEFORE chdir/exec; never execute if confinement fails.
+    coranto_sandbox::landlock::apply_landlock_policy(&worktree, &temp_dir)
+        .map_err(|err| err.to_string())?;
+
+    std::env::set_current_dir(&target_cwd)
+        .map_err(|err| format!("failed to chdir to `{}`: {err}", target_cwd.display()))?;
+
+    let err = std::process::Command::new(&parsed.program)
+        .args(&parsed.args)
+        .exec();
+    Err(format!(
+        "failed to exec `{}`: {err}",
+        parsed.program.to_string_lossy()
+    ))
+}
+
+#[cfg(not(unix))]
+fn exec_confined(_parsed: ParsedArgs) -> Result<(), String> {
+    Err("coranto-landlock-exec is only supported on Linux".to_owned())
+}
+
+fn main() -> ExitCode {
+    let mut raw_args = std::env::args_os().skip(1);
+    if let (Some(first), None) = (raw_args.next(), raw_args.next()) {
+        if first == "--probe" {
+            return match coranto_sandbox::landlock::probe_mount_ns_in_helper() {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("coranto-landlock-exec: {err}");
+                    ExitCode::from(126)
+                }
+            };
+        }
+    }
+
+    let parsed = match parse_args() {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            eprintln!("coranto-landlock-exec: {msg}");
+            return ExitCode::from(126);
+        }
+    };
+
+    if let Err(msg) = exec_confined(parsed) {
+        eprintln!("coranto-landlock-exec: {msg}");
+        return ExitCode::from(126);
+    }
+
+    ExitCode::SUCCESS
+}
