@@ -581,7 +581,10 @@ impl GhClient {
                 &pr_number.to_string(),
                 "-R",
                 &repo.full_name(),
+                "--color",
+                "never",
             ])
+            .env_remove("CLICOLOR_FORCE")
             .timeout(self.config.timeout)
             .kill_grace(self.config.kill_grace);
 

@@ -441,8 +441,14 @@ async fn fetches_ingests_full_pr_and_resyncs_preserving_local_state() {
     assert_eq!(sum_v1.checks_upserted, 2);
     assert_eq!(sum_v1.checks_pruned, 0);
 
-    // Ensure strictly read-only CLI invocations.
+    // Ensure strictly read-only CLI invocations and non-colored diff output.
     let logged = std::fs::read_to_string(&args_log).expect("args");
+    assert!(
+        logged
+            .lines()
+            .any(|line| line == "pr diff 42 -R example/coranto-fixture --color never"),
+        "expected gh pr diff to explicitly pass --color never, got:\n{logged}"
+    );
     let lower = logged.to_ascii_lowercase();
     assert!(!lower.contains("mutation "));
     assert!(!lower.contains("pr review"));
