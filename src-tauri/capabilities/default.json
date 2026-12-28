@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal least-privilege capability for the Coranto thin desktop shell.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
