@@ -168,6 +168,10 @@ pub enum AuditEventKind {
     AiSuggestion,
     AiBuildNote,
     HumanEdit,
+    PermissionDenied,
+    TrailerRejected,
+    HumanAdoption,
+    HumanReturn,
 }
 
 impl AuditEventKind {
@@ -201,6 +205,10 @@ impl AuditEventKind {
             Self::AiSuggestion => "ai_suggestion",
             Self::AiBuildNote => "ai_build_note",
             Self::HumanEdit => "human_edit",
+            Self::PermissionDenied => "permission_denied",
+            Self::TrailerRejected => "trailer_rejected",
+            Self::HumanAdoption => "human_adoption",
+            Self::HumanReturn => "human_return",
         }
     }
 }
@@ -244,6 +252,10 @@ impl FromStr for AuditEventKind {
             "ai_suggestion" => Ok(Self::AiSuggestion),
             "ai_build_note" => Ok(Self::AiBuildNote),
             "human_edit" => Ok(Self::HumanEdit),
+            "permission_denied" => Ok(Self::PermissionDenied),
+            "trailer_rejected" => Ok(Self::TrailerRejected),
+            "human_adoption" => Ok(Self::HumanAdoption),
+            "human_return" => Ok(Self::HumanReturn),
             other => Err(format!("unknown audit event kind `{other}`")),
         }
     }
