@@ -2,12 +2,20 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 
 BOT_ID = 199175422
 HEADER = "<!-- codex-pull-request-review-summary -->"
 PREFIX = "<!-- codex-review-state:v1 "
+FINDING_MARKER = "<!-- codex-code-review-finding:v1 -->"
+MAX_BLOCKING_SEVERITY = 1  # Block P0 and P1; ignore P2 and lower.
+BADGE = re.compile(
+    r"^\*\*<sub><sub>!\[(?P<alt>P[0-9]+) Badge\]"
+    r"\(https://img\.shields\.io/badge/(?P<label>P[0-9]+)-[A-Za-z0-9_-]+"
+    r"(?:\?style=flat)?\)</sub></sub>\s"
+)
 QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
   repository(owner: $owner, name: $repo) {
@@ -38,14 +46,24 @@ def clean(review, sha):
     )
 
 
-def evaluate(comments, sha):
+def finding_severity(body):
+    if not isinstance(body, str) or FINDING_MARKER not in body:
+        return None
+    first = body.splitlines()[0] if body else ""
+    match = BADGE.match(first)
+    if not match or match.group("alt") != match.group("label"):
+        return None
+    return int(match.group("alt")[1:])
+
+
+def summary_state(comments, sha):
     summaries = [c for c in comments if (c["author"] or {}).get("databaseId") == BOT_ID
                  and c["body"].startswith(HEADER)]
     if len(summaries) != 1:
-        return "pending", "Waiting for a unique Codex review summary"
+        return "pending", "Waiting for a unique Codex review summary", "stop"
     summary = summaries[0]
     if summary["lastEditedAt"] and (summary["editor"] or {}).get("databaseId") != BOT_ID:
-        return "failure", "Codex summary edited by another account"
+        return "failure", "Codex summary edited by another account", "stop"
 
     # The summary is an undocumented format. Unknown versions must never pass.
     try:
@@ -56,20 +74,96 @@ def evaluate(comments, sha):
         review = state["code_review"]
         security = state["security_review"]
     except (ValueError, KeyError, TypeError, IndexError):
-        return "failure", "Unrecognized Codex review summary"
+        return "failure", "Unrecognized Codex review summary", "stop"
 
     if isinstance(review, dict) and review.get("commit_sha") != sha:
-        return "pending", "Waiting for Codex to review this commit"
-    if not clean(review, sha):
-        return "failure", "Code review incomplete or findings reported"
+        return "pending", "Waiting for Codex to review this commit", "stop"
+    review_done = (
+        isinstance(review, dict)
+        and review.get("commit_sha") == sha
+        and review.get("status") == "completed"
+        and isinstance(review.get("has_any_findings"), bool)
+        and isinstance(review.get("has_unresolved_findings"), bool)
+    )
+    if not review_done:
+        return "failure", "Code review incomplete or findings reported", "stop"
     inactive = dict(commit_sha=None, status=None, has_any_findings=None, has_unresolved_findings=None)
     if security != inactive and not clean(security, sha):
-        return "failure", "Security review incomplete or findings reported"
-    return "success", "Codex completed review without findings"
+        return "failure", "Security review incomplete or findings reported", "stop"
+    if not review["has_any_findings"] and not review["has_unresolved_findings"]:
+        return "success", "Codex completed review without findings", "clean"
+    mode = "check_unresolved" if review["has_unresolved_findings"] else "check_resolved"
+    return "failure", "Code review incomplete or findings reported", mode
+
+
+def evaluate(comments, sha):
+    return summary_state(comments, sha)[:2]
+
+
+def evaluate_findings(threads, sha, unresolved_reported):
+    blocking = 0
+    ignored = 0
+    for thread in threads:
+        if thread.get("isResolved"):
+            continue
+        nodes = thread["comments"]["nodes"]
+        if not nodes:
+            continue
+        root = nodes[0]
+        if (root["author"] or {}).get("databaseId") != BOT_ID:
+            continue
+        if FINDING_MARKER not in (root.get("body") or ""):
+            continue
+        original = (root.get("originalCommit") or {}).get("oid")
+        commit = (root.get("commit") or {}).get("oid")
+        if thread.get("isOutdated") and original != sha and commit != sha:
+            continue
+        if root.get("lastEditedAt") and (root.get("editor") or {}).get("databaseId") != BOT_ID:
+            return "failure", "Codex finding edited by another account"
+        severity = finding_severity(root.get("body"))
+        if severity is None:
+            return "failure", "Unrecognized Codex finding severity"
+        if severity <= MAX_BLOCKING_SEVERITY:
+            blocking += 1
+        else:
+            ignored += 1
+    if blocking:
+        return "failure", f"{blocking} blocking Codex code review finding(s) (P0-P1)"
+    if ignored:
+        return "success", f"Codex code review passed ({ignored} below-P1 finding(s) ignored)"
+    if unresolved_reported:
+        return "failure", "Code review reported findings without matching Codex threads"
+    return "success", "Codex code review passed without unresolved P0-P1 findings"
 
 
 def api(*args):
     return json.loads(subprocess.check_output(["gh", "api", *args]))
+
+
+FINDINGS = """
+query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      headRefOid state baseRefName
+      reviewThreads(first: 100, after: $endCursor) {
+        nodes {
+          isResolved isOutdated
+          comments(first: 1) {
+            nodes {
+              author { ... on Bot { databaseId } }
+              editor { ... on Bot { databaseId } }
+              lastEditedAt body
+              originalCommit { oid }
+              commit { oid }
+            }
+          }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
 
 
 THREADS = """
@@ -142,14 +236,28 @@ def pages(query, repo, number):
 def review_status(repo, number, sha):
     snapshots = pages(QUERY, repo, number)
     if not all(current(pr, sha) for pr in snapshots):
-        return "pending", "Pull request changed during review"
-    return evaluate([c for pr in snapshots for c in pr["comments"]["nodes"]], sha)
+        return "pending", "Pull request changed during review", False
+    status, description, mode = summary_state(
+        [c for pr in snapshots for c in pr["comments"]["nodes"]], sha
+    )
+    if mode == "clean":
+        return status, description, True
+    if mode == "stop":
+        return status, description, False
+    finding_snapshots = pages(FINDINGS, repo, number)
+    if not all(current(pr, sha) for pr in finding_snapshots):
+        return "pending", "Pull request changed during review", False
+    threads = [t for pr in finding_snapshots for t in pr["reviewThreads"]["nodes"]]
+    status, description = evaluate_findings(
+        threads, sha, unresolved_reported=(mode == "check_unresolved")
+    )
+    return status, description, False
 
 
 def reconcile(repo, number, sha):
-    status = review_status(repo, number, sha)
-    if status[0] != "success":
-        return status
+    status, description, auto_resolve = review_status(repo, number, sha)
+    if status != "success" or not auto_resolve:
+        return status, description
     for page in pages(THREADS, repo, number):
         for item in page["reviewThreads"]["nodes"]:
             if item["isResolved"] or not item["viewerCanResolve"]:
@@ -165,10 +273,10 @@ def reconcile(repo, number, sha):
             if not result["data"]["resolveReviewThread"]["thread"]["isResolved"]:
                 return "failure", "Could not resolve Codex review thread"
             print("Resolved prior Codex finding", item["id"])
-            status = review_status(repo, number, sha)
-            if status[0] != "success":
-                return status
-    return status
+            status, description, auto_resolve = review_status(repo, number, sha)
+            if status != "success" or not auto_resolve:
+                return status, description
+    return status, description
 
 
 def main(number):
