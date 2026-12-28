@@ -1,6 +1,7 @@
 pub mod api;
 pub mod diff;
 pub mod domain;
+pub mod ensemble;
 pub mod inbox;
 pub mod ws;
 
@@ -18,6 +19,11 @@ pub use diff::{
     UnavailableReason,
 };
 pub use domain::{AuditEventKind, FileLineRef, ItemRole, MailTrailer, ProtocolKind, TriageState};
+pub use ensemble::{
+    EnsembleClusterDto, EnsembleClusterKind, EnsembleFindingCategory, EnsembleFindingDto,
+    EnsembleFindingSeverity, EnsembleProviderAttributionDto, EnsembleProviderOutcomeDto,
+    EnsembleProviderStatus, EnsembleRunResultDto, EnsembleStance, EnsembleStanceGroupDto,
+};
 pub use inbox::{
     AuthorChecklistEntryDto, AuthorFeedbackChecklistDto, AuthorFeedbackKind,
     CreateRepositoryRequest, CreateSubscriptionRequest, DiscussionMessageDto, ExportBuildRecipeDto,
