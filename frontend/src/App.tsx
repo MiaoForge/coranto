@@ -557,6 +557,104 @@ export function App() {
     [setActiveTab, setReplyTarget],
   );
 
+  const inFlightViewedRef = useRef<Map<string, number>>(new Map());
+
+  const viewedMutation = useMutation({
+    mutationFn: ({
+      itemId,
+      revision,
+      filePath,
+      viewed,
+    }: {
+      itemId: string;
+      revision: string;
+      filePath: string;
+      viewed: boolean;
+    }) =>
+      apiClient.setFileViewed(itemId, {
+        revision,
+        file_path: filePath,
+        viewed,
+      }),
+    onMutate: async (vars) => {
+      const scopeKey = `${vars.itemId}:${vars.revision}`;
+      inFlightViewedRef.current.set(
+        scopeKey,
+        (inFlightViewedRef.current.get(scopeKey) ?? 0) + 1,
+      );
+      const key = queryKeys.itemDiff(vars.itemId, vars.revision);
+      await queryClient.cancelQueries({ queryKey: key });
+      const prevData = queryClient.getQueryData<typeof diffQuery.data>(key);
+      const previousViewed =
+        prevData?.files.find((f) => f.display_path === vars.filePath)?.viewed ??
+        !vars.viewed;
+      queryClient.setQueryData(key, (old: typeof diffQuery.data) => {
+        if (!old) {
+          return old;
+        }
+        const files = old.files.map((f) =>
+          f.display_path === vars.filePath ? { ...f, viewed: vars.viewed } : f,
+        );
+        return {
+          ...old,
+          files,
+          viewed_count: files.filter((f) => f.viewed).length,
+        };
+      });
+      return { key, scopeKey, filePath: vars.filePath, previousViewed };
+    },
+    onError: (err, _vars, ctx) => {
+      // Roll back ONLY the failed file path so concurrent optimistic updates on
+      // other files remain intact.
+      if (ctx) {
+        queryClient.setQueryData(ctx.key, (old: typeof diffQuery.data) => {
+          if (!old) {
+            return old;
+          }
+          const files = old.files.map((f) =>
+            f.display_path === ctx.filePath
+              ? { ...f, viewed: ctx.previousViewed }
+              : f,
+          );
+          return {
+            ...old,
+            files,
+            viewed_count: files.filter((f) => f.viewed).length,
+          };
+        });
+      }
+      setToastMessage(err instanceof Error ? err.message : "更新已阅状态失败");
+    },
+    onSettled: (_data, _err, vars, ctx) => {
+      if (ctx) {
+        const remaining = (inFlightViewedRef.current.get(ctx.scopeKey) ?? 1) - 1;
+        if (remaining <= 0) {
+          inFlightViewedRef.current.delete(ctx.scopeKey);
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.itemDiff(vars.itemId),
+          });
+        } else {
+          inFlightViewedRef.current.set(ctx.scopeKey, remaining);
+        }
+      }
+    },
+  });
+
+  const handleToggleViewed = useCallback(
+    (revision: string, filePath: string, viewed: boolean) => {
+      if (!selectedItemId) {
+        return;
+      }
+      viewedMutation.mutate({
+        itemId: selectedItemId,
+        revision,
+        filePath,
+        viewed,
+      });
+    },
+    [selectedItemId, viewedMutation],
+  );
+
   const handleSignIn = async (secret: string) => {
     await apiClient.createSession(secret);
     setAuthenticated(true);
@@ -691,6 +789,7 @@ export function App() {
         onRefresh={handleRefresh}
         onJumpToCode={handleJumpToCode}
         onReplyToFloor={handleReplyToFloor}
+        onToggleViewed={handleToggleViewed}
       />
 
       <CommandPalette items={orderedItems} repos={repos} onRefresh={handleRefresh} />

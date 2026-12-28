@@ -4,6 +4,7 @@ import type { InboxItemSummaryDto, InboxView, ProtocolKind } from "../generated"
 export type WorkspaceTab = "thread" | "diff" | "reply" | "build";
 export type QueueTriageFilter = "active" | "snoozed" | "muted" | "archived";
 export type DiscussionViewMode = "tree" | "chronological";
+export type DiffViewMode = "unified" | "split" | "range-diff";
 
 /**
  * Canonical code location anchor shared across Discussion, Diff, and Reply.
@@ -46,6 +47,12 @@ export interface PendingCodeJump {
   nonce: number;
 }
 
+export interface PendingExplicitNav {
+  itemId: string | null;
+  patchIndex: number;
+  nonce: number;
+}
+
 /**
  * Returns items in the exact visual order rendered by `QueueDrawer` so `j`/`k`
  * keyboard navigation always matches what the user sees on screen.
@@ -70,6 +77,7 @@ export const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; ke
 ];
 
 let nextJumpNonce = 1;
+let nextNavNonce = 1;
 
 export interface UiState {
   selectedView: InboxView;
@@ -78,8 +86,12 @@ export interface UiState {
   selectedRepoId: string | null;
   selectedItemId: string | null;
   activePatchIndex: number;
+  pendingExplicitNav: PendingExplicitNav | null;
   activeTab: WorkspaceTab;
   discussionViewMode: DiscussionViewMode;
+  diffViewMode: DiffViewMode;
+  lastCodeViewMode: Exclude<DiffViewMode, "range-diff">;
+  fileTreeCollapsed: boolean;
   pendingCodeJump: PendingCodeJump | null;
   codeJumpNotice: string | null;
   replyTarget: ReplyTarget | null;
@@ -103,10 +115,14 @@ export interface UiState {
   clearRepoFilter: () => void;
   setSelectedItemId: (itemId: string | null) => void;
   setActivePatchIndex: (index: number) => void;
+  requestExplicitPatchNav: (index: number) => void;
+  clearPendingExplicitNav: () => void;
   syncActivePatchIndex: (index: number) => void;
   clearStaleItemState: () => void;
   setActiveTab: (tab: WorkspaceTab) => void;
   setDiscussionViewMode: (mode: DiscussionViewMode) => void;
+  setDiffViewMode: (mode: DiffViewMode) => void;
+  toggleFileTree: () => void;
   jumpToCodeAnchor: (anchor: CodeAnchor) => void;
   clearPendingCodeJump: () => void;
   setCodeJumpNotice: (notice: string | null) => void;
@@ -134,8 +150,12 @@ export const useUiStore = create<UiState>((set) => ({
   selectedRepoId: null,
   selectedItemId: null,
   activePatchIndex: 0,
+  pendingExplicitNav: null,
   activeTab: "diff",
   discussionViewMode: "tree",
+  diffViewMode: "unified",
+  lastCodeViewMode: "unified",
+  fileTreeCollapsed: false,
   pendingCodeJump: null,
   codeJumpNotice: null,
   replyTarget: null,
@@ -174,6 +194,7 @@ export const useUiStore = create<UiState>((set) => ({
         : {
             selectedItemId: itemId,
             activePatchIndex: 0,
+            pendingExplicitNav: null,
             pendingCodeJump: null,
             codeJumpNotice: null,
             replyTarget: null,
@@ -182,28 +203,60 @@ export const useUiStore = create<UiState>((set) => ({
   setActivePatchIndex: (index) =>
     set({
       activePatchIndex: Math.max(0, index),
+    }),
+  requestExplicitPatchNav: (index) => {
+    const nonce = nextNavNonce++;
+    const targetIndex = Math.max(0, index);
+    set((state) => ({
+      activePatchIndex: targetIndex,
+      pendingExplicitNav: {
+        itemId: state.selectedItemId,
+        patchIndex: targetIndex,
+        nonce,
+      },
       pendingCodeJump: null,
       codeJumpNotice: null,
-    }),
+      activeTab: "diff",
+      diffViewMode:
+        state.diffViewMode === "range-diff"
+          ? state.lastCodeViewMode
+          : state.diffViewMode,
+    }));
+  },
+  clearPendingExplicitNav: () => set({ pendingExplicitNav: null }),
   syncActivePatchIndex: (index) =>
     set({
       activePatchIndex: Math.max(0, index),
     }),
   clearStaleItemState: () =>
     set({
+      pendingExplicitNav: null,
       pendingCodeJump: null,
       codeJumpNotice: null,
       replyTarget: null,
     }),
   setActiveTab: (tab) => set({ activeTab: tab }),
   setDiscussionViewMode: (mode) => set({ discussionViewMode: mode }),
+  setDiffViewMode: (mode) =>
+    set((state) => ({
+      diffViewMode: mode,
+      lastCodeViewMode:
+        mode === "unified" || mode === "split" ? mode : state.lastCodeViewMode,
+    })),
+  toggleFileTree: () =>
+    set((state) => ({ fileTreeCollapsed: !state.fileTreeCollapsed })),
   jumpToCodeAnchor: (anchor) => {
     const nonce = nextJumpNonce++;
-    set({
+    set((state) => ({
+      pendingExplicitNav: null,
       pendingCodeJump: { anchor, nonce },
       codeJumpNotice: null,
       activeTab: "diff",
-    });
+      diffViewMode:
+        state.diffViewMode === "range-diff"
+          ? state.lastCodeViewMode
+          : state.diffViewMode,
+    }));
   },
   clearPendingCodeJump: () => set({ pendingCodeJump: null }),
   setCodeJumpNotice: (notice) => set({ codeJumpNotice: notice }),

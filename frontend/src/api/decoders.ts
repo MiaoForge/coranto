@@ -5,6 +5,9 @@ import type {
   AuthorFeedbackKind,
   DaemonHealth,
   DaemonInfo,
+  DiffContextLineDto,
+  DiffContextResponse,
+  DiffContextSide,
   DiffFileDto,
   DiffFileStatus,
   DiffHunkDto,
@@ -29,8 +32,12 @@ import type {
   PinnedRepoTileDto,
   PinnedRepoTilesResponse,
   ProtocolKind,
+  RangeDiffEntryDto,
+  RangeDiffEntryStatus,
+  RangeDiffResponse,
   RepositoryDto,
   SessionInfo,
+  SetFileViewedResponse,
   StateExportDto,
   SubscriptionDto,
   SubscriptionKind,
@@ -38,6 +45,7 @@ import type {
   SyncStatus,
   TriageMutationResponse,
   TriageState,
+  UnavailableReason,
   WsServerEvent,
 } from "../generated";
 
@@ -477,6 +485,158 @@ export function decodeItemDiffResponse(value: unknown): ItemDiffResponse {
     total_additions: reqNumber(obj, "total_additions", "ItemDiffResponse"),
     total_deletions: reqNumber(obj, "total_deletions", "ItemDiffResponse"),
     viewed_count: reqNumber(obj, "viewed_count", "ItemDiffResponse"),
+  };
+}
+
+function decodeDiffContextSide(value: unknown, label: string): DiffContextSide {
+  if (value === "old" || value === "new") {
+    return value;
+  }
+  throw new Error(`Invalid DiffContextSide at ${label}`);
+}
+
+function decodeUnavailableReason(
+  value: unknown,
+  label: string,
+): UnavailableReason {
+  if (
+    value === "local_repo_unset" ||
+    value === "local_repo_missing" ||
+    value === "not_git_repository" ||
+    value === "missing_git_objects" ||
+    value === "binary_file" ||
+    value === "file_too_large" ||
+    value === "side_unavailable" ||
+    value === "missing_range_metadata" ||
+    value === "invalid_revision" ||
+    value === "git_command_failed"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid UnavailableReason at ${label}`);
+}
+
+function optUnavailableReason(
+  obj: JsonRecord,
+  key: string,
+  label: string,
+): UnavailableReason | undefined {
+  const v = obj[key];
+  if (v === undefined || v === null) {
+    return undefined;
+  }
+  return decodeUnavailableReason(v, `${label}.${key}`);
+}
+
+function decodeDiffContextLine(
+  value: unknown,
+  label: string,
+): DiffContextLineDto {
+  const obj = asRecord(value, label);
+  return {
+    line_number: reqNumber(obj, "line_number", label),
+    content: reqString(obj, "content", label),
+  };
+}
+
+export function decodeDiffContextResponse(value: unknown): DiffContextResponse {
+  const obj = asRecord(value, "DiffContextResponse");
+  return {
+    available: reqBoolean(obj, "available", "DiffContextResponse"),
+    item_id: reqString(obj, "item_id", "DiffContextResponse"),
+    revision: reqString(obj, "revision", "DiffContextResponse"),
+    file_path: reqString(obj, "file_path", "DiffContextResponse"),
+    side: decodeDiffContextSide(obj.side, "DiffContextResponse.side"),
+    start_line: reqNumber(obj, "start_line", "DiffContextResponse"),
+    end_line: reqNumber(obj, "end_line", "DiffContextResponse"),
+    has_more: reqBoolean(obj, "has_more", "DiffContextResponse"),
+    lines: reqArray(
+      obj.lines,
+      "DiffContextResponse.lines",
+      decodeDiffContextLine,
+    ),
+    unavailable_reason: optUnavailableReason(
+      obj,
+      "unavailable_reason",
+      "DiffContextResponse",
+    ),
+    unavailable_message: optString(
+      obj,
+      "unavailable_message",
+      "DiffContextResponse",
+    ),
+  };
+}
+
+function decodeRangeDiffEntryStatus(
+  value: unknown,
+  label: string,
+): RangeDiffEntryStatus {
+  if (
+    value === "equal" ||
+    value === "modified" ||
+    value === "removed" ||
+    value === "added"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid RangeDiffEntryStatus at ${label}`);
+}
+
+function decodeRangeDiffEntry(
+  value: unknown,
+  label: string,
+): RangeDiffEntryDto {
+  const obj = asRecord(value, label);
+  return {
+    old_index: optNumber(obj, "old_index", label),
+    old_sha: optString(obj, "old_sha", label),
+    new_index: optNumber(obj, "new_index", label),
+    new_sha: optString(obj, "new_sha", label),
+    status: decodeRangeDiffEntryStatus(obj.status, `${label}.status`),
+    title: reqString(obj, "title", label),
+    raw_diff: reqString(obj, "raw_diff", label),
+  };
+}
+
+export function decodeRangeDiffResponse(value: unknown): RangeDiffResponse {
+  const obj = asRecord(value, "RangeDiffResponse");
+  return {
+    available: reqBoolean(obj, "available", "RangeDiffResponse"),
+    item_id: reqString(obj, "item_id", "RangeDiffResponse"),
+    from_revision: reqString(obj, "from_revision", "RangeDiffResponse"),
+    to_revision: reqString(obj, "to_revision", "RangeDiffResponse"),
+    from_range: optString(obj, "from_range", "RangeDiffResponse"),
+    to_range: optString(obj, "to_range", "RangeDiffResponse"),
+    entries: reqArray(
+      obj.entries,
+      "RangeDiffResponse.entries",
+      decodeRangeDiffEntry,
+    ),
+    raw_output: reqString(obj, "raw_output", "RangeDiffResponse"),
+    unavailable_reason: optUnavailableReason(
+      obj,
+      "unavailable_reason",
+      "RangeDiffResponse",
+    ),
+    unavailable_message: optString(
+      obj,
+      "unavailable_message",
+      "RangeDiffResponse",
+    ),
+  };
+}
+
+export function decodeSetFileViewedResponse(
+  value: unknown,
+): SetFileViewedResponse {
+  const obj = asRecord(value, "SetFileViewedResponse");
+  return {
+    item_id: reqString(obj, "item_id", "SetFileViewedResponse"),
+    revision: reqString(obj, "revision", "SetFileViewedResponse"),
+    file_path: reqString(obj, "file_path", "SetFileViewedResponse"),
+    viewed: reqBoolean(obj, "viewed", "SetFileViewedResponse"),
+    updated_at: reqNumber(obj, "updated_at", "SetFileViewedResponse"),
   };
 }
 

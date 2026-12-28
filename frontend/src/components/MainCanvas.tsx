@@ -1,6 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
 import {
-  FileDiff,
   GitPullRequest,
   Mail,
   PanelLeft,
@@ -22,11 +20,7 @@ import {
   type ReplyTarget,
   useUiStore,
 } from "../store/uiStore";
-import {
-  diffLineKey,
-  normalizeRepoPath,
-  resolveDiffAnchor,
-} from "../utils/discussion";
+import { DiffTab } from "./DiffTab";
 import { DiscussionTab } from "./DiscussionTab";
 
 interface MainCanvasProps {
@@ -45,6 +39,7 @@ interface MainCanvasProps {
   onRefresh: () => void;
   onJumpToCode: (anchor: CodeAnchor) => void;
   onReplyToFloor: (target: ReplyTarget) => void;
+  onToggleViewed: (revision: string, filePath: string, viewed: boolean) => void;
 }
 
 function roleLabel(role: InboxItemSummaryDto["role"]): string {
@@ -69,12 +64,6 @@ function formatDate(unixSecs: number): string {
     hour: "2-digit",
     minute: "2-digit",
   });
-}
-
-function formatJumpLocation(anchor: CodeAnchor): string {
-  return anchor.endLine !== undefined && anchor.endLine !== anchor.startLine
-    ? `${anchor.filePath}:${anchor.startLine}-${anchor.endLine}`
-    : `${anchor.filePath}:${anchor.startLine}`;
 }
 
 function formatDiffAnchorShort(
@@ -103,9 +92,9 @@ export function MainCanvas({
   onRefresh,
   onJumpToCode,
   onReplyToFloor,
+  onToggleViewed,
 }: MainCanvasProps) {
   const activeTab = useUiStore((s) => s.activeTab);
-  const activePatchIndex = useUiStore((s) => s.activePatchIndex);
   const pendingCodeJump = useUiStore((s) => s.pendingCodeJump);
   const codeJumpNotice = useUiStore((s) => s.codeJumpNotice);
   const replyTarget = useUiStore((s) => s.replyTarget);
@@ -117,84 +106,19 @@ export function MainCanvas({
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const syncMessage = useUiStore((s) => s.syncMessage);
 
-  const lineRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-
-  const clampedTargetIdx =
-    navigationTargets.length === 0
-      ? -1
-      : Math.min(activePatchIndex, navigationTargets.length - 1);
-  const activeTarget =
-    clampedTargetIdx >= 0 ? navigationTargets[clampedTargetIdx] ?? null : null;
-
   const activeJump =
     selectedItem && pendingCodeJump?.anchor.itemId === selectedItem.id
       ? pendingCodeJump
       : null;
 
-  const activeRevision =
-    selectedItem ? detail?.item.latest_revision ?? selectedItem.latest_revision : null;
+  const activeRevision = selectedItem
+    ? detail?.item.latest_revision ?? selectedItem.latest_revision
+    : null;
 
-  const isDiffRevisionStale =
-    Boolean(activeJump && diff && diff.revision !== activeJump.anchor.revision);
-  const showDiffLoading = isDiffLoading || isDiffRevisionStale;
-
-  const jumpResolution = useMemo(
-    () => (activeJump ? resolveDiffAnchor(diff, activeJump.anchor) : null),
-    [activeJump, diff],
+  const isDiffRevisionStale = Boolean(
+    activeJump && diff && diff.revision !== activeJump.anchor.revision,
   );
-
-  const flashingLineSet = useMemo(() => {
-    if (jumpResolution?.status !== "matched") {
-      return new Set<string>();
-    }
-    return new Set(jumpResolution.lineKeys);
-  }, [jumpResolution]);
-
-  const activeDiffFiles = useMemo(() => {
-    if (!diff || diff.files.length === 0) {
-      return [] as Array<{ file: ItemDiffResponse["files"][number]; fileIndex: number }>;
-    }
-    if (jumpResolution?.status === "matched" || jumpResolution?.status === "missing_line") {
-      return [{ file: jumpResolution.file, fileIndex: jumpResolution.fileIndex }];
-    }
-    if (activeTarget) {
-      const matched = diff.files
-        .map((file, fileIndex) => ({ file, fileIndex }))
-        .filter(({ file }) => {
-          if (activeTarget.file_path) {
-            return (
-              normalizeRepoPath(file.display_path) ===
-              normalizeRepoPath(activeTarget.file_path)
-            );
-          }
-          if (activeTarget.message_id && file.message_id === activeTarget.message_id) {
-            return true;
-          }
-          if (
-            activeTarget.patch_index !== undefined &&
-            file.patch_index === activeTarget.patch_index
-          ) {
-            return true;
-          }
-          return false;
-        });
-      if (matched.length > 0) {
-        return matched;
-      }
-    }
-    return diff.files.map((file, fileIndex) => ({ file, fileIndex }));
-  }, [activeTarget, diff, jumpResolution]);
-
-  // Scroll the exact matched code line row into view when jumping from Discussion.
-  useEffect(() => {
-    if (activeTab !== "diff" || !activeJump || jumpResolution?.status !== "matched") {
-      return;
-    }
-    const targetEl = lineRefs.current.get(jumpResolution.primaryLineKey);
-    if (targetEl && typeof targetEl.scrollIntoView === "function") {
-      targetEl.scrollIntoView({ block: "center" });
-    }
-  }, [activeTab, activeJump, jumpResolution]);
+  const showDiffLoading = isDiffLoading || isDiffRevisionStale;
 
   return (
     <main className="canvas-sheet relative flex-1 flex flex-col h-full min-w-0 overflow-hidden">
@@ -218,7 +142,8 @@ export function MainCanvas({
               <>
                 <span className="text-[#C7C7CC]">/</span>
                 <span className="text-[#6E6E73] truncate font-mono-code text-[12px]">
-                  {selectedItem.external_id} · {selectedItem.latest_revision.slice(0, 10)}
+                  {selectedItem.external_id} ·{" "}
+                  {(activeRevision ?? selectedItem.latest_revision).slice(0, 10)}
                 </span>
               </>
             )}
@@ -259,7 +184,7 @@ export function MainCanvas({
       </header>
 
       <div className="flex-1 overflow-y-auto">
-        <div className="w-full max-w-[1180px] mx-auto px-6 lg:px-10 pt-7 pb-16">
+        <div className="w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-16">
           {syncMessage && (
             <div
               role={syncIsError ? "alert" : "status"}
@@ -309,7 +234,7 @@ export function MainCanvas({
             </div>
           ) : (
             <>
-              <div className="mb-6 pb-5 hairline-b">
+              <div className="mb-5 pb-4 hairline-b">
                 <div className="flex items-baseline justify-between gap-4">
                   <h1 className="text-[21px] font-semibold tracking-[-0.025em] text-[#1D1D1F] leading-[1.35]">
                     {selectedItem.title}
@@ -365,155 +290,17 @@ export function MainCanvas({
               )}
 
               {activeTab === "diff" && (
-                <section className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] overflow-hidden">
-                  <div className="px-5 py-3 hairline-b bg-white/80 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 text-[13.5px] font-semibold text-[#1D1D1F]">
-                      <FileDiff className="w-4 h-4 text-[#6E6E73]" />
-                      <span>改动预览</span>
-                      <span className="text-[11px] font-normal text-[#86868B]">
-                        （完整文件树 / Split / range-diff 将在 M1.6b 接入）
-                      </span>
-                    </div>
-                    {activeTarget && (
-                      <div
-                        aria-label="当前导航目标"
-                        className="flex items-center gap-2 text-[12px] text-[#6E6E73] bg-white px-2.5 py-0.5 rounded-[6px] border border-black/[0.06] max-w-[55%]"
-                      >
-                        <span className="truncate font-medium text-[#1D1D1F]">
-                          {activeTarget.label}
-                        </span>
-                        {activeTarget.subtitle && (
-                          <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
-                            {activeTarget.subtitle}
-                          </span>
-                        )}
-                        <span className="font-mono-code text-[11px] text-[#86868B] shrink-0 tabular-nums">
-                          {clampedTargetIdx + 1} / {navigationTargets.length}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-
-                  {activeJump && jumpResolution?.status === "matched" && (
-                    <div
-                      key={activeJump.nonce}
-                      aria-label="代码定位高亮"
-                      className="px-5 py-2 hairline-b bg-[#0071E3]/[0.06] flex items-center justify-between gap-2 text-[12px]"
-                    >
-                      <span className="font-mono-code text-[#0058B3]">
-                        已定位：{formatJumpLocation(activeJump.anchor)}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="清除定位高亮"
-                        className="text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
-                        onClick={clearPendingCodeJump}
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
-
-                  {showDiffLoading && (
-                    <div className="px-5 py-8 text-center text-[12.5px] text-[#86868B]">
-                      正在加载 Diff…
-                    </div>
-                  )}
-
-                  {!showDiffLoading && diffError && (
-                    <div
-                      role="alert"
-                      className="m-5 px-4 py-3 rounded-[8px] bg-[#FFF3F2] border border-[#CF222E]/20 text-[12px] text-[#7C1D24]"
-                    >
-                      {diffError}
-                    </div>
-                  )}
-
-                  {!showDiffLoading && !diffError && activeDiffFiles.length === 0 && (
-                    <div className="px-5 py-8 text-center text-[12.5px] text-[#6E6E73]">
-                      当前版本暂无可显示的 Diff 内容。
-                    </div>
-                  )}
-
-                  {!showDiffLoading && !diffError && activeDiffFiles.length > 0 && (
-                    <div className="divide-y divide-black/[0.06]">
-                      {activeDiffFiles.map(({ file, fileIndex }) => (
-                        <div key={`${file.display_path}-${fileIndex}`} className="bg-white">
-                          <div className="px-4 py-2 bg-[#FAFAFC] hairline-b flex items-center justify-between gap-2 text-[12px]">
-                            <span className="font-mono-code font-medium text-[#1D1D1F] truncate">
-                              {file.display_path}
-                            </span>
-                            <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
-                              +{file.additions} -{file.deletions}
-                            </span>
-                          </div>
-                          {file.hunks.map((hunk, hIdx) => (
-                            <div key={`${fileIndex}-${hIdx}`}>
-                              <div className="px-4 py-1 bg-[#F5F5F7] text-[11.5px] font-mono-code text-[#6E6E73] border-b border-black/[0.04]">
-                                {hunk.header}
-                              </div>
-                              <div className="font-mono-code text-[12px] leading-[1.68]">
-                                {hunk.lines.map((line, lIdx) => {
-                                  const key = diffLineKey(fileIndex, hIdx, lIdx);
-                                  const isFlashing = flashingLineSet.has(key);
-                                  const displayLineNo =
-                                    line.kind === "deletion"
-                                      ? line.old_line
-                                      : line.new_line ?? line.old_line;
-                                  const sign =
-                                    line.kind === "addition"
-                                      ? "+"
-                                      : line.kind === "deletion"
-                                        ? "-"
-                                        : " ";
-                                  const rowBg =
-                                    line.kind === "addition"
-                                      ? "bg-[#F1FBF4] text-[#164E27]"
-                                      : line.kind === "deletion"
-                                        ? "bg-[#FFF3F2] text-[#7C1D24]"
-                                        : "bg-white text-[#24292F]";
-                                  const lnColor =
-                                    line.kind === "deletion"
-                                      ? "text-[#CF222E]/70"
-                                      : "text-[#A1A1AA]";
-                                  return (
-                                    <div
-                                      key={key}
-                                      ref={(node) => {
-                                        if (node) {
-                                          lineRefs.current.set(key, node);
-                                        } else {
-                                          lineRefs.current.delete(key);
-                                        }
-                                      }}
-                                      data-diff-line={key}
-                                      data-flashing={isFlashing ? "true" : undefined}
-                                      className={`grid grid-cols-[48px_18px_1fr] pr-4 ${rowBg} ${
-                                        isFlashing ? "diff-line-flash" : ""
-                                      }`}
-                                    >
-                                      <span
-                                        className={`text-right pr-2.5 select-none text-[11px] ${lnColor}`}
-                                      >
-                                        {displayLineNo ?? ""}
-                                      </span>
-                                      <span className="text-center select-none font-semibold">
-                                        {sign}
-                                      </span>
-                                      <span className="whitespace-pre overflow-x-auto">
-                                        {line.content}
-                                      </span>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
+                <DiffTab
+                  key={`${selectedItem.id}:${activeRevision ?? ""}`}
+                  itemId={selectedItem.id}
+                  diff={diff}
+                  navigationTargets={navigationTargets}
+                  isLoading={showDiffLoading}
+                  errorMessage={diffError}
+                  activeJump={activeJump}
+                  onClearJump={clearPendingCodeJump}
+                  onToggleViewed={onToggleViewed}
+                />
               )}
 
               {activeTab === "reply" && (

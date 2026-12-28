@@ -116,8 +116,7 @@ export function useKeyboardShortcuts({
           event.key === "]"
             ? (store.activePatchIndex + 1) % patchCount
             : (store.activePatchIndex - 1 + patchCount) % patchCount;
-        store.setActivePatchIndex(nextPatch);
-        store.setActiveTab("diff");
+        store.requestExplicitPatchNav(nextPatch);
         return;
       }
 

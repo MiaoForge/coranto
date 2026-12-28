@@ -1,9 +1,12 @@
 import type {
+  ContextExpandDirection,
   CreateRepositoryRequest,
   CreateSessionRequest,
   CreateSubscriptionRequest,
   DaemonHealth,
   DaemonInfo,
+  DiffContextResponse,
+  DiffContextSide,
   InboxListResponse,
   InboxTriageFilter,
   InboxView,
@@ -11,8 +14,11 @@ import type {
   ItemDiffResponse,
   ItemDiscussionResponse,
   PinnedRepoTilesResponse,
+  RangeDiffResponse,
   RepositoryDto,
   SessionInfo,
+  SetFileViewedRequest,
+  SetFileViewedResponse,
   StateExportDto,
   SubscriptionDto,
   SyncRunResultDto,
@@ -24,14 +30,17 @@ import type {
 import {
   decodeDaemonHealth,
   decodeDaemonInfo,
+  decodeDiffContextResponse,
   decodeInboxListResponse,
   decodeItemDetailResponse,
   decodeItemDiffResponse,
   decodeItemDiscussionResponse,
   decodePinnedRepoTilesResponse,
+  decodeRangeDiffResponse,
   decodeRepository,
   decodeRepositoryList,
   decodeSessionInfo,
+  decodeSetFileViewedResponse,
   decodeStateExport,
   decodeSubscription,
   decodeSubscriptionList,
@@ -62,6 +71,27 @@ export interface InboxParams {
   q?: string;
   limit?: number;
   offset?: number;
+}
+
+export interface DiffContextParams {
+  revision?: string;
+  filePath: string;
+  side?: DiffContextSide;
+  direction?: ContextExpandDirection;
+  startLine?: number;
+  endLine?: number;
+  lines?: number;
+  messageId?: string;
+  patchIndex?: number;
+}
+
+export interface RangeDiffParams {
+  fromRevision: string;
+  toRevision: string;
+  fromBase?: string;
+  fromHead?: string;
+  toBase?: string;
+  toHead?: string;
 }
 
 type HttpMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -334,6 +364,59 @@ export class CorantoApiClient {
       "GET",
       `/items/${encodeURIComponent(itemId)}/diff${query}`,
       decodeItemDiffResponse,
+    );
+  }
+
+  expandDiffContext(
+    itemId: string,
+    params: DiffContextParams,
+  ): Promise<DiffContextResponse> {
+    const query = buildQuery([
+      ["revision", params.revision],
+      ["file_path", params.filePath],
+      ["side", params.side],
+      ["direction", params.direction],
+      ["start_line", params.startLine],
+      ["end_line", params.endLine],
+      ["lines", params.lines],
+      ["message_id", params.messageId],
+      ["patch_index", params.patchIndex],
+    ]);
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/diff/context${query}`,
+      decodeDiffContextResponse,
+    );
+  }
+
+  getRangeDiff(
+    itemId: string,
+    params: RangeDiffParams,
+  ): Promise<RangeDiffResponse> {
+    const query = buildQuery([
+      ["from_revision", params.fromRevision],
+      ["to_revision", params.toRevision],
+      ["from_base", params.fromBase?.trim() || undefined],
+      ["from_head", params.fromHead?.trim() || undefined],
+      ["to_base", params.toBase?.trim() || undefined],
+      ["to_head", params.toHead?.trim() || undefined],
+    ]);
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/range-diff${query}`,
+      decodeRangeDiffResponse,
+    );
+  }
+
+  setFileViewed(
+    itemId: string,
+    payload: SetFileViewedRequest,
+  ): Promise<SetFileViewedResponse> {
+    return this.requestJson(
+      "PUT",
+      `/items/${encodeURIComponent(itemId)}/viewed`,
+      decodeSetFileViewedResponse,
+      payload,
     );
   }
 
