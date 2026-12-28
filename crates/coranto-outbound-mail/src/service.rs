@@ -862,8 +862,12 @@ impl OutboundMailSender {
                                     output.exit_code, output.signal
                                 )
                             };
-                            // Signal termination can occur after SMTP acceptance.
-                            let status = if output.signal.is_some() || output.exit_code.is_none() {
+                            let status = if git_outcome_uncertain(
+                                output.exit_code,
+                                output.signal,
+                                &output.stdout,
+                                &output.stderr,
+                            ) {
                                 has_indeterminate = true;
                                 OutboundMailMessageStatus::Indeterminate
                             } else {
@@ -1328,6 +1332,35 @@ fn combine_sanitized_output(stdout: &[u8], stderr: &[u8]) -> String {
     }
 }
 
+// A sendmail subprocess can accept all input and still fail on close. A
+// nonzero exit alone does not prove rejection. Only retain the retryable
+// state for a connection refusal or an explicit negative SMTP response.
+fn git_outcome_uncertain(
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> bool {
+    // Mixed output may include an acceptance followed by a later diagnostic.
+    if signal.is_some() || exit_code.is_none() || !stdout.is_empty() {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(stderr) else {
+        return true;
+    };
+    let Some(last) = text.trim_end().lines().next_back() else {
+        return true;
+    };
+    if last.eq_ignore_ascii_case("connection refused") {
+        return false;
+    }
+    let response = last.strip_prefix("SMTP ").unwrap_or(last);
+    !matches!(
+        response.as_bytes(),
+        [b'4' | b'5', b'0'..=b'9', b'0'..=b'9', b' ', _, ..]
+    )
+}
+
 fn classify_cli_error(err: &CliError) -> (Option<String>, String, bool) {
     match err {
         CliError::Timeout {
@@ -1365,7 +1398,7 @@ fn classify_cli_error(err: &CliError) -> (Option<String>, String, bool) {
             (
                 out_opt,
                 format!("transport exited with code {exit_code:?}, signal {signal:?}"),
-                signal.is_some() || exit_code.is_none(),
+                git_outcome_uncertain(*exit_code, *signal, stdout, stderr),
             )
         }
         other => (

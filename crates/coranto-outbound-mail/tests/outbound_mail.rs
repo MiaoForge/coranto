@@ -2517,9 +2517,17 @@ out_dir = Path(args[args.index("-o") + 1])
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_git_and_single_patch_b4_failures_block_retry() {
-    for transport in [
-        OutboundMailTransport::B4Send,
-        OutboundMailTransport::GitSendEmail,
+    for (transport, failure) in [
+        (
+            OutboundMailTransport::GitSendEmail,
+            "echo 'Died at git-send-email line 1754.' >&2; exit 1",
+        ),
+        (
+            OutboundMailTransport::GitSendEmail,
+            "echo 'OK. Log says:'; echo '554 rejected' >&2; exit 1",
+        ),
+        (OutboundMailTransport::GitSendEmail, "kill -TERM $$"),
+        (OutboundMailTransport::B4Send, "exit 1"),
     ] {
         let (dir, db) = setup_db_and_item().await;
         let wt = dir.path();
@@ -2542,10 +2550,10 @@ async fn interrupted_git_and_single_patch_b4_failures_block_retry() {
                 git_bin: write_mock_script(
                     wt,
                     "git-interrupted",
-                    r#"
-if [ "$1" = config ]; then exit 1; fi
-kill -TERM "$$"
-"#,
+                    &format!(
+                        r#"if [ "$1" = config ]; then exit 1; fi
+{failure}"#
+                    ),
                 ),
                 b4_bin: write_python_mock_b4(wt, "b4-late-failure", wt, true),
                 timeout: Duration::from_secs(10),
