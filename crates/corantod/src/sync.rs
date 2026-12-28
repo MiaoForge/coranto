@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,9 @@ use coranto_core::{
 };
 use coranto_db::inbox::mark_subscription_synced_guarded_tx;
 use coranto_db::{Database, RepositoryRecord, SubscriptionRecord};
-use coranto_github::{GhClient, GhConfig, GithubIngestRequest, GithubIngestor, GithubRepoSlug};
+use coranto_github::{
+    GhClient, GhConfig, GithubError, GithubIngestRequest, GithubIngestor, GithubRepoSlug,
+};
 use coranto_mail::{
     parse_mbox, B4Client, B4Config, IngestRequest, LeiClient, LeiConfig, MailIngestor,
 };
@@ -20,7 +22,7 @@ use crate::broadcast::EventBus;
 use crate::error::HttpError;
 use crate::session::unix_secs_now;
 
-const DEFAULT_PR_LIST_LIMIT: u32 = 25;
+const DEFAULT_PR_LIST_LIMIT: u32 = 100;
 
 /// Injectable binary paths, timeout, and user identities used by manual read-only sync.
 #[derive(Debug, Clone)]
@@ -431,21 +433,44 @@ impl SyncManager {
                         Some(q)
                     }
                 };
+                // Request one extra item beyond the sync cap so we detect truncation
+                // rather than silently reporting a complete sync when more PRs match.
                 let list = client
                     .list_pull_requests_with_search(
                         &slug,
                         search,
-                        DEFAULT_PR_LIST_LIMIT,
+                        DEFAULT_PR_LIST_LIMIT + 1,
                         shutdown.clone(),
                     )
                     .await
                     .map_err(|e| e.to_string())?;
+                let truncated = list.len() > DEFAULT_PR_LIST_LIMIT as usize;
 
-                for item in list {
-                    let pr = client
-                        .fetch_pull_request(&slug, item.number, shutdown.clone())
+                let discovered: BTreeSet<u64> = list
+                    .into_iter()
+                    .take(DEFAULT_PR_LIST_LIMIT as usize)
+                    .map(|item| item.number)
+                    .collect();
+                let tracked_open = db
+                    .list_open_pr_numbers_for_repo(&repo.id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut pr_numbers: BTreeSet<u64> = discovered.clone();
+                pr_numbers.extend(tracked_open);
+
+                for pr_number in pr_numbers {
+                    let pr = match client
+                        .fetch_pull_request(&slug, pr_number, shutdown.clone())
                         .await
-                        .map_err(|e| e.to_string())?;
+                    {
+                        Ok(pr) => pr,
+                        // If a previously tracked PR disappeared remotely (deleted/transferred),
+                        // skip it rather than aborting the rest of the repository refresh.
+                        Err(GithubError::NotFound(_)) if !discovered.contains(&pr_number) => {
+                            continue;
+                        }
+                        Err(err) => return Err(err.to_string()),
+                    };
                     let initial_role = self.github_role_for(&pr.author_login);
                     let summary = GithubIngestor::ingest_pull_request_with_role(
                         db,
@@ -468,6 +493,13 @@ impl SyncManager {
                         )
                         .unwrap_or(u64::MAX),
                     );
+                }
+
+                if truncated {
+                    return Err(format!(
+                        "GitHub PR query matched more than {DEFAULT_PR_LIST_LIMIT} pull requests; \
+                         narrow the subscription query to avoid incomplete sync"
+                    ));
                 }
             }
         }

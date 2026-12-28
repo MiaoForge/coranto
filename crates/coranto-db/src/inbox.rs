@@ -87,6 +87,37 @@ pub async fn get_repository(
     row.map(repo_from_row).transpose()
 }
 
+/// Returns PR numbers currently cached as `OPEN` for `repo_id` so subsequent
+/// syncs can still refresh PRs that closed or merged remotely and stopped
+/// matching an `is:open` discovery query.
+pub async fn list_open_pr_numbers_for_repo(
+    pool: &SqlitePool,
+    repo_id: &str,
+) -> Result<Vec<u64>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT pr.pr_number
+        FROM pr_records pr
+        JOIN items i ON i.id = pr.item_id
+        WHERE i.repo_id = ?1
+          AND LOWER(i.status) IN ('open', 'draft')
+        ORDER BY pr.pr_number ASC
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let num: i64 = row.try_get("pr_number")?;
+        if let Ok(pr_num) = u64::try_from(num) {
+            out.push(pr_num);
+        }
+    }
+    Ok(out)
+}
+
 pub async fn list_repositories_tx(
     tx: &mut Transaction<'_, Sqlite>,
 ) -> Result<Vec<RepositoryRecord>, DbError> {

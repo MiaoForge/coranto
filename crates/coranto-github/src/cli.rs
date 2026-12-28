@@ -300,7 +300,7 @@ impl GhClient {
         } else {
             "open"
         };
-        let clamped = limit.clamp(1, 100);
+        let clamped = limit.clamp(1, 1000);
         let mut spec = CliSpec::new(&self.config.bin)
             .args([
                 "pr",

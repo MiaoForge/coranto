@@ -2654,3 +2654,201 @@ esac
     runner.shutdown().await;
     db.close().await;
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn github_sync_refreshes_tracked_closed_prs_and_flags_truncated_queries() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let phase_file = dir.path().join("phase.txt");
+    std::fs::write(&phase_file, "phase1").expect("write phase");
+
+    let mock_gh = dir.path().join("mock-gh-reconcile");
+    let script = r#"#!/bin/sh
+PHASE=$(cat '__PHASE__')
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  if [ "$PHASE" = "phase1" ]; then
+    echo '[{"number":55,"title":"PR 55","state":"OPEN","isDraft":false,"author":{"login":"ada"},"updatedAt":"2026-12-28T01:00:00Z"}]'
+    exit 0
+  elif [ "$PHASE" = "phase2" ]; then
+    # PR #55 was merged remotely and no longer appears in `is:open` discovery.
+    echo '[]'
+    exit 0
+  else
+    # Return 101 matching PRs (exceeds DEFAULT_PR_LIST_LIMIT = 100).
+    printf '['
+    i=1
+    while [ "$i" -le 101 ]; do
+      if [ "$i" -gt 1 ]; then printf ','; fi
+      printf '{"number":%d,"title":"PR %d","state":"OPEN","isDraft":false,"author":{"login":"ada"},"updatedAt":"2026-12-28T01:00:00Z"}' "$i" "$i"
+      i=$((i + 1))
+    done
+    printf ']\n'
+    exit 0
+  fi
+fi
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  echo 'diff --git a/a.c b/a.c'
+  exit 0
+fi
+# Extract PR number from `-F number=<N>`
+PR_NUM=55
+for arg in "$@"; do
+  case "$arg" in
+    number=*) PR_NUM="${arg#number=}" ;;
+  esac
+done
+STATE="OPEN"
+if [ "$PHASE" = "phase2" ] && [ "$PR_NUM" = "55" ]; then
+  STATE="MERGED"
+fi
+cat <<JSON
+{"data":{"repository":{"pullRequest":{"number":$PR_NUM,"title":"PR $PR_NUM","body":"body","state":"$STATE","isDraft":false,"baseRefName":"main","baseRefOid":"b$PR_NUM","headRefName":"h","headRefOid":"s$PR_NUM","mergeable":"MERGEABLE","createdAt":"2026-12-28T01:00:00Z","updatedAt":"2026-12-28T01:05:00Z","author":{"login":"ada","name":"Ada"},"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"statusCheckRollup":{"nodes":[]}}}}}
+JSON
+"#
+    .replace("__PHASE__", &phase_file.display().to_string());
+    write_exec_script(&mock_gh, &script);
+
+    let db = coranto_db::Database::open(&dir.path().join("reconcile.db"))
+        .await
+        .expect("open db");
+    let mut tx = db.begin().await.expect("begin");
+    let repo = coranto_db::RepositoryRecord {
+        id: "r-rec".to_owned(),
+        slug: "example/reconcile".to_owned(),
+        display_name: "Reconcile".to_owned(),
+        protocol: ProtocolKind::GithubPr,
+        local_git_path: None,
+        pinned_slot: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    let sub = coranto_db::SubscriptionRecord {
+        id: "s-rec".to_owned(),
+        repo_id: "r-rec".to_owned(),
+        kind: "github_pr_query".to_owned(),
+        query: "is:open".to_owned(),
+        enabled: true,
+        last_synced_at: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    coranto_db::store::upsert_repository_tx(&mut tx, &repo)
+        .await
+        .expect("repo");
+    coranto_db::store::upsert_subscription_tx(&mut tx, &sub)
+        .await
+        .expect("sub");
+    tx.commit().await.expect("commit");
+
+    let runner = coranto_cli::CliRunner::new();
+    let bus = corantod::broadcast::EventBus::new();
+    let sync = corantod::sync::SyncManager::new(corantod::sync::SyncCliPaths {
+        lei_bin: std::path::PathBuf::from("lei"),
+        b4_bin: std::path::PathBuf::from("b4"),
+        gh_bin: mock_gh,
+        timeout: std::time::Duration::from_secs(30),
+        github_logins: Vec::new(),
+        mail_addresses: Vec::new(),
+    });
+
+    // Phase 1: discover PR #55 as OPEN.
+    let res1 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &bus,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("phase 1 sync");
+    assert_eq!(res1.status, SyncStatus::Succeeded);
+    assert_eq!(res1.items_touched, 1);
+
+    let items = db.list_items(None).await.expect("list items");
+    assert_eq!(items.len(), 1);
+    let pr55_item_id = items[0].id.clone();
+    assert_eq!(items[0].status, "open");
+
+    // Mark PR #55 snoozed locally to verify local state survives reconciliation.
+    let mut ttx = db.begin().await.expect("begin triage");
+    coranto_db::store::update_item_triage_tx(
+        &mut ttx,
+        &pr55_item_id,
+        TriageState::Snoozed,
+        Some(9_999_999_999),
+        200,
+    )
+    .await
+    .expect("snooze");
+    ttx.commit().await.expect("commit triage");
+
+    // Phase 2: PR #55 disappears from `is:open` discovery because it merged remotely.
+    // Sync must still refresh PR #55 and update its state to merged while keeping Snoozed.
+    std::fs::write(&phase_file, "phase2").expect("write phase2");
+    let res2 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &bus,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("phase 2 sync");
+    assert_eq!(res2.status, SyncStatus::Succeeded);
+    assert_eq!(res2.items_touched, 1);
+    let pr55_item = db
+        .get_item(&pr55_item_id)
+        .await
+        .expect("item")
+        .expect("present");
+    assert_eq!(pr55_item.status, "merged");
+    assert_eq!(pr55_item.triage_state, TriageState::Snoozed);
+    let synced_after_phase2 = db
+        .get_subscription("s-rec")
+        .await
+        .expect("sub")
+        .expect("present")
+        .last_synced_at;
+    assert!(synced_after_phase2.is_some());
+
+    // Phase 3: query returns >100 PRs (101) -> ingests 100 and reports explicit
+    // incomplete-sync failure without falsely marking the subscription complete.
+    std::fs::write(&phase_file, "phase3").expect("write phase3");
+    let res3 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &bus,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("phase 3 sync returns failed dto");
+    assert_eq!(res3.status, SyncStatus::Failed);
+    assert_eq!(res3.items_touched, 100);
+    assert!(
+        res3.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("more than 100"),
+        "expected truncation error message, got: {:?}",
+        res3.error
+    );
+    assert_eq!(
+        db.get_subscription("s-rec")
+            .await
+            .expect("sub")
+            .expect("present")
+            .last_synced_at,
+        synced_after_phase2,
+        "truncated sync must not advance last_synced_at"
+    );
+
+    runner.shutdown().await;
+    db.close().await;
+}

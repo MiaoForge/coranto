@@ -222,6 +222,10 @@ impl Database {
         store::get_pr_record(&self.pool, item_id).await
     }
 
+    pub async fn list_open_pr_numbers_for_repo(&self, repo_id: &str) -> Result<Vec<u64>, DbError> {
+        inbox::list_open_pr_numbers_for_repo(&self.pool, repo_id).await
+    }
+
     pub async fn list_pr_comments(&self, item_id: &str) -> Result<Vec<PrCommentRecord>, DbError> {
         store::list_pr_comments(&self.pool, item_id).await
     }
