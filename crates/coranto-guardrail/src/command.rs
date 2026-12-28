@@ -860,6 +860,52 @@ fn inspect_file_command_or_fallback(
     // File utilities must opt into long options explicitly. The per-command
     // parsers below still validate values, paths and positional operands.
     let long_options: Option<&[&str]> = match cmd_name {
+        "cargo" => Some(&[
+            "--version",
+            "--help",
+            "--verbose",
+            "--quiet",
+            "--color",
+            "--workspace",
+            "--all",
+            "--package",
+            "--exclude",
+            "--all-targets",
+            "--lib",
+            "--bin",
+            "--bins",
+            "--test",
+            "--tests",
+            "--example",
+            "--examples",
+            "--benches",
+            "--doc",
+            "--release",
+            "--profile",
+            "--features",
+            "--all-features",
+            "--no-default-features",
+            "--locked",
+            "--offline",
+            "--frozen",
+            "--jobs",
+            "--target",
+            "--message-format",
+            "--no-run",
+            "--no-fail-fast",
+            "--check",
+        ]),
+        "make" | "gmake" => Some(&[
+            "--jobs",
+            "--keep-going",
+            "--silent",
+            "--dry-run",
+            "--no-print-directory",
+            "--print-directory",
+            "--version",
+            "--help",
+            "--output-sync",
+        ]),
         "date" => Some(&["--file", "--reference", "--date", "--utc", "--iso-8601"]),
         "sed" => Some(&[
             "--sandbox",
@@ -5132,14 +5178,21 @@ fn inspect_git(
                 continue;
             }
         }
-        if arg == "--exec-path" || arg.starts_with("--exec-path=") {
-            return Err(forbidden(
-                raw_display,
-                "git --exec-path",
-                "overriding git --exec-path is forbidden for agents",
-            ));
+        // Only exact global switches are accepted. Options changing the
+        // command search path, pager or environment have no allowed form.
+        if matches!(
+            arg.as_str(),
+            "--no-pager"
+                | "-P"
+                | "--no-optional-locks"
+                | "--literal-pathspecs"
+                | "--no-replace-objects"
+                | "--version"
+                | "-v"
+        ) {
+            i += 1;
+            continue;
         }
-        check_forbidden_git_helper_flag(arg, "global", raw_display)?;
         if arg == "--git-dir" || arg == "--work-tree" {
             if let Some(dir) = args.get(i + 1) {
                 let _ = check_flag_dir(canonical_worktree, &effective_cwd, dir, arg)?;
@@ -5155,20 +5208,12 @@ fn inspect_git(
             i += 1;
             continue;
         }
-        if arg == "--config-env" || arg.starts_with("--config-env=") {
+        if arg.starts_with('-') {
             return Err(forbidden(
                 raw_display,
-                "git --config-env",
-                "setting git config from environment variables via --config-env is forbidden for agents",
+                "git",
+                "unsupported global Git option",
             ));
-        }
-        if matches!(arg.as_str(), "--namespace" | "--super-prefix") {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') && arg.len() > 1 {
-            i += 1;
-            continue;
         }
         break;
     }
@@ -5237,44 +5282,319 @@ fn inspect_git(
                 &effective_cwd,
             )
         }
-        _ => inspect_git_subcmd_files(
-            subcmd,
-            sub_args,
-            raw_display,
-            canonical_worktree,
-            &effective_cwd,
-        ),
+        "status" | "diff" | "diff-tree" | "diff-index" | "diff-files" | "log" | "show" | "grep"
+        | "blame" | "shortlog" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree" | "cat-file"
+        | "show-ref" | "for-each-ref" | "branch" | "describe" | "merge-base" | "name-rev"
+        | "symbolic-ref" | "check-ignore" | "check-attr" | "hash-object" | "count-objects"
+        | "add" | "rm" | "mv" | "reset" | "restore" | "checkout" | "switch" | "apply"
+        | "format-patch" | "archive" | "range-diff" | "cherry" | "reflog" | "stash" | "version" => {
+            inspect_git_subcmd_files(
+                subcmd,
+                sub_args,
+                raw_display,
+                canonical_worktree,
+                &effective_cwd,
+            )
+        }
+        _ => Err(forbidden(raw_display, "git", "unsupported Git subcommand")),
     }
 }
 
-fn check_forbidden_git_helper_flag(
+// Git resolves unique prefixes against the options of the current command.
+// Validate the complete name before interpreting values. Run this inside
+// each argument parser so literal message values and pathspecs stay data.
+fn check_git_long_option(
     arg: &str,
     subcmd: &str,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
-    let flag_name = arg.split_once('=').map(|(k, _)| k).unwrap_or(arg);
-    let is_forbidden_long = matches!(
-        flag_name,
-        "--upload-pack"
-            | "--receive-pack"
-            | "--exec"
-            | "--open-files-in-pager"
-            | "--pager"
-            | "--tool"
-            | "--extcmd"
-            | "--ext-diff"
-            | "--textconv"
-            | "--remote"
-            | "--filter"
-            | "--gui"
-    );
-    let is_forbidden_short_o =
-        arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('O');
-    if is_forbidden_long || is_forbidden_short_o {
+    if !arg.starts_with("--") {
+        return Ok(());
+    }
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    let allowed = match subcmd {
+        "config" => matches!(
+            name,
+            "--get"
+                | "--get-all"
+                | "--get-regexp"
+                | "--get-urlmatch"
+                | "--list"
+                | "--file"
+                | "--local"
+                | "--show-origin"
+                | "--show-scope"
+                | "--name-only"
+                | "--null"
+                | "--no-includes"
+                | "--type"
+                | "--bool"
+                | "--int"
+        ),
+        "commit" => matches!(
+            name,
+            "--message"
+                | "--amend"
+                | "--allow-empty"
+                | "--allow-empty-message"
+                | "--no-gpg-sign"
+                | "--no-signoff"
+                | "--no-edit"
+                | "--all"
+                | "--only"
+                | "--include"
+                | "--dry-run"
+                | "--quiet"
+                | "--verbose"
+                | "--author"
+                | "--date"
+                | "--cleanup"
+                | "--reset-author"
+                | "--trailer"
+        ),
+        "tag" => matches!(
+            name,
+            "--list"
+                | "--annotate"
+                | "--message"
+                | "--no-sign"
+                | "--sort"
+                | "--contains"
+                | "--points-at"
+                | "--format"
+        ),
+        "status" => matches!(
+            name,
+            "--short"
+                | "--branch"
+                | "--porcelain"
+                | "--long"
+                | "--untracked-files"
+                | "--ignored"
+                | "--show-stash"
+                | "--no-renames"
+                | "--verbose"
+        ),
+        "grep" => matches!(
+            name,
+            "--line-number"
+                | "--column"
+                | "--fixed-strings"
+                | "--extended-regexp"
+                | "--basic-regexp"
+                | "--perl-regexp"
+                | "--ignore-case"
+                | "--word-regexp"
+                | "--invert-match"
+                | "--files-with-matches"
+                | "--count"
+                | "--cached"
+                | "--no-index"
+                | "--untracked"
+                | "--full-name"
+                | "--color"
+                | "--no-color"
+                | "--no-textconv"
+                | "--heading"
+                | "--break"
+                | "--context"
+                | "--after-context"
+                | "--before-context"
+                | "--max-count"
+                | "--quiet"
+        ),
+        "log" | "show" | "diff" | "diff-files" | "diff-index" | "diff-tree" | "range-diff"
+        | "format-patch" | "rev-list" => {
+            let history = matches!(subcmd, "log" | "show" | "rev-list");
+            (subcmd != "rev-list"
+                && matches!(
+                    name,
+                    "--stat"
+                        | "--shortstat"
+                        | "--numstat"
+                        | "--summary"
+                        | "--patch"
+                        | "--no-patch"
+                        | "--raw"
+                        | "--name-only"
+                        | "--name-status"
+                        | "--full-index"
+                        | "--binary"
+                        | "--color"
+                        | "--no-color"
+                        | "--no-ext-diff"
+                        | "--no-textconv"
+                        | "--check"
+                        | "--quiet"
+                        | "--exit-code"
+                        | "--unified"
+                        | "--no-renames"
+                        | "--find-renames"
+                        | "--find-copies"
+                        | "--diff-filter"
+                        | "--no-prefix"
+                        | "--ignore-all-space"
+                        | "--ignore-space-change"
+                        | "--ignore-blank-lines"
+                        | "--ignore-space-at-eol"
+                        | "--word-diff"
+                        | "--patience"
+                        | "--histogram"
+                        | "--minimal"
+                        | "--diff-algorithm"
+                        | "--relative"
+                ))
+                || (matches!(subcmd, "diff" | "log" | "show") && name == "--output")
+                || (subcmd == "diff" && matches!(name, "--cached" | "--staged" | "--no-index"))
+                || (history
+                    && matches!(
+                        name,
+                        "--oneline"
+                            | "--decorate"
+                            | "--no-decorate"
+                            | "--graph"
+                            | "--all"
+                            | "--pretty"
+                            | "--format"
+                            | "--date"
+                            | "--since"
+                            | "--until"
+                            | "--author"
+                            | "--grep"
+                            | "--max-count"
+                            | "--skip"
+                            | "--first-parent"
+                            | "--no-merges"
+                            | "--merges"
+                            | "--reverse"
+                            | "--abbrev-commit"
+                            | "--left-right"
+                            | "--count"
+                            | "--topo-order"
+                            | "--branches"
+                            | "--tags"
+                    ))
+                || (subcmd == "format-patch"
+                    && matches!(
+                        name,
+                        "--stdout"
+                            | "--output-directory"
+                            | "--numbered"
+                            | "--no-signature"
+                            | "--no-attach"
+                            | "--no-cover-letter"
+                            | "--cover-letter"
+                            | "--zero-commit"
+                            | "--subject-prefix"
+                    ))
+        }
+        "apply" => matches!(
+            name,
+            "--check"
+                | "--stat"
+                | "--numstat"
+                | "--summary"
+                | "--directory"
+                | "--index"
+                | "--cached"
+                | "--reverse"
+                | "--whitespace"
+                | "--3way"
+        ),
+        "archive" => matches!(name, "--output" | "--format" | "--list"),
+        "rev-parse" => matches!(
+            name,
+            "--show-toplevel"
+                | "--show-prefix"
+                | "--verify"
+                | "--short"
+                | "--abbrev-ref"
+                | "--symbolic-full-name"
+                | "--is-inside-work-tree"
+                | "--git-dir"
+                | "--git-common-dir"
+                | "--quiet"
+                | "--end-of-options"
+        ),
+        "ls-files" => matches!(
+            name,
+            "--cached"
+                | "--modified"
+                | "--others"
+                | "--ignored"
+                | "--stage"
+                | "--deleted"
+                | "--unmerged"
+                | "--exclude-standard"
+                | "--full-name"
+        ),
+        "ls-tree" => matches!(name, "--name-only" | "--full-tree" | "--long"),
+        "show-ref" => matches!(name, "--heads" | "--tags" | "--verify" | "--quiet"),
+        "branch" | "for-each-ref" => {
+            matches!(
+                name,
+                "--contains" | "--merged" | "--no-merged" | "--sort" | "--format" | "--points-at"
+            ) || (subcmd == "branch"
+                && matches!(
+                    name,
+                    "--list" | "--all" | "--show-current" | "--remotes" | "--verbose"
+                ))
+        }
+        "blame" => matches!(
+            name,
+            "--porcelain"
+                | "--line-porcelain"
+                | "--incremental"
+                | "--show-email"
+                | "--date"
+                | "--no-progress"
+        ),
+        "merge-base" => matches!(name, "--is-ancestor" | "--all" | "--fork-point"),
+        "describe" => matches!(
+            name,
+            "--tags" | "--always" | "--dirty" | "--long" | "--abbrev"
+        ),
+        "add" => matches!(
+            name,
+            "--dry-run" | "--verbose" | "--all" | "--update" | "--intent-to-add" | "--renormalize"
+        ),
+        "rm" => matches!(name, "--dry-run" | "--cached" | "--quiet"),
+        "mv" => matches!(name, "--dry-run" | "--verbose"),
+        "restore" => matches!(name, "--staged" | "--worktree" | "--quiet"),
+        "reset" => matches!(name, "--soft" | "--mixed" | "--quiet"),
+        "switch" | "checkout" => matches!(name, "--detach" | "--quiet"),
+        "merge" => matches!(
+            name,
+            "--abort"
+                | "--continue"
+                | "--quit"
+                | "--no-commit"
+                | "--no-edit"
+                | "--no-gpg-sign"
+                | "--ff-only"
+                | "--no-ff"
+        ),
+        "am" | "rebase" => matches!(
+            name,
+            "--abort" | "--continue" | "--skip" | "--quit" | "--no-gpg-sign"
+        ),
+        "cherry-pick" | "revert" => matches!(
+            name,
+            "--abort"
+                | "--continue"
+                | "--skip"
+                | "--quit"
+                | "--no-commit"
+                | "--no-edit"
+                | "--no-gpg-sign"
+        ),
+        _ => false,
+    };
+    if !allowed {
         return Err(forbidden(
             raw_display,
-            &format!("git {subcmd} {flag_name}"),
-            &format!("execution-bearing git option `{flag_name}` is forbidden for agents"),
+            &format!("git {subcmd} {name}"),
+            "Git long option must match an explicitly permitted full name",
         ));
     }
     Ok(())
@@ -5313,7 +5633,14 @@ fn inspect_git_subcmd_files(
             continue;
         }
         if !after_ddash {
-            check_forbidden_git_helper_flag(arg, subcmd, raw_display)?;
+            check_git_long_option(arg, subcmd, raw_display)?;
+            if arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('O') {
+                return Err(forbidden(
+                    raw_display,
+                    "git -O",
+                    "unsupported Git helper or order file",
+                ));
+            }
             if subcmd == "apply" && arg == "--unsafe-paths" {
                 return Err(forbidden(
                     raw_display,
@@ -5524,6 +5851,7 @@ fn inspect_git_config(
             positional_count += args.len() - (i + 1);
             break;
         }
+        check_git_long_option(arg, "config", raw_display)?;
         if matches!(
             arg.as_str(),
             "--add"
@@ -5674,6 +6002,7 @@ fn inspect_git_tag(args: &[String], raw_display: &str) -> Result<(), GuardrailVi
         if arg == "--" {
             break;
         }
+        check_git_long_option(arg, "tag", raw_display)?;
         if is_gpg_sign_long_opt(arg)
             || arg == "--sign"
             || arg == "--local-user"
@@ -5738,6 +6067,7 @@ fn inspect_git_commit(args: &[String], raw_display: &str) -> Result<(), Guardrai
             // Everything after `--` is a pathspec, not an option.
             break;
         }
+        check_git_long_option(arg, "commit", raw_display)?;
         if is_gpg_sign_long_opt(arg) {
             return Err(forbidden(
                 raw_display,

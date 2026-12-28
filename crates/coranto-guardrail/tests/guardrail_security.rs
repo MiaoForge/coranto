@@ -2326,3 +2326,68 @@ fn filter_options_preserve_file_roles_in_shell_and_argv() {
         }
     }
 }
+
+#[test]
+fn gate1_requires_exact_git_and_build_options() {
+    let (_tmp, wt, _) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    // Exercise the policy only. No command or helper is launched.
+    for (command, allowed) in [
+        ("git grep --open-files-in-page='git push' needle", false),
+        ("git grep --open-files-in-pager=less needle", false),
+        ("git diff --ext-dif", false),
+        ("git diff --textcon", false),
+        ("git diff --out=.git", false),
+        ("git format-patch --output-direc=out HEAD", false),
+        ("git grep --no-inde needle", false),
+        ("git commit --gpg-s", false),
+        ("git commit --signo", false),
+        ("git commit --trail", false),
+        ("git commit --templa=msg", false),
+        ("git-commit --reuse-m=HEAD", false),
+        ("git-tag --sig v1", false),
+        ("git add --pathspec-from-f=list", false),
+        ("git config --fi=conf --list", false),
+        ("git rebase --exe=cmd HEAD", false),
+        ("git --config-e=a=b status", false),
+        ("git --exec-pa=src status", false),
+        ("git --git-di=src status", false),
+        ("git --work-t=src status", false),
+        ("git --namesp=topic status", false),
+        ("git --pagin log", false),
+        ("git --unknown status", false),
+        ("git log --unknown=1", false),
+        ("git status --output=result", false),
+        ("git --no-pager status --short --branch", true),
+        ("git -C src diff --cached --stat --no-ext-diff", true),
+        ("git diff --output=patch.txt HEAD", true),
+        ("git log --oneline --decorate --max-count=3", true),
+        ("git show --format=short --no-patch HEAD", true),
+        ("git grep --line-number --fixed-strings needle -- src", true),
+        ("git config --get user.name", true),
+        ("git commit --allow-empty --message=ok", true),
+        ("git commit -m --literal", true),
+        ("git diff -- --literal", true),
+        ("git rev-parse --show-toplevel", true),
+        ("git ls-files --cached", true),
+        ("cargo build --worksp", false),
+        ("cargo test --workspace -- --nocapture", true),
+        ("make --eval=x", false),
+        ("make --jobs=2", true),
+        ("rg --unk needle", false),
+        ("fd --unk needle", false),
+    ] {
+        let argv = if command.contains("'git push'") {
+            vec!["git", "grep", "--open-files-in-page=git push", "needle"]
+        } else {
+            command.split_whitespace().collect()
+        };
+        for invocation in [
+            CommandInvocation::from_shell(command, wt.clone()),
+            CommandInvocation::from_argv(argv.into_iter().map(str::to_owned).collect(), wt.clone()),
+        ] {
+            let decision = engine.evaluate(&PermissionRequest::Command(invocation));
+            assert_eq!(decision.is_allowed(), allowed, "{command}: {decision:?}");
+        }
+    }
+}
