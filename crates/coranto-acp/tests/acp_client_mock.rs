@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use coranto_acp::{
-    permission_decision_to_result, AcpClient, AcpClientConfig, AcpError, BoxFuture,
-    MockAcpTransport, MockPromptStep, MockRpcFault, PermissionHandler, PermissionOption,
-    PermissionRequest, SessionNewParams, SessionPromptParams,
+    permission_decision_to_result, AcpClient, AcpClientConfig, AcpError, BoxFuture, McpEnvVar,
+    McpServerSpec, MockAcpTransport, MockPromptStep, MockRpcFault, PermissionHandler,
+    PermissionOption, PermissionRequest, SessionNewParams, SessionPromptParams,
 };
 use coranto_core::{AcpPermissionDecision, AcpSessionEvent};
 
@@ -482,5 +482,67 @@ async fn malformed_json_fails_fast_without_waiting_timeout() {
         .await
         .expect_err("must fail immediately on malformed JSON");
     assert!(matches!(err, AcpError::MalformedMessage { .. }));
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_new_serializes_mcp_env_as_acp_array() {
+    let transport = MockAcpTransport::new("sess-mcp-env");
+    let (handler, _) = FixedPermissionHandler::new(AcpPermissionDecision::Cancel { reason: None });
+    let (client, mock) =
+        AcpClient::from_mock(transport, Arc::new(handler), AcpClientConfig::default());
+
+    client
+        .initialize("coranto-test", "0.1.0")
+        .await
+        .expect("init");
+    client
+        .session_new(SessionNewParams {
+            cwd: "/wt/repo/item".to_owned(),
+            mcp_servers: vec![
+                McpServerSpec {
+                    name: "empty-env".to_owned(),
+                    command: "coranto-mcp".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    env: Vec::new(),
+                },
+                McpServerSpec {
+                    name: "with-env".to_owned(),
+                    command: "coranto-mcp".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    env: vec![
+                        McpEnvVar::new("CORANTO_ITEM_ID", "item-42"),
+                        McpEnvVar::new("NO_COLOR", "1"),
+                    ],
+                },
+            ],
+            model: None,
+        })
+        .await
+        .expect("session/new");
+
+    let frames = mock.recorded_frames();
+    let session_new_req = frames
+        .iter()
+        .find(|f| f.get("method").and_then(|v| v.as_str()) == Some("session/new"))
+        .expect("recorded session/new frame");
+
+    let servers = session_new_req["params"]["mcpServers"]
+        .as_array()
+        .expect("mcpServers must be an array");
+    assert_eq!(servers.len(), 2);
+
+    assert_eq!(servers[0]["env"], serde_json::json!([]));
+    assert!(servers[0]["env"].is_array());
+
+    assert_eq!(
+        servers[1]["env"],
+        serde_json::json!([
+            { "name": "CORANTO_ITEM_ID", "value": "item-42" },
+            { "name": "NO_COLOR", "value": "1" }
+        ])
+    );
+    assert!(servers[1]["env"].is_array());
+
     client.shutdown().await;
 }

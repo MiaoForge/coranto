@@ -188,6 +188,22 @@ pub struct InitializeResult {
     pub agent_capabilities: BTreeMap<String, Value>,
 }
 
+/// Environment variable entry in an ACP stdio MCP server specification (`EnvVariable[]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEnvVar {
+    pub name: String,
+    pub value: String,
+}
+
+impl McpEnvVar {
+    pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+}
+
 /// MCP server definition passed in `session/new`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,7 +213,7 @@ pub struct McpServerSpec {
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub env: Vec<McpEnvVar>,
 }
 
 /// Parameters for ACP `session/new`.

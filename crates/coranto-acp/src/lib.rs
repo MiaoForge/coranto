@@ -32,8 +32,8 @@ pub use process::{
 pub use protocol::{
     methods, parse_permission_request, parse_session_update, permission_decision_to_result,
     AgentInfo, ClientInfo, InitializeParams, InitializeResult, JsonRpcErrorObject,
-    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpServerSpec, PermissionOption,
-    PermissionRequest, PromptBlock, RequestId, SessionCancelParams, SessionNewParams,
-    SessionNewResult, SessionPromptParams, SessionPromptResult, ACP_PROTOCOL_VERSION,
-    JSONRPC_VERSION,
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, McpEnvVar, McpServerSpec,
+    PermissionOption, PermissionRequest, PromptBlock, RequestId, SessionCancelParams,
+    SessionNewParams, SessionNewResult, SessionPromptParams, SessionPromptResult,
+    ACP_PROTOCOL_VERSION, JSONRPC_VERSION,
 };
