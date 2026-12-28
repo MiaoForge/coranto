@@ -650,7 +650,13 @@ fn inspect_argv(
         }
         "node" | "nodejs" => {
             inspect_node(rest, raw_display)?;
-            return inspect_fallback_operands(rest, canonical_worktree, resolved_cwd, raw_display);
+            return inspect_fallback_operands(
+                &cmd_name,
+                rest,
+                canonical_worktree,
+                resolved_cwd,
+                raw_display,
+            );
         }
         "awk" | "gawk" | "mawk" | "nawk" => {
             inspect_awk(rest, raw_display)?;
@@ -658,7 +664,13 @@ fn inspect_argv(
         }
         name if is_python_binary(name) => {
             inspect_python(rest, raw_display)?;
-            return inspect_fallback_operands(rest, canonical_worktree, resolved_cwd, raw_display);
+            return inspect_fallback_operands(
+                &cmd_name,
+                rest,
+                canonical_worktree,
+                resolved_cwd,
+                raw_display,
+            );
         }
         _ => {}
     }
@@ -690,6 +702,10 @@ fn validate_read_path(
         });
     }
     ensure_confined_path(canonical_worktree, resolved_cwd, Path::new(raw_path))
+}
+
+fn is_worktree_root_or_ancestor(canonical_worktree: &Path, resolved: &Path) -> bool {
+    resolved == canonical_worktree || canonical_worktree.starts_with(resolved)
 }
 
 fn validate_write_path(
@@ -729,15 +745,30 @@ fn inspect_file_command_or_fallback(
         | "dirname" | "uname" | "date" | "seq" | "expr" | "yes" | "whoami" | "id" => Ok(()),
 
         // Mutating / destructive file commands: all path operands must pass write confinement + .git protection.
-        "rm" | "unlink" | "rmdir" | "touch" | "shred" | "tee" | "sponge" => {
-            inspect_all_write_operands(args, canonical_worktree, resolved_cwd, raw_display, &[])
-        }
+        // Reject targeting the active worktree root itself on destructive commands.
+        "rm" | "unlink" | "rmdir" | "shred" | "tee" | "sponge" => inspect_all_write_operands(
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+            &[],
+            true,
+        ),
+        "touch" => inspect_all_write_operands(
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+            &[],
+            false,
+        ),
         "truncate" => inspect_all_write_operands(
             args,
             canonical_worktree,
             resolved_cwd,
             raw_display,
             &["-s", "--size", "-r", "--reference"],
+            true,
         ),
         "mkdir" => inspect_all_write_operands(
             args,
@@ -745,6 +776,7 @@ fn inspect_file_command_or_fallback(
             resolved_cwd,
             raw_display,
             &["-m", "--mode"],
+            false,
         ),
         "mktemp" => inspect_mktemp_operands(args, canonical_worktree, resolved_cwd, raw_display),
         "chmod" | "chown" | "chgrp" => inspect_mode_or_owner_command(
@@ -781,7 +813,11 @@ fn inspect_file_command_or_fallback(
             "archive extraction is forbidden because member paths cannot be verified before extraction",
         )),
         "7z" | "7za" | "7zr" => inspect_7z_command(args, raw_display),
-        "cpio" => inspect_cpio_command(args, raw_display),
+        "cpio" => Err(forbidden(
+            raw_display,
+            "cpio",
+            "`cpio` is forbidden because it extracts unverified member paths or reads dynamic path lists from stdin",
+        )),
         "ar" => inspect_ar_command(args, raw_display),
         "pax" => inspect_pax_command(args, raw_display),
         "patch" | "uudecode" | "ed" | "ex" => Err(forbidden(
@@ -849,16 +885,15 @@ fn inspect_file_command_or_fallback(
         // Read-only file inspection commands with strict per-executable option arity.
         "cat" | "head" | "tail" | "less" | "more" | "nl" | "tac" | "rev" | "wc" | "ls" | "dir"
         | "stat" | "file" | "strings" | "hexdump" | "od" | "base64" | "sha256sum"
-        | "sha1sum" | "md5sum" | "cksum" | "sum" | "readlink" | "realpath" | "diff" | "cmp"
-        | "comm" | "cut" | "paste" | "join" | "fold" | "fmt" | "column" | "tree" | "du" => {
-            inspect_read_operands(
-                cmd_name,
-                args,
-                canonical_worktree,
-                resolved_cwd,
-                raw_display,
-            )
-        }
+        | "sha1sum" | "sha512sum" | "md5sum" | "b2sum" | "shasum" | "cksum" | "sum"
+        | "readlink" | "realpath" | "diff" | "cmp" | "comm" | "cut" | "paste" | "join"
+        | "fold" | "fmt" | "column" | "tree" | "du" => inspect_read_operands(
+            cmd_name,
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+        ),
 
         // Filter/expression tools where the first positional is an expression unless `-f` is used.
         "tr" | "jq" | "yq" => {
@@ -867,7 +902,13 @@ fn inspect_file_command_or_fallback(
 
         // Fallback for unrecognized commands (cargo, make, pytest, etc.):
         // keep normal in-worktree invocations working while rejecting escapes and `.git` operands.
-        _ => inspect_fallback_operands(args, canonical_worktree, resolved_cwd, raw_display),
+        _ => inspect_fallback_operands(
+            cmd_name,
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+        ),
     }
 }
 
@@ -877,6 +918,7 @@ fn inspect_all_write_operands(
     resolved_cwd: &Path,
     raw_display: &str,
     skip_value_flags: &[&str],
+    forbid_worktree_root: bool,
 ) -> Result<(), GuardrailViolation> {
     let mut after_ddash = false;
     let mut i = 0usize;
@@ -900,7 +942,17 @@ fn inspect_all_write_operands(
             i += 1;
             continue;
         }
-        let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        let resolved = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        if forbid_worktree_root && is_worktree_root_or_ancestor(canonical_worktree, &resolved) {
+            return Err(GuardrailViolation::PathEscape {
+                requested: arg.clone(),
+                resolved: resolved.display().to_string(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "destructive operation targeting active worktree root via `{raw_display}` is forbidden"
+                ),
+            });
+        }
         i += 1;
     }
     Ok(())
@@ -960,6 +1012,7 @@ fn inspect_mode_or_owner_command(
 ) -> Result<(), GuardrailViolation> {
     let mut after_ddash = false;
     let mut skipped_spec = false;
+    let mut is_recursive = false;
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
@@ -969,6 +1022,9 @@ fn inspect_mode_or_owner_command(
             continue;
         }
         if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
+            if arg == "--recursive" || (!arg.starts_with("--") && arg[1..].contains('R')) {
+                is_recursive = true;
+            }
             if let Some(ref_path) = arg.strip_prefix("--reference=") {
                 let _ =
                     validate_read_path(ref_path, canonical_worktree, resolved_cwd, raw_display)?;
@@ -991,13 +1047,21 @@ fn inspect_mode_or_owner_command(
         }
         if !skipped_spec {
             skipped_spec = true;
-            // Even if chmod/chown/chgrp expects a mode/owner spec first, ensure `.git` or
-            // an outside absolute path isn't smuggled as the spec.
             let _ = cmd_name;
             i += 1;
             continue;
         }
-        let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        let resolved = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        if is_recursive && is_worktree_root_or_ancestor(canonical_worktree, &resolved) {
+            return Err(GuardrailViolation::PathEscape {
+                requested: arg.clone(),
+                resolved: resolved.display().to_string(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "recursive `{cmd_name}` targeting active worktree root via `{raw_display}` is forbidden"
+                ),
+            });
+        }
         i += 1;
     }
     Ok(())
@@ -1107,7 +1171,20 @@ fn inspect_copy_move_command(
             validate_write_path(dir, canonical_worktree, resolved_cwd, raw_display)?;
         for src in &positionals {
             if matches!(cmd_name, "mv" | "ln" | "link") {
-                let _ = validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
+                let resolved_src =
+                    validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
+                if cmd_name == "mv"
+                    && is_worktree_root_or_ancestor(canonical_worktree, &resolved_src)
+                {
+                    return Err(GuardrailViolation::PathEscape {
+                        requested: (*src).to_owned(),
+                        resolved: resolved_src.display().to_string(),
+                        worktree: canonical_worktree.display().to_string(),
+                        reason: format!(
+                            "moving active worktree root via `{raw_display}` is forbidden"
+                        ),
+                    });
+                }
             } else {
                 let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
             }
@@ -1150,7 +1227,16 @@ fn inspect_copy_move_command(
 
     for src in sources {
         if matches!(cmd_name, "mv" | "ln" | "link") {
-            let _ = validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
+            let resolved_src =
+                validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
+            if cmd_name == "mv" && is_worktree_root_or_ancestor(canonical_worktree, &resolved_src) {
+                return Err(GuardrailViolation::PathEscape {
+                    requested: (*src).to_owned(),
+                    resolved: resolved_src.display().to_string(),
+                    worktree: canonical_worktree.display().to_string(),
+                    reason: format!("moving active worktree root via `{raw_display}` is forbidden"),
+                });
+            }
         } else {
             let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
         }
@@ -1633,6 +1719,13 @@ fn inspect_sort_operands(
                     continue;
                 }
             }
+            if arg == "--files0-from" || arg.starts_with("--files0-from=") {
+                return Err(forbidden(
+                    raw_display,
+                    "sort --files0-from",
+                    "file-supplied input path lists via `sort --files0-from` are forbidden for agents",
+                ));
+            }
             if arg == "--compress-program" || arg.starts_with("--compress-program=") {
                 return Err(forbidden(
                     raw_display,
@@ -1669,26 +1762,14 @@ fn inspect_7z_command(args: &[String], raw_display: &str) -> Result<(), Guardrai
     Ok(())
 }
 
-fn inspect_cpio_command(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
-    for arg in args {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--extract"
-            || arg == "-i"
-            || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('i'))
-        {
-            return Err(forbidden(
-                raw_display,
-                "cpio -i/--extract",
-                "archive extraction via `cpio` is forbidden because member paths cannot be verified before extraction",
-            ));
-        }
-    }
-    Ok(())
-}
-
 fn inspect_ar_command(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
+    if args.iter().any(|a| a.starts_with('@') && a.len() > 1) {
+        return Err(forbidden(
+            raw_display,
+            "ar @file",
+            "response-file arguments (`@file`) in `ar` are forbidden for agents",
+        ));
+    }
     if let Some(op) = args.first() {
         let stripped = op.trim_start_matches('-');
         if op == "--extract" || stripped.contains('x') {
@@ -1743,6 +1824,13 @@ fn inspect_tar_command(
                 raw_display,
                 "tar h",
                 "dereferencing symlinks via `tar -h/--dereference` is forbidden for agents",
+            ));
+        }
+        if !first.starts_with('-') && first.contains('T') {
+            return Err(forbidden(
+                raw_display,
+                "tar T",
+                "file-supplied member lists via `tar -T/--files-from` are forbidden for agents",
             ));
         }
         if !first.starts_with('-') && first.contains('f') {
@@ -1814,10 +1902,17 @@ fn inspect_tar_command(
                 i += 1;
                 continue;
             }
-            if matches!(
-                arg.as_str(),
-                "-T" | "--files-from" | "-X" | "--exclude-from"
-            ) {
+            if matches!(arg.as_str(), "-T" | "--files-from" | "--add-file")
+                || arg.starts_with("--files-from=")
+                || arg.starts_with("--add-file=")
+            {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("tar {arg}"),
+                    "file-supplied member lists via `tar -T/--files-from/--add-file` are forbidden for agents",
+                ));
+            }
+            if arg == "-X" || arg == "--exclude-from" {
                 if let Some(path) = args.get(i + 1) {
                     let _ =
                         validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
@@ -1825,10 +1920,7 @@ fn inspect_tar_command(
                     continue;
                 }
             }
-            if let Some(path) = arg
-                .strip_prefix("--files-from=")
-                .or_else(|| arg.strip_prefix("--exclude-from="))
-            {
+            if let Some(path) = arg.strip_prefix("--exclude-from=") {
                 let _ = validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
                 i += 1;
                 continue;
@@ -1930,7 +2022,14 @@ fn inspect_tar_command(
                         }
                         break;
                     }
-                    if matches!(ch, 'T' | 'X') {
+                    if ch == 'T' {
+                        return Err(forbidden(
+                            raw_display,
+                            "tar -T",
+                            "file-supplied member lists via `tar -T/--files-from` are forbidden for agents",
+                        ));
+                    }
+                    if ch == 'X' {
                         let inline = &arg[1 + pos + ch.len_utf8()..];
                         if !inline.is_empty() {
                             let _ = validate_read_path(
@@ -2601,9 +2700,8 @@ fn read_cmd_option_spec(
 ) {
     match cmd_name {
         // `cat` has NO standard value-taking flags: -A -b -e -E -n -s -t -T -u -v are all valueless.
-        "cat" | "rev" | "sha256sum" | "sha1sum" | "md5sum" | "cksum" | "sum" | "comm" | "dir" => {
-            (&[], &[], &[], &[])
-        }
+        "cat" | "rev" | "sha256sum" | "sha1sum" | "sha512sum" | "md5sum" | "b2sum" | "shasum"
+        | "cksum" | "sum" | "comm" | "dir" => (&[], &[], &[], &[]),
         "readlink" => (&[], &[], &[], &[]),
         "realpath" => (&[], &[], &["--relative-to", "--relative-base"], &[]),
         "tac" => (&['s'], &["--separator"], &[], &[]),
@@ -2645,7 +2743,7 @@ fn read_cmd_option_spec(
             &[],
             &[],
         ),
-        "wc" => (&[], &[], &["--files0-from"], &[]),
+        "wc" => (&[], &[], &[], &[]),
         "ls" => (
             &['I', 'T', 'w'],
             &[
@@ -2662,12 +2760,7 @@ fn read_cmd_option_spec(
             &[],
         ),
         "stat" => (&['c'], &["--format", "--printf"], &[], &[]),
-        "file" => (
-            &['m', 'F'],
-            &["--magic-file", "--separator"],
-            &["-f", "--files-from"],
-            &[],
-        ),
+        "file" => (&['m', 'F'], &["--magic-file", "--separator"], &[], &[]),
         "cut" => (
             &['b', 'c', 'd', 'f'],
             &[
@@ -2755,6 +2848,53 @@ fn inspect_read_operands(
             i += 1;
             continue;
         }
+        if !after_ddash && cmd_name == "strings" && arg.starts_with('@') && arg.len() > 1 {
+            return Err(forbidden(
+                raw_display,
+                "strings @file",
+                "response-file arguments (`@file`) in `strings` are forbidden for agents",
+            ));
+        }
+        if !after_ddash
+            && matches!(cmd_name, "du" | "wc")
+            && (arg == "--files0-from" || arg.starts_with("--files0-from="))
+        {
+            return Err(forbidden(
+                raw_display,
+                &format!("{cmd_name} --files0-from"),
+                "file-supplied path lists via `--files0-from` are forbidden for agents",
+            ));
+        }
+        if !after_ddash
+            && cmd_name == "file"
+            && (matches!(arg.as_str(), "-f" | "--files-from") || arg.starts_with("--files-from="))
+        {
+            return Err(forbidden(
+                raw_display,
+                &format!("file {arg}"),
+                "file-supplied target lists via `file -f/--files-from` are forbidden for agents",
+            ));
+        }
+        if !after_ddash
+            && matches!(
+                cmd_name,
+                "sha256sum"
+                    | "md5sum"
+                    | "sha1sum"
+                    | "sha512sum"
+                    | "b2sum"
+                    | "shasum"
+                    | "cksum"
+                    | "sum"
+            )
+            && (arg == "-c" || arg == "--check")
+        {
+            return Err(forbidden(
+                raw_display,
+                &format!("{cmd_name} {arg}"),
+                "checking target paths read from checksum files is forbidden for agents",
+            ));
+        }
         if !after_ddash
             && matches!(cmd_name, "du" | "ls" | "stat" | "file")
             && arg == "--dereference"
@@ -2820,6 +2960,31 @@ fn inspect_read_operands(
                         raw_display,
                         "diff -r",
                         "recursive `diff` without `--no-dereference` follows symlinks and is forbidden for agents",
+                    ));
+                }
+                if cmd_name == "file" && ch == 'f' {
+                    return Err(forbidden(
+                        raw_display,
+                        "file -f",
+                        "file-supplied target lists via `file -f/--files-from` are forbidden for agents",
+                    ));
+                }
+                if matches!(
+                    cmd_name,
+                    "sha256sum"
+                        | "md5sum"
+                        | "sha1sum"
+                        | "sha512sum"
+                        | "b2sum"
+                        | "shasum"
+                        | "cksum"
+                        | "sum"
+                ) && ch == 'c'
+                {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("{cmd_name} -c"),
+                        "checking target paths read from checksum files is forbidden for agents",
                     ));
                 }
                 let short_str = format!("-{ch}");
@@ -3285,18 +3450,53 @@ fn inspect_compress_stdout_only(
     Ok(())
 }
 
+fn is_response_file_tool(cmd_name: &str) -> bool {
+    matches!(
+        cmd_name,
+        "nm" | "objdump"
+            | "readelf"
+            | "strings"
+            | "ar"
+            | "ld"
+            | "gcc"
+            | "g++"
+            | "cc"
+            | "clang"
+            | "clang++"
+            | "rustc"
+            | "as"
+            | "ranlib"
+            | "strip"
+            | "size"
+            | "addr2line"
+            | "c++filt"
+            | "objcopy"
+    )
+}
+
 fn inspect_fallback_operands(
+    cmd_name: &str,
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
+    let checks_response_files = is_response_file_tool(cmd_name);
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" || arg == "-" {
             i += 1;
             continue;
+        }
+        if checks_response_files && arg.starts_with('@') && arg.len() > 1 {
+            return Err(forbidden(
+                raw_display,
+                &format!("{cmd_name} @file"),
+                &format!(
+                    "response-file arguments (`@file`) in `{cmd_name}` are forbidden for agents"
+                ),
+            ));
         }
         if matches!(arg.as_str(), "-o" | "--output" | "--out-dir") {
             let Some(out) = args.get(i + 1) else {
@@ -4091,23 +4291,12 @@ fn inspect_find(
             i += if arg == "-fprintf" { 3 } else { 2 };
             continue;
         }
-        if arg == "-files0-from" {
-            let Some(in_path) = args.get(i + 1) else {
-                return Err(GuardrailViolation::InvalidCommand {
-                    command: raw_display.to_owned(),
-                    reason: "find -files0-from requires an input file path".to_owned(),
-                });
-            };
-            if in_path == "-" {
-                return Err(forbidden(
-                    raw_display,
-                    "find -files0-from -",
-                    "reading dynamic find search roots from stdin is forbidden",
-                ));
-            }
-            let _ = validate_read_path(in_path, canonical_worktree, resolved_cwd, raw_display)?;
-            i += 2;
-            continue;
+        if arg == "-files0-from" || arg.starts_with("-files0-from=") {
+            return Err(forbidden(
+                raw_display,
+                "find -files0-from",
+                "file-supplied search roots via `find -files0-from` are forbidden for agents",
+            ));
         }
         if matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
             return Err(forbidden(
@@ -4868,10 +5057,17 @@ fn inspect_git_subcmd_files(
                     }
                 }
             }
-            if matches!(
-                arg.as_str(),
-                "--file" | "--exclude-from" | "--pathspec-from-file" | "--mailmap"
-            ) {
+            if arg == "--pathspec-from-file"
+                || arg.starts_with("--pathspec-from-file=")
+                || arg == "--stdin"
+            {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("git {subcmd} {arg}"),
+                    "file- or stdin-supplied path lists in git are forbidden for agents",
+                ));
+            }
+            if matches!(arg.as_str(), "--file" | "--exclude-from" | "--mailmap") {
                 if let Some(path) = args.get(i + 1) {
                     let _ =
                         validate_read_path(path, canonical_worktree, effective_cwd, raw_display)?;
@@ -4885,7 +5081,6 @@ fn inspect_git_subcmd_files(
             if let Some(path) = arg
                 .strip_prefix("--file=")
                 .or_else(|| arg.strip_prefix("--exclude-from="))
-                .or_else(|| arg.strip_prefix("--pathspec-from-file="))
                 .or_else(|| arg.strip_prefix("--mailmap="))
             {
                 let _ = validate_read_path(path, canonical_worktree, effective_cwd, raw_display)?;
@@ -5321,9 +5516,16 @@ fn inspect_git_commit(args: &[String], raw_display: &str) -> Result<(), Guardrai
                 "unchecked commit message source cannot be verified as free of restricted trailers",
             ));
         }
+        if arg == "--pathspec-from-file" || arg.starts_with("--pathspec-from-file=") {
+            return Err(forbidden(
+                raw_display,
+                "git commit --pathspec-from-file",
+                "file-supplied path lists via `--pathspec-from-file` are forbidden for agents",
+            ));
+        }
         if matches!(
             arg.as_str(),
-            "--author" | "--date" | "--cleanup" | "--pathspec-from-file" | "--untracked-files"
+            "--author" | "--date" | "--cleanup" | "--untracked-files"
         ) {
             i += 2;
             continue;

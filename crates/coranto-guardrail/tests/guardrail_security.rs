@@ -1284,6 +1284,173 @@ fn gate1_blocks_git_hard_links_and_protects_shared_inode_aliases() {
 }
 
 #[test]
+fn gate1_blocks_destructive_worktree_root_operations() {
+    let (_tmp, wt, _outside) = setup_worktree();
+    let wt_name = wt
+        .file_name()
+        .expect("worktree dir name")
+        .to_string_lossy()
+        .to_string();
+    let sub = wt.join("subdir");
+    fs::create_dir_all(sub.join("build")).expect("create subdir/build");
+    fs::create_dir_all(wt.join("target")).expect("create target");
+    fs::write(wt.join("a.txt"), "hello\n").expect("write a.txt");
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
+
+    let parent_wt = format!("../{wt_name}");
+    let denied_shell = [
+        format!("rm -rf {parent_wt}"),
+        "rm -rf .".to_owned(),
+        "rm -rf ./a/..".to_owned(),
+        "rm -d .".to_owned(),
+        "rm -r ./".to_owned(),
+        "rmdir .".to_owned(),
+        "unlink .".to_owned(),
+        format!("mv {parent_wt} subdir"),
+        "mv . subdir".to_owned(),
+        "chmod -R 755 .".to_owned(),
+        "chown -R 0:0 .".to_owned(),
+        "chgrp -R 0 .".to_owned(),
+    ];
+    for cmd in &denied_shell {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    let denied_argv = [
+        vec!["rm", "-rf", &parent_wt],
+        vec!["rm", "-rf", "."],
+        vec!["rmdir", "."],
+        vec!["mv", &parent_wt, "subdir"],
+        vec!["chmod", "-R", "755", "."],
+    ];
+    for argv in denied_argv {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for direct argv {argv:?}, got {decision:?}"
+        );
+    }
+
+    for cmd in [
+        "rm -rf target",
+        "rm -rf subdir/build",
+        "mv a.txt .",
+        "chmod 644 a.txt",
+        "chmod -R 755 subdir",
+    ] {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            decision.is_allowed(),
+            "expected safe command `{cmd}` to be allowed, got {decision:?}"
+        );
+    }
+}
+
+#[test]
+fn gate1_blocks_file_supplied_path_lists() {
+    let (_tmp, wt, _outside) = setup_worktree();
+    fs::write(wt.join("roots"), "/etc\0").expect("write roots");
+    fs::write(wt.join("list.txt"), "/etc/passwd\n").expect("write list.txt");
+    fs::write(wt.join("sums.txt"), "deadbeef  /etc/passwd\n").expect("write sums.txt");
+    fs::write(wt.join("paths.txt"), "/etc/passwd\n").expect("write paths.txt");
+    fs::write(wt.join("README.md"), "hello\n").expect("write README.md");
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
+
+    let denied_shell = [
+        "find -files0-from roots -maxdepth 1 -type f -print",
+        "find -files0-from=roots -print",
+        "du --files0-from=roots",
+        "wc --files0-from=roots",
+        "sort --files0-from=roots",
+        "file -f list.txt",
+        "file -bf list.txt",
+        "file --files-from=list.txt",
+        "tar -cf out.tar -T list.txt",
+        "tar -cf out.tar --files-from=list.txt",
+        "tar -cf out.tar --add-file=list.txt",
+        "sha256sum -c sums.txt",
+        "md5sum --check sums.txt",
+        "git diff --pathspec-from-file=paths.txt",
+        "git check-ignore --stdin",
+        "git commit --pathspec-from-file=paths.txt -m wip",
+        "cpio -o",
+        "strings @list.txt",
+        "nm @list.txt",
+        "ar rcs lib.a @list.txt",
+        "rg --pre sh foo .",
+    ];
+    for cmd in denied_shell {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    let denied_argv = [
+        vec!["find", "-files0-from", "roots", "-maxdepth", "1", "-print"],
+        vec!["du", "--files0-from=roots"],
+        vec!["wc", "--files0-from", "roots"],
+        vec!["sort", "--files0-from=roots"],
+        vec!["file", "-f", "list.txt"],
+        vec!["tar", "-cf", "out.tar", "-T", "list.txt"],
+        vec!["sha256sum", "-c", "sums.txt"],
+        vec!["git", "diff", "--pathspec-from-file=paths.txt"],
+    ];
+    for argv in denied_argv {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for direct argv {argv:?}, got {decision:?}"
+        );
+    }
+
+    for cmd in ["file -Ffoo README.md", "sha256sum README.md"] {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            decision.is_allowed(),
+            "expected safe command `{cmd}` to be allowed, got {decision:?}"
+        );
+    }
+}
+
+#[test]
 fn gate2_blocks_agent_signed_off_by_and_allows_human() {
     let guard = TrailerGuard::new();
     let agent = TrailerActor::Agent {
