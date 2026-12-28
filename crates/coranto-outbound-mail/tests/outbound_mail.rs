@@ -1460,51 +1460,84 @@ async fn real_git_send_email_dry_run_isolates_identity_aliases_and_preserves_smt
         .expect("identity present");
     assert_eq!(active_identity, "work");
 
-    // 2. Build spec with identity-scoped isolation overrides and run real dry-run.
+    // 2. Build spec with identity-scoped isolation overrides and verify flags.
     let mut send_spec =
         build_git_send_email_spec(&config, &msgs[0], &eml_path, Some(&active_identity))
             .expect("build identity-isolated spec")
             .env("HOME", &fake_home)
             .env("GIT_CONFIG_NOSYSTEM", "1");
-    let insert_at = send_spec
-        .args
-        .iter()
-        .position(|a| a == "send-email")
-        .expect("send-email arg")
-        + 1;
-    send_spec.args.insert(insert_at, "--dry-run".into());
-
-    let send_out = runner
-        .run(&send_spec)
-        .await
-        .expect("run real git send-email --dry-run");
-    let stdout = send_out.stdout_lossy();
-    let stderr = send_out.stderr_lossy();
-    assert!(
-        send_out.success(),
-        "git send-email --dry-run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        stdout.contains("Sendmail: /bin/true -i bob@example.org"),
-        "expected smtpServer preserved and only bob@example.org as recipient, got:\n{stdout}"
-    );
-    assert!(stdout.contains("From: Alice <alice@example.com>"));
-    assert!(stdout.contains("Result: OK"));
-
-    for forbidden in [
-        "evil-alias@example.com",
-        "evil-sob@example.com",
-        "unapproved@example.com",
-        "spy@example.com",
-        "secret@example.com",
-        "tocmd@example.com",
-        "cccmd@example.com",
-        "X-Evil",
+    for required_override in [
+        "sendemail.work.aliasfiletype=",
+        "sendemail.work.aliasesfile=",
+        "sendemail.work.suppressfrom=true",
+        "sendemail.work.signedoffbycc=false",
+        "sendemail.work.signedoffcc=false",
+        "sendemail.work.to=",
+        "sendemail.work.cc=",
+        "sendemail.work.bcc=",
+        "sendemail.work.toCmd=",
+        "sendemail.work.ccCmd=",
+        "sendemail.work.headerCmd=",
     ] {
         assert!(
-            !stdout.contains(forbidden) && !stderr.contains(forbidden),
-            "forbidden value `{forbidden}` leaked into dry-run output:\n{stdout}\n{stderr}"
+            send_spec.args.iter().any(|arg| arg == required_override),
+            "missing required identity-scoped override `{required_override}` in {:?}",
+            send_spec.args
         );
+    }
+
+    // Run live `git send-email --dry-run` when the optional `git-email` helper is installed.
+    let git_send_email_installed = std::process::Command::new("git")
+        .arg("--exec-path")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| {
+            PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("git-send-email")
+        })
+        .is_some_and(|helper| helper.is_file());
+
+    if git_send_email_installed {
+        let insert_at = send_spec
+            .args
+            .iter()
+            .position(|a| a == "send-email")
+            .expect("send-email arg")
+            + 1;
+        send_spec.args.insert(insert_at, "--dry-run".into());
+
+        let send_out = runner
+            .run(&send_spec)
+            .await
+            .expect("run real git send-email --dry-run");
+        let stdout = send_out.stdout_lossy();
+        let stderr = send_out.stderr_lossy();
+        assert!(
+            send_out.success(),
+            "git send-email --dry-run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("Sendmail: /bin/true -i bob@example.org"),
+            "expected smtpServer preserved and only bob@example.org as recipient, got:\n{stdout}"
+        );
+        assert!(stdout.contains("From: Alice <alice@example.com>"));
+        assert!(stdout.contains("Result: OK"));
+
+        for forbidden in [
+            "evil-alias@example.com",
+            "evil-sob@example.com",
+            "unapproved@example.com",
+            "spy@example.com",
+            "secret@example.com",
+            "tocmd@example.com",
+            "cccmd@example.com",
+            "X-Evil",
+        ] {
+            assert!(
+                !stdout.contains(forbidden) && !stderr.contains(forbidden),
+                "forbidden value `{forbidden}` leaked into dry-run output:\n{stdout}\n{stderr}"
+            );
+        }
     }
 
     // 3. Reject malformed identity values containing `=` or control characters.
