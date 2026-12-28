@@ -17,7 +17,7 @@ pub use models::{
     SubscriptionRecord,
 };
 pub use search::sanitize_fts_query;
-pub use store::sha256_hex;
+pub use store::{sha256_bytes_hex, sha256_hex};
 
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MAX_CONNECTIONS: u32 = 5;

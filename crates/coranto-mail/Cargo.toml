@@ -1,0 +1,24 @@
+[package]
+name = "coranto-mail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+coranto-cli = { path = "../coranto-cli" }
+coranto-core = { path = "../coranto-core" }
+coranto-db = { path = "../coranto-db" }
+mail-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
