@@ -2005,3 +2005,260 @@ async fn rejects_unsupported_mime_format_patch_envelopes_before_consuming_token(
 
     db.close().await;
 }
+
+#[cfg(unix)]
+#[test]
+fn preserves_existing_in_body_authorship_and_merges_missing_headers_for_git_mailinfo() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Real Author")
+            .env("GIT_AUTHOR_EMAIL", "real@example.com")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T12:00:00+0000")
+            .env("GIT_COMMITTER_NAME", "Real Author")
+            .env("GIT_COMMITTER_EMAIL", "real@example.com")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T12:00:00+0000")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Real Author"]);
+    run_git(&["config", "user.email", "real@example.com"]);
+    fs::write(repo.join("a.c"), "int v = 1;\n").expect("write base");
+    run_git(&["add", "a.c"]);
+    run_git(&["commit", "-m", "base"]);
+    fs::write(repo.join("a.c"), "int v = 2;\n").expect("write change");
+    run_git(&["add", "a.c"]);
+    run_git(&[
+        "commit",
+        "-m",
+        "riscv: keep real author\n\nCommit body paragraph.",
+    ]);
+
+    let run_mailinfo = |name: &str, raw_eml: &str| -> (String, String, String) {
+        let sent = format!("From: Relay Sender <relay@example.org>\n{raw_eml}");
+        let msg_out = dir.path().join(format!("{name}.msg"));
+        let patch_out = dir.path().join(format!("{name}.patch"));
+        let mut child = Command::new("git")
+            .args(["mailinfo"])
+            .arg(&msg_out)
+            .arg(&patch_out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git mailinfo");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(sent.as_bytes())
+            .expect("write eml");
+        let output = child.wait_with_output().expect("wait git mailinfo");
+        assert!(
+            output.status.success(),
+            "git mailinfo failed for {name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            fs::read_to_string(&msg_out).expect("read msg"),
+            fs::read_to_string(&patch_out).expect("read patch"),
+        )
+    };
+
+    let format_single = |patch_body: String, subject: &str| -> String {
+        let payload = OutboundPayloadDto::MailingListSeries {
+            item_id: "item-1".to_owned(),
+            cover_letter: None,
+            patches: vec![MailingListPatchDto {
+                index: 1,
+                subject: subject.to_owned(),
+                body: patch_body,
+            }],
+            to: vec!["list@example.org".to_owned()],
+            cc: vec![],
+            trailers: vec![MailTrailer {
+                key: "Reviewed-by".to_owned(),
+                value: "Reviewer <rev@example.org>".to_owned(),
+            }],
+            target_revision: Some("v1".to_owned()),
+            total_patches: None,
+            in_reply_to: None,
+            references: vec![],
+        };
+        format_mailing_list_messages(&payload, "dlv-inbody")
+            .expect("format")
+            .remove(0)
+            .raw_eml
+    };
+
+    // 1. Real `git format-patch --from=<other sender>` keeps the in-body author
+    //    and merges Date into the same contiguous block (no outer sender override).
+    let fp_from_other = run_git(&[
+        "format-patch",
+        "--stdout",
+        "--from=Outer Sender <sender@example.org>",
+        "HEAD~1..HEAD",
+    ]);
+    let rendered_other = format_single(fp_from_other, "[PATCH] riscv: keep real author");
+    let (_, body_other) = rendered_other.split_once("\n\n").expect("sep");
+    assert_eq!(
+        body_other.matches("From:").count(),
+        1,
+        "must not duplicate From: header:\n{body_other}"
+    );
+    assert!(!body_other.contains("Outer Sender <sender@example.org>"));
+    let (info, msg, _) = run_mailinfo("from-other", &rendered_other);
+    assert!(info.contains("Author: Real Author\n"), "{info}");
+    assert!(info.contains("Email: real@example.com\n"), "{info}");
+    assert!(
+        info.contains("Date: Thu, 1 Jan 2026 12:00:00 +0000"),
+        "{info}"
+    );
+    assert!(
+        info.contains("Subject: riscv: keep real author\n"),
+        "{info}"
+    );
+    assert!(msg.contains("Commit body paragraph."));
+    assert!(msg.contains("Reviewed-by: Reviewer <rev@example.org>"));
+    assert!(!msg.contains("From:"), "leaked From: in msg:\n{msg}");
+    assert!(!msg.contains("Date:"), "leaked Date: in msg:\n{msg}");
+
+    // 2. Real `git format-patch --from=<author> --force-in-body-from` avoids duplicate From:.
+    let fp_force = run_git(&[
+        "format-patch",
+        "--stdout",
+        "--from=Real Author <real@example.com>",
+        "--force-in-body-from",
+        "HEAD~1..HEAD",
+    ]);
+    let rendered_force = format_single(fp_force, "[PATCH] riscv: keep real author");
+    let (_, body_force) = rendered_force.split_once("\n\n").expect("sep");
+    assert_eq!(
+        body_force.matches("From:").count(),
+        1,
+        "force-in-body-from must not duplicate From::\n{body_force}"
+    );
+    let (info, msg, _) = run_mailinfo("force-in-body", &rendered_force);
+    assert!(info.contains("Author: Real Author\n"), "{info}");
+    assert!(info.contains("Email: real@example.com\n"), "{info}");
+    assert!(
+        info.contains("Date: Thu, 1 Jan 2026 12:00:00 +0000"),
+        "{info}"
+    );
+    assert!(!msg.contains("From:"), "leaked From: in msg:\n{msg}");
+    assert!(!msg.contains("Date:"), "leaked Date: in msg:\n{msg}");
+
+    // 3. Body already containing both From: and Date: is preserved without prepending either.
+    let fp_both = concat!(
+        "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n",
+        "From: Outer Sender <sender@example.org>\n",
+        "Date: Fri, 2 Jan 2026 00:00:00 +0000\n",
+        "Subject: [PATCH] outer subject\n",
+        "\n",
+        "From: True Author <true@example.com>\n",
+        "Date: Thu, 1 Jan 2026 09:00:00 +0000\n",
+        "\n",
+        "Both headers already in body.\n",
+        "---\n",
+        "diff --git a/a.c b/a.c\n",
+        "+int z;\n",
+    );
+    let rendered_both = format_single(fp_both.to_owned(), "[PATCH] outer subject");
+    let (_, body_both) = rendered_both.split_once("\n\n").expect("sep");
+    assert_eq!(body_both.matches("From:").count(), 1);
+    assert_eq!(body_both.matches("Date:").count(), 1);
+    assert!(body_both.starts_with(
+        "From: True Author <true@example.com>\nDate: Thu, 1 Jan 2026 09:00:00 +0000\n\nBoth headers"
+    ));
+    let (info, msg, _) = run_mailinfo("both-in-body", &rendered_both);
+    assert!(info.contains("Author: True Author\n"), "{info}");
+    assert!(info.contains("Email: true@example.com\n"), "{info}");
+    assert!(
+        info.contains("Date: Thu, 1 Jan 2026 09:00:00 +0000"),
+        "{info}"
+    );
+    assert!(!msg.contains("From:") && !msg.contains("Date:"), "{msg}");
+
+    // 4. Existing in-body Subject: (with folded continuation) merges missing From:/Date:
+    //    into the same contiguous header block with no blank line between them.
+    let fp_subject = concat!(
+        "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n",
+        "From: Real Author <real@example.com>\n",
+        "Date: Thu, 1 Jan 2026 12:00:00 +0000\n",
+        "Subject: [PATCH] fallback subject\n",
+        "\n",
+        "Subject: [PATCH] folded\n",
+        " inner subject\n",
+        "\n",
+        "Body after subject header.\n",
+        "---\n",
+        "diff --git a/a.c b/a.c\n",
+        "+int w;\n",
+    );
+    let rendered_subj = format_single(fp_subject.to_owned(), "[PATCH] fallback subject");
+    let (_, body_subj) = rendered_subj.split_once("\n\n").expect("sep");
+    assert!(
+        body_subj.starts_with(
+            "Subject: [PATCH] folded\n inner subject\nFrom: Real Author <real@example.com>\nDate: Thu, 1 Jan 2026 12:00:00 +0000\n\nBody after"
+        ),
+        "expected contiguous merged header block:\n{body_subj}"
+    );
+    let (info, msg, _) = run_mailinfo("subject-in-body", &rendered_subj);
+    assert!(info.contains("Author: Real Author\n"), "{info}");
+    assert!(info.contains("Email: real@example.com\n"), "{info}");
+    assert!(
+        info.contains("Date: Thu, 1 Jan 2026 12:00:00 +0000"),
+        "{info}"
+    );
+    assert!(info.contains("Subject: folded inner subject\n"), "{info}");
+    assert!(
+        !msg.contains("Subject:") && !msg.contains("From:") && !msg.contains("Date:"),
+        "{msg}"
+    );
+
+    // 5. Leading blank lines before an existing in-body From: block are skipped when merging.
+    let fp_leading_blank = concat!(
+        "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n",
+        "From: Outer Sender <sender@example.org>\n",
+        "Date: Thu, 1 Jan 2026 12:00:00 +0000\n",
+        "Subject: [PATCH] leading blank\n",
+        "\n",
+        "\n",
+        "From: Real Author <real@example.com>\n",
+        "\n",
+        "Body after leading blank.\n",
+        "---\n",
+        "diff --git a/a.c b/a.c\n",
+        "+int k;\n",
+    );
+    let rendered_blank = format_single(fp_leading_blank.to_owned(), "[PATCH] leading blank");
+    let (_, body_blank) = rendered_blank.split_once("\n\n").expect("sep");
+    assert_eq!(body_blank.matches("From:").count(), 1);
+    let (info, msg, _) = run_mailinfo("leading-blank", &rendered_blank);
+    assert!(info.contains("Author: Real Author\n"), "{info}");
+    assert!(info.contains("Email: real@example.com\n"), "{info}");
+    assert!(
+        info.contains("Date: Thu, 1 Jan 2026 12:00:00 +0000"),
+        "{info}"
+    );
+    assert!(!msg.contains("From:") && !msg.contains("Date:"), "{msg}");
+}

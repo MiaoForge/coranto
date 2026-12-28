@@ -300,11 +300,120 @@ pub(crate) fn split_in_body_author_date(
     Some((from, date, rest))
 }
 
+struct LeadingInBodyHeaders<'a> {
+    existing_block: &'a str,
+    remainder: &'a str,
+    has_from: bool,
+    has_date: bool,
+}
+
+/// Parses a contiguous leading in-body `From:`/`Date:`/`Subject:` header block
+/// matching `git mailinfo` rules (skipping leading blank lines and keeping
+/// folded continuation lines intact).
+fn parse_leading_in_body_headers(body: &str) -> Option<LeadingInBodyHeaders<'_>> {
+    let mut offset = 0usize;
+    for segment in body.split_inclusive('\n') {
+        let line = segment.trim_end_matches('\n');
+        if line.trim().is_empty() {
+            offset += segment.len();
+        } else {
+            break;
+        }
+    }
+
+    let start = offset;
+    let mut header_end = start;
+    let mut rest_start = start;
+    let mut in_header = false;
+    let mut has_from = false;
+    let mut has_date = false;
+
+    for segment in body[start..].split_inclusive('\n') {
+        let line = segment.trim_end_matches('\n');
+        if line.is_empty() {
+            if in_header {
+                rest_start = offset + segment.len();
+            }
+            break;
+        }
+        if in_header && (line.starts_with(' ') || line.starts_with('\t')) {
+            offset += segment.len();
+            header_end = offset;
+            rest_start = offset;
+            continue;
+        }
+        let Some((raw_name, _)) = line.split_once(':') else {
+            break;
+        };
+        match raw_name.to_ascii_lowercase().as_str() {
+            "from" => {
+                in_header = true;
+                has_from = true;
+            }
+            "date" => {
+                in_header = true;
+                has_date = true;
+            }
+            "subject" => {
+                in_header = true;
+            }
+            _ => break,
+        }
+        offset += segment.len();
+        header_end = offset;
+        rest_start = offset;
+    }
+
+    if !in_header {
+        return None;
+    }
+
+    Some(LeadingInBodyHeaders {
+        existing_block: &body[start..header_end],
+        remainder: &body[rest_start..],
+        has_from,
+        has_date,
+    })
+}
+
 fn prepend_in_body_headers(envelope: &FormatPatchEnvelope, body: String) -> String {
     if envelope.from.is_none() && envelope.date.is_none() {
         return body;
     }
-    let mut out = String::new();
+
+    if let Some(existing) = parse_leading_in_body_headers(&body) {
+        let add_from = (!existing.has_from)
+            .then_some(envelope.from.as_deref())
+            .flatten();
+        let add_date = (!existing.has_date)
+            .then_some(envelope.date.as_deref())
+            .flatten();
+        if add_from.is_none() && add_date.is_none() {
+            return body;
+        }
+        let mut out = String::with_capacity(body.len() + 128);
+        out.push_str(existing.existing_block);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if let Some(from) = add_from {
+            out.push_str("From: ");
+            out.push_str(from);
+            out.push('\n');
+        }
+        if let Some(date) = add_date {
+            out.push_str("Date: ");
+            out.push_str(date);
+            out.push('\n');
+        }
+        if !existing.remainder.is_empty() {
+            out.push('\n');
+            out.push_str(existing.remainder);
+        }
+        return out;
+    }
+
+    let mut out = String::with_capacity(body.len() + 128);
     if let Some(ref from) = envelope.from {
         out.push_str("From: ");
         out.push_str(from);
