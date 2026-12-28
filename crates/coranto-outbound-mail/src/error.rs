@@ -27,6 +27,8 @@ pub enum OutboundMailError {
     ValidationFailed(PreSendValidationReport),
     #[error("header or CLI flag injection rejected in `{field}`: {reason}")]
     FlagInjection { field: String, reason: String },
+    #[error("invalid outbound mailing list payload: {0}")]
+    InvalidPayload(String),
     #[error("failed to format RFC 2822 message: {0}")]
     MessageFormatting(String),
     #[error("duplicate or partial delivery already exists for payload SHA-256 `{payload_sha256}`")]

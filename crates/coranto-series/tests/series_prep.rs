@@ -1132,3 +1132,33 @@ async fn preflight_snapshots_trusted_patches_and_blocks_patch_symlink_swap() {
         ));
     }
 }
+
+#[tokio::test]
+async fn format_patches_disables_format_attach_multipart_output() {
+    let (tmp, wt, base_oid) = init_series_repo();
+    run_git(&wt, &["config", "format.attach", "true"]);
+
+    let log_path = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &log_path, false);
+    let config = test_config(tmp.path(), b4_bin);
+    let runner = CliRunner::new();
+
+    let (_dir, patch_files) = format_patches_to_dir(&runner, &config, &wt, &base_oid, 1)
+        .await
+        .expect("format patches with format.attach=true");
+    assert_eq!(patch_files.len(), 2);
+
+    for path in &patch_files {
+        let content = fs::read_to_string(path).expect("read patch");
+        let headers = content.split("\n\n").next().unwrap_or("");
+        assert!(
+            !headers.to_ascii_lowercase().contains("multipart/"),
+            "expected inline plain-text patch instead of multipart:\n{headers}"
+        );
+        assert!(
+            !headers.to_ascii_lowercase().contains("boundary="),
+            "expected no MIME boundary parameter:\n{headers}"
+        );
+        assert!(content.contains("diff --git "));
+    }
+}

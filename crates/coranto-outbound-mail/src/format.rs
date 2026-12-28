@@ -107,6 +107,8 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
 
     let mut from: Option<String> = None;
     let mut date: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut content_transfer_encoding: Option<String> = None;
     for (name, value) in parsed_headers {
         if name == "from" {
             if from.is_some() {
@@ -128,6 +130,23 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
             let trimmed = value.trim().to_owned();
             ensure_rfc5322_line_len(&format!("Date: {trimmed}"), "Date")?;
             date = Some(trimmed);
+        } else if name == "content-type" {
+            if content_type.is_some() {
+                return Err(OutboundMailError::InvalidPayload(
+                    "format-patch envelope contains duplicate Content-Type header".to_owned(),
+                ));
+            }
+            validate_patch_content_type(&value)?;
+            content_type = Some(value);
+        } else if name == "content-transfer-encoding" {
+            if content_transfer_encoding.is_some() {
+                return Err(OutboundMailError::InvalidPayload(
+                    "format-patch envelope contains duplicate Content-Transfer-Encoding header"
+                        .to_owned(),
+                ));
+            }
+            validate_patch_transfer_encoding(&value)?;
+            content_transfer_encoding = Some(value);
         }
     }
 
@@ -137,6 +156,67 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
         body: body_after_blank.to_owned(),
         stripped: true,
     })
+}
+
+fn validate_patch_content_type(raw: &str) -> Result<(), OutboundMailError> {
+    if has_header_control_chars(raw) {
+        return Err(OutboundMailError::InvalidPayload(
+            "format-patch Content-Type contains control characters or line separators".to_owned(),
+        ));
+    }
+    let mut parts = raw.split(';');
+    let media_type = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if media_type != "text/plain" {
+        return Err(OutboundMailError::InvalidPayload(format!(
+            "unsupported format-patch Content-Type `{media_type}` (expected `text/plain`)"
+        )));
+    }
+    for param in parts {
+        let trimmed = param.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            return Err(OutboundMailError::InvalidPayload(format!(
+                "malformed format-patch Content-Type parameter `{trimmed}`"
+            )));
+        };
+        let key = raw_key.trim().to_ascii_lowercase();
+        let val = raw_val
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| raw_val.trim())
+            .trim()
+            .to_ascii_lowercase();
+        if key == "boundary" {
+            return Err(OutboundMailError::InvalidPayload(
+                "multipart format-patch `boundary` parameter is not supported".to_owned(),
+            ));
+        }
+        if key == "charset" && !matches!(val.as_str(), "utf-8" | "us-ascii") {
+            return Err(OutboundMailError::InvalidPayload(format!(
+                "unsupported format-patch charset `{val}` (expected `utf-8` or `us-ascii`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_patch_transfer_encoding(raw: &str) -> Result<(), OutboundMailError> {
+    if has_header_control_chars(raw) {
+        return Err(OutboundMailError::InvalidPayload(
+            "format-patch Content-Transfer-Encoding contains control characters or line separators"
+                .to_owned(),
+        ));
+    }
+    let encoding = raw.trim().to_ascii_lowercase();
+    if !matches!(encoding.as_str(), "7bit" | "8bit") {
+        return Err(OutboundMailError::InvalidPayload(format!(
+            "unsupported format-patch Content-Transfer-Encoding `{encoding}` (expected `7bit` or `8bit`)"
+        )));
+    }
+    Ok(())
 }
 
 fn is_mbox_from_separator(line: &str) -> bool {

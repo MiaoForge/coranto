@@ -658,6 +658,7 @@ pub async fn format_patches_to_dir(
         "format-patch",
         "--numbered",
         "--zero-commit",
+        "--no-attach",
         "--no-signature",
         "--no-cover-letter",
         "--no-signoff",

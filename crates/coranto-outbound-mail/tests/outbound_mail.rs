@@ -1870,3 +1870,138 @@ eml = json.loads((Path.cwd() / "msg.json").read_text())["eml"]
         Err(OutboundMailError::B4SeriesMismatch(_))
     ));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_unsupported_mime_format_patch_envelopes_before_consuming_token() {
+    let (dir, db) = setup_db_and_item().await;
+    let calls = dir.path().join("calls.log");
+    let mock_git = write_mock_script(
+        dir.path(),
+        "mock-git-mime",
+        &format!(
+            "if [ \"${{1:-}}\" = \"config\" ]; then exit 1; fi\necho called >> '{}'",
+            calls.display()
+        ),
+    );
+    let sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: mock_git,
+            b4_bin: PathBuf::from("/nonexistent-b4"),
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let store = ApprovalTokenStore::new(db.clone());
+
+    let make_patch = |mime_headers: &str| {
+        format!(
+            concat!(
+                "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n",
+                "From: Original Author <author@example.com>\n",
+                "Date: Mon, 1 Jan 2026 12:00:00 +0000\n",
+                "Subject: [PATCH 1/1] riscv: mime test\n",
+                "MIME-Version: 1.0\n",
+                "{mime_headers}",
+                "\n",
+                "Body text.\n---\ndiff --git a/a.c b/a.c\n+int x;\n",
+            ),
+            mime_headers = mime_headers
+        )
+    };
+
+    let rejected_cases = [
+        ("multipart/mixed", "Content-Type: multipart/mixed; boundary=\"------------true\"\n"),
+        ("boundary param on text/plain", "Content-Type: text/plain; boundary=\"abc\"\n"),
+        ("non-utf8 charset", "Content-Type: text/plain; charset=iso-8859-1\n"),
+        ("base64 cte", "Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: base64\n"),
+        (
+            "quoted-printable cte",
+            "Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: quoted-printable\n",
+        ),
+        (
+            "duplicate Content-Type",
+            "Content-Type: text/plain; charset=UTF-8\nContent-Type: text/plain; charset=UTF-8\n",
+        ),
+        (
+            "duplicate Content-Transfer-Encoding",
+            "Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\nContent-Transfer-Encoding: 8bit\n",
+        ),
+    ];
+
+    for (label, headers) in rejected_cases {
+        let patch_raw = make_patch(headers);
+        assert!(
+            matches!(
+                parse_format_patch_envelope(&patch_raw),
+                Err(OutboundMailError::InvalidPayload(_))
+            ),
+            "expected InvalidPayload for case `{label}`"
+        );
+
+        let payload = OutboundPayloadDto::MailingListSeries {
+            item_id: "item-1".to_owned(),
+            cover_letter: None,
+            patches: vec![MailingListPatchDto {
+                index: 1,
+                subject: "[PATCH 1/1] riscv: mime test".to_owned(),
+                body: patch_raw,
+            }],
+            to: vec!["list@example.org".to_owned()],
+            cc: vec![],
+            trailers: vec![],
+            target_revision: Some("v1".to_owned()),
+            total_patches: None,
+            in_reply_to: None,
+            references: vec![],
+        };
+        let token = issue_token(&store, &payload, 8000, 300).await;
+        let err = sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: &token,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: &payload,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: None,
+                actor: "human",
+                now_unix_secs: 8000,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect_err("unsupported MIME patch must be rejected");
+        assert!(
+            matches!(err, OutboundMailError::InvalidPayload(_)),
+            "expected InvalidPayload from send_with_approval for `{label}`, got {err:?}"
+        );
+
+        // Confirm approval_token was NOT consumed.
+        let (consumed_count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM approval_tokens WHERE consumed_at IS NOT NULL")
+                .fetch_one(db.pool())
+                .await
+                .expect("query approval_tokens");
+        assert_eq!(
+            consumed_count, 0,
+            "approval token must remain unconsumed for rejected case `{label}`"
+        );
+    }
+
+    assert!(
+        !calls.exists(),
+        "mock git must never be invoked for unsupported MIME patch envelopes"
+    );
+
+    // Accepted plain-text UTF-8 / US-ASCII / 7bit / 8bit / omitted charset cases continue to pass.
+    for headers in [
+        "Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n",
+        "Content-Type: text/plain; charset=\"us-ascii\"\nContent-Transfer-Encoding: 7bit\n",
+        "Content-Type: text/plain\n",
+    ] {
+        let env = parse_format_patch_envelope(&make_patch(headers)).expect("plain MIME allowed");
+        assert!(env.stripped);
+    }
+
+    db.close().await;
+}

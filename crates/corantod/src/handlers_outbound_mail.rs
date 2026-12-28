@@ -108,6 +108,9 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
             format!("rejected `{field}`: {reason}"),
         )
         .into_response(),
+        OutboundMailError::InvalidPayload(msg) => {
+            HttpError::bad_request("invalid_payload", msg).into_response()
+        }
         OutboundMailError::MessageFormatting(msg) => {
             HttpError::bad_request("message_format_error", msg).into_response()
         }
