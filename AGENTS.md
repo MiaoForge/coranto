@@ -124,9 +124,12 @@ agent processes. Preserve all four gates.
     GitHub tokens, SSH/GPG keys, raw private email/mbox dumps, `~/.coranto/`
     local state, or build outputs (`target/`, `dist/`, `node_modules/`).
 - **PR descriptions and commit bodies**:
-  - Write PR titles as Conventional Commits. Use the final PR description verbatim
-    as the squash commit body. For individual commits, leave a blank line between
-    the subject and any body.
+  - Write GitHub issue and PR descriptions without hard-wrapping prose.
+    Separate paragraphs with blank lines and let GitHub wrap the text.
+  - Write PR titles as Conventional Commits. Preserve the wording of the final
+    PR description when preparing the squash commit body.
+  - Leave a blank line between the commit subject and body. Wrap commit body
+    prose at 80 columns, including when preparing a squash commit.
   - Write 1–2 short, factual paragraphs in English. Describe the previous behavior
     in the past tense, explain its cause or impact, and state what happens now.
     Make the motivation clear to a reader of `git log` without the diff.
@@ -134,9 +137,9 @@ agent processes. Preserve all four gates.
     Keep build details, validation commands, results, and coverage in the handoff.
     Avoid `verify`, `test`, `testing`, and their variants in either body. If an
     essential identifier or quotation conflicts with this rule, ask before editing it.
-  - Wrap prose at 80 columns. Use backticks for identifiers, paths, options, and
-    literal code. Preserve quoted diagnostic line breaks. Include issue references
-    and attribution only when supported.
+  - Use backticks for identifiers, paths, options, and literal code. Preserve
+    quoted diagnostic line breaks. Include issue references and attribution
+    only when supported.
 - **Handoff summary** (always in conversation, separate from PR and commit bodies):
   concisely report the root cause or change, affected crates/frontend
   modules/protocols, test coverage rationale, exact verification commands and
