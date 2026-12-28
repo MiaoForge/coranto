@@ -1,0 +1,584 @@
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+
+use coranto_cli::CliSpec;
+use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+use tempfile::{NamedTempFile, TempDir};
+
+pub mod bwrap;
+pub mod env;
+pub mod landlock;
+pub mod paths;
+
+pub use env::{is_sensitive_env_key, SanitizedEnv, STRIPPED_ENV_KEYS, STRIPPED_ENV_PREFIXES};
+pub use paths::{
+    discover_sensitive_paths, discover_sensitive_paths_with_roots, validate_cwd, validate_temp_dir,
+    validate_temp_dir_with_roots, validate_worktree_dir, validate_worktree_dir_with_roots,
+    SensitivePathRoots, SensitivePaths, ValidatedSandboxPaths,
+};
+
+/// Controls how [`probe_sandbox`] selects an OS confinement backend.
+///
+/// No variant ever permits unsandboxed execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackendPreference {
+    /// Prefer `bwrap` (mount/PID/IPC isolation + credential directory masking),
+    /// then fall back to kernel `landlock` write confinement. Fail closed if neither works.
+    #[default]
+    Auto,
+    /// Require `bwrap`; fail closed with [`SandboxError::Unavailable`] otherwise.
+    BwrapOnly,
+    /// Require `landlock`; fail closed with [`SandboxError::Unavailable`] otherwise.
+    LandlockOnly,
+    /// Always fail closed with [`SandboxError::Unavailable`].
+    Disabled,
+}
+
+/// Configuration for probing and constructing sandboxed subprocess invocations.
+#[derive(Debug, Clone)]
+pub struct SandboxConfig {
+    pub preference: BackendPreference,
+    pub bwrap_bin: PathBuf,
+    pub landlock_exec_bin: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
+    pub coranto_home: Option<PathBuf>,
+    pub xdg_config_home: Option<PathBuf>,
+    pub xdg_runtime_dir: Option<PathBuf>,
+    pub unshare_net: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            preference: BackendPreference::Auto,
+            bwrap_bin: PathBuf::from("bwrap"),
+            landlock_exec_bin: None,
+            home_dir: std::env::var_os("HOME").map(PathBuf::from),
+            coranto_home: None,
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            unshare_net: false,
+        }
+    }
+}
+
+/// Selected, verified sandbox backend ready to wrap [`CliSpec`] commands.
+#[derive(Debug, Clone)]
+pub enum SandboxBackend {
+    Bwrap {
+        bwrap_bin: PathBuf,
+        version: Option<String>,
+    },
+    Landlock {
+        helper_bin: PathBuf,
+        abi_version: u32,
+    },
+}
+
+impl SandboxBackend {
+    pub fn kind(&self) -> SandboxBackendKind {
+        match self {
+            Self::Bwrap { .. } => SandboxBackendKind::Bwrap,
+            Self::Landlock { .. } => SandboxBackendKind::Landlock,
+        }
+    }
+}
+
+/// Typed errors emitted when sandbox preflight, path validation, or confinement fails.
+#[derive(Debug, thiserror::Error)]
+pub enum SandboxError {
+    #[error("sandbox unavailable: {reason}")]
+    Unavailable {
+        reason: String,
+        diagnostics: Box<SandboxDiagnosticsDto>,
+    },
+    #[error("invalid worktree path `{path}`: {reason}")]
+    InvalidWorktreePath { path: PathBuf, reason: String },
+    #[error("invalid temp directory `{path}`: {reason}")]
+    InvalidTempDir { path: PathBuf, reason: String },
+    #[error("invalid working directory `{path}`: {reason}")]
+    InvalidCwd { path: PathBuf, reason: String },
+    #[error("failed to prepare sandbox: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("landlock confinement failed: {0}")]
+    Landlock(String),
+}
+
+/// Result of sandbox preflight detection, always carrying structured diagnostics.
+#[derive(Debug, Clone)]
+pub struct SandboxProbe {
+    pub backend: Option<SandboxBackend>,
+    pub diagnostics: SandboxDiagnosticsDto,
+}
+
+impl SandboxProbe {
+    /// Returns the active backend or fails closed with [`SandboxError::Unavailable`].
+    pub fn require_backend(&self) -> Result<&SandboxBackend, SandboxError> {
+        match &self.backend {
+            Some(backend) => Ok(backend),
+            None => Err(SandboxError::Unavailable {
+                reason: self
+                    .diagnostics
+                    .unavailable_reason
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "no Linux write confinement backend (bwrap or Landlock) is available"
+                            .to_owned()
+                    }),
+                diagnostics: Box::new(self.diagnostics.clone()),
+            }),
+        }
+    }
+}
+
+/// Probes available Linux confinement backends according to `config`.
+///
+/// This function never silently falls back to unsandboxed execution; when no
+/// backend is usable, `backend` is `None` and `diagnostics.backend` is
+/// [`SandboxBackendKind::Unavailable`] with concrete remediation hints.
+pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
+    let bwrap_probe = if matches!(
+        config.preference,
+        BackendPreference::Auto | BackendPreference::BwrapOnly
+    ) {
+        Some(bwrap::probe_bwrap(&config.bwrap_bin))
+    } else {
+        None
+    };
+
+    let landlock_probe = match config.preference {
+        BackendPreference::LandlockOnly => Some(landlock::probe_landlock(
+            config.landlock_exec_bin.as_deref(),
+        )),
+        BackendPreference::Auto => {
+            let bwrap_ok = bwrap_probe.as_ref().is_some_and(|p| p.available);
+            if bwrap_ok {
+                None
+            } else {
+                Some(landlock::probe_landlock(
+                    config.landlock_exec_bin.as_deref(),
+                ))
+            }
+        }
+        BackendPreference::BwrapOnly | BackendPreference::Disabled => None,
+    };
+
+    let mut notes = Vec::new();
+    let mut remediation = Vec::new();
+
+    let (selected, kind, credential_dir_masking, unavailable_reason) = match config.preference {
+        BackendPreference::Disabled => {
+            let reason =
+                "sandbox execution is disabled by configuration; failing closed".to_owned();
+            remediation
+                .push("Enable `bwrap` or Landlock confinement before launching agents.".to_owned());
+            (None, SandboxBackendKind::Unavailable, false, Some(reason))
+        }
+        BackendPreference::BwrapOnly => {
+            if let Some(ref bp) = bwrap_probe {
+                if bp.available {
+                    let bin = bp.path.clone().unwrap_or_else(|| config.bwrap_bin.clone());
+                    notes.push(
+                        "bwrap enforces mount, PID, IPC, and UTS namespaces with credential directory masking."
+                            .to_owned(),
+                    );
+                    (
+                        Some(SandboxBackend::Bwrap {
+                            bwrap_bin: bin,
+                            version: bp.version.clone(),
+                        }),
+                        SandboxBackendKind::Bwrap,
+                        true,
+                        None,
+                    )
+                } else {
+                    remediation.extend(bp.remediation.clone());
+                    let reason = bp
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "bwrap backend is unavailable".to_owned());
+                    (None, SandboxBackendKind::Unavailable, false, Some(reason))
+                }
+            } else {
+                (
+                    None,
+                    SandboxBackendKind::Unavailable,
+                    false,
+                    Some("bwrap probe did not run".to_owned()),
+                )
+            }
+        }
+        BackendPreference::LandlockOnly => {
+            if let Some(ref lp) = landlock_probe {
+                if lp.available {
+                    let helper = lp.helper_bin.clone().unwrap_or_default();
+                    let abi = lp.abi_version.unwrap_or(1);
+                    notes.push(
+                        "Landlock enforces kernel write confinement and env stripping; credential directory read masking requires bwrap."
+                            .to_owned(),
+                    );
+                    if abi < 3 {
+                        notes.push(format!(
+                            "Landlock ABI v{abi} does not support LANDLOCK_ACCESS_FS_TRUNCATE (requires ABI v3 / Linux 6.2+); truncating existing files outside the worktree may not be blocked by Landlock."
+                        ));
+                    }
+                    (
+                        Some(SandboxBackend::Landlock {
+                            helper_bin: helper,
+                            abi_version: abi,
+                        }),
+                        SandboxBackendKind::Landlock,
+                        false,
+                        None,
+                    )
+                } else {
+                    remediation.extend(lp.remediation.clone());
+                    let reason = lp
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Landlock backend is unavailable".to_owned());
+                    (None, SandboxBackendKind::Unavailable, false, Some(reason))
+                }
+            } else {
+                (
+                    None,
+                    SandboxBackendKind::Unavailable,
+                    false,
+                    Some("Landlock probe did not run".to_owned()),
+                )
+            }
+        }
+        BackendPreference::Auto => {
+            if let Some(ref bp) = bwrap_probe {
+                if bp.available {
+                    let bin = bp.path.clone().unwrap_or_else(|| config.bwrap_bin.clone());
+                    notes.push(
+                        "bwrap enforces mount, PID, IPC, and UTS namespaces with credential directory masking."
+                            .to_owned(),
+                    );
+                    (
+                        Some(SandboxBackend::Bwrap {
+                            bwrap_bin: bin,
+                            version: bp.version.clone(),
+                        }),
+                        SandboxBackendKind::Bwrap,
+                        true,
+                        None,
+                    )
+                } else if let Some(ref lp) = landlock_probe {
+                    if lp.available {
+                        let helper = lp.helper_bin.clone().unwrap_or_default();
+                        let abi = lp.abi_version.unwrap_or(1);
+                        notes.push(format!(
+                            "Falling back from unavailable bwrap to Landlock ABI v{abi} write confinement."
+                        ));
+                        notes.push(
+                            "Landlock enforces kernel write confinement and env stripping; install/enable bwrap for credential directory read masking."
+                                .to_owned(),
+                        );
+                        if abi < 3 {
+                            notes.push(format!(
+                                "Landlock ABI v{abi} does not support LANDLOCK_ACCESS_FS_TRUNCATE (requires ABI v3 / Linux 6.2+); truncating existing files outside the worktree may not be blocked by Landlock."
+                            ));
+                        }
+                        remediation.extend(bp.remediation.clone());
+                        (
+                            Some(SandboxBackend::Landlock {
+                                helper_bin: helper,
+                                abi_version: abi,
+                            }),
+                            SandboxBackendKind::Landlock,
+                            false,
+                            None,
+                        )
+                    } else {
+                        remediation.extend(bp.remediation.clone());
+                        remediation.extend(lp.remediation.clone());
+                        let reason = format!(
+                            "neither bwrap ({}) nor Landlock ({}) is available",
+                            bp.error.as_deref().unwrap_or("unavailable"),
+                            lp.error.as_deref().unwrap_or("unavailable")
+                        );
+                        (None, SandboxBackendKind::Unavailable, false, Some(reason))
+                    }
+                } else {
+                    remediation.extend(bp.remediation.clone());
+                    let reason = bp
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "no sandbox backend available".to_owned());
+                    (None, SandboxBackendKind::Unavailable, false, Some(reason))
+                }
+            } else {
+                (
+                    None,
+                    SandboxBackendKind::Unavailable,
+                    false,
+                    Some("sandbox probe did not run".to_owned()),
+                )
+            }
+        }
+    };
+
+    remediation.dedup();
+
+    let diagnostics = SandboxDiagnosticsDto {
+        backend: kind,
+        enforced: selected.is_some(),
+        credential_dir_masking,
+        env_stripping: true,
+        bwrap_path: bwrap_probe
+            .as_ref()
+            .and_then(|p| p.path.as_ref().map(|path| path.display().to_string())),
+        bwrap_version: bwrap_probe.as_ref().and_then(|p| p.version.clone()),
+        bwrap_error: bwrap_probe.as_ref().and_then(|p| p.error.clone()),
+        landlock_abi: landlock_probe.as_ref().and_then(|p| p.abi_version),
+        landlock_error: landlock_probe.as_ref().and_then(|p| p.error.clone()),
+        unavailable_reason,
+        notes,
+        remediation,
+    };
+
+    SandboxProbe {
+        backend: selected,
+        diagnostics,
+    }
+}
+
+/// Builder that validates paths, strips credentials, enforces fail-closed backend
+/// selection, and produces a sandbox-wrapped [`CliSpec`].
+#[derive(Debug, Clone)]
+pub struct SandboxSpec {
+    config: SandboxConfig,
+    wt_root: PathBuf,
+    worktree_dir: PathBuf,
+    temp_dir: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+    env: Option<SanitizedEnv>,
+}
+
+impl SandboxSpec {
+    pub fn new(
+        config: SandboxConfig,
+        wt_root: impl Into<PathBuf>,
+        worktree_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            config,
+            wt_root: wt_root.into(),
+            worktree_dir: worktree_dir.into(),
+            temp_dir: None,
+            cwd: None,
+            env: None,
+        }
+    }
+
+    /// Uses a caller-managed temporary directory instead of allocating a fresh one.
+    pub fn temp_dir(mut self, temp_dir: impl Into<PathBuf>) -> Self {
+        self.temp_dir = Some(temp_dir.into());
+        self
+    }
+
+    /// Sets the working directory inside `worktree_dir` or `temp_dir`.
+    pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Supplies a pre-built sanitized environment snapshot (otherwise captures current env).
+    pub fn env(mut self, env: SanitizedEnv) -> Self {
+        self.env = Some(env);
+        self
+    }
+
+    /// Validates paths, probes sandbox backends (failing closed if unavailable),
+    /// allocates an isolated temp directory (if none was supplied), creates a
+    /// read-only empty mask file for `bwrap` credential file masking, and wraps
+    /// `program` + `args` into a [`PreparedSandbox`].
+    pub fn prepare(
+        self,
+        program: impl Into<OsString>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Result<PreparedSandbox, SandboxError> {
+        let probe = probe_sandbox(&self.config);
+        let backend = probe.require_backend()?.clone();
+
+        let roots = SensitivePathRoots {
+            home_dir: self.config.home_dir.as_deref(),
+            coranto_home: self.config.coranto_home.as_deref(),
+            xdg_config_home: self.config.xdg_config_home.as_deref(),
+            xdg_runtime_dir: self.config.xdg_runtime_dir.as_deref(),
+        };
+
+        let (canon_wt_root, canon_wt) =
+            validate_worktree_dir_with_roots(&self.wt_root, &self.worktree_dir, roots)?;
+
+        let (owned_temp, temp_path) = match self.temp_dir {
+            Some(explicit) => {
+                let canon = validate_temp_dir_with_roots(&explicit, roots)?;
+                (None, canon)
+            }
+            None => {
+                let created = tempfile::Builder::new().prefix("coranto-sbx-").tempdir()?;
+                let canon = validate_temp_dir_with_roots(created.path(), roots)?;
+                (Some(created), canon)
+            }
+        };
+
+        let canon_cwd = validate_cwd(self.cwd.as_deref(), &canon_wt, &temp_path)?;
+        let validated = ValidatedSandboxPaths {
+            wt_root: canon_wt_root,
+            worktree_dir: canon_wt,
+            temp_dir: temp_path.clone(),
+            cwd: canon_cwd,
+        };
+
+        let mut sanitized_env = self.env.unwrap_or_else(SanitizedEnv::from_current_env);
+        sanitized_env.enforce_invariants(&temp_path);
+
+        let program_os = program.into();
+        let args_os: Vec<OsString> = args.into_iter().map(Into::into).collect();
+
+        let (cli_spec, owned_mask_file) = match &backend {
+            SandboxBackend::Bwrap { bwrap_bin, .. } => {
+                let sensitive = discover_sensitive_paths_with_roots(roots);
+                let mask_file = if sensitive.files.is_empty() {
+                    None
+                } else {
+                    Some(create_empty_ro_mask_file(
+                        &validated.worktree_dir,
+                        &validated.temp_dir,
+                    )?)
+                };
+                let spec = bwrap::build_bwrap_cli_spec(&bwrap::BwrapInvocation {
+                    bwrap_bin,
+                    paths: &validated,
+                    sensitive: &sensitive,
+                    mask_file: mask_file.as_ref().map(NamedTempFile::path),
+                    sanitized_env: &sanitized_env,
+                    unshare_net: self.config.unshare_net,
+                    program: &program_os,
+                    args: &args_os,
+                });
+                (spec, mask_file)
+            }
+            SandboxBackend::Landlock { helper_bin, .. } => {
+                let spec = landlock::build_landlock_cli_spec(
+                    helper_bin,
+                    &validated,
+                    &sanitized_env,
+                    &program_os,
+                    &args_os,
+                );
+                (spec, None)
+            }
+        };
+
+        Ok(PreparedSandbox {
+            cli_spec,
+            paths: validated,
+            backend_kind: backend.kind(),
+            diagnostics: probe.diagnostics,
+            stripped_env_keys: sanitized_env.stripped_keys().clone(),
+            _temp_dir: owned_temp,
+            _mask_file: owned_mask_file,
+        })
+    }
+
+    /// Convenience wrapper around [`Self::prepare`] for wrapping an existing [`CliSpec`].
+    ///
+    /// Preserves `timeout` and `kill_grace` from `inner` while replacing its
+    /// environment with the strictly sanitized allowlist.
+    pub fn wrap_cli_spec(self, inner: &CliSpec) -> Result<PreparedSandbox, SandboxError> {
+        let base_env = self
+            .env
+            .clone()
+            .unwrap_or_else(SanitizedEnv::from_current_env);
+        let base_stripped = base_env.stripped_keys().clone();
+        let mut env = if inner.env_clear {
+            let mut cleared =
+                SanitizedEnv::from_pairs(inner.env_set.iter().map(|(k, v)| (k.clone(), v.clone())));
+            cleared.merge_stripped_keys(base_stripped);
+            cleared
+        } else {
+            let mut merged = base_env;
+            for key in &inner.env_remove {
+                merged.remove(key);
+            }
+            for (key, value) in &inner.env_set {
+                merged.insert(key.clone(), value.clone());
+            }
+            merged
+        };
+        for key in &inner.env_remove {
+            if is_sensitive_env_key(key) {
+                env.merge_stripped_keys([key.to_string_lossy().into_owned()]);
+            }
+        }
+        let mut builder = self.env(env);
+        if let Some(cwd) = &inner.cwd {
+            builder = builder.cwd(cwd.clone());
+        }
+        let mut prepared = builder.prepare(inner.program.clone(), inner.args.clone())?;
+        prepared.cli_spec.timeout = inner.timeout;
+        prepared.cli_spec.kill_grace = inner.kill_grace;
+        Ok(prepared)
+    }
+}
+
+/// A sandboxed command ready to execute via [`coranto_cli::CliRunner`].
+///
+/// Hold this value until the spawned process has finished so any allocated
+/// temporary directory and read-only mask file stay alive during execution.
+#[derive(Debug)]
+pub struct PreparedSandbox {
+    pub cli_spec: CliSpec,
+    pub paths: ValidatedSandboxPaths,
+    pub backend_kind: SandboxBackendKind,
+    pub diagnostics: SandboxDiagnosticsDto,
+    pub stripped_env_keys: std::collections::BTreeSet<String>,
+    _temp_dir: Option<TempDir>,
+    _mask_file: Option<NamedTempFile>,
+}
+
+fn create_empty_ro_mask_file(
+    worktree_dir: &std::path::Path,
+    temp_dir: &std::path::Path,
+) -> Result<NamedTempFile, SandboxError> {
+    // Choose a host parent directory strictly outside both RW bind targets so
+    // the sandboxed child cannot `chmod` + overwrite its own mask backing file
+    // even if the parent process's `TMPDIR` equals `temp_dir`.
+    let mut candidates = vec![std::env::temp_dir()];
+    if let Some(parent) = temp_dir.parent() {
+        candidates.push(parent.to_path_buf());
+    }
+    candidates.push(PathBuf::from("/tmp"));
+    candidates.push(PathBuf::from("/var/tmp"));
+    candidates.push(PathBuf::from("/dev/shm"));
+
+    let mut chosen = None;
+    for dir in candidates {
+        if let Ok(canon) = fs::canonicalize(&dir) {
+            if canon.is_dir() && !canon.starts_with(worktree_dir) && !canon.starts_with(temp_dir) {
+                chosen = Some(canon);
+                break;
+            }
+        }
+    }
+
+    let parent = chosen.ok_or_else(|| {
+        SandboxError::Io(std::io::Error::other(
+            "failed to locate a mask file directory outside worktree_dir and temp_dir",
+        ))
+    })?;
+
+    let file = NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o444);
+        fs::set_permissions(file.path(), perms)?;
+    }
+    Ok(file)
+}

@@ -5,6 +5,7 @@ pub mod domain;
 pub mod ensemble;
 pub mod inbox;
 pub mod outbound;
+pub mod sandbox;
 pub mod worktree;
 pub mod ws;
 
@@ -48,6 +49,7 @@ pub use outbound::{
     MailingListPatchDto, OutboundActionKind, OutboundPayloadDto, PreSendCheckRequest,
     PreSendCheckResponse, PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto,
 };
+pub use sandbox::{SandboxBackendKind, SandboxDiagnosticsDto};
 pub use worktree::{
     PrepareWorktreeRequest, WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse,
     WorktreeStatus,
