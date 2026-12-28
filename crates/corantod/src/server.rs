@@ -17,6 +17,7 @@ use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
 use coranto_db::{default_db_path, Database};
+use coranto_pty::{PtyConfig, PtyManager};
 use coranto_worktree::{
     default_worktree_root, ActiveWorktreeLeases, WorktreeConfig, WorktreeManager,
 };
@@ -29,7 +30,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::broadcast::EventBus;
-use crate::config::DaemonConfig;
+use crate::config::{default_pty_root, DaemonConfig};
 use crate::error::{DaemonError, HttpError};
 use crate::handlers::{
     create_repo_handler, create_subscription_handler, delete_repo_handler,
@@ -49,6 +50,7 @@ use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handle
 use crate::handlers_worktree::{
     delete_worktree_handler, list_worktrees_handler, prepare_worktree_handler,
 };
+use crate::pty_ws::pty_ws_handler;
 use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
 use crate::session::{
     constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now, SessionStore,
@@ -76,6 +78,7 @@ pub struct AppState {
     pub events: EventBus,
     pub sync: SyncManager,
     pub worktrees: WorktreeManager,
+    pub pty_manager: PtyManager,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
@@ -86,6 +89,7 @@ pub struct DaemonHandle {
     bootstrap_secret: String,
     shutdown: CancellationToken,
     cli_runner: CliRunner,
+    pty_manager: PtyManager,
     db: Database,
     worktrees: WorktreeManager,
     server_task: JoinHandle<Result<(), std::io::Error>>,
@@ -122,6 +126,10 @@ impl DaemonHandle {
         &self.worktrees
     }
 
+    pub fn pty_manager(&self) -> &PtyManager {
+        &self.pty_manager
+    }
+
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.child_token()
     }
@@ -132,6 +140,7 @@ impl DaemonHandle {
     /// once `shutdown_grace` elapses.
     pub async fn shutdown(self) -> Result<(), DaemonError> {
         self.shutdown.cancel();
+        self.pty_manager.shutdown().await;
         self.cli_runner.shutdown().await;
         let server_res = match self.server_task.await {
             Ok(Ok(())) => Ok(()),
@@ -196,6 +205,12 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let shutdown = CancellationToken::new();
     let cli_runner = CliRunner::with_shutdown_token(shutdown.child_token());
+    let pty_root = config.pty_root.unwrap_or_else(default_pty_root);
+    let mut pty_config = PtyConfig::new(pty_root);
+    pty_config.shell = config.pty_shell;
+    pty_config.max_sessions = config.pty_max_sessions;
+    pty_config.kill_grace = config.pty_kill_grace;
+    let pty_manager = PtyManager::with_shutdown_token(pty_config, shutdown.child_token());
     let events = EventBus::new();
     let sync = SyncManager::new(SyncCliPaths {
         lei_bin: config.lei_bin,
@@ -234,6 +249,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         events,
         sync,
         worktrees: worktrees.clone(),
+        pty_manager: pty_manager.clone(),
     };
 
     let router = build_router(state);
@@ -250,6 +266,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         bootstrap_secret,
         shutdown,
         cli_runner,
+        pty_manager,
         db,
         worktrees,
         server_task,
@@ -371,6 +388,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/outbound/dry-run", post(outbound_dry_run_handler))
         .route("/outbound/approve", post(outbound_approve_handler))
         .route("/export", get(export_state_handler))
+        .route("/pty/ws", get(pty_ws_handler))
         .route("/ws", get(ws_handler))
         .fallback(api_not_found_handler);
 

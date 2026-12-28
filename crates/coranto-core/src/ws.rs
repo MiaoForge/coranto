@@ -90,3 +90,39 @@ pub enum WsServerEvent {
         message: String,
     },
 }
+
+/// Typed client-to-daemon WebSocket frames sent over `GET /api/v1/pty/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum PtyClientFrame {
+    Input { data: String },
+    Resize { cols: u16, rows: u16 },
+    Close,
+}
+
+/// Typed daemon-to-client WebSocket frames pushed over `GET /api/v1/pty/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum PtyServerFrame {
+    Ready {
+        session_id: String,
+        cwd: String,
+        cols: u16,
+        rows: u16,
+    },
+    Output {
+        data: String,
+    },
+    Exited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        signal: Option<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}

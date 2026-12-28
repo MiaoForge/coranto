@@ -2,9 +2,11 @@ import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CorantoApiClient, CorantoApiError } from "../api/client";
 import {
+  buildPtyWebSocketUrl,
   buildWebSocketUrl,
   CorantoWsClient,
   invalidateQueriesForWsEvent,
+  parsePtyServerFrame,
   parseWsServerEvent,
   queryKeys,
 } from "../api/ws";
@@ -212,6 +214,21 @@ describe("WebSocket helpers", () => {
     expect(
       buildWebSocketUrl({ protocol: "https:", host: "coranto.example.test" }),
     ).toBe("wss://coranto.example.test/api/v1/ws");
+    expect(
+      buildPtyWebSocketUrl(
+        { cwd: "linux/item-1", cols: 100, rows: 30 },
+        { protocol: "http:", host: "localhost:13737" },
+      ),
+    ).toBe("ws://localhost:13737/api/v1/pty/ws?cwd=linux%2Fitem-1&cols=100&rows=30");
+    expect(
+      parsePtyServerFrame(
+        JSON.stringify({
+          type: "ready",
+          payload: { session_id: "s1", cwd: "/wt", cols: 80, rows: 24 },
+        }),
+      )?.type,
+    ).toBe("ready");
+    expect(parsePtyServerFrame(JSON.stringify({ type: "bogus", payload: {} }))).toBeNull();
   });
 
   it("validates server events strictly and drops malformed payloads", () => {

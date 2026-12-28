@@ -73,6 +73,8 @@ export type { ProtocolKind } from "./ProtocolKind";
 export type { ProviderAuthState } from "./ProviderAuthState";
 export type { ProviderKind } from "./ProviderKind";
 export type { ProviderStatusDto } from "./ProviderStatusDto";
+export type { PtyClientFrame } from "./PtyClientFrame";
+export type { PtyServerFrame } from "./PtyServerFrame";
 export type { RangeDiffEntryDto } from "./RangeDiffEntryDto";
 export type { RangeDiffEntryStatus } from "./RangeDiffEntryStatus";
 export type { RangeDiffResponse } from "./RangeDiffResponse";

@@ -53,6 +53,25 @@ pub struct DaemonConfig {
     pub github_logins: Vec<String>,
     /// Optional email addresses treated as the local user so synced mail series default to `Authored`.
     pub mail_addresses: Vec<String>,
+    /// Optional root directory confining interactive human PTY sessions.
+    /// Defaults to `~/.coranto/wt` when `None`.
+    pub pty_root: Option<PathBuf>,
+    /// Optional shell executable override for interactive human PTY sessions.
+    pub pty_shell: Option<PathBuf>,
+    /// Maximum concurrent interactive human PTY sessions.
+    pub pty_max_sessions: usize,
+    /// Grace period between `SIGTERM` and `SIGKILL` when shutting down a PTY session.
+    pub pty_kill_grace: Duration,
+}
+
+/// Resolves the default worktree root (`~/.coranto/wt`) used to confine human PTY sessions.
+pub fn default_pty_root() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if !home.is_empty() {
+            return PathBuf::from(home).join(".coranto").join("wt");
+        }
+    }
+    PathBuf::from(".coranto").join("wt")
 }
 
 impl Default for DaemonConfig {
@@ -74,6 +93,10 @@ impl Default for DaemonConfig {
             cli_timeout: DEFAULT_CLI_TIMEOUT,
             github_logins: Vec::new(),
             mail_addresses: Vec::new(),
+            pty_root: None,
+            pty_shell: None,
+            pty_max_sessions: coranto_pty::DEFAULT_MAX_SESSIONS,
+            pty_kill_grace: coranto_pty::DEFAULT_KILL_GRACE,
         }
     }
 }
@@ -103,6 +126,11 @@ impl DaemonConfig {
                     "invalid trusted origin `{origin}`"
                 )));
             }
+        }
+        if self.pty_max_sessions == 0 {
+            return Err(DaemonError::InvalidConfig(
+                "pty_max_sessions must be at least 1".to_owned(),
+            ));
         }
         Ok(())
     }

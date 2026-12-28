@@ -82,6 +82,14 @@ struct CliArgs {
         value_delimiter = ','
     )]
     mail_addresses: Vec<String>,
+
+    /// Root directory confining interactive human PTY sessions (defaults to `~/.coranto/wt`).
+    #[arg(long, env = "CORANTO_WT_ROOT")]
+    wt_root: Option<PathBuf>,
+
+    /// Optional shell executable override for interactive human PTY sessions.
+    #[arg(long, env = "CORANTO_PTY_SHELL")]
+    pty_shell: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -115,6 +123,8 @@ async fn run() -> Result<(), DaemonError> {
         git_bin: args.git_bin,
         github_logins: args.github_logins,
         mail_addresses: args.mail_addresses,
+        pty_root: args.wt_root,
+        pty_shell: args.pty_shell,
         ..DaemonConfig::default()
     };
 

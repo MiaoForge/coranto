@@ -32,6 +32,7 @@ import type {
   PinnedRepoTileDto,
   PinnedRepoTilesResponse,
   ProtocolKind,
+  PtyServerFrame,
   RangeDiffEntryDto,
   RangeDiffEntryStatus,
   RangeDiffResponse,
@@ -967,6 +968,59 @@ export function decodeWsServerEvent(value: unknown): WsServerEvent | null {
             ),
             error: optString(payload, "error", "sync_completed.payload"),
             synced_at: reqNumber(payload, "synced_at", "sync_completed.payload"),
+          },
+        };
+      case "error":
+        return {
+          type,
+          payload: {
+            code: reqString(payload, "code", "error.payload"),
+            message: reqString(payload, "message", "error.payload"),
+          },
+        };
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strictly validates an incoming PTY WebSocket JSON frame against `PtyServerFrame`.
+ * Returns `null` for malformed or unexpected payloads so invalid frames never
+ * crash the embedded terminal.
+ */
+export function decodePtyServerFrame(value: unknown): PtyServerFrame | null {
+  try {
+    const obj = asRecord(value, "PtyServerFrame");
+    const type = obj.type;
+    const payload = asRecord(obj.payload, "PtyServerFrame.payload");
+
+    switch (type) {
+      case "ready":
+        return {
+          type,
+          payload: {
+            session_id: reqString(payload, "session_id", "ready.payload"),
+            cwd: reqString(payload, "cwd", "ready.payload"),
+            cols: reqNumber(payload, "cols", "ready.payload"),
+            rows: reqNumber(payload, "rows", "ready.payload"),
+          },
+        };
+      case "output":
+        return {
+          type,
+          payload: {
+            data: reqString(payload, "data", "output.payload"),
+          },
+        };
+      case "exited":
+        return {
+          type,
+          payload: {
+            exit_code: optNumber(payload, "exit_code", "exited.payload"),
+            signal: optString(payload, "signal", "exited.payload"),
           },
         };
       case "error":

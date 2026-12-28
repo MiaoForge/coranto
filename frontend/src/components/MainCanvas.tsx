@@ -22,6 +22,7 @@ import {
 } from "../store/uiStore";
 import { DiffTab } from "./DiffTab";
 import { DiscussionTab } from "./DiscussionTab";
+import { EmbeddedTerminal } from "./EmbeddedTerminal";
 
 interface MainCanvasProps {
   selectedItem: InboxItemSummaryDto | null;
@@ -397,15 +398,18 @@ export function MainCanvas({
               )}
 
               {activeTab === "build" && (
-                <section className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] p-6">
-                  <div className="flex items-center gap-2 text-[14px] font-semibold text-[#1D1D1F]">
-                    <Terminal className="w-4 h-4 text-[#6E6E73]" />
-                    <span>构建与隔离 Worktree（M2 占位）</span>
-                  </div>
-                  <p className="mt-2 text-[13px] text-[#6E6E73] leading-[1.6]">
-                    隔离 Worktree 生命周期、编译 / QEMU 验证流水线与内嵌终端将在 M2 阶段接入，目前处于只读收件箱模式。
-                  </p>
-                </section>
+                <div className="space-y-4">
+                  <section className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] p-6">
+                    <div className="flex items-center gap-2 text-[14px] font-semibold text-[#1D1D1F]">
+                      <Terminal className="w-4 h-4 text-[#6E6E73]" />
+                      <span>构建与隔离 Worktree（M2.1b 占位）</span>
+                    </div>
+                    <p className="mt-2 text-[13px] text-[#6E6E73] leading-[1.6]">
+                      隔离 Worktree 生命周期与编译 / QEMU 验证流水线将在 M2.1b 阶段接入；下方可一键展开内嵌人类调试终端。
+                    </p>
+                  </section>
+                  <EmbeddedTerminal />
+                </div>
               )}
             </>
           )}
