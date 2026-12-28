@@ -1024,14 +1024,21 @@ fn inspect_sed_operands(
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
     let mut in_place = false;
-    let mut has_expr = false;
+    let mut sandbox = false;
+    let mut exprs: Vec<String> = Vec::new();
     let mut positionals: Vec<&str> = Vec::new();
     let mut after_ddash = false;
     let mut i = 0usize;
+
     while i < args.len() {
         let arg = &args[i];
         if !after_ddash && arg == "--" {
             after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && arg == "--sandbox" {
+            sandbox = true;
             i += 1;
             continue;
         }
@@ -1040,39 +1047,60 @@ fn inspect_sed_operands(
             i += 1;
             continue;
         }
+        if !after_ddash && (arg == "-f" || arg == "--file" || arg.starts_with("--file=")) {
+            return Err(forbidden(
+                raw_display,
+                "sed -f/--file",
+                "executing unchecked sed script files via -f/--file is forbidden for agents",
+            ));
+        }
         if !after_ddash && (arg == "-e" || arg == "--expression") {
-            has_expr = true;
+            let Some(expr) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("sed `{arg}` requires an expression argument"),
+                });
+            };
+            exprs.push(expr.clone());
             i += 2;
             continue;
         }
-        if !after_ddash && (arg == "-f" || arg == "--file") {
-            has_expr = true;
-            if let Some(script_file) = args.get(i + 1) {
-                let _ =
-                    validate_read_path(script_file, canonical_worktree, resolved_cwd, raw_display)?;
+        if !after_ddash {
+            if let Some(expr) = arg.strip_prefix("--expression=") {
+                exprs.push(expr.to_owned());
+                i += 1;
+                continue;
             }
-            i += 2;
-            continue;
         }
         if !after_ddash && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let flags = &arg[1..];
-            if flags.contains('i') {
-                in_place = true;
-            }
-            if flags.contains('e') || flags.contains('f') {
-                has_expr = true;
-                if flags.ends_with('e') || flags.ends_with('f') {
-                    if flags.ends_with('f') {
-                        if let Some(script_file) = args.get(i + 1) {
-                            let _ = validate_read_path(
-                                script_file,
-                                canonical_worktree,
-                                resolved_cwd,
-                                raw_display,
-                            )?;
-                        }
+            let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
+            for (pos, ch) in chars {
+                match ch {
+                    'i' => in_place = true,
+                    'f' => {
+                        return Err(forbidden(
+                            raw_display,
+                            "sed -f",
+                            "executing unchecked sed script files via -f is forbidden for agents",
+                        ));
                     }
-                    i += 1;
+                    'e' => {
+                        let inline = &arg[1 + pos + ch.len_utf8()..];
+                        if !inline.is_empty() {
+                            exprs.push(inline.to_owned());
+                        } else {
+                            let Some(expr) = args.get(i + 1) else {
+                                return Err(GuardrailViolation::InvalidCommand {
+                                    command: raw_display.to_owned(),
+                                    reason: "sed `-e` requires an expression argument".to_owned(),
+                                });
+                            };
+                            exprs.push(expr.clone());
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
                 }
             }
             i += 1;
@@ -1086,13 +1114,22 @@ fn inspect_sed_operands(
         i += 1;
     }
 
+    let has_expr = !exprs.is_empty();
     let files = if has_expr {
         &positionals[..]
-    } else if !positionals.is_empty() {
-        &positionals[1..]
+    } else if let Some((prog, rest_files)) = positionals.split_first() {
+        exprs.push((*prog).to_owned());
+        rest_files
     } else {
         &[]
     };
+
+    if !sandbox {
+        for expr in &exprs {
+            validate_sed_program(expr, raw_display)?;
+        }
+    }
+
     for file in files {
         if in_place {
             let _ = validate_write_path(file, canonical_worktree, resolved_cwd, raw_display)?;
@@ -1101,6 +1138,234 @@ fn inspect_sed_operands(
         }
     }
     Ok(())
+}
+
+/// Strictly validates a `sed` program string, rejecting shell execution (`e`),
+/// file read/write commands (`r`, `R`, `w`, `W`), and substitution `e`/`w`/`W`
+/// flags (including after addresses, braces, semicolons, newlines, or `!`).
+fn validate_sed_program(program: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
+    let chars: Vec<char> = program.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        // Skip whitespace, separators, and grouping braces.
+        while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r' | '\n' | ';' | '{' | '}') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // Comment runs until newline.
+        if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Skip up to two optional addresses separated by `,`.
+        i = skip_sed_address(&chars, i, raw_display)?;
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == ',' {
+            i += 1;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            i = skip_sed_address(&chars, i, raw_display)?;
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+        }
+        // Skip optional negation `!` and whitespace.
+        while i < chars.len() && matches!(chars[i], '!' | ' ' | '\t') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+
+        let cmd = chars[i];
+        i += 1;
+        match cmd {
+            '{' | '}' | ';' | '\n' => continue,
+            'e' | 'r' | 'R' | 'w' | 'W' => {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("sed `{cmd}`"),
+                    &format!(
+                        "sed command `{cmd}` (shell execution or file I/O) is forbidden for agents"
+                    ),
+                ));
+            }
+            's' => {
+                i = validate_sed_subst(&chars, i, raw_display)?;
+            }
+            'y' => {
+                i = validate_sed_translit(&chars, i, raw_display)?;
+            }
+            'a' | 'i' | 'c' => {
+                while i < chars.len() {
+                    if chars[i] == '\\' && chars.get(i + 1) == Some(&'\n') {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '\n' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            ':' | 'b' | 't' | 'T' => {
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            _ => {
+                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn skip_sed_address(
+    chars: &[char],
+    mut i: usize,
+    raw_display: &str,
+) -> Result<usize, GuardrailViolation> {
+    if i >= chars.len() {
+        return Ok(i);
+    }
+    match chars[i] {
+        '$' => {
+            i += 1;
+        }
+        '0'..='9' => {
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < chars.len() && matches!(chars[i], '~' | '+') {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+        }
+        '/' => {
+            i = scan_sed_delimited(chars, i + 1, '/', true, raw_display)?;
+        }
+        '\\' if i + 1 < chars.len() => {
+            let delim = chars[i + 1];
+            i = scan_sed_delimited(chars, i + 2, delim, true, raw_display)?;
+        }
+        _ => {}
+    }
+    Ok(i)
+}
+
+fn validate_sed_subst(
+    chars: &[char],
+    i: usize,
+    raw_display: &str,
+) -> Result<usize, GuardrailViolation> {
+    let Some(&delim) = chars.get(i) else {
+        return Err(GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason: "unterminated sed substitution command".to_owned(),
+        });
+    };
+    if matches!(delim, '\n' | '\\') {
+        return Err(GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason: "unsupported delimiter in sed substitution command".to_owned(),
+        });
+    }
+    let after_pat = scan_sed_delimited(chars, i + 1, delim, true, raw_display)?;
+    let mut j = scan_sed_delimited(chars, after_pat, delim, false, raw_display)?;
+    while j < chars.len() && !matches!(chars[j], ';' | '\n' | '}') {
+        let f = chars[j];
+        if matches!(f, 'e' | 'w' | 'W') {
+            return Err(forbidden(
+                raw_display,
+                &format!("sed s///{f}"),
+                &format!(
+                    "sed substitution flag `{f}` (shell execution or file write) is forbidden for agents"
+                ),
+            ));
+        }
+        j += 1;
+    }
+    Ok(j)
+}
+
+fn validate_sed_translit(
+    chars: &[char],
+    i: usize,
+    raw_display: &str,
+) -> Result<usize, GuardrailViolation> {
+    let Some(&delim) = chars.get(i) else {
+        return Err(GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason: "unterminated sed transliteration command".to_owned(),
+        });
+    };
+    if matches!(delim, '\n' | '\\') {
+        return Err(GuardrailViolation::InvalidCommand {
+            command: raw_display.to_owned(),
+            reason: "unsupported delimiter in sed transliteration command".to_owned(),
+        });
+    }
+    let after_src = scan_sed_delimited(chars, i + 1, delim, false, raw_display)?;
+    scan_sed_delimited(chars, after_src, delim, false, raw_display)
+}
+
+fn scan_sed_delimited(
+    chars: &[char],
+    mut i: usize,
+    delim: char,
+    track_brackets: bool,
+    raw_display: &str,
+) -> Result<usize, GuardrailViolation> {
+    let mut in_bracket = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if track_brackets {
+            if !in_bracket && ch == '[' {
+                in_bracket = true;
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&']') {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_bracket && ch == ']' {
+                in_bracket = false;
+                i += 1;
+                continue;
+            }
+        }
+        if !in_bracket && ch == delim {
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    Err(GuardrailViolation::InvalidCommand {
+        command: raw_display.to_owned(),
+        reason: "unterminated delimited section in sed program".to_owned(),
+    })
 }
 
 fn inspect_sort_operands(
@@ -1248,7 +1513,6 @@ fn inspect_awk_operands(
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
-    let mut has_prog_file = false;
     let mut positionals: Vec<&str> = Vec::new();
     let mut after_ddash = false;
     let mut i = 0usize;
@@ -1257,14 +1521,6 @@ fn inspect_awk_operands(
         if !after_ddash && arg == "--" {
             after_ddash = true;
             i += 1;
-            continue;
-        }
-        if !after_ddash && (arg == "-f" || arg == "--file") {
-            has_prog_file = true;
-            if let Some(f) = args.get(i + 1) {
-                let _ = validate_read_path(f, canonical_worktree, resolved_cwd, raw_display)?;
-            }
-            i += 2;
             continue;
         }
         if !after_ddash && matches!(arg.as_str(), "-F" | "-v" | "--field-separator" | "--assign") {
@@ -1278,15 +1534,85 @@ fn inspect_awk_operands(
         positionals.push(arg.as_str());
         i += 1;
     }
-    let files = if has_prog_file {
-        &positionals[..]
-    } else if !positionals.is_empty() {
-        &positionals[1..]
-    } else {
-        &[]
-    };
-    for file in files {
-        let _ = validate_read_path(file, canonical_worktree, resolved_cwd, raw_display)?;
+    if let Some((prog, files)) = positionals.split_first() {
+        validate_awk_program(prog, raw_display)?;
+        for file in files {
+            let _ = validate_read_path(file, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_awk_program(program: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
+    let chars: Vec<char> = program.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '@' {
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let directive: String = chars[start..end].iter().collect();
+            let lower = directive.to_ascii_lowercase();
+            if matches!(lower.as_str(), "load" | "include") {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("awk @{lower}"),
+                    &format!("awk directive `@{lower}` is forbidden for agents"),
+                ));
+            }
+            i = end;
+            continue;
+        }
+        if ch == '|' || ch == '>' {
+            return Err(forbidden(
+                raw_display,
+                &format!("awk `{ch}`"),
+                "awk pipe and output file redirections are forbidden for agents",
+            ));
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = i;
+            let mut end = start;
+            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+                end += 1;
+            }
+            let ident: String = chars[start..end].iter().collect();
+            let lower = ident.to_ascii_lowercase();
+            if matches!(lower.as_str(), "system" | "getline" | "close" | "fflush") {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("awk {lower}"),
+                    &format!("awk I/O or execution primitive `{lower}` is forbidden for agents"),
+                ));
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -2587,19 +2913,51 @@ fn inspect_node(args: &[String], raw_display: &str) -> Result<(), GuardrailViola
 }
 
 fn inspect_awk(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
-    for arg in args {
-        let compact: String = arg
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if compact.contains("system(") {
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash
+            && (matches!(
+                arg.as_str(),
+                "-f" | "--file" | "-i" | "--include" | "-l" | "--load" | "-E" | "--exec"
+            ) || arg.starts_with("--file=")
+                || arg.starts_with("--include=")
+                || arg.starts_with("--load=")
+                || arg.starts_with("--exec="))
+        {
             return Err(forbidden(
                 raw_display,
-                "awk system()",
-                "calling system() from awk is forbidden for agents",
+                &format!("awk {arg}"),
+                "loading external scripts or extensions in awk is forbidden for agents",
             ));
         }
+        if !after_ddash && matches!(arg.as_str(), "-F" | "-v" | "--field-separator" | "--assign") {
+            i += 2;
+            continue;
+        }
+        if !after_ddash && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+            for ch in arg[1..].chars() {
+                if matches!(ch, 'f' | 'i' | 'l' | 'E') {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("awk -{ch}"),
+                        "loading external scripts or extensions in awk is forbidden for agents",
+                    ));
+                }
+                if matches!(ch, 'F' | 'v') {
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
     }
     Ok(())
 }

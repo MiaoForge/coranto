@@ -501,6 +501,11 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "make -j4",
         "rg foo src/",
         "find src -type f",
+        "sed -n '1,10p' README.md",
+        "sed 's/foo/bar/g' README.md",
+        "sed -i 's/foo/bar/' tmp.txt",
+        "sed --sandbox -n '1,5p' README.md",
+        "awk '{print $1}' README.md",
         "git status >/dev/null 2>&1",
         "echo '$HOME'",
         "echo $HOME",
@@ -567,6 +572,39 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["git", "commit", "-t", "tmpl.txt"],
     ];
     for argv in direct_argv_denied {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for direct argv {argv:?}"
+        );
+    }
+
+    let direct_argv_sed_awk_denied = [
+        vec!["sed", "-e", "e git push", "README.md"],
+        vec!["sed", "s/.*/git push/e", "README.md"],
+        vec!["sed", "-n", "w .git", "README.md"],
+        vec!["sed", "1,2w /tmp/out", "README.md"],
+        vec!["sed", "r /etc/passwd", "README.md"],
+        vec!["sed", "R /etc/passwd", "README.md"],
+        vec!["sed", "W .git", "README.md"],
+        vec!["sed", "s/a/b/w .git", "README.md"],
+        vec!["sed", "-f", "evil.sed", "README.md"],
+        vec!["sed", "--file=evil.sed", "README.md"],
+        vec!["awk", "BEGIN { system(\"git push\") }", "README.md"],
+        vec!["awk", "{ print > \".git\" }", "README.md"],
+        vec!["awk", "BEGIN { getline x < \"/etc/passwd\" }", "README.md"],
+        vec!["awk", "-f", "evil.awk", "README.md"],
+        vec!["gawk", "@load \"filefuncs\"", "README.md"],
+    ];
+    for argv in direct_argv_sed_awk_denied {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
             argv.iter().map(|s| (*s).to_owned()).collect(),
             wt.clone(),
@@ -758,6 +796,22 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "find .git -delete",
         "find . -delete",
         "find -L . -type f",
+        // Codex PR #50 P1 finding (round 5): sed program validation & awk hardening
+        "sed -e 'e git push' README.md",
+        "sed 's/.*/git push/e' README.md",
+        "sed -n 'w .git' README.md",
+        "sed '1,2w /tmp/out' README.md",
+        "sed 'r /etc/passwd' README.md",
+        "sed 'R /etc/passwd' README.md",
+        "sed 'W .git' README.md",
+        "sed 's/a/b/w .git' README.md",
+        "sed -f evil.sed README.md",
+        "sed --file=evil.sed README.md",
+        "awk 'BEGIN { system(\"git push\") }' README.md",
+        "awk '{ print > \".git\" }' README.md",
+        "awk 'BEGIN { getline x < \"/etc/passwd\" }' README.md",
+        "awk -f evil.awk README.md",
+        "gawk '@load \"filefuncs\"' README.md",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
