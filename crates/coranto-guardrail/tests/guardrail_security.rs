@@ -1130,12 +1130,48 @@ fn gate1_tracks_conditional_cd_sets_and_effective_copy_destinations() {
     // Unconditional `cd sub` still updates the active cwd cleanly.
     let allowed = PermissionRequest::Command(CommandInvocation::from_shell(
         "cd sub && cat inside.txt",
-        wt,
+        wt.clone(),
     ));
     assert!(
         engine.evaluate(&allowed).is_allowed(),
         "expected `cd sub && cat inside.txt` to be allowed"
     );
+
+    let allowed_sub = PermissionRequest::Command(CommandInvocation::from_shell(
+        "cd sub; echo \"$(cat inside.txt)\"",
+        wt.clone(),
+    ));
+    assert!(
+        engine.evaluate(&allowed_sub).is_allowed(),
+        "expected `cd sub; echo \"$(cat inside.txt)\"` to be allowed"
+    );
+
+    // Substitutions must be validated in their owning segment's reachable cwds.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("../.git", sub.join("target")).expect("symlink target");
+        std::os::unix::fs::symlink("/etc/passwd", sub.join("secret_link"))
+            .expect("symlink secret_link");
+        let sub_escapes = [
+            "cd sub; echo \"$(printf broken > target)\"",
+            "cd sub && echo \"$(printf broken > target)\"",
+            "false && cd sub; echo \"$(printf broken > target)\"",
+            "cd sub; echo `cat secret_link`",
+        ];
+        for cmd in sub_escapes {
+            let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+            let decision = engine.evaluate(&req);
+            assert!(
+                matches!(
+                    decision,
+                    PermissionDecision::Deny {
+                        violation: GuardrailViolation::PathEscape { .. }
+                    }
+                ),
+                "expected PathEscape for `{cmd}`, got {decision:?}"
+            );
+        }
+    }
 }
 
 #[test]

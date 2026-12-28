@@ -70,24 +70,28 @@ fn inspect_shell_string(
     let mut shell_env = inherited_env.to_vec();
     let mut reachable_cwds: Vec<PathBuf> = vec![resolved_cwd.to_path_buf()];
 
-    for sub in &parsed.substitutions {
-        for cwd in &reachable_cwds {
-            inspect_shell_string(
-                sub,
-                &shell_env,
-                raw_display,
-                canonical_worktree,
-                cwd,
-                depth + 1,
-            )?;
-        }
-    }
-
     for seg in &parsed.segments {
         // Validate every file redirection target under EVERY reachable cwd
         // (confinement, .git write protection, and unresolved expansions).
         for cwd in &reachable_cwds {
             validate_redirections(&seg.redirections, raw_display, canonical_worktree, cwd)?;
+        }
+
+        // Validate substitutions owned by this segment under every reachable cwd
+        // (before any `cd` in this segment updates `reachable_cwds`).
+        let mut seg_env = shell_env.clone();
+        seg_env.extend(seg.env_vars.iter().cloned());
+        for sub in &seg.substitutions {
+            for cwd in &reachable_cwds {
+                inspect_shell_string(
+                    sub,
+                    &seg_env,
+                    raw_display,
+                    canonical_worktree,
+                    cwd,
+                    depth + 1,
+                )?;
+            }
         }
 
         if seg.words.is_empty() && seg.env_vars.is_empty() {
@@ -149,9 +153,6 @@ fn inspect_shell_string(
                 continue;
             }
         }
-
-        let mut seg_env = shell_env.clone();
-        seg_env.extend(seg.env_vars.iter().cloned());
 
         for cwd in &reachable_cwds {
             inspect_argv(
@@ -3602,20 +3603,19 @@ fn inspect_env_split_string(
             command: raw_display.to_owned(),
             reason,
         })?;
-    for sub in &parsed.substitutions {
-        inspect_shell_string(
-            sub,
-            inherited_env,
-            raw_display,
-            canonical_worktree,
-            effective_cwd,
-            depth + 1,
-        )?;
-    }
-
     let mut combined_env = inherited_env.to_vec();
     let mut combined_argv: Vec<String> = Vec::new();
     for seg in &parsed.segments {
+        for sub in &seg.substitutions {
+            inspect_shell_string(
+                sub,
+                inherited_env,
+                raw_display,
+                canonical_worktree,
+                effective_cwd,
+                depth + 1,
+            )?;
+        }
         validate_redirections(
             &seg.redirections,
             raw_display,
@@ -5549,6 +5549,7 @@ struct ParsedSegment {
     word_has_glob: Vec<bool>,
     word_has_unquoted_tilde: Vec<bool>,
     redirections: Vec<ShellRedirection>,
+    substitutions: Vec<String>,
     piped_in: bool,
     has_stdin_redir: bool,
     preceded_by_conditional: bool,
@@ -5557,7 +5558,6 @@ struct ParsedSegment {
 #[derive(Debug, Default)]
 struct TokenizedShell {
     segments: Vec<ParsedSegment>,
-    substitutions: Vec<String>,
 }
 
 fn is_sensitive_command_for_expansion(cmd_name: &str) -> bool {
@@ -5843,6 +5843,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
     let mut out = TokenizedShell::default();
     let mut current_words: Vec<TokenWord> = Vec::new();
     let mut current_redirs: Vec<ShellRedirection> = Vec::new();
+    let mut current_subs: Vec<String> = Vec::new();
     let mut cur = TokenWord::default();
     let mut in_word = false;
     let mut pending_redir: Option<(String, RedirKind)> = None;
@@ -5876,6 +5877,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
     let flush_segment = |out: &mut TokenizedShell,
                          words: &mut Vec<TokenWord>,
                          redirs: &mut Vec<ShellRedirection>,
+                         subs: &mut Vec<String>,
                          pending: &mut Option<(String, RedirKind)>,
                          piped_in: &mut bool,
                          stdin_redir: &mut bool,
@@ -5886,12 +5888,13 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
         if let Some((op, _)) = pending.take() {
             return Err(format!("redirection `{op}` is missing a target operand"));
         }
-        if !words.is_empty() || !redirs.is_empty() {
+        if !words.is_empty() || !redirs.is_empty() || !subs.is_empty() {
             let mut seg = ParsedSegment {
                 piped_in: *piped_in,
                 has_stdin_redir: *stdin_redir,
                 preceded_by_conditional: *preceded_cond,
                 redirections: std::mem::take(redirs),
+                substitutions: std::mem::take(subs),
                 ..ParsedSegment::default()
             };
             let drained = std::mem::take(words);
@@ -5951,6 +5954,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut out,
                     &mut current_words,
                     &mut current_redirs,
+                    &mut current_subs,
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
@@ -5980,6 +5984,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut out,
                     &mut current_words,
                     &mut current_redirs,
+                    &mut current_subs,
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
@@ -6001,6 +6006,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut out,
                     &mut current_words,
                     &mut current_redirs,
+                    &mut current_subs,
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
@@ -6042,6 +6048,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                         &mut out,
                         &mut current_words,
                         &mut current_redirs,
+                        &mut current_subs,
                         &mut pending_redir,
                         &mut cur_seg_piped_in,
                         &mut cur_seg_stdin_redir,
@@ -6069,6 +6076,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut out,
                     &mut current_words,
                     &mut current_redirs,
+                    &mut current_subs,
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
@@ -6187,7 +6195,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                         }
                         '$' if chars.get(i + 1) == Some(&'(') => {
                             let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
-                            out.substitutions.push(sub);
+                            current_subs.push(sub);
                             cur.text.push_str("$(...)");
                             cur.has_exp = true;
                             i = next_idx;
@@ -6199,7 +6207,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                         }
                         '`' => {
                             let (sub, next_idx) = extract_backtick(&chars, i)?;
-                            out.substitutions.push(sub);
+                            current_subs.push(sub);
                             cur.text.push_str("`...`");
                             cur.has_exp = true;
                             i = next_idx;
@@ -6229,7 +6237,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             '$' if chars.get(i + 1) == Some(&'(') => {
                 in_word = true;
                 let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
-                out.substitutions.push(sub);
+                current_subs.push(sub);
                 cur.text.push_str("$(...)");
                 cur.has_exp = true;
                 i = next_idx;
@@ -6243,7 +6251,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             '`' => {
                 in_word = true;
                 let (sub, next_idx) = extract_backtick(&chars, i)?;
-                out.substitutions.push(sub);
+                current_subs.push(sub);
                 cur.text.push_str("`...`");
                 cur.has_exp = true;
                 i = next_idx;
@@ -6289,6 +6297,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
         &mut out,
         &mut current_words,
         &mut current_redirs,
+        &mut current_subs,
         &mut pending_redir,
         &mut cur_seg_piped_in,
         &mut cur_seg_stdin_redir,
