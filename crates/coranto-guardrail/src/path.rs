@@ -66,12 +66,28 @@ pub fn ensure_confined_path(
     Ok(resolved)
 }
 
-/// Returns `true` when `resolved` is the worktree's `.git` file/directory or a
-/// path nested beneath it. Protects the detached worktree gitfile pointer and
-/// repository metadata from agent writes or deletes.
+/// Returns `true` when `resolved` is the worktree's `.git` file/directory, a
+/// path nested beneath it, or (on Unix) an existing hard link sharing the same
+/// `(dev, ino)` as `<worktree>/.git`. Protects the detached worktree gitfile
+/// pointer and repository metadata from agent writes or deletes.
 pub fn is_worktree_git_entry(canonical_worktree: &Path, resolved: &Path) -> bool {
     let git_entry = canonical_worktree.join(".git");
-    resolved == git_entry || resolved.starts_with(&git_entry)
+    if resolved == git_entry || resolved.starts_with(&git_entry) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(git_meta), Ok(target_meta)) = (
+            fs::symlink_metadata(&git_entry),
+            fs::symlink_metadata(resolved),
+        ) {
+            if git_meta.dev() == target_meta.dev() && git_meta.ino() == target_meta.ino() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn resolve_and_check_single(

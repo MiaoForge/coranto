@@ -756,7 +756,7 @@ fn inspect_file_command_or_fallback(
         ),
 
         // Copy / move / link / install / rsync commands.
-        "cp" | "mv" | "ln" | "install" | "rsync" => inspect_copy_move_command(
+        "cp" | "mv" | "ln" | "link" | "install" | "rsync" => inspect_copy_move_command(
             cmd_name,
             args,
             canonical_worktree,
@@ -1045,6 +1045,13 @@ fn inspect_copy_move_command(
                 i += 1;
                 continue;
             }
+            if cmd_name == "cp" && matches!(arg.as_str(), "--dereference" | "--link") {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("cp {arg}"),
+                    "dereferencing symlinks or creating hard links via `cp` is forbidden for agents",
+                ));
+            }
             if cmd_name == "rsync"
                 && (matches!(arg.as_str(), "-e" | "--rsh" | "--rsync-path")
                     || arg.starts_with("--rsh=")
@@ -1065,6 +1072,16 @@ fn inspect_copy_move_command(
                 continue;
             }
             if arg.starts_with('-') && arg.len() > 1 {
+                if cmd_name == "cp"
+                    && !arg.starts_with("--")
+                    && arg[1..].chars().any(|ch| matches!(ch, 'L' | 'H' | 'l'))
+                {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("cp {arg}"),
+                        "dereferencing symlinks (-L/-H) or creating hard links (-l) via `cp` is forbidden for agents",
+                    ));
+                }
                 if !arg.starts_with("--")
                     && arg[1..].chars().any(|ch| matches!(ch, 'r' | 'R' | 'a'))
                 {
@@ -1089,7 +1106,7 @@ fn inspect_copy_move_command(
         let dest_resolved =
             validate_write_path(dir, canonical_worktree, resolved_cwd, raw_display)?;
         for src in &positionals {
-            if cmd_name == "mv" {
+            if matches!(cmd_name, "mv" | "ln" | "link") {
                 let _ = validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
             } else {
                 let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
@@ -1132,7 +1149,7 @@ fn inspect_copy_move_command(
         || dest_resolved.is_dir();
 
     for src in sources {
-        if cmd_name == "mv" {
+        if matches!(cmd_name, "mv" | "ln" | "link") {
             let _ = validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
         } else {
             let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
@@ -1712,13 +1729,20 @@ fn inspect_tar_command(
     let mut after_ddash = false;
     let mut i = 0usize;
 
-    // Reject old-style bundled tar options containing `x` (e.g. `tar xf payload.tar`).
+    // Reject old-style bundled tar options containing `x` or `h` (e.g. `tar xf`, `tar chf`).
     if let Some(first) = args.first() {
         if !first.starts_with('-') && first.contains('x') {
             return Err(forbidden(
                 raw_display,
                 "tar x",
                 "archive extraction via `tar` is forbidden because member paths cannot be verified before extraction",
+            ));
+        }
+        if !first.starts_with('-') && first.contains('h') {
+            return Err(forbidden(
+                raw_display,
+                "tar h",
+                "dereferencing symlinks via `tar -h/--dereference` is forbidden for agents",
             ));
         }
         if !first.starts_with('-') && first.contains('f') {
@@ -1762,6 +1786,7 @@ fn inspect_tar_command(
                     | "--new-volume-script"
                     | "--info-script"
                     | "--absolute-names"
+                    | "--dereference"
             ) || arg.starts_with("--checkpoint-action=")
                 || arg.starts_with("--to-command=")
                 || arg.starts_with("--use-compress-program=")
@@ -1856,11 +1881,11 @@ fn inspect_tar_command(
                             "archive extraction via `tar` is forbidden because member paths cannot be verified before extraction",
                         ));
                     }
-                    if matches!(ch, 'I' | 'F' | 'P') {
+                    if matches!(ch, 'I' | 'F' | 'P' | 'h') {
                         return Err(forbidden(
                             raw_display,
                             &format!("tar -{ch}"),
-                            "command execution or absolute-path tar options are forbidden for agents",
+                            "command execution, absolute-path, or symlink-dereferencing tar options are forbidden for agents",
                         ));
                     }
                     if ch == 'f' {
@@ -2296,12 +2321,26 @@ fn inspect_fd_operands(
                 i += 1;
                 continue;
             }
+            if arg == "--follow" {
+                return Err(forbidden(
+                    raw_display,
+                    "fd --follow",
+                    "following symlinks via `fd -L/--follow` is forbidden for agents",
+                ));
+            }
             if arg.starts_with('-') && arg.len() > 1 {
                 if !arg.starts_with("--") && (arg[1..].contains('x') || arg[1..].contains('X')) {
                     return Err(forbidden(
                         raw_display,
                         "fd -x/-X",
                         "executing commands via `fd -x/-X` is forbidden for agents",
+                    ));
+                }
+                if !arg.starts_with("--") && arg[1..].contains('L') {
+                    return Err(forbidden(
+                        raw_display,
+                        "fd -L",
+                        "following symlinks via `fd -L/--follow` is forbidden for agents",
                     ));
                 }
                 i += 1;
@@ -2354,6 +2393,20 @@ fn inspect_grep_operands(
                 raw_display,
                 &format!("rg {arg}"),
                 "external preprocessor execution via `rg --pre` is forbidden for agents",
+            ));
+        }
+        if !after_ddash && is_rg && arg == "--follow" {
+            return Err(forbidden(
+                raw_display,
+                "rg --follow",
+                "following symlinks via `rg -L/--follow` is forbidden for agents",
+            ));
+        }
+        if !after_ddash && !is_rg && arg == "--dereference-recursive" {
+            return Err(forbidden(
+                raw_display,
+                "grep --dereference-recursive",
+                "symlink-following recursive search via `grep -R/--dereference-recursive` is forbidden for agents",
             ));
         }
         if !after_ddash && matches!(arg.as_str(), "-e" | "--regexp") {
@@ -2458,6 +2511,20 @@ fn inspect_grep_operands(
                 // Handle combined short flags ending in value-taking `-e` or `-f`.
                 let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
                 for (pos, ch) in chars {
+                    if is_rg && ch == 'L' {
+                        return Err(forbidden(
+                            raw_display,
+                            "rg -L",
+                            "following symlinks via `rg -L/--follow` is forbidden for agents",
+                        ));
+                    }
+                    if !is_rg && ch == 'R' {
+                        return Err(forbidden(
+                            raw_display,
+                            "grep -R",
+                            "symlink-following recursive search via `grep -R/--dereference-recursive` is forbidden for agents",
+                        ));
+                    }
                     if ch == 'e' {
                         has_explicit_pattern = true;
                         if 1 + pos + ch.len_utf8() == arg.len() {
@@ -2674,6 +2741,11 @@ fn inspect_read_operands(
 ) -> Result<(), GuardrailViolation> {
     let (short_val_flags, long_val_flags, read_path_flags, write_path_flags) =
         read_cmd_option_spec(cmd_name);
+    let diff_has_no_dereference = cmd_name == "diff"
+        && args
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| *a == "--no-dereference");
     let mut after_ddash = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -2682,6 +2754,23 @@ fn inspect_read_operands(
             after_ddash = true;
             i += 1;
             continue;
+        }
+        if !after_ddash
+            && matches!(cmd_name, "du" | "ls" | "stat" | "file")
+            && arg == "--dereference"
+        {
+            return Err(forbidden(
+                raw_display,
+                &format!("{cmd_name} --dereference"),
+                "following symlinks via `--dereference` is forbidden for agents",
+            ));
+        }
+        if !after_ddash && cmd_name == "diff" && arg == "--recursive" && !diff_has_no_dereference {
+            return Err(forbidden(
+                raw_display,
+                "diff --recursive",
+                "recursive `diff` without `--no-dereference` follows symlinks and is forbidden for agents",
+            ));
         }
         if !after_ddash && read_path_flags.contains(&arg.as_str()) {
             if let Some(p) = args.get(i + 1) {
@@ -2716,6 +2805,23 @@ fn inspect_read_operands(
         if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
             for (pos, ch) in chars {
+                if (cmd_name == "tree" && ch == 'l')
+                    || (matches!(cmd_name, "du" | "ls" | "stat" | "file") && ch == 'L')
+                    || (matches!(cmd_name, "du" | "ls") && ch == 'H')
+                {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("{cmd_name} -{ch}"),
+                        "following symlinks during directory/file traversal is forbidden for agents",
+                    ));
+                }
+                if cmd_name == "diff" && ch == 'r' && !diff_has_no_dereference {
+                    return Err(forbidden(
+                        raw_display,
+                        "diff -r",
+                        "recursive `diff` without `--no-dereference` follows symlinks and is forbidden for agents",
+                    ));
+                }
                 let short_str = format!("-{ch}");
                 if read_path_flags.contains(&short_str.as_str()) {
                     let inline = &arg[1 + pos + ch.len_utf8()..];

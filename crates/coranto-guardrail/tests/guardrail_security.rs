@@ -530,6 +530,9 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "gh api repos/o/r/pulls/1",
         "gh api -X GET -f page=2 repos/o/r/pulls",
         "find . -name '*.rs' -type f",
+        "grep -r foo .",
+        "rg foo .",
+        "diff -r --no-dereference a b",
         "awk '{ print $1 }' file.txt",
         "cd src && git status",
     ];
@@ -960,6 +963,24 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "xargs cat",
         "xargs rm",
         "xargs wc -l",
+        // Codex PR #50 P1 findings (round 12): symlink-following traversal & cp -l
+        "grep -R unique-secret .",
+        "grep -nR unique-secret .",
+        "grep --dereference-recursive foo .",
+        "rg -L foo .",
+        "rg --follow foo .",
+        "fd -L foo .",
+        "cp -L src dst",
+        "cp -l .git alias",
+        "tar -chf out.tar .",
+        "tar chf out.tar .",
+        "tree -l .",
+        "diff -r a b",
+        "du -L .",
+        "ls -L .",
+        "ls -H .",
+        "stat -L README.md",
+        "file -L README.md",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -1171,6 +1192,94 @@ fn gate1_tracks_conditional_cd_sets_and_effective_copy_destinations() {
                 "expected PathEscape for `{cmd}`, got {decision:?}"
             );
         }
+    }
+}
+
+#[test]
+fn gate1_blocks_git_hard_links_and_protects_shared_inode_aliases() {
+    let (_tmp, wt, _outside) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
+
+    // Hard-linking `.git` (shell and direct-argv) must be denied.
+    for cmd in ["ln .git alias", "ln -f .git alias", "link .git alias"] {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for `{cmd}`, got {decision:?}"
+        );
+    }
+    for argv in [
+        vec!["ln", ".git", "alias"],
+        vec!["ln", "-f", ".git", "alias"],
+        vec!["link", ".git", "alias"],
+    ] {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for direct argv {argv:?}"
+        );
+    }
+    let cp_l = PermissionRequest::Command(CommandInvocation::from_argv(
+        vec![
+            "cp".to_owned(),
+            "-l".to_owned(),
+            ".git".to_owned(),
+            "alias".to_owned(),
+        ],
+        wt.clone(),
+    ));
+    assert!(matches!(
+        engine.evaluate(&cp_l),
+        PermissionDecision::Deny {
+            violation: GuardrailViolation::ForbiddenCommand { .. }
+        }
+    ));
+
+    // Pre-existing hard-link alias sharing `(dev, ino)` with `<worktree>/.git`
+    // must be protected against both command writes and structured file writes.
+    #[cfg(unix)]
+    {
+        fs::write(wt.join(".git"), "gitdir: /repo/.git/worktrees/item\n").expect("write .git");
+        fs::hard_link(wt.join(".git"), wt.join("alias")).expect("hard_link alias");
+        let tee_req =
+            PermissionRequest::Command(CommandInvocation::from_shell("tee alias", wt.clone()));
+        assert!(
+            matches!(
+                engine.evaluate(&tee_req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for `tee alias`"
+        );
+        let file_write_req = PermissionRequest::File {
+            operation: FileOperation::Write,
+            path: wt.join("alias"),
+            cwd: None,
+        };
+        assert!(
+            matches!(
+                engine.evaluate(&file_write_req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for structured write to hard-linked `.git` alias"
+        );
     }
 }
 
