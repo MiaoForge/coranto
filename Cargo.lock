@@ -422,6 +422,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "coranto-guardrail"
+version = "0.1.0"
+dependencies = [
+ "coranto-core",
+ "coranto-db",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+]
+
+[[package]]
 name = "coranto-mail"
 version = "0.1.0"
 dependencies = [
