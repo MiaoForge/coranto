@@ -320,6 +320,7 @@ async fn resolve_and_validate_revision(
 async fn acquire_verified_worktree_lease(
     state: &AppState,
     item_id: &str,
+    expected_revision: Option<&str>,
     require_ready: bool,
 ) -> Result<Option<(PathBuf, WorktreeLease)>, HttpError> {
     let record = state
@@ -349,6 +350,18 @@ async fn acquire_verified_worktree_lease(
             ));
         }
         return Ok(None);
+    }
+
+    if let Some(expected) = expected_revision {
+        if record.applied_revision.trim().is_empty() || record.applied_revision != expected {
+            return Err(HttpError::conflict(
+                "worktree_revision_mismatch",
+                format!(
+                    "prepared worktree for item `{item_id}` is at revision `{}` but requested revision is `{expected}`",
+                    record.applied_revision
+                ),
+            ));
+        }
     }
 
     let verified_path = verify_leaf_worktree_path(state.worktrees.root(), Path::new(&record.path))
@@ -410,7 +423,7 @@ pub async fn start_agent_run_handler(
     let revision = resolve_and_validate_revision(&state, &item, req.revision.as_deref()).await?;
 
     let Some((worktree_path, lease)) =
-        acquire_verified_worktree_lease(&state, &item.id, true).await?
+        acquire_verified_worktree_lease(&state, &item.id, Some(&revision), true).await?
     else {
         return Err(HttpError::conflict(
             "worktree_not_ready",
@@ -659,7 +672,7 @@ pub async fn translate_draft_handler(
             HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
         })?;
 
-    let leased_worktree = acquire_verified_worktree_lease(&state, &item.id, false).await?;
+    let leased_worktree = acquire_verified_worktree_lease(&state, &item.id, None, false).await?;
     let worktree_path = leased_worktree.as_ref().map(|(p, _)| p.as_path());
     let factory = state.agent_coordinator.transport_factory();
     let cancel = state.shutdown.child_token();

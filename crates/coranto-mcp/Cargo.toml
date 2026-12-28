@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "coranto-mcp-stdio"
+path = "src/bin/coranto-mcp-stdio.rs"
+
 [dependencies]
 coranto-acp = { path = "../coranto-acp" }
 coranto-core = { path = "../coranto-core" }

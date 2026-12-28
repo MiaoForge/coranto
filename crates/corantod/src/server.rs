@@ -274,6 +274,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let build_tasks = BuildTaskTracker::new();
     let (mcp_server, agent_coordinator) =
         build_mcp_components(db.clone(), events.clone(), config.agent_transport_factory);
+    agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
 
     let state = AppState {
         bind_addr: local_addr,

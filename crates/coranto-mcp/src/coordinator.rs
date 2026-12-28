@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use coranto_acp::{
-    AcpClient, BoxFuture, MockAcpHandle, MockAcpTransport, PermissionHandler, SessionNewParams,
-    SessionPromptParams,
+    AcpClient, BoxFuture, McpEnvVar, McpServerSpec, MockAcpHandle, MockAcpTransport,
+    PermissionHandler, SessionNewParams, SessionPromptParams,
 };
 use coranto_core::{
     AcpPermissionDecision, AcpSessionEvent, AgentContextAttachment, AgentProviderChoice,
@@ -176,11 +176,39 @@ pub fn compose_agent_prompt(
     )
 }
 
+/// Configuration describing how each ACP agent session mounts the local
+/// authenticated Coranto MCP server over stdio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpBridgeConfig {
+    pub mcp_url: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Resolves the `coranto-mcp-stdio` bridge binary adjacent to the current
+/// executable, falling back to searching `PATH`.
+pub fn resolve_default_mcp_bridge_command() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join(if cfg!(windows) {
+                "coranto-mcp-stdio.exe"
+            } else {
+                "coranto-mcp-stdio"
+            });
+            if candidate.is_file() {
+                return candidate.display().to_string();
+            }
+        }
+    }
+    "coranto-mcp-stdio".to_owned()
+}
+
 /// Coordinates per-item Coding Agent runs, context mounting, session-scoped MCP
 /// bearer tokens, progress streaming, and clean cancellation.
 pub struct AgentSessionCoordinator {
     transport_factory: Option<Arc<dyn AgentTransportFactory>>,
     observer: Option<Arc<dyn AgentRunObserver>>,
+    bridge: Mutex<Option<McpBridgeConfig>>,
     state: Arc<Mutex<CoordinatorState>>,
 }
 
@@ -192,8 +220,32 @@ impl AgentSessionCoordinator {
         Self {
             transport_factory,
             observer,
+            bridge: Mutex::new(None),
             state: Arc::new(Mutex::new(CoordinatorState::default())),
         }
+    }
+
+    /// Configures the full loopback MCP bridge specification mounted into every
+    /// ACP `session/new` call.
+    pub fn set_mcp_bridge(&self, config: McpBridgeConfig) {
+        *self.bridge.lock().unwrap_or_else(|p| p.into_inner()) = Some(config);
+    }
+
+    /// Configures the bound loopback MCP RPC URL using the default
+    /// `coranto-mcp-stdio` bridge command.
+    pub fn set_mcp_url(&self, mcp_url: String) {
+        self.set_mcp_bridge(McpBridgeConfig {
+            mcp_url,
+            command: resolve_default_mcp_bridge_command(),
+            args: Vec::new(),
+        });
+    }
+
+    pub fn mcp_bridge(&self) -> Option<McpBridgeConfig> {
+        self.bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn transport_factory(&self) -> Option<Arc<dyn AgentTransportFactory>> {
@@ -252,6 +304,9 @@ impl AgentSessionCoordinator {
             provider: input.provider,
             worktree_path: Some(worktree_path.clone()),
         };
+
+        let bridge_config = self.mcp_bridge();
+        let mut session_token_for_mcp = bridge_config.as_ref().map(|_| input.session_token.clone());
 
         // Insert BEFORE spawning so fast completion, failure, or concurrent
         // shutdown/stop can never race ahead of registration and leak tokens.
@@ -363,6 +418,18 @@ impl AgentSessionCoordinator {
             });
 
             let cwd = worktree_path.display().to_string();
+            let mcp_servers = match (bridge_config, session_token_for_mcp.take()) {
+                (Some(cfg), Some(token)) => vec![McpServerSpec {
+                    name: "coranto".to_owned(),
+                    command: cfg.command,
+                    args: cfg.args,
+                    env: vec![
+                        McpEnvVar::new("CORANTO_MCP_URL", cfg.mcp_url),
+                        McpEnvVar::new("CORANTO_MCP_TOKEN", token),
+                    ],
+                }],
+                _ => Vec::new(),
+            };
             let run_outcome: Result<String, McpError> = tokio::select! {
                 biased;
                 _ = run_cancel.cancelled() => {
@@ -376,7 +443,7 @@ impl AgentSessionCoordinator {
                         .client
                         .session_new(SessionNewParams {
                             cwd,
-                            mcp_servers: Vec::new(),
+                            mcp_servers,
                             model: None,
                         })
                         .await?;

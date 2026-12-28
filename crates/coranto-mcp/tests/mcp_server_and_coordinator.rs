@@ -2,16 +2,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use coranto_acp::{MockAcpTransport, MockPromptStep, MockRpcFault};
+use coranto_acp::{
+    AcpClient, AcpClientConfig, MockAcpHandle, MockAcpTransport, MockPromptStep, MockRpcFault,
+};
 use coranto_core::{
     AgentContextAttachment, AgentProviderChoice, AgentRunDto, AgentRunStatus,
     TranslateDraftRequest, TranslateTargetKind, AGENT_BUILD_NOTE_SOURCE,
 };
 use coranto_mcp::{
-    sanitize_and_wrap_72_columns, translate_draft, translate_draft_with_timeout, wrap_72_columns,
-    AgentRunObserver, AgentSessionCoordinator, InMemoryMcpSink, McpError, McpServer,
-    McpSessionBinding, MockAgentTransportFactory, StartAgentSessionInput, TOOL_EMIT_REVIEW_COMMENT,
-    TOOL_REPORT_BUILD_RESULT,
+    parse_loopback_mcp_url, sanitize_and_wrap_72_columns, translate_draft,
+    translate_draft_with_timeout, wrap_72_columns, AgentRunObserver, AgentSessionCoordinator,
+    AgentTransportFactory, ConnectedAcpClient, InMemoryMcpSink, McpBridgeConfig, McpError,
+    McpServer, McpSessionBinding, MockAgentTransportFactory, StartAgentSessionInput,
+    TOOL_EMIT_REVIEW_COMMENT, TOOL_REPORT_BUILD_RESULT,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -592,4 +595,125 @@ async fn translation_helper_wraps_72col_strips_wrapped_trailers_and_times_out_cl
     // Sanity check wrapper preserves quotes.
     let wrapped = wrap_72_columns("> this is a quoted line");
     assert_eq!(wrapped, "> this is a quoted line");
+}
+
+struct CapturingMockFactory {
+    handles: Mutex<Vec<MockAcpHandle>>,
+}
+
+struct DenyHandler;
+
+impl coranto_acp::PermissionHandler for DenyHandler {
+    fn handle_permission<'a>(
+        &'a self,
+        _request: &'a coranto_acp::PermissionRequest,
+    ) -> coranto_acp::BoxFuture<'a, coranto_core::AcpPermissionDecision> {
+        Box::pin(async {
+            coranto_core::AcpPermissionDecision::Deny {
+                reason: "mock".to_owned(),
+                option_id: None,
+            }
+        })
+    }
+}
+
+impl AgentTransportFactory for CapturingMockFactory {
+    fn connect<'a>(
+        &'a self,
+        _provider: AgentProviderChoice,
+        _worktree_path: Option<&'a std::path::Path>,
+        _cancel: &'a CancellationToken,
+    ) -> coranto_acp::BoxFuture<'a, Result<ConnectedAcpClient, McpError>> {
+        let (client, handle) = AcpClient::from_mock(
+            MockAcpTransport::new("acp-capture").with_steps(vec![MockPromptStep::WaitForCancel]),
+            Arc::new(DenyHandler),
+            AcpClientConfig::default(),
+        );
+        self.handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle);
+        Box::pin(async move { Ok(ConnectedAcpClient::new(client, None)) })
+    }
+}
+
+#[tokio::test]
+async fn coordinator_mounts_authenticated_coranto_mcp_server_in_session_new() {
+    let factory = Arc::new(CapturingMockFactory {
+        handles: Mutex::new(Vec::new()),
+    });
+    let coord = AgentSessionCoordinator::new(Some(factory.clone()), None);
+    coord.set_mcp_bridge(McpBridgeConfig {
+        mcp_url: "http://127.0.0.1:43210/api/v1/mcp/rpc".to_owned(),
+        command: "/usr/local/bin/coranto-mcp-stdio".to_owned(),
+        args: vec!["--strict".to_owned()],
+    });
+
+    let wt_dir = tempfile::tempdir().expect("wt dir");
+    coord
+        .start_run(StartAgentSessionInput {
+            run_id: "run-mcp-mount".to_owned(),
+            session_id: "sess-mcp-mount".to_owned(),
+            session_token: "tok-mounted-xyz".to_owned(),
+            item_id: "item-1".to_owned(),
+            revision: "v3".to_owned(),
+            worktree_path: Some(wt_dir.path().to_path_buf()),
+            provider: AgentProviderChoice::Codex,
+            contexts: vec![AgentContextAttachment::CurrentDiff],
+            prompt: "Review".to_owned(),
+            started_at: 100,
+            resource_guard: None,
+        })
+        .expect("start run");
+
+    // Wait until session/new frame arrives on the mock transport.
+    let mut session_new_frame = None;
+    for _ in 0..50 {
+        {
+            let handles = factory.handles.lock().unwrap();
+            if let Some(h) = handles.first() {
+                if let Some(frame) = h
+                    .recorded_frames()
+                    .into_iter()
+                    .find(|f| f.get("method").and_then(Value::as_str) == Some("session/new"))
+                {
+                    session_new_frame = Some(frame);
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let frame = session_new_frame.expect("expected session/new frame");
+    let servers = frame["params"]["mcpServers"]
+        .as_array()
+        .expect("mcpServers array");
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["name"], "coranto");
+    assert_eq!(servers[0]["command"], "/usr/local/bin/coranto-mcp-stdio");
+    assert_eq!(servers[0]["args"], json!(["--strict"]));
+
+    let env = servers[0]["env"].as_array().expect("env array");
+    let url_val = env
+        .iter()
+        .find(|e| e["name"] == "CORANTO_MCP_URL")
+        .and_then(|e| e["value"].as_str());
+    let tok_val = env
+        .iter()
+        .find(|e| e["name"] == "CORANTO_MCP_TOKEN")
+        .and_then(|e| e["value"].as_str());
+    assert_eq!(url_val, Some("http://127.0.0.1:43210/api/v1/mcp/rpc"));
+    assert_eq!(tok_val, Some("tok-mounted-xyz"));
+    assert!(coord.verify_session_token("tok-mounted-xyz").is_ok());
+
+    let _ = coord.stop_run("run-mcp-mount").await;
+    assert!(coord.verify_session_token("tok-mounted-xyz").is_err());
+
+    // Loopback URL parser rejects non-loopback / non-http / userinfo targets.
+    assert!(parse_loopback_mcp_url("http://127.0.0.1:3737/api/v1/mcp/rpc").is_ok());
+    assert!(parse_loopback_mcp_url("http://[::1]:3737/api/v1/mcp/rpc").is_ok());
+    assert!(parse_loopback_mcp_url("http://localhost:3737/api/v1/mcp/rpc").is_ok());
+    assert!(parse_loopback_mcp_url("https://127.0.0.1:3737/api/v1/mcp/rpc").is_err());
+    assert!(parse_loopback_mcp_url("http://example.com:3737/api/v1/mcp/rpc").is_err());
+    assert!(parse_loopback_mcp_url("http://user@127.0.0.1:3737/api/v1/mcp/rpc").is_err());
 }

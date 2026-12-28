@@ -1,12 +1,17 @@
+pub mod bridge;
 pub mod coordinator;
 pub mod error;
 pub mod server;
 pub mod translate;
 pub mod validation;
 
+pub use bridge::{
+    forward_json_rpc_http, parse_loopback_mcp_url, run_stdio_http_bridge, LoopbackMcpTarget,
+};
 pub use coordinator::{
-    compose_agent_prompt, AgentRunObserver, AgentSessionCoordinator, AgentTransportFactory,
-    ConnectedAcpClient, MockAgentTransportFactory, StartAgentSessionInput,
+    compose_agent_prompt, resolve_default_mcp_bridge_command, AgentRunObserver,
+    AgentSessionCoordinator, AgentTransportFactory, ConnectedAcpClient, McpBridgeConfig,
+    MockAgentTransportFactory, StartAgentSessionInput,
 };
 pub use error::McpError;
 pub use server::{

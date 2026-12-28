@@ -9,7 +9,9 @@ import type {
   AgentSuggestionDecision,
   AgentSuggestionsResponse,
 } from "../generated";
+import { useMarginStore } from "../store/marginStore";
 import { useUiStore } from "../store/uiStore";
+import { marginScopeKey } from "../utils/marginLayout";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -70,6 +72,7 @@ function renderAgentBar() {
 describe("AgentBar", () => {
   beforeEach(() => {
     apiClient.setCsrfToken("csrf-test");
+    useMarginStore.getState().resetAll();
     useUiStore.setState({
       authenticated: true,
       agentLiveProgress: {},
@@ -234,12 +237,64 @@ describe("AgentBar", () => {
     await waitFor(() => {
       expect(decisions).toEqual(["adopt"]);
     });
+
+    const scope = marginScopeKey("item-1", "v3");
+    const adoptedDrafts = useMarginStore.getState().draftsByScope[scope] ?? [];
+    expect(adoptedDrafts).toHaveLength(1);
+    expect(adoptedDrafts[0]).toMatchObject({
+      itemId: "item-1",
+      revision: "v3",
+      filePath: "arch/riscv/mm/tlbflush.c",
+      side: "new",
+      startLine: 42,
+      endLine: 44,
+      origin: "ai",
+      sourceSuggestionId: SAMPLE_COMMENT.suggestion_id,
+    });
+
     expect(await screen.findByRole("button", { name: "退回" })).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "退回" }));
     await waitFor(() => {
       expect(decisions).toEqual(["adopt", "restore"]);
     });
+    expect(useMarginStore.getState().draftsByScope[scope] ?? []).toHaveLength(0);
+  });
+
+  it("does not mutate marginStore when decision API fails", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "v3",
+          comments: [SAMPLE_COMMENT],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url.endsWith("/decision") && method === "POST") {
+        return jsonResponse(
+          { code: "server_error", message: "boom" },
+          500,
+        );
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderAgentBar();
+
+    await user.click(await screen.findByRole("button", { name: "展开 Agent 建议" }));
+    await user.click(await screen.findByRole("button", { name: "采纳到草稿" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("boom");
+    const scope = marginScopeKey("item-1", "v3");
+    expect(useMarginStore.getState().draftsByScope[scope] ?? []).toHaveLength(0);
+    expect(
+      useMarginStore.getState().adoptedSuggestionIdsByScope[scope] ?? [],
+    ).toHaveLength(0);
   });
 
   it("offers non-destructive translation suggestion preserving manual editing", async () => {

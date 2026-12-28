@@ -13,12 +13,14 @@ use coranto_core::{
     UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse, WorktreeStatus, WsServerEvent,
     AGENT_BUILD_NOTE_SOURCE,
 };
-use coranto_db::store::{list_audit_logs, upsert_item_tx, upsert_repository_tx};
+use coranto_db::store::{
+    list_audit_logs, upsert_item_tx, upsert_pr_record_tx, upsert_repository_tx,
+};
 use coranto_db::worktree::upsert_worktree_tx;
-use coranto_db::{ItemRecord, RepositoryRecord, WorktreeRecord};
+use coranto_db::{ItemRecord, PrRecord, RepositoryRecord, WorktreeRecord};
 use coranto_mcp::{
-    MockAgentTransportFactory, StartAgentSessionInput, TOOL_EMIT_REVIEW_COMMENT,
-    TOOL_REPORT_BUILD_RESULT,
+    run_stdio_http_bridge, MockAgentTransportFactory, StartAgentSessionInput, MAX_STDIO_LINE_BYTES,
+    TOOL_EMIT_REVIEW_COMMENT, TOOL_REPORT_BUILD_RESULT,
 };
 use corantod::{start_server, DaemonConfig, DaemonHandle};
 use futures_util::StreamExt;
@@ -736,4 +738,269 @@ async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls
     .await;
     assert_eq!(unavail.status, 503);
     handle2.shutdown().await.expect("shutdown2");
+}
+
+#[tokio::test]
+async fn agent_runs_reject_worktree_revision_mismatch_for_ml_and_pr() {
+    let factory: Arc<dyn coranto_mcp::AgentTransportFactory> =
+        Arc::new(MockAgentTransportFactory::new(|_| {
+            MockAcpTransport::new("mock-rev").with_steps(vec![MockPromptStep::WaitForCancel])
+        }));
+    let (_dir, handle, origin, cookie, csrf, wt_path) = setup_daemon(Some(factory), true).await;
+    let addr = handle.addr();
+
+    // 1. Mailing List mismatch: worktree is at v2 while item/request is v3.
+    let mut tx = handle.db().begin().await.expect("tx");
+    upsert_worktree_tx(
+        &mut tx,
+        &WorktreeRecord {
+            id: "wt-1".to_owned(),
+            item_id: "item-1".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            path: wt_path.expect("wt").display().to_string(),
+            base_commit: "deadbeef".to_owned(),
+            applied_revision: "v2".to_owned(),
+            status: WorktreeStatus::Ready,
+            disk_bytes: 1024,
+            last_used_at: 100,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("update wt");
+
+    // Insert a GitHub PR item whose worktree is at aaa1111 while head_sha is bbb2222.
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-llvm".to_owned(),
+            slug: "llvm/llvm-project".to_owned(),
+            display_name: "LLVM".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: None,
+            pinned_slot: Some(1),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("llvm repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-pr-1".to_owned(),
+            repo_id: "repo-llvm".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:42".to_owned(),
+            role: ItemRole::ToReview,
+            title: "RISCV: tighten masking".to_owned(),
+            author_name: "Grace".to_owned(),
+            author_email: None,
+            latest_revision: "bbb2222".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("pr item");
+    upsert_pr_record_tx(
+        &mut tx,
+        &PrRecord {
+            item_id: "item-pr-1".to_owned(),
+            pr_number: 42,
+            author_login: "grace".to_owned(),
+            base_ref: "main".to_owned(),
+            base_sha: "0000000".to_owned(),
+            head_ref: "fix".to_owned(),
+            head_sha: "bbb2222".to_owned(),
+            mergeable_state: Some("clean".to_owned()),
+            ci_summary: None,
+            body_markdown: "Fix".to_owned(),
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("pr record");
+    let pr_wt_path = handle
+        .worktrees()
+        .planned_path("llvm/llvm-project", "item-pr-1")
+        .expect("pr planned path");
+    std::fs::create_dir_all(&pr_wt_path).expect("pr wt dir");
+    upsert_worktree_tx(
+        &mut tx,
+        &WorktreeRecord {
+            id: "wt-pr-1".to_owned(),
+            item_id: "item-pr-1".to_owned(),
+            repo_id: "repo-llvm".to_owned(),
+            path: pr_wt_path.display().to_string(),
+            base_commit: "0000000".to_owned(),
+            applied_revision: "aaa1111".to_owned(),
+            status: WorktreeStatus::Ready,
+            disk_bytes: 1024,
+            last_used_at: 100,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("pr wt");
+    tx.commit().await.expect("commit");
+
+    let ml_body = serde_json::to_string(&StartAgentRunRequest {
+        prompt: "Review".to_owned(),
+        provider: AgentProviderChoice::Codex,
+        contexts: vec![AgentContextAttachment::CurrentDiff],
+        revision: Some("v3".to_owned()),
+    })
+    .expect("ml body");
+    let ml_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-1/agent/runs",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&ml_body),
+    )
+    .await;
+    assert_eq!(ml_resp.status, 409);
+    let ml_json: Value = serde_json::from_str(&ml_resp.body).expect("ml json");
+    assert_eq!(ml_json["code"], "worktree_revision_mismatch");
+    assert!(handle
+        .agent_coordinator()
+        .runs_for_item("item-1", None)
+        .is_empty());
+
+    let pr_body = serde_json::to_string(&StartAgentRunRequest {
+        prompt: "Review PR".to_owned(),
+        provider: AgentProviderChoice::Codex,
+        contexts: vec![AgentContextAttachment::CurrentDiff],
+        revision: Some("bbb2222".to_owned()),
+    })
+    .expect("pr body");
+    let pr_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr-1/agent/runs",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&pr_body),
+    )
+    .await;
+    assert_eq!(pr_resp.status, 409);
+    let pr_json: Value = serde_json::from_str(&pr_resp.body).expect("pr json");
+    assert_eq!(pr_json["code"], "worktree_revision_mismatch");
+    assert!(handle
+        .agent_coordinator()
+        .runs_for_item("item-pr-1", None)
+        .is_empty());
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn stdio_http_bridge_forwards_emit_review_comment_to_loopback_mcp_rpc() {
+    let factory: Arc<dyn coranto_mcp::AgentTransportFactory> =
+        Arc::new(MockAgentTransportFactory::new(|_| {
+            MockAcpTransport::new("mock-bridge").with_steps(vec![MockPromptStep::WaitForCancel])
+        }));
+    let (_dir, handle, _origin, _cookie, _csrf, wt_path) = setup_daemon(Some(factory), true).await;
+    let addr = handle.addr();
+    let mcp_url = format!("http://{addr}/api/v1/mcp/rpc");
+    let session_token = "bridge-e2e-session-token";
+    let wt_dir = wt_path.expect("wt");
+    let lease = handle
+        .worktrees()
+        .leases()
+        .acquire("wt-1", &wt_dir)
+        .expect("lease");
+
+    handle
+        .agent_coordinator()
+        .start_run(StartAgentSessionInput {
+            run_id: "run-bridge-1".to_owned(),
+            session_id: "sess-bridge-1".to_owned(),
+            session_token: session_token.to_owned(),
+            item_id: "item-1".to_owned(),
+            revision: "v3".to_owned(),
+            worktree_path: Some(wt_dir),
+            provider: AgentProviderChoice::Codex,
+            contexts: vec![AgentContextAttachment::CurrentDiff],
+            prompt: "Review via bridge".to_owned(),
+            started_at: 300,
+            resource_guard: Some(Box::new(lease)),
+        })
+        .expect("start run");
+
+    let stdin_line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 77,
+            "method": "tools/call",
+            "params": {
+                "name": TOOL_EMIT_REVIEW_COMMENT,
+                "arguments": {
+                    "item_id": "item-1",
+                    "revision": "v3",
+                    "file_path": "arch/riscv/mm/tlbflush.c",
+                    "line_start": 10,
+                    "line_end": 12,
+                    "side": "new",
+                    "severity": "medium",
+                    "category": "locking",
+                    "title": "Bridge forwarded finding",
+                    "body": "Sent through coranto-mcp-stdio loopback bridge.",
+                    "suggested_comment": "Please double-check IRQ state here.",
+                    "provider": "codex",
+                    "evidence_snippet": "raw_spin_lock(&lock);"
+                }
+            }
+        })
+    );
+
+    let url_clone = mcp_url.clone();
+    let tok_clone = session_token.to_owned();
+    let stdout_bytes = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        run_stdio_http_bridge(
+            std::io::Cursor::new(stdin_line.into_bytes()),
+            &mut out,
+            &url_clone,
+            &tok_clone,
+            MAX_STDIO_LINE_BYTES,
+        )
+        .expect("bridge ok");
+        out
+    })
+    .await
+    .expect("join bridge");
+
+    let stdout_str = String::from_utf8(stdout_bytes).expect("utf8");
+    let resp: Value = serde_json::from_str(stdout_str.trim()).expect("rpc json");
+    assert_eq!(resp["id"], 77);
+    assert!(resp.get("error").is_none(), "unexpected error: {resp}");
+    assert_eq!(
+        resp["result"]["structuredContent"]["title"],
+        "Bridge forwarded finding"
+    );
+
+    let logs = list_audit_logs(handle.db().pool()).await.expect("logs");
+    assert!(logs.iter().any(|l| {
+        l.event_type == AuditEventKind::AiSuggestion.as_str()
+            && l.actor == "agent:codex"
+            && l.payload_json.contains("Bridge forwarded finding")
+    }));
+
+    let _ = handle.agent_coordinator().stop_run("run-bridge-1").await;
+    handle.shutdown().await.expect("shutdown");
 }
