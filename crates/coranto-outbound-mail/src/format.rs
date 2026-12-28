@@ -132,6 +132,7 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
     let mut date: Option<String> = None;
     let mut content_type: Option<String> = None;
     let mut content_transfer_encoding: Option<String> = None;
+    let mut content_disposition: Option<String> = None;
     for (name, value) in parsed_headers {
         if name == "from" {
             if from.is_some() {
@@ -170,6 +171,15 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
             }
             validate_patch_transfer_encoding(&value)?;
             content_transfer_encoding = Some(value);
+        } else if name == "content-disposition" {
+            if content_disposition.is_some() {
+                return Err(OutboundMailError::InvalidPayload(
+                    "format-patch envelope contains duplicate Content-Disposition header"
+                        .to_owned(),
+                ));
+            }
+            validate_patch_content_disposition(&value)?;
+            content_disposition = Some(value);
         }
     }
 
@@ -242,6 +252,27 @@ fn validate_patch_transfer_encoding(raw: &str) -> Result<(), OutboundMailError> 
     Ok(())
 }
 
+fn validate_patch_content_disposition(raw: &str) -> Result<(), OutboundMailError> {
+    if has_header_control_chars(raw) {
+        return Err(OutboundMailError::InvalidPayload(
+            "format-patch Content-Disposition contains control characters or line separators"
+                .to_owned(),
+        ));
+    }
+    let disposition = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if disposition != "inline" {
+        return Err(OutboundMailError::InvalidPayload(format!(
+            "unsupported format-patch Content-Disposition `{disposition}` (expected `inline`)"
+        )));
+    }
+    Ok(())
+}
+
 fn is_mbox_from_separator(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("From ") else {
         return false;
@@ -294,34 +325,63 @@ fn is_valid_rfc2822_header_name(name: &str) -> bool {
     first.is_ascii_alphabetic() && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// Splits leading in-body `From:` and/or `Date:` headers (emitted when a patch
-/// envelope is preserved per `git format-patch --from`) from the remaining body.
-/// Returns `None` if no such leading header block exists. Preserves the
-/// remaining body slice verbatim (including `\r` bytes in diff lines).
-pub(crate) fn split_in_body_author_date(body: &str) -> Option<(Option<&str>, Option<&str>, &str)> {
-    let (header_block, rest) = split_header_and_body(body)?;
-    let mut from: Option<&str> = None;
-    let mut date: Option<&str> = None;
-    for segment in header_block.split_inclusive('\n') {
+/// Splits leading in-body `From:`/`Date:`/`Subject:` headers (case-insensitive,
+/// allowing RFC 5322 folded continuations) and returns extracted `(from, date)`
+/// alongside the exact untouched remaining body slice (preserving `\r` bytes in
+/// diff lines).
+pub(crate) fn split_in_body_author_date(
+    body: &str,
+) -> Option<(Option<String>, Option<String>, &str)> {
+    let existing = parse_leading_in_body_headers(body)?;
+    let mut from: Option<String> = None;
+    let mut date: Option<String> = None;
+    let mut current: Option<&str> = None;
+    for segment in existing.existing_block.split_inclusive('\n') {
         let line = segment.trim_end_matches('\n');
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(val) = line.strip_prefix("From:") {
-            if from.is_some() {
-                return None;
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let cont = line.trim_start_matches([' ', '\t']);
+            if !cont.is_empty() {
+                let target = match current {
+                    Some("from") => from.as_mut(),
+                    Some("date") => date.as_mut(),
+                    _ => None,
+                };
+                if let Some(val) = target {
+                    if !val.is_empty() {
+                        val.push(' ');
+                    }
+                    val.push_str(cont);
+                }
             }
-            from = Some(val.trim());
-        } else {
-            let val = line.strip_prefix("Date:")?;
-            if date.is_some() {
-                return None;
+            continue;
+        }
+        let (raw_name, raw_val) = line.split_once(':')?;
+        match raw_name.to_ascii_lowercase().as_str() {
+            "from" => {
+                if from.is_some() {
+                    return None;
+                }
+                from = Some(raw_val.trim().to_owned());
+                current = Some("from");
             }
-            date = Some(val.trim());
+            "date" => {
+                if date.is_some() {
+                    return None;
+                }
+                date = Some(raw_val.trim().to_owned());
+                current = Some("date");
+            }
+            "subject" => {
+                current = Some("subject");
+            }
+            _ => return None,
         }
     }
     if from.is_none() && date.is_none() {
         return None;
     }
-    Some((from, date, rest))
+    Some((from, date, existing.remainder))
 }
 
 struct LeadingInBodyHeaders<'a> {

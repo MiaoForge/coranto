@@ -341,8 +341,8 @@ fn compare_with_in_body_author_date(
         return false;
     }
 
-    if let Some(ef) = exp_from {
-        let from_ok = if let Some(gf) = got_from_in_body {
+    if let Some(ref ef) = exp_from {
+        let from_ok = if let Some(ref gf) = got_from_in_body {
             normalize_subject(gf) == normalize_subject(ef)
                 || parsed_single_sender(parser, ef) == parsed_single_sender(parser, gf)
         } else {
@@ -357,8 +357,8 @@ fn compare_with_in_body_author_date(
         return false;
     }
 
-    if let Some(ed) = exp_date {
-        let date_ok = if let Some(gd) = got_date_in_body {
+    if let Some(ref ed) = exp_date {
+        let date_ok = if let Some(ref gd) = got_date_in_body {
             normalize_subject(gd) == normalize_subject(ed)
                 || parsed_date_timestamp(parser, ed)
                     .is_some_and(|et| parsed_date_timestamp(parser, gd) == Some(et))

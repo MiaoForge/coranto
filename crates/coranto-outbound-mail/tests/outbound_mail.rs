@@ -531,27 +531,46 @@ async fn b4_send_binds_generated_series_handles_input_prompt_and_fails_closed_on
         OutboundMailError::UnsupportedTransportForAction
     ));
 
-    // 2. Series rejected on b4_send without prepared worktree.
+    // 2. Series rejected on b4_send without prepared worktree (or nonexistent dir)
+    //    BEFORE consuming the approval_token or inserting a delivery ledger row.
     let series = sample_series("item-1");
     let tok_series = issue_token(&store, &series, 3000, 300).await;
-    let err = sender
-        .send_with_approval(SendOutboundMailInput {
-            raw_token: &tok_series,
-            transport: OutboundMailTransport::B4Send,
-            payload: &series,
-            options: PreSendValidationOptionsDto::default(),
-            verified_build_evidence: None,
-            b4_worktree_dir: None,
-            actor: "human",
-            now_unix_secs: 3000,
-            cancel: CancellationToken::new(),
-        })
-        .await
-        .expect_err("b4_send must reject missing worktree");
-    assert!(matches!(
-        err,
-        OutboundMailError::UnsupportedTransportForRawEml(_)
-    ));
+    let missing_dir = dir.path().join("does-not-exist");
+    for wt_opt in [None, Some(missing_dir.as_path())] {
+        let err = sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: &tok_series,
+                transport: OutboundMailTransport::B4Send,
+                payload: &series,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: wt_opt,
+                actor: "human",
+                now_unix_secs: 3000,
+                cancel: CancellationToken::new(),
+            })
+            .await
+            .expect_err("b4_send must reject missing/nonexistent worktree");
+        assert!(matches!(
+            err,
+            OutboundMailError::UnsupportedTransportForRawEml(_)
+        ));
+    }
+    let (consumed_before_b4,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM approval_tokens WHERE consumed_at IS NOT NULL")
+            .fetch_one(db.pool())
+            .await
+            .expect("query approval_tokens");
+    assert_eq!(consumed_before_b4, 0, "b4 pre-check must not consume token");
+    let (deliveries_before_b4,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM outbound_mail_deliveries")
+            .fetch_one(db.pool())
+            .await
+            .expect("query outbound_mail_deliveries");
+    assert_eq!(
+        deliveries_before_b4, 0,
+        "b4 pre-check must not insert a delivery row"
+    );
 
     // 3. Drifted worktree series (extra recipient / Bcc / body mismatch) fails
     //    closed with B4SeriesMismatch BEFORE consuming the approval_token!
@@ -1928,6 +1947,18 @@ async fn rejects_unsupported_mime_format_patch_envelopes_before_consuming_token(
             "duplicate Content-Transfer-Encoding",
             "Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\nContent-Transfer-Encoding: 8bit\n",
         ),
+        (
+            "attachment Content-Disposition",
+            "Content-Type: text/plain; charset=UTF-8\nContent-Disposition: attachment; filename=\"patch.txt\"\n",
+        ),
+        (
+            "duplicate Content-Disposition",
+            "Content-Type: text/plain; charset=UTF-8\nContent-Disposition: inline\nContent-Disposition: inline\n",
+        ),
+        (
+            "control char in Content-Disposition",
+            "Content-Type: text/plain; charset=UTF-8\nContent-Disposition: inline\u{2028}Bcc: evil@example.com\n",
+        ),
     ];
 
     for (label, headers) in rejected_cases {
@@ -1972,7 +2003,9 @@ async fn rejects_unsupported_mime_format_patch_envelopes_before_consuming_token(
             .await
             .expect_err("unsupported MIME patch must be rejected");
         assert!(
-            matches!(err, OutboundMailError::InvalidPayload(_)),
+            matches!(err, OutboundMailError::InvalidPayload(_))
+                || (label.starts_with("control char")
+                    && matches!(err, OutboundMailError::ValidationFailed(_))),
             "expected InvalidPayload from send_with_approval for `{label}`, got {err:?}"
         );
 
@@ -1993,9 +2026,9 @@ async fn rejects_unsupported_mime_format_patch_envelopes_before_consuming_token(
         "mock git must never be invoked for unsupported MIME patch envelopes"
     );
 
-    // Accepted plain-text UTF-8 / US-ASCII / 7bit / 8bit / omitted charset cases continue to pass.
+    // Accepted plain-text UTF-8 / US-ASCII / 7bit / 8bit / omitted charset / inline disposition cases continue to pass.
     for headers in [
-        "Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n",
+        "Content-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\nContent-Disposition: inline\n",
         "Content-Type: text/plain; charset=\"us-ascii\"\nContent-Transfer-Encoding: 7bit\n",
         "Content-Type: text/plain\n",
     ] {

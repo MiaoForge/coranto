@@ -277,28 +277,25 @@ impl OutboundMailSender {
             OutboundMailError::MessageFormatting("too many messages in delivery".to_owned())
         })?;
 
-        // 4b. For `b4_send`, render the prepared branch series with `b4 send -o`
-        //     and strictly verify count, order, Subject, To/Cc, no Bcc,
-        //     In-Reply-To, and body against the approved payload BEFORE
-        //     consuming the approval token.
+        // 4b. For `b4_send`, validate the prepared worktree directory, build the
+        //     `b4 send` command spec upfront, render the prepared branch series
+        //     with `b4 send -o`, and strictly check count, order, Subject,
+        //     To/Cc, no Bcc, In-Reply-To, and body against the approved payload
+        //     BEFORE consuming the approval token or creating a delivery row.
+        let mut prepared_b4_spec = None;
         if input.transport == OutboundMailTransport::B4Send {
-            if let Some(wt_dir) = input.b4_worktree_dir {
-                if let Err(err) = verify_b4_generated_series(
-                    &self.config,
-                    wt_dir,
-                    input.payload,
-                    &prepared,
-                    &self.cli_runner,
-                    input.cancel.clone(),
-                )
-                .await
-                {
+            let wt_dir = match input.b4_worktree_dir {
+                Some(dir) if dir.is_dir() => dir,
+                _ => {
+                    let err = OutboundMailError::UnsupportedTransportForRawEml(
+                        "missing prepared b4 worktree directory".to_owned(),
+                    );
                     self.record_blocked(
                         now,
                         input.actor,
                         Some(item_id),
                         serde_json::json!({
-                            "reason": "b4_series_payload_mismatch",
+                            "reason": "unsupported_transport_for_raw_eml",
                             "action_kind": action_kind,
                             "transport": input.transport,
                             "payload_sha256": payload_sha256,
@@ -309,7 +306,55 @@ impl OutboundMailSender {
                     .await;
                     return Err(err);
                 }
+            };
+            let spec = match build_b4_send_spec(&self.config, wt_dir) {
+                Ok(s) => s,
+                Err(err) => {
+                    let detail = sanitize_transport_output(err.to_string().as_bytes());
+                    self.record_blocked(
+                        now,
+                        input.actor,
+                        Some(item_id),
+                        serde_json::json!({
+                            "reason": "b4_send_spec_invalid",
+                            "action_kind": action_kind,
+                            "transport": input.transport,
+                            "payload_sha256": payload_sha256,
+                            "dry_run_audit_id": dry_run.dry_run_audit_id,
+                            "detail": detail,
+                        }),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+            if let Err(err) = verify_b4_generated_series(
+                &self.config,
+                wt_dir,
+                input.payload,
+                &prepared,
+                &self.cli_runner,
+                input.cancel.clone(),
+            )
+            .await
+            {
+                self.record_blocked(
+                    now,
+                    input.actor,
+                    Some(item_id),
+                    serde_json::json!({
+                        "reason": "b4_series_payload_mismatch",
+                        "action_kind": action_kind,
+                        "transport": input.transport,
+                        "payload_sha256": payload_sha256,
+                        "dry_run_audit_id": dry_run.dry_run_audit_id,
+                        "detail": err.to_string(),
+                    }),
+                )
+                .await;
+                return Err(err);
             }
+            prepared_b4_spec = Some(spec);
         }
 
         // 5. Atomic gate: duplicate check + token consumption + ledger creation.
@@ -431,18 +476,10 @@ impl OutboundMailSender {
 
         match input.transport {
             OutboundMailTransport::B4Send => {
-                let b4_spec = input
-                    .b4_worktree_dir
-                    .ok_or_else(|| {
-                        OutboundMailError::UnsupportedTransportForRawEml(
-                            "missing prepared b4 worktree directory".to_owned(),
-                        )
-                    })
-                    .and_then(|wt_dir| build_b4_send_spec(&self.config, wt_dir));
-                let spec = match b4_spec {
-                    Ok(s) => Some(s),
-                    Err(err) => {
-                        let err_msg = sanitize_transport_output(err.to_string().as_bytes());
+                let spec = match prepared_b4_spec.take() {
+                    Some(s) => Some(s),
+                    None => {
+                        let err_msg = "missing prepared b4 send spec".to_owned();
                         self.record_failure_and_skip_rest(
                             &delivery_id,
                             &mut message_records,
