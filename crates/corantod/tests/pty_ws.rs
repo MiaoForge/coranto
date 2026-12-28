@@ -214,6 +214,31 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
+fn find_numeric_marker(text: &str, prefix: &str) -> Option<i32> {
+    let clean = strip_ansi(text);
+    let complete = clean.rfind('\n').map_or("", |idx| &clean[..idx]);
+    complete.lines().find_map(|line| {
+        let mut search_from = 0;
+        while let Some(rel_idx) = line[search_from..].find(prefix) {
+            let start = search_from + rel_idx;
+            let preceded_ok = start == 0
+                || line[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            let value_start = start + prefix.len();
+            if preceded_ok {
+                let token = line[value_start..].split_whitespace().next().unwrap_or("");
+                if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+                    return token.parse::<i32>().ok();
+                }
+            }
+            search_from = value_start;
+        }
+        None
+    })
+}
+
 async fn read_ws_until_numeric_marker<S>(ws: &mut S, prefix: &str) -> i32
 where
     S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -221,15 +246,7 @@ where
     let mut out = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let clean = strip_ansi(&out);
-        if let Some(pid) = clean.lines().find_map(|line| {
-            let digits = line.trim().strip_prefix(prefix)?;
-            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-                digits.parse::<i32>().ok()
-            } else {
-                None
-            }
-        }) {
+        if let Some(pid) = find_numeric_marker(&out, prefix) {
             return pid;
         }
         let msg = tokio::time::timeout_at(deadline, ws.next())

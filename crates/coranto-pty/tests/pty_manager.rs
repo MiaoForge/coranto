@@ -70,6 +70,60 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
+fn find_marker_value<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut search_from = 0;
+    while let Some(rel_idx) = line[search_from..].find(prefix) {
+        let start = search_from + rel_idx;
+        let preceded_ok = start == 0
+            || line[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let value_start = start + prefix.len();
+        if preceded_ok {
+            let token = line[value_start..].split_whitespace().next().unwrap_or("");
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+        search_from = value_start;
+    }
+    None
+}
+
+fn find_numeric_marker(text: &str, prefix: &str) -> Option<i32> {
+    let clean = strip_ansi(text);
+    // Only scan complete newline-terminated lines so chunked digits like "46" + "05\n"
+    // are never parsed prematurely.
+    let complete = clean.rfind('\n').map_or("", |idx| &clean[..idx]);
+    complete.lines().find_map(|line| {
+        let token = find_marker_value(line, prefix)?;
+        if token.bytes().all(|b| b.is_ascii_digit()) {
+            token.parse::<i32>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn find_pair_marker(text: &str, prefix: &str) -> Option<(i32, i32)> {
+    let clean = strip_ansi(text);
+    let complete = clean.rfind('\n').map_or("", |idx| &clean[..idx]);
+    complete.lines().find_map(|line| {
+        let token = find_marker_value(line, prefix)?;
+        let (p_s, g_s) = token.split_once(':')?;
+        if !p_s.is_empty()
+            && !g_s.is_empty()
+            && p_s.bytes().all(|b| b.is_ascii_digit())
+            && g_s.bytes().all(|b| b.is_ascii_digit())
+        {
+            Some((p_s.parse::<i32>().ok()?, g_s.parse::<i32>().ok()?))
+        } else {
+            None
+        }
+    })
+}
+
 async fn read_until_numeric_marker(
     rx: &mut mpsc::Receiver<PtyEvent>,
     prefix: &str,
@@ -77,16 +131,8 @@ async fn read_until_numeric_marker(
     let mut buf = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let clean = strip_ansi(&buf);
-        if let Some(pid) = clean.lines().find_map(|line| {
-            let digits = line.trim().strip_prefix(prefix)?;
-            if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-                digits.parse::<i32>().ok()
-            } else {
-                None
-            }
-        }) {
-            return (clean, pid);
+        if let Some(pid) = find_numeric_marker(&buf, prefix) {
+            return (strip_ansi(&buf), pid);
         }
         let next = tokio::time::timeout_at(deadline, rx.recv())
             .await
@@ -388,14 +434,7 @@ async fn close_terminates_job_control_child_in_separate_pgid() {
     let mut buf = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let (child_pid, child_pgid) = loop {
-        let clean = strip_ansi(&buf);
-        if let Some(pair) = clean.lines().find_map(|line| {
-            let payload = line.trim().strip_prefix("JC_INFO=")?;
-            let (p_s, g_s) = payload.split_once(':')?;
-            let p = p_s.parse::<i32>().ok()?;
-            let g = g_s.parse::<i32>().ok()?;
-            Some((p, g))
-        }) {
+        if let Some(pair) = find_pair_marker(&buf, "JC_INFO=") {
             break pair;
         }
         let next = tokio::time::timeout_at(deadline, rx.recv())
@@ -432,4 +471,38 @@ async fn close_terminates_job_control_child_in_separate_pgid() {
         "shell pgid {shell_pgid} must be dead on close"
     );
     assert_eq!(manager.active_count(), 0);
+}
+
+#[test]
+fn parses_markers_with_dash_and_bash_prompts_and_ignores_echoes() {
+    assert_eq!(
+        find_numeric_marker("$ CHILD_PID=4605\r\n", "CHILD_PID="),
+        Some(4605)
+    );
+    assert_eq!(
+        find_numeric_marker("sh-5.2$ \u{1b}[?2004l\rDROP_OK=4609\r\n", "DROP_OK="),
+        Some(4609)
+    );
+    assert_eq!(
+        find_numeric_marker("echo \"CHILD\"\"_PID=$!\"\r\n", "CHILD_PID="),
+        None
+    );
+    assert_eq!(
+        find_numeric_marker("echo CHILD_PID=$!\r\n$ CHILD_PID=4632\r\n", "CHILD_PID="),
+        Some(4632)
+    );
+    assert_eq!(
+        find_numeric_marker("MY_CHILD_PID=999\r\n", "CHILD_PID="),
+        None
+    );
+    // Incomplete line without trailing newline must wait for the rest of the PID.
+    assert_eq!(find_numeric_marker("$ CHILD_PID=46", "CHILD_PID="), None);
+    assert_eq!(
+        find_pair_marker("$ JC_INFO=4605:4605\r\n", "JC_INFO="),
+        Some((4605, 4605))
+    );
+    assert_eq!(
+        find_pair_marker("echo JC_INFO=${PID}:${PGRP}\r\n", "JC_INFO="),
+        None
+    );
 }
