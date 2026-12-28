@@ -27,7 +27,13 @@ import { SettingsModal } from "./components/SettingsModal";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Toast } from "./components/Toast";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
-import { orderQueueItems, useUiStore } from "./store/uiStore";
+import {
+  type CodeAnchor,
+  type ReplyTarget,
+  orderQueueItems,
+  useUiStore,
+} from "./store/uiStore";
+import { normalizeRepoPath, resolveDiffAnchor } from "./utils/discussion";
 
 const INBOX_PAGE_SIZE = 50;
 
@@ -90,6 +96,12 @@ export function App() {
   const setAuthenticated = useUiStore((s) => s.setAuthenticated);
   const setAuthPromptOpen = useUiStore((s) => s.setAuthPromptOpen);
   const setWsConnected = useUiStore((s) => s.setWsConnected);
+  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const jumpToCodeAnchor = useUiStore((s) => s.jumpToCodeAnchor);
+  const clearPendingCodeJump = useUiStore((s) => s.clearPendingCodeJump);
+  const clearStaleItemState = useUiStore((s) => s.clearStaleItemState);
+  const setCodeJumpNotice = useUiStore((s) => s.setCodeJumpNotice);
+  const setReplyTarget = useUiStore((s) => s.setReplyTarget);
   const setToastMessage = useUiStore((s) => s.setToastMessage);
   const setSyncMessage = useUiStore((s) => s.setSyncMessage);
 
@@ -287,14 +299,35 @@ export function App() {
     enabled: authenticated && selectedItemId !== null,
   });
 
+  const discussionQuery = useQuery({
+    queryKey: queryKeys.itemDiscussion(selectedItemId ?? ""),
+    queryFn: () => apiClient.getItemDiscussion(selectedItemId ?? ""),
+    enabled: authenticated && selectedItemId !== null,
+  });
+
   const activePatchIndex = useUiStore((s) => s.activePatchIndex);
   const setActivePatchIndex = useUiStore((s) => s.setActivePatchIndex);
+  const syncActivePatchIndex = useUiStore((s) => s.syncActivePatchIndex);
+  const pendingCodeJump = useUiStore((s) => s.pendingCodeJump);
 
   const navigationTargets = useMemo(
     () => detailQuery.data?.navigation_targets ?? [],
     [detailQuery.data?.navigation_targets],
   );
   const detailRevision = detailQuery.data?.item.latest_revision ?? null;
+  const activeDiffRevision =
+    detailRevision ?? selectedItem?.latest_revision ?? null;
+
+  const diffQuery = useQuery({
+    queryKey: queryKeys.itemDiff(selectedItemId ?? "", activeDiffRevision),
+    queryFn: () =>
+      apiClient.getItemDiff(
+        selectedItemId ?? "",
+        activeDiffRevision ?? undefined,
+      ),
+    enabled:
+      authenticated && selectedItemId !== null && activeDiffRevision !== null,
+  });
 
   const prevNavScopeRef = useRef<{
     itemId: string | null;
@@ -307,10 +340,18 @@ export function App() {
     const prev = prevNavScopeRef.current;
     const scopeChanged =
       prev.itemId !== selectedItemId || prev.revision !== detailRevision;
+    const revisionChanged =
+      prev.itemId === selectedItemId &&
+      prev.revision !== null &&
+      detailRevision !== null &&
+      prev.revision !== detailRevision;
     prevNavScopeRef.current = {
       itemId: selectedItemId,
       revision: detailRevision,
     };
+    if (revisionChanged) {
+      clearStaleItemState();
+    }
     if (scopeChanged) {
       if (activePatchIndex !== 0) {
         setActivePatchIndex(0);
@@ -331,6 +372,7 @@ export function App() {
     activePatchIndex,
     navigationTargets.length,
     setActivePatchIndex,
+    clearStaleItemState,
   ]);
 
   useKeyboardShortcuts({
@@ -418,6 +460,102 @@ export function App() {
     const targetRepoId = selectedRepoId ?? selectedItem?.repo_id ?? null;
     syncMutation.mutate(targetRepoId);
   }, [authenticated, selectedItem?.repo_id, selectedRepoId, syncMutation]);
+
+  // Queue jump immediately and resolve reactively once the matching revision's
+  // diff payload arrives (never firing false missing_file while loading or stale).
+  const handleJumpToCode = useCallback(
+    (anchor: CodeAnchor) => {
+      jumpToCodeAnchor(anchor);
+    },
+    [jumpToCodeAnchor],
+  );
+
+  useEffect(() => {
+    if (!pendingCodeJump || pendingCodeJump.anchor.itemId !== selectedItemId) {
+      return;
+    }
+    if (diffQuery.isError) {
+      clearPendingCodeJump();
+      setCodeJumpNotice(
+        `Diff 加载失败：${
+          diffQuery.error instanceof Error ? diffQuery.error.message : "未知错误"
+        }`,
+      );
+      return;
+    }
+    const diffData = diffQuery.data ?? null;
+    const resolution = resolveDiffAnchor(diffData, pendingCodeJump.anchor);
+    if (
+      resolution.status === "loading" ||
+      resolution.status === "revision_mismatch"
+    ) {
+      return;
+    }
+
+    const { anchor } = pendingCodeJump;
+    const revNote =
+      anchor.sourceRevision && anchor.sourceRevision !== anchor.revision
+        ? `（引用自历史版本 ${anchor.sourceRevision}）`
+        : "";
+
+    if (resolution.status === "missing_file") {
+      clearPendingCodeJump();
+      setCodeJumpNotice(
+        `未在当前版本 ${anchor.revision} 的改动中找到文件 ${anchor.filePath}${revNote}`,
+      );
+      return;
+    }
+
+    const normPath = normalizeRepoPath(resolution.file.display_path);
+    const navIdx = navigationTargets.findIndex((target) => {
+      if (target.file_path) {
+        return normalizeRepoPath(target.file_path) === normPath;
+      }
+      if (
+        resolution.file.message_id &&
+        target.message_id === resolution.file.message_id
+      ) {
+        return true;
+      }
+      if (
+        resolution.file.patch_index !== undefined &&
+        target.patch_index === resolution.file.patch_index
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (navIdx >= 0 && navIdx !== activePatchIndex) {
+      syncActivePatchIndex(navIdx);
+    }
+
+    if (resolution.status === "missing_line") {
+      clearPendingCodeJump();
+      setCodeJumpNotice(
+        `在 ${resolution.file.display_path}（${anchor.revision}）的当前改动 hunk 中未找到第 ${anchor.startLine} 行${revNote}`,
+      );
+    }
+  }, [
+    activePatchIndex,
+    clearPendingCodeJump,
+    diffQuery.data,
+    diffQuery.error,
+    diffQuery.isError,
+    navigationTargets,
+    pendingCodeJump,
+    selectedItemId,
+    setCodeJumpNotice,
+    syncActivePatchIndex,
+  ]);
+
+  const handleReplyToFloor = useCallback(
+    (target: ReplyTarget) => {
+      setReplyTarget(target);
+      setActiveTab("reply");
+    },
+    [setActiveTab, setReplyTarget],
+  );
 
   const handleSignIn = async (secret: string) => {
     await apiClient.createSession(secret);
@@ -534,11 +672,25 @@ export function App() {
       <MainCanvas
         selectedItem={selectedItem}
         detail={detailQuery.data ?? null}
+        discussion={discussionQuery.data ?? null}
+        diff={diffQuery.data ?? null}
         navigationTargets={navigationTargets}
         isDetailLoading={detailQuery.isLoading}
+        isDiscussionLoading={discussionQuery.isLoading}
+        isDiffLoading={diffQuery.isLoading}
+        discussionError={
+          discussionQuery.error instanceof Error
+            ? discussionQuery.error.message
+            : null
+        }
+        diffError={
+          diffQuery.error instanceof Error ? diffQuery.error.message : null
+        }
         isSyncing={isSyncing}
         syncIsError={syncIsError}
         onRefresh={handleRefresh}
+        onJumpToCode={handleJumpToCode}
+        onReplyToFloor={handleReplyToFloor}
       />
 
       <CommandPalette items={orderedItems} repos={repos} onRefresh={handleRefresh} />

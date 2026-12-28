@@ -40,6 +40,7 @@ use crate::handlers_diff::{
     get_diff_context_handler, get_item_diff_handler, get_range_diff_handler,
     set_file_viewed_handler,
 };
+use crate::handlers_discussion::get_item_discussion_handler;
 use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
 use crate::session::{
     constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now, SessionStore,
@@ -323,6 +324,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/items/:item_id", get(get_item_detail_handler))
         .route("/items/:item_id/checklist", get(get_item_checklist_handler))
+        .route(
+            "/items/:item_id/discussion",
+            get(get_item_discussion_handler),
+        )
         .route("/items/:item_id/triage", post(mutate_triage_handler))
         .route("/items/:item_id/role", patch(update_item_role_handler))
         .route("/items/:item_id/diff", get(get_item_diff_handler))

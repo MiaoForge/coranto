@@ -11,7 +11,9 @@ export const queryKeys = {
   subscriptions: ["subscriptions"] as const,
   itemPrefix: ["item"] as const,
   itemDetail: (itemId: string) => ["item", itemId] as const,
-  itemDiff: (itemId: string) => ["diff", itemId] as const,
+  itemDiscussion: (itemId: string) => ["discussion", itemId] as const,
+  itemDiff: (itemId: string, revision?: string | null) =>
+    revision ? (["diff", itemId, revision] as const) : (["diff", itemId] as const),
 };
 
 /**
@@ -53,10 +55,16 @@ export function invalidateQueriesForWsEvent(
       void queryClient.invalidateQueries({
         queryKey: queryKeys.itemDetail(event.payload.item_id),
       });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemDiscussion(event.payload.item_id),
+      });
       break;
     case "file_viewed_updated":
       void queryClient.invalidateQueries({
         queryKey: queryKeys.itemDetail(event.payload.item_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemDiscussion(event.payload.item_id),
       });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.itemDiff(event.payload.item_id),
@@ -83,6 +91,12 @@ export function invalidateQueriesForWsEvent(
         void queryClient.invalidateQueries({
           queryKey: queryKeys.itemDetail(options.activeItemId),
         });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.itemDiscussion(options.activeItemId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.itemDiff(options.activeItemId),
+        });
       }
       break;
     case "ready":
@@ -92,6 +106,12 @@ export function invalidateQueriesForWsEvent(
         if (options.activeItemId) {
           void queryClient.invalidateQueries({
             queryKey: queryKeys.itemDetail(options.activeItemId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.itemDiscussion(options.activeItemId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.itemDiff(options.activeItemId),
           });
         }
       }
@@ -103,6 +123,12 @@ export function invalidateQueriesForWsEvent(
         if (options?.activeItemId) {
           void queryClient.invalidateQueries({
             queryKey: queryKeys.itemDetail(options.activeItemId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.itemDiscussion(options.activeItemId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.itemDiff(options.activeItemId),
           });
         }
       }

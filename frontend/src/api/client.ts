@@ -8,6 +8,8 @@ import type {
   InboxTriageFilter,
   InboxView,
   ItemDetailResponse,
+  ItemDiffResponse,
+  ItemDiscussionResponse,
   PinnedRepoTilesResponse,
   RepositoryDto,
   SessionInfo,
@@ -24,6 +26,8 @@ import {
   decodeDaemonInfo,
   decodeInboxListResponse,
   decodeItemDetailResponse,
+  decodeItemDiffResponse,
+  decodeItemDiscussionResponse,
   decodePinnedRepoTilesResponse,
   decodeRepository,
   decodeRepositoryList,
@@ -313,6 +317,23 @@ export class CorantoApiClient {
       "GET",
       `/items/${encodeURIComponent(itemId)}`,
       decodeItemDetailResponse,
+    );
+  }
+
+  getItemDiscussion(itemId: string): Promise<ItemDiscussionResponse> {
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/discussion`,
+      decodeItemDiscussionResponse,
+    );
+  }
+
+  getItemDiff(itemId: string, revision?: string): Promise<ItemDiffResponse> {
+    const query = buildQuery([["revision", revision]]);
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/diff${query}`,
+      decodeItemDiffResponse,
     );
   }
 

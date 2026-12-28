@@ -392,6 +392,68 @@ pub struct AuthorFeedbackChecklistDto {
     pub feedback_comment_count: u32,
 }
 
+/// Single flattened floor inside an item's discussion tree (supports both
+/// Mailing List threads and GitHub PR root body / issue comments / review threads).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DiscussionMessageDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_id: Option<String>,
+    #[ts(type = "number")]
+    pub depth: u32,
+    pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub author_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub author_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub subject: Option<String>,
+    pub body: String,
+    #[ts(type = "number")]
+    pub sent_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub patch_index: Option<i64>,
+    pub is_reply: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub diff_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub start_line: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub end_line: Option<i64>,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    #[serde(default)]
+    pub file_refs: Vec<FileLineRef>,
+}
+
+/// Discussion thread payload returned by `GET /api/v1/items/:item_id/discussion`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ItemDiscussionResponse {
+    pub item_id: String,
+    pub protocol: ProtocolKind,
+    pub messages: Vec<DiscussionMessageDto>,
+}
+
 /// Ordered patch or diff-file target used by `[` / `]` keyboard navigation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct NavigationTargetDto {

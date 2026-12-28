@@ -5,6 +5,7 @@ pub mod error;
 pub mod git_read;
 pub mod handlers;
 pub mod handlers_diff;
+pub mod handlers_discussion;
 pub mod secret_file;
 pub mod security;
 pub mod server;
