@@ -3,6 +3,7 @@ pub mod diff;
 pub mod domain;
 pub mod ensemble;
 pub mod inbox;
+pub mod outbound;
 pub mod worktree;
 pub mod ws;
 
@@ -35,6 +36,12 @@ pub use inbox::{
     SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest,
     TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
     UpdateSubscriptionRequest,
+};
+pub use outbound::{
+    FakeSendRequest, FakeSendResponse, GithubDiffSide, GithubInlineCommentDto,
+    GithubReviewDecision, IssueApprovalTokenRequest, IssueApprovalTokenResponse,
+    MailingListPatchDto, OutboundActionKind, OutboundPayloadDto, PreSendCheckRequest,
+    PreSendCheckResponse, PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto,
 };
 pub use worktree::{
     PrepareWorktreeRequest, WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse,

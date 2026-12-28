@@ -142,6 +142,8 @@ impl FromStr for TriageState {
 pub enum AuditEventKind {
     HumanDraftEdit,
     DryRunSnapshot,
+    ApprovalTokenIssued,
+    OutboundSendApproved,
     ItemIngested,
     TriageChanged,
     RoleChanged,
@@ -156,6 +158,8 @@ impl AuditEventKind {
         match self {
             Self::HumanDraftEdit => "human_draft_edit",
             Self::DryRunSnapshot => "dry_run_snapshot",
+            Self::ApprovalTokenIssued => "approval_token_issued",
+            Self::OutboundSendApproved => "outbound_send_approved",
             Self::ItemIngested => "item_ingested",
             Self::TriageChanged => "triage_changed",
             Self::RoleChanged => "role_changed",
@@ -180,6 +184,8 @@ impl FromStr for AuditEventKind {
         match s {
             "human_draft_edit" => Ok(Self::HumanDraftEdit),
             "dry_run_snapshot" => Ok(Self::DryRunSnapshot),
+            "approval_token_issued" => Ok(Self::ApprovalTokenIssued),
+            "outbound_send_approved" => Ok(Self::OutboundSendApproved),
             "item_ingested" => Ok(Self::ItemIngested),
             "triage_changed" => Ok(Self::TriageChanged),
             "role_changed" => Ok(Self::RoleChanged),
