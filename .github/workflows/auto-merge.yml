@@ -32,16 +32,16 @@ jobs:
           esac
 
           # Respect a previous decision to disable auto-merge on this PR.
-          disabled=$(gh api graphql -f id="$PR_ID" -f query='
+          can_enable=$(gh api graphql -f id="$PR_ID" -f query='
             query($id: ID!) {
               node(id: $id) {
                 ... on PullRequest {
-                  timelineItems(last: 1, itemTypes: [AUTO_MERGE_DISABLED_EVENT]) { totalCount }
+                  timelineItems(last: 1, itemTypes: [AUTO_MERGE_DISABLED_EVENT]) { nodes { __typename } }
                 }
               }
-            }' --jq '.data.node.timelineItems.totalCount')
-          if [[ "$disabled" != 0 ]]; then
-            echo "Auto-merge was previously disabled"
+            }' --jq '.data.node.timelineItems.nodes == []')
+          if [[ "$can_enable" != true ]]; then
+            echo "No confirmation that the PR is free of auto-merge disable events"
             exit 0
           fi
           gh api graphql -f id="$PR_ID" -f query='
