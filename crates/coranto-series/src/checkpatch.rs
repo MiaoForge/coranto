@@ -4,7 +4,7 @@ use coranto_cli::CliRunner;
 use coranto_core::{CheckpatchDiagnosticDto, CheckpatchSeverity, SeriesCheckpatchResponse};
 
 use crate::error::SeriesError;
-use crate::path::{base_cli_spec, resolve_confined_script};
+use crate::path::{base_cli_spec, resolve_confined_script, wrap_perl_helper_in_sandbox};
 use crate::SeriesConfig;
 
 pub const CHECKPATCH_REL_PATH: &str = "scripts/checkpatch.pl";
@@ -48,9 +48,16 @@ pub async fn run_checkpatch(
             .args(["--strict", "--no-tree", "--"])
             .arg(patch_path);
 
+        // Fail closed: run patch-controlled `checkpatch.pl` strictly inside `coranto-sandbox`.
+        let prepared = wrap_perl_helper_in_sandbox(
+            config,
+            canonical_worktree,
+            &spec,
+            std::slice::from_ref(patch_path),
+        )?;
         // checkpatch.pl returns exit code 1 when style issues are found; only
         // treat signal termination or execution errors as failures.
-        let output = runner.run(&spec).await?;
+        let output = runner.run(&prepared.cli_spec).await?;
         if output.signal.is_some() {
             return Err(SeriesError::ToolFailed {
                 tool: "checkpatch.pl".to_owned(),

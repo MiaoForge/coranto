@@ -393,7 +393,21 @@ pub async fn reorder_series_commits(
     for oid in &normalized_order {
         cp_spec = cp_spec.arg(oid);
     }
-    let cp_out = runner.run(&cp_spec).await?;
+    let cp_out = match runner.run(&cp_spec).await {
+        Ok(out) => out,
+        Err(cli_err) => {
+            let cause = cli_err.to_string();
+            if let Err(rollback_error) =
+                abort_and_restore(runner, config, canonical_worktree, &original_head, true).await
+            {
+                return Err(SeriesError::ReorderRollbackFailed {
+                    cause,
+                    rollback_error,
+                });
+            }
+            return Err(SeriesError::Cli(cli_err));
+        }
+    };
     if !cp_out.success() {
         let stderr = cp_out.stderr_lossy().trim().to_owned();
         if let Err(rollback_error) =
@@ -504,6 +518,45 @@ async fn has_b4_prep_metadata(
     runner.run(&spec).await.is_ok_and(|out| out.success())
 }
 
+async fn has_active_cherry_pick_state(
+    runner: &CliRunner,
+    config: &SeriesConfig,
+    canonical_worktree: &Path,
+) -> bool {
+    let head_check = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+        "rev-parse",
+        "--verify",
+        "-q",
+        "CHERRY_PICK_HEAD",
+    ]);
+    if runner.run(&head_check).await.is_ok_and(|out| out.success()) {
+        return true;
+    }
+
+    let seq_check = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
+        "rev-parse",
+        "--git-path",
+        "sequencer",
+    ]);
+    if let Ok(out) = runner.run(&seq_check).await {
+        if out.success() {
+            let rel = out.stdout_lossy().trim().to_owned();
+            if !rel.is_empty() {
+                let p = Path::new(&rel);
+                let full = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    canonical_worktree.join(p)
+                };
+                if full.exists() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 async fn abort_and_restore(
     runner: &CliRunner,
     config: &SeriesConfig,
@@ -512,7 +565,7 @@ async fn abort_and_restore(
     abort_cherry_pick: bool,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
-    if abort_cherry_pick {
+    if abort_cherry_pick && has_active_cherry_pick_state(runner, config, canonical_worktree).await {
         let abort_spec = base_cli_spec(&config.git_bin, canonical_worktree, config.timeout).args([
             "-c",
             "core.hooksPath=/dev/null",

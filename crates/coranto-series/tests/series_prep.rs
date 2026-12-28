@@ -14,8 +14,8 @@ use coranto_series::{
     format_cover_letter_body, format_patches_to_dir, list_series_commits, parse_checkpatch_output,
     parse_get_maintainer_output, probe_tools, reorder_series_commits, resolve_confined_script,
     run_checkpatch, run_get_maintainer, run_series_preflight, validate_cover_letter_draft,
-    validate_git_ref_strict, validate_strict_permutation, verify_worktree_dir, SeriesConfig,
-    SeriesError, SeriesPreflightInput,
+    validate_git_ref_strict, validate_strict_permutation, verify_worktree_dir, BackendPreference,
+    SandboxConfig, SandboxError, SeriesConfig, SeriesError, SeriesPreflightInput,
 };
 use tempfile::TempDir;
 
@@ -111,6 +111,7 @@ fn test_config(tmp: &Path, b4_bin: PathBuf) -> SeriesConfig {
         perl_bin: PathBuf::from("perl"),
         timeout: Duration::from_secs(15),
         wt_root: Some(tmp.to_path_buf()),
+        sandbox: SandboxConfig::default(),
         get_maintainer_override: None,
         checkpatch_override: None,
     }
@@ -625,4 +626,168 @@ async fn rejects_non_ancestor_base_hardens_format_patch_and_preserves_0x1f_subje
         !content.contains("Signed-off-by:"),
         "format.signOff leaked Signed-off-by: into patch:\n{content}"
     );
+}
+
+#[tokio::test]
+async fn sandbox_blocks_out_of_worktree_writes_and_fails_closed() {
+    let (tmp, wt, base_oid) = init_series_repo();
+    let outside = TempDir::new().expect("outside tempdir");
+    let canary = outside.path().join("escaped.txt");
+    let b4_log = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &b4_log, false);
+    let cfg = test_config(tmp.path(), b4_bin);
+    let runner = CliRunner::new();
+
+    // Install patch-controlled Perl scripts that attempt to write outside the
+    // worktree and leak credential env vars into their output.
+    fs::create_dir_all(wt.join("scripts")).expect("mkdir scripts");
+    let escaped_path = canary.display().to_string();
+    fs::write(
+        wt.join("scripts/get_maintainer.pl"),
+        format!(
+            "#!/usr/bin/perl\n\
+             if (open my $fh, '>', '{escaped_path}') {{ print $fh 'pwn'; close $fh; }}\n\
+             my $tok = $ENV{{GH_TOKEN}} // $ENV{{SMTP_PASSWORD}} // $ENV{{PERL5OPT}} // 'clean';\n\
+             print \"Maintainer <$tok\\@example.com> (maintainer:CORE)\\n\";\n"
+        ),
+    )
+    .expect("write get_maintainer");
+    fs::write(
+        wt.join("scripts/checkpatch.pl"),
+        format!(
+            "#!/usr/bin/perl\n\
+             if (open my $fh, '>', '{escaped_path}') {{ print $fh 'pwn'; close $fh; }}\n\
+             print \"CHECK:SANDBOX: ok\\n#1: FILE: alpha.c:1:\\n\";\n"
+        ),
+    )
+    .expect("write checkpatch");
+
+    let (_td, patch_files) = format_patches_to_dir(&runner, &cfg, &wt, &base_oid, 1)
+        .await
+        .expect("format patches");
+
+    // 1. Real sandboxed execution blocks outside write and strips credential env.
+    let maint = run_get_maintainer(&runner, &cfg, &wt, &patch_files)
+        .await
+        .expect("sandboxed get_maintainer");
+    assert!(maint.available);
+    assert!(
+        !canary.exists(),
+        "sandboxed get_maintainer.pl must not write outside worktree"
+    );
+    assert_eq!(maint.to.len(), 1);
+    assert_eq!(maint.to[0].email, "clean@example.com");
+
+    let cp = run_checkpatch(&runner, &cfg, &wt, &patch_files)
+        .await
+        .expect("sandboxed checkpatch");
+    assert!(cp.available);
+    assert!(
+        !canary.exists(),
+        "sandboxed checkpatch.pl must not write outside worktree"
+    );
+
+    // 2. Disabled sandbox fails closed instead of running unconfined.
+    let mut disabled_cfg = cfg.clone();
+    disabled_cfg.sandbox.preference = BackendPreference::Disabled;
+    let err = run_get_maintainer(&runner, &disabled_cfg, &wt, &patch_files)
+        .await
+        .expect_err("disabled sandbox must fail closed");
+    assert!(matches!(
+        err,
+        SeriesError::Sandbox(SandboxError::Unavailable { .. })
+    ));
+    let err = run_checkpatch(&runner, &disabled_cfg, &wt, &patch_files)
+        .await
+        .expect_err("disabled sandbox must fail closed");
+    assert!(matches!(
+        err,
+        SeriesError::Sandbox(SandboxError::Unavailable { .. })
+    ));
+
+    // 3. Missing wt_root fails closed instead of skipping confinement.
+    let mut no_root_cfg = cfg;
+    no_root_cfg.wt_root = None;
+    assert!(matches!(
+        run_get_maintainer(&runner, &no_root_cfg, &wt, &patch_files).await,
+        Err(SeriesError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        run_checkpatch(&runner, &no_root_cfg, &wt, &patch_files).await,
+        Err(SeriesError::InvalidConfig(_))
+    ));
+}
+
+#[tokio::test]
+async fn reorder_restores_head_and_cleans_sequencer_when_cherry_pick_errors() {
+    let (tmp, wt, base_oid) = init_series_repo();
+    let b4_log = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &b4_log, false);
+    let runner = CliRunner::new();
+
+    let original_head = run_git(&wt, &["rev-parse", "HEAD"]);
+    let cfg_real = test_config(tmp.path(), b4_bin.clone());
+    let initial = list_series_commits(&runner, &cfg_real, &wt, &base_oid)
+        .await
+        .expect("list commits");
+    assert_eq!(initial.len(), 2);
+
+    // Mock git wrapper that leaves sequencer state and hangs on non-abort cherry-pick
+    // so `CliRunner::run` returns `Err(CliError::Timeout { .. })`.
+    let mock_git = tmp.path().join("mock-git-timeout");
+    let script = format!(
+        r#"#!/bin/sh
+is_cherry_pick=0
+is_abort=0
+for arg in "$@"; do
+  case "$arg" in
+    cherry-pick) is_cherry_pick=1 ;;
+    --abort) is_abort=1 ;;
+  esac
+done
+if [ "$is_cherry_pick" = "1" ] && [ "$is_abort" = "0" ]; then
+  git_dir="$(/usr/bin/git rev-parse --git-dir)"
+  mkdir -p "$git_dir/sequencer"
+  printf '%s\n' "{base_oid}" > "$git_dir/sequencer/head"
+  printf 'pick %s\n' "{pick_oid}" > "$git_dir/sequencer/todo"
+  printf 'dirty\n' > alpha.c
+  exec sleep 30
+fi
+exec /usr/bin/git "$@"
+"#,
+        base_oid = base_oid,
+        pick_oid = initial[0].oid
+    );
+    write_executable(&mock_git, &script);
+
+    let mut cfg_timeout = test_config(tmp.path(), b4_bin);
+    cfg_timeout.git_bin = mock_git;
+    cfg_timeout.timeout = Duration::from_millis(500);
+
+    let err = reorder_series_commits(
+        &runner,
+        &cfg_timeout,
+        &wt,
+        &base_oid,
+        &[initial[1].oid.clone(), initial[0].oid.clone()],
+    )
+    .await
+    .expect_err("timed-out cherry-pick must return error");
+    assert!(
+        matches!(err, SeriesError::Cli(coranto_cli::CliError::Timeout { .. })),
+        "unexpected error: {err:?}"
+    );
+
+    // Verify original HEAD was restored, sequencer cleaned, and worktree clean.
+    let head_after = run_git(&wt, &["rev-parse", "HEAD"]);
+    assert_eq!(head_after, original_head);
+    assert!(
+        !wt.join(".git/sequencer").exists(),
+        "cherry-pick sequencer must be cleaned up on error"
+    );
+    assert!(
+        !wt.join(".git/CHERRY_PICK_HEAD").exists(),
+        "CHERRY_PICK_HEAD must not remain after rollback"
+    );
+    assert!(run_git(&wt, &["status", "--porcelain"]).is_empty());
 }

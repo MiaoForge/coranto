@@ -3,8 +3,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use coranto_cli::CliSpec;
+use coranto_sandbox::{PreparedSandbox, SandboxSpec};
 
 use crate::error::SeriesError;
+use crate::SeriesConfig;
 
 /// Verifies a worktree path is absolute, contains no NUL bytes or `..`
 /// components, is not a symlink, exists as a directory, and (when `wt_root` is
@@ -292,4 +294,45 @@ pub fn base_cli_spec(program: impl AsRef<Path>, cwd: &Path, timeout: Duration) -
         }
     }
     spec
+}
+
+/// Wraps a worktree-provided Perl helper (`scripts/get_maintainer.pl` or
+/// `scripts/checkpatch.pl`) inside `coranto-sandbox` using fail-closed Linux
+/// write confinement and credential stripping.
+///
+/// If all `patch_files` reside under a single directory outside
+/// `canonical_worktree` (such as the private `TempDir` created by
+/// `format_patches_to_dir`), that directory is passed as the sandbox's private
+/// temporary directory so the helper can read the patches while staying
+/// strictly confined to `canonical_worktree` and that temp directory.
+pub fn wrap_perl_helper_in_sandbox(
+    config: &SeriesConfig,
+    canonical_worktree: &Path,
+    inner_spec: &CliSpec,
+    patch_files: &[PathBuf],
+) -> Result<PreparedSandbox, SeriesError> {
+    let wt_root = config.wt_root.as_deref().ok_or_else(|| {
+        SeriesError::InvalidConfig(
+            "worktree root is required to sandbox worktree Perl helpers".to_owned(),
+        )
+    })?;
+
+    let mut sandbox_spec = SandboxSpec::new(config.sandbox.clone(), wt_root, canonical_worktree);
+    if let Some(patch_dir) = shared_external_parent(canonical_worktree, patch_files) {
+        sandbox_spec = sandbox_spec.temp_dir(patch_dir);
+    }
+
+    Ok(sandbox_spec.wrap_cli_spec(inner_spec)?)
+}
+
+fn shared_external_parent(canonical_worktree: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+    let first_parent = files.first()?.parent()?;
+    if first_parent.starts_with(canonical_worktree) {
+        return None;
+    }
+    if files.iter().all(|f| f.parent() == Some(first_parent)) {
+        Some(first_parent.to_path_buf())
+    } else {
+        None
+    }
 }

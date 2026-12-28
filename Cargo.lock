@@ -489,6 +489,7 @@ dependencies = [
  "coranto-cli",
  "coranto-core",
  "coranto-db",
+ "coranto-sandbox",
  "serde",
  "serde_json",
  "tempfile",

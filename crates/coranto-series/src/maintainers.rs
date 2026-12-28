@@ -5,7 +5,7 @@ use coranto_cli::CliRunner;
 use coranto_core::{SeriesMaintainersResponse, SeriesRecipientDto};
 
 use crate::error::SeriesError;
-use crate::path::{base_cli_spec, resolve_confined_script};
+use crate::path::{base_cli_spec, resolve_confined_script, wrap_perl_helper_in_sandbox};
 use crate::SeriesConfig;
 
 pub const GET_MAINTAINER_REL_PATH: &str = "scripts/get_maintainer.pl";
@@ -53,7 +53,9 @@ pub async fn run_get_maintainer(
         spec = spec.arg(patch);
     }
 
-    let output = runner.run(&spec).await?;
+    // Fail closed: run patch-controlled `get_maintainer.pl` strictly inside `coranto-sandbox`.
+    let prepared = wrap_perl_helper_in_sandbox(config, canonical_worktree, &spec, patch_files)?;
+    let output = runner.run(&prepared.cli_spec).await?;
     if !output.success() {
         let stderr = output.stderr_lossy().trim().to_owned();
         let detail = if stderr.is_empty() {

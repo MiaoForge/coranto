@@ -34,6 +34,8 @@ pub enum SeriesError {
     Approval(#[from] coranto_approval::ApprovalError),
     #[error("cli execution failed: {0}")]
     Cli(#[from] CliError),
+    #[error("sandbox confinement failed: {0}")]
+    Sandbox(#[from] coranto_sandbox::SandboxError),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
