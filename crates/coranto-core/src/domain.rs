@@ -4,6 +4,24 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Structured `path:line` or `path:start-end` code reference extracted from email text.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub struct FileLineRef {
+    pub path: String,
+    #[ts(type = "number")]
+    pub start_line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub end_line: Option<u32>,
+}
+
+/// Structured RFC 822 / git patch trailer parsed from a mailing list message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub struct MailTrailer {
+    pub key: String,
+    pub value: String,
+}
+
 /// Supported upstream review protocols unified in Coranto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

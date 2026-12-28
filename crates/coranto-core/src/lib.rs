@@ -9,7 +9,7 @@ pub use api::{
     ApiErrorBody, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo,
     SessionInfo, API_VERSION,
 };
-pub use domain::{AuditEventKind, ItemRole, ProtocolKind, TriageState};
+pub use domain::{AuditEventKind, FileLineRef, ItemRole, MailTrailer, ProtocolKind, TriageState};
 pub use ws::{WsClientMessage, WsServerEvent};
 
 /// Core domain error shared across Coranto crates.

@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 
 use coranto_core::{AuditEventKind, ItemRole, ProtocolKind, TriageState};
@@ -11,10 +12,15 @@ use crate::models::{
     SubscriptionRecord,
 };
 
-/// Computes lowercase hex SHA-256 of `payload`.
-pub fn sha256_hex(payload: &str) -> String {
-    let digest = Sha256::digest(payload.as_bytes());
+/// Computes lowercase hex SHA-256 of arbitrary raw bytes.
+pub fn sha256_bytes_hex(payload: &[u8]) -> String {
+    let digest = Sha256::digest(payload);
     hex::encode(digest)
+}
+
+/// Computes lowercase hex SHA-256 of UTF-8 `payload`.
+pub fn sha256_hex(payload: &str) -> String {
+    sha256_bytes_hex(payload.as_bytes())
 }
 
 pub async fn upsert_repository_tx(
@@ -182,6 +188,514 @@ pub async fn upsert_item_tx(
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Sync-safe item upsert keyed by `(repo_id, external_id)`.
+///
+/// Preserves existing local user state (`id`, `role`, `triage_state`,
+/// `snooze_until`, `created_at`) on conflict and returns the persisted item ID.
+pub async fn upsert_synced_item_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item: &ItemRecord,
+) -> Result<String, DbError> {
+    let persisted_id: String = sqlx::query_scalar(
+        r#"
+        INSERT INTO items (
+          id, repo_id, protocol, external_id, role, title, author_name, author_email,
+          latest_revision, status, triage_state, snooze_until, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        ON CONFLICT(repo_id, external_id) DO UPDATE SET
+          protocol = excluded.protocol,
+          title = excluded.title,
+          author_name = excluded.author_name,
+          author_email = excluded.author_email,
+          latest_revision = excluded.latest_revision,
+          status = excluded.status,
+          updated_at = excluded.updated_at
+        RETURNING id
+        "#,
+    )
+    .bind(&item.id)
+    .bind(&item.repo_id)
+    .bind(item.protocol.as_str())
+    .bind(&item.external_id)
+    .bind(item.role.as_str())
+    .bind(&item.title)
+    .bind(&item.author_name)
+    .bind(&item.author_email)
+    .bind(&item.latest_revision)
+    .bind(&item.status)
+    .bind(item.triage_state.as_str())
+    .bind(item.snooze_until)
+    .bind(item.created_at)
+    .bind(item.updated_at)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(persisted_id)
+}
+
+/// Looks up an item inside an active transaction by `(repo_id, external_id)`.
+pub async fn get_item_by_external_id_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    external_id: &str,
+) -> Result<Option<ItemRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, repo_id, protocol, external_id, role, title, author_name, author_email,
+               latest_revision, status, triage_state, snooze_until, created_at, updated_at
+        FROM items
+        WHERE repo_id = ?1 AND external_id = ?2
+        "#,
+    )
+    .bind(repo_id)
+    .bind(external_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(item_from_row).transpose()
+}
+
+/// Looks up an item inside an active transaction by its primary key `id`.
+pub async fn get_item_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+) -> Result<Option<ItemRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, repo_id, protocol, external_id, role, title, author_name, author_email,
+               latest_revision, status, triage_state, snooze_until, created_at, updated_at
+        FROM items
+        WHERE id = ?1
+        "#,
+    )
+    .bind(item_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(item_from_row).transpose()
+}
+
+/// Resolves existing `(message_id -> item_id)` mappings inside `repo_id` for a
+/// batch of candidate Message-IDs so incremental syncs attach to the persisted item.
+pub async fn find_items_by_message_ids_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    message_ids: &[String],
+) -> Result<HashMap<String, String>, DbError> {
+    const CHUNK_SIZE: usize = 500;
+    let mut mapping = HashMap::new();
+    for chunk in message_ids.chunks(CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            r#"
+            SELECT m.message_id, m.item_id
+            FROM mail_messages m
+            INNER JOIN items i ON i.id = m.item_id
+            WHERE i.repo_id = ? AND m.message_id IN ({placeholders})
+            "#
+        );
+        let mut query = sqlx::query(&sql).bind(repo_id);
+        for msg_id in chunk {
+            query = query.bind(msg_id);
+        }
+        let rows = query.fetch_all(&mut **tx).await?;
+        for row in rows {
+            let message_id: String = row.try_get("message_id")?;
+            let item_id: String = row.try_get("item_id")?;
+            mapping.entry(message_id).or_insert(item_id);
+        }
+    }
+    Ok(mapping)
+}
+
+/// Resolves all persisted items inside `repo_id` connected to any ID in
+/// `message_ids` via forward (`m.message_id`), reverse (`m.in_reply_to`,
+/// `m.references_json`), or shared-ancestor matching.
+///
+/// Returns `message_id_or_ref -> set of matching item_ids`.
+pub async fn find_related_items_by_message_ids_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    message_ids: &[String],
+) -> Result<HashMap<String, BTreeSet<String>>, DbError> {
+    const CHUNK_SIZE: usize = 300;
+    let mut mapping: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for chunk in message_ids.chunks(CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            r#"
+            SELECT m.message_id AS matched_id, m.item_id AS item_id
+            FROM mail_messages m
+            INNER JOIN items i ON i.id = m.item_id
+            WHERE i.repo_id = ? AND m.message_id IN ({placeholders})
+            UNION
+            SELECT m.in_reply_to AS matched_id, m.item_id AS item_id
+            FROM mail_messages m
+            INNER JOIN items i ON i.id = m.item_id
+            WHERE i.repo_id = ? AND m.in_reply_to IN ({placeholders})
+            UNION
+            SELECT CAST(je.value AS TEXT) AS matched_id, m.item_id AS item_id
+            FROM mail_messages m
+            INNER JOIN items i ON i.id = m.item_id
+            INNER JOIN json_each(m.references_json) je
+            WHERE i.repo_id = ? AND je.value IN ({placeholders})
+            "#
+        );
+        let mut query = sqlx::query(&sql);
+        for _ in 0..3 {
+            query = query.bind(repo_id);
+            for msg_id in chunk {
+                query = query.bind(msg_id);
+            }
+        }
+        let rows = query.fetch_all(&mut **tx).await?;
+        for row in rows {
+            let matched_id: String = row.try_get("matched_id")?;
+            let item_id: String = row.try_get("item_id")?;
+            mapping.entry(matched_id).or_default().insert(item_id);
+        }
+    }
+    Ok(mapping)
+}
+
+/// Merges `secondary_item_id` into `primary_item_id` inside an active transaction:
+/// - deduplicates and migrates `mail_messages`,
+/// - migrates `drafts`,
+/// - merges `file_viewed_states` (preserving `viewed = 1` on conflict),
+/// - preserves non-default local `triage_state`/`snooze_until`/`role` and maximum `vN` revision,
+/// - deletes the empty `secondary_item_id` shell row (allowing `audit_log` FK `ON DELETE SET NULL`).
+pub async fn merge_items_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    primary_item_id: &str,
+    secondary_item_id: &str,
+    updated_at: i64,
+) -> Result<(), DbError> {
+    if primary_item_id == secondary_item_id {
+        return Ok(());
+    }
+    let Some(primary) = get_item_tx(tx, primary_item_id).await? else {
+        return Ok(());
+    };
+    let Some(secondary) = get_item_tx(tx, secondary_item_id).await? else {
+        return Ok(());
+    };
+
+    let primary_v = parse_rev_num(&primary.latest_revision);
+    let secondary_v = parse_rev_num(&secondary.latest_revision);
+    let merged_rev = format!("v{}", primary_v.max(secondary_v).max(1));
+
+    let (merged_triage, merged_snooze) = if primary.triage_state == TriageState::Inbox
+        && secondary.triage_state != TriageState::Inbox
+    {
+        (secondary.triage_state, secondary.snooze_until)
+    } else {
+        (primary.triage_state, primary.snooze_until)
+    };
+    let merged_role = if primary.role == ItemRole::ToReview && secondary.role != ItemRole::ToReview
+    {
+        secondary.role
+    } else {
+        primary.role
+    };
+
+    // Drop duplicate message IDs from secondary before re-parenting remaining rows.
+    sqlx::query(
+        r#"
+        DELETE FROM mail_messages
+        WHERE item_id = ?1
+          AND message_id IN (
+            SELECT message_id FROM mail_messages WHERE item_id = ?2
+          )
+        "#,
+    )
+    .bind(secondary_item_id)
+    .bind(primary_item_id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("UPDATE mail_messages SET item_id = ?1 WHERE item_id = ?2")
+        .bind(primary_item_id)
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query("UPDATE drafts SET item_id = ?1 WHERE item_id = ?2")
+        .bind(primary_item_id)
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO file_viewed_states (item_id, revision, file_path, viewed, updated_at)
+        SELECT ?1, revision, file_path, viewed, updated_at
+        FROM file_viewed_states
+        WHERE item_id = ?2
+        ON CONFLICT(item_id, revision, file_path) DO UPDATE SET
+          viewed = MAX(file_viewed_states.viewed, excluded.viewed),
+          updated_at = MAX(file_viewed_states.updated_at, excluded.updated_at)
+        "#,
+    )
+    .bind(primary_item_id)
+    .bind(secondary_item_id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("DELETE FROM file_viewed_states WHERE item_id = ?1")
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        UPDATE items
+        SET latest_revision = ?1,
+            triage_state = ?2,
+            snooze_until = ?3,
+            role = ?4,
+            updated_at = ?5
+        WHERE id = ?6
+        "#,
+    )
+    .bind(merged_rev)
+    .bind(merged_triage.as_str())
+    .bind(merged_snooze)
+    .bind(merged_role.as_str())
+    .bind(updated_at)
+    .bind(primary_item_id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("DELETE FROM items WHERE id = ?1")
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    Ok(())
+}
+
+/// Picks the deterministic primary item (earliest `created_at`, tie-break `id`)
+/// from `matched_ids`, merges every other item into it, and returns the primary ID.
+pub async fn merge_matched_items_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    matched_ids: &BTreeSet<String>,
+    updated_at: i64,
+) -> Result<String, DbError> {
+    let mut best: Option<(i64, String)> = None;
+    for id in matched_ids {
+        if let Some(item) = get_item_tx(tx, id).await? {
+            let key = (item.created_at, item.id);
+            if best.as_ref().is_none_or(|curr| key < *curr) {
+                best = Some(key);
+            }
+        }
+    }
+    let primary_id = best
+        .map(|(_, id)| id)
+        .or_else(|| matched_ids.iter().next().cloned())
+        .unwrap_or_default();
+    for secondary_id in matched_ids {
+        if secondary_id != &primary_id {
+            merge_items_tx(tx, &primary_id, secondary_id, updated_at).await?;
+        }
+    }
+    Ok(primary_id)
+}
+
+fn parse_rev_num(rev: &str) -> u32 {
+    rev.strip_prefix('v')
+        .or_else(|| rev.strip_prefix('V'))
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Resolves existing `(external_id -> set of item_ids)` mappings inside `repo_id`
+/// matching both current `items.external_id` AND historical `series_external_id`
+/// values recorded in `mail_messages.raw_headers_json`.
+///
+/// Checking historical `series_external_id` ensures that after a series rename
+/// (`A -> B`), a later unlinked message carrying old key `A` still attaches to
+/// the original persisted `item.id` without causing a primary-key collision.
+pub async fn find_items_by_external_ids_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    external_ids: &[String],
+) -> Result<HashMap<String, BTreeSet<String>>, DbError> {
+    const CHUNK_SIZE: usize = 300;
+    let mut mapping: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for chunk in external_ids.chunks(CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            r#"
+            SELECT external_id AS ext_id, id AS item_id
+            FROM items
+            WHERE repo_id = ? AND external_id IN ({placeholders})
+            UNION
+            SELECT json_extract(m.raw_headers_json, '$.series_external_id') AS ext_id,
+                   m.item_id AS item_id
+            FROM mail_messages m
+            INNER JOIN items i ON i.id = m.item_id
+            WHERE i.repo_id = ?
+              AND json_extract(m.raw_headers_json, '$.series_external_id') IN ({placeholders})
+            "#
+        );
+        let mut query = sqlx::query(&sql);
+        for _ in 0..2 {
+            query = query.bind(repo_id);
+            for ext_id in chunk {
+                query = query.bind(ext_id);
+            }
+        }
+        let rows = query.fetch_all(&mut **tx).await?;
+        for row in rows {
+            let ext_id: String = row.try_get("ext_id")?;
+            let item_id: String = row.try_get("item_id")?;
+            mapping.entry(ext_id).or_default().insert(item_id);
+        }
+    }
+    Ok(mapping)
+}
+
+/// Allocates a conflict-free `items.id` inside `tx`: uses the deterministic
+/// `(repo_id, external_id)` hash unless that primary key is already occupied by
+/// a different item (e.g. after a cover promoted `external_id`), in which case
+/// `root_msgid` disambiguates the new ID.
+pub async fn allocate_conflict_free_item_id_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    external_id: &str,
+    root_msgid: &str,
+) -> Result<String, DbError> {
+    let base_seed = format!("ml-item:{repo_id}:{external_id}");
+    let base_id = format!("item-{}", &sha256_hex(&base_seed)[..16]);
+    if let Some(existing) = get_item_tx(tx, &base_id).await? {
+        if existing.repo_id != repo_id || existing.external_id != external_id {
+            let disambig_seed = format!("ml-item:{repo_id}:{external_id}:{root_msgid}");
+            return Ok(format!("item-{}", &sha256_hex(&disambig_seed)[..16]));
+        }
+    }
+    Ok(base_id)
+}
+
+/// Sync-managed metadata fields updated on an existing item without touching
+/// user-owned local state (`role`, `triage_state`, `snooze_until`, `created_at`).
+#[derive(Debug, Clone, Copy)]
+pub struct SyncedItemUpdate<'a> {
+    pub item_id: &'a str,
+    pub external_id: Option<&'a str>,
+    pub title: &'a str,
+    pub author_name: &'a str,
+    pub author_email: Option<&'a str>,
+    pub latest_revision: &'a str,
+    pub status: &'a str,
+    pub updated_at: i64,
+}
+
+/// Updates an existing item's sync-managed metadata in place while preserving
+/// user-owned local fields (`role`, `triage_state`, `snooze_until`, `created_at`).
+pub async fn update_synced_item_by_id_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    update: &SyncedItemUpdate<'_>,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE items
+        SET external_id = COALESCE(?1, external_id),
+            title = ?2,
+            author_name = ?3,
+            author_email = ?4,
+            latest_revision = ?5,
+            status = ?6,
+            updated_at = ?7
+        WHERE id = ?8
+        "#,
+    )
+    .bind(update.external_id)
+    .bind(update.title)
+    .bind(update.author_name)
+    .bind(update.author_email)
+    .bind(update.latest_revision)
+    .bind(update.status)
+    .bind(update.updated_at)
+    .bind(update.item_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+/// Sync-safe mail message insert deduplicated by `(item_id, message_id)`.
+/// Returns `true` if a new row was inserted and `false` if it already existed.
+pub async fn upsert_synced_mail_message_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    msg: &MailMessageRecord,
+) -> Result<bool, DbError> {
+    let res = sqlx::query(
+        r#"
+        INSERT INTO mail_messages (
+          id, item_id, message_id, in_reply_to, references_json, series_version,
+          patch_index, patch_total, from_name, from_addr, to_json, cc_json,
+          subject, body_text, raw_headers_json, sent_at, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ON CONFLICT(item_id, message_id) DO NOTHING
+        "#,
+    )
+    .bind(&msg.id)
+    .bind(&msg.item_id)
+    .bind(&msg.message_id)
+    .bind(&msg.in_reply_to)
+    .bind(&msg.references_json)
+    .bind(msg.series_version)
+    .bind(msg.patch_index)
+    .bind(msg.patch_total)
+    .bind(&msg.from_name)
+    .bind(&msg.from_addr)
+    .bind(&msg.to_json)
+    .bind(&msg.cc_json)
+    .bind(&msg.subject)
+    .bind(&msg.body_text)
+    .bind(&msg.raw_headers_json)
+    .bind(msg.sent_at)
+    .bind(msg.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// Updates `subscriptions.last_synced_at` scoped to `repo_id` inside an active
+/// sync transaction so a mismatched repository cannot advance another repo's cursor.
+pub async fn mark_subscription_synced_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+    subscription_id: &str,
+    synced_at: i64,
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
+        r#"
+        UPDATE subscriptions
+        SET last_synced_at = ?1, updated_at = ?1
+        WHERE id = ?2 AND repo_id = ?3
+        "#,
+    )
+    .bind(synced_at)
+    .bind(subscription_id)
+    .bind(repo_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 pub async fn get_item(pool: &SqlitePool, item_id: &str) -> Result<Option<ItemRecord>, DbError> {

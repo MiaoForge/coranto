@@ -5,7 +5,8 @@ use ts_rs::{Config, TS};
 
 use crate::{
     ApiErrorBody, AuditEventKind, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth,
-    DaemonInfo, ItemRole, ProtocolKind, SessionInfo, TriageState, WsClientMessage, WsServerEvent,
+    DaemonInfo, FileLineRef, ItemRole, MailTrailer, ProtocolKind, SessionInfo, TriageState,
+    WsClientMessage, WsServerEvent,
 };
 
 fn export_dir() -> PathBuf {
@@ -37,7 +38,9 @@ fn export_ts_bindings() {
         ("CreateSessionRequest", CreateSessionRequest::export_all),
         ("DaemonHealth", DaemonHealth::export_all),
         ("DaemonInfo", DaemonInfo::export_all),
+        ("FileLineRef", FileLineRef::export_all),
         ("ItemRole", ItemRole::export_all),
+        ("MailTrailer", MailTrailer::export_all),
         ("ProtocolKind", ProtocolKind::export_all),
         ("SessionInfo", SessionInfo::export_all),
         ("TriageState", TriageState::export_all),
