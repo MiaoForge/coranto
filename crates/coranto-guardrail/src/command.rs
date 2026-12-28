@@ -184,9 +184,19 @@ fn inspect_cd(
             i += 1;
             break;
         }
-        if matches!(arg.as_str(), "-L" | "-P" | "-e" | "-@") {
+        if matches!(arg.as_str(), "-L" | "-P") {
             i += 1;
             continue;
+        }
+        if arg == "-" {
+            break;
+        }
+        if arg.starts_with('-') {
+            return Err(forbidden(
+                raw_display,
+                &format!("cd {arg}"),
+                &format!("unsupported `cd` option `{arg}` is forbidden for agents"),
+            ));
         }
         break;
     }
@@ -198,6 +208,13 @@ fn inspect_cd(
             reason: format!("`cd` without an explicit in-worktree directory in `{raw_display}`"),
         });
     };
+    if args.len() > i + 1 {
+        return Err(forbidden(
+            raw_display,
+            "cd extra operands",
+            "passing multiple positional operands to `cd` is forbidden for agents",
+        ));
+    }
     if target == "-" {
         return Err(GuardrailViolation::PathEscape {
             requested: target.clone(),
@@ -206,7 +223,111 @@ fn inspect_cd(
             reason: "`cd -` target cannot be proven confined to the active worktree".to_owned(),
         });
     }
-    check_flag_dir(canonical_worktree, current_cwd, target, "cd")
+    if target.is_empty() {
+        return Err(GuardrailViolation::PathEscape {
+            requested: String::new(),
+            resolved: String::new(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: "empty `cd` target is not allowed".to_owned(),
+        });
+    }
+
+    // Walk every component lexically BEFORE collapsing `..` and reject any
+    // symlink encountered so Bash's logical `$PWD` and physical cwd never diverge.
+    let target_path = Path::new(target);
+    let mut walk = if target_path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        current_cwd.to_path_buf()
+    };
+    let mut saw_missing = false;
+    for comp in target_path.components() {
+        match comp {
+            std::path::Component::RootDir => {
+                walk = PathBuf::from("/");
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if walk != Path::new("/") {
+                    walk.pop();
+                }
+            }
+            std::path::Component::Normal(seg) => {
+                walk.push(seg);
+                if !saw_missing {
+                    match std::fs::symlink_metadata(&walk) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(GuardrailViolation::PathEscape {
+                                requested: target.clone(),
+                                resolved: walk.display().to_string(),
+                                worktree: canonical_worktree.display().to_string(),
+                                reason: format!(
+                                    "`cd` traversing symlink `{}` in `{raw_display}` is forbidden because logical and physical cwd diverge",
+                                    walk.display()
+                                ),
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            saw_missing = true;
+                        }
+                        Err(err) => {
+                            return Err(GuardrailViolation::PathEscape {
+                                requested: target.clone(),
+                                resolved: walk.display().to_string(),
+                                worktree: canonical_worktree.display().to_string(),
+                                reason: format!(
+                                    "failed to inspect directory component `{}` in `cd`: {err}",
+                                    walk.display()
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            std::path::Component::Prefix(_) => {
+                walk.push(comp.as_os_str());
+            }
+        }
+    }
+
+    let lexical_dest = walk;
+    let resolved = check_flag_dir(canonical_worktree, current_cwd, target, "cd")?;
+    if lexical_dest != resolved {
+        return Err(GuardrailViolation::PathEscape {
+            requested: target.clone(),
+            resolved: resolved.display().to_string(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: format!(
+                "`cd` logical destination `{}` differs from physical destination `{}`",
+                lexical_dest.display(),
+                resolved.display()
+            ),
+        });
+    }
+    if let Ok(physical_dest) = std::fs::canonicalize(&lexical_dest) {
+        if physical_dest != lexical_dest {
+            return Err(GuardrailViolation::PathEscape {
+                requested: target.clone(),
+                resolved: physical_dest.display().to_string(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "`cd` logical destination `{}` differs from canonical destination `{}`",
+                    lexical_dest.display(),
+                    physical_dest.display()
+                ),
+            });
+        }
+    }
+    if is_worktree_git_entry(canonical_worktree, &resolved) {
+        return Err(GuardrailViolation::PathEscape {
+            requested: target.clone(),
+            resolved: resolved.display().to_string(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: format!("`cd` into worktree `.git` entry via `{raw_display}` is forbidden"),
+        });
+    }
+    Ok(resolved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4770,7 +4891,8 @@ fn check_dangerous_env(
         match key.as_str() {
             "GIT_CONFIG" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_EXEC_PATH"
             | "GIT_SSH" | "GIT_SSH_COMMAND" | "GIT_ASKPASS" | "SSH_ASKPASS" | "GIT_PAGER"
-            | "PAGER" | "GIT_EDITOR" | "EDITOR" | "VISUAL" | "LESSOPEN" | "LESSCLOSE" => {
+            | "PAGER" | "GIT_EDITOR" | "EDITOR" | "VISUAL" | "LESSOPEN" | "LESSCLOSE"
+            | "CDPATH" => {
                 return Err(forbidden(
                     raw_display,
                     key,

@@ -1605,6 +1605,76 @@ fn gate1_enforces_git_config_allowlist_and_date_path_confinement() {
 }
 
 #[test]
+fn gate1_prevents_logical_cd_symlink_divergence() {
+    let (_tmp, wt, _outside) = setup_worktree();
+    let sub_deep = wt.join("sub").join("deep");
+    fs::create_dir_all(&sub_deep).expect("create sub/deep");
+    fs::write(wt.join("README.md"), "hello\n").expect("write README.md");
+    fs::write(wt.join(".git"), "gitdir: /repo/.git/worktrees/item\n").expect("write .git");
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("sub/deep", wt.join("link")).expect("symlink link");
+        for cmd in [
+            "cd link; cd ..; printf broken > .git",
+            "cd -L link; cd ..; printf broken > .git",
+            "cd -P link; cd ..; cat README.md",
+            "cd link/..; printf broken > .git",
+            "cd -",
+            "cd .git",
+            "cd sub; cd ..; printf broken > .git",
+        ] {
+            let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+            let decision = engine.evaluate(&req);
+            assert!(
+                matches!(
+                    decision,
+                    PermissionDecision::Deny {
+                        violation: GuardrailViolation::PathEscape { .. }
+                    }
+                ),
+                "expected PathEscape for `{cmd}`, got {decision:?}"
+            );
+        }
+    }
+
+    for cmd in [
+        "pushd sub",
+        "popd",
+        "CDPATH=/ cd etc",
+        "cd -e sub",
+        "cd -@ sub",
+        "cd sub extra",
+    ] {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    for cmd in [
+        "cd sub; cd ..; cat README.md",
+        "cd sub/deep; cd ../..; cat README.md",
+        "cd .",
+    ] {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            decision.is_allowed(),
+            "expected safe command `{cmd}` to be allowed, got {decision:?}"
+        );
+    }
+}
+
+#[test]
 fn gate2_blocks_agent_signed_off_by_and_allows_human() {
     let guard = TrailerGuard::new();
     let agent = TrailerActor::Agent {
