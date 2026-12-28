@@ -155,6 +155,9 @@ pub enum AuditEventKind {
     BuildRunStarted,
     BuildRunCompleted,
     BuildRunCancelled,
+    GithubReviewSubmitted,
+    GithubReviewFailed,
+    GithubReviewRejected,
 }
 
 impl AuditEventKind {
@@ -175,6 +178,9 @@ impl AuditEventKind {
             Self::BuildRunStarted => "build_run_started",
             Self::BuildRunCompleted => "build_run_completed",
             Self::BuildRunCancelled => "build_run_cancelled",
+            Self::GithubReviewSubmitted => "github_review_submitted",
+            Self::GithubReviewFailed => "github_review_failed",
+            Self::GithubReviewRejected => "github_review_rejected",
         }
     }
 }
@@ -205,6 +211,9 @@ impl FromStr for AuditEventKind {
             "build_run_started" => Ok(Self::BuildRunStarted),
             "build_run_completed" => Ok(Self::BuildRunCompleted),
             "build_run_cancelled" => Ok(Self::BuildRunCancelled),
+            "github_review_submitted" => Ok(Self::GithubReviewSubmitted),
+            "github_review_failed" => Ok(Self::GithubReviewFailed),
+            "github_review_rejected" => Ok(Self::GithubReviewRejected),
             other => Err(format!("unknown audit event kind `{other}`")),
         }
     }

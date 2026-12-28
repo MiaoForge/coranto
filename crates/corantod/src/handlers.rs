@@ -1196,7 +1196,7 @@ pub async fn delete_repo_handler(
         return Err(HttpError::conflict(
             "repo_has_local_state",
             format!(
-                "refusing to delete repository `{repo_id}` because it has drafts, viewed states, triage overrides, build recipes, or verification runs"
+                "refusing to delete repository `{repo_id}` because it has drafts, viewed states, triage overrides, build recipes, verification runs, or persisted GitHub review submissions"
             ),
         ));
     }

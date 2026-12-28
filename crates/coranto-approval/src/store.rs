@@ -1,7 +1,7 @@
 use coranto_core::{AuditEventKind, OutboundActionKind, OutboundPayloadDto, ProtocolKind};
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::{sha256_hex, Database, DbError, NewAuditLogEntry};
-use sqlx::{Connection, Row};
+use sqlx::{Connection, Row, Sqlite, Transaction};
 use subtle::ConstantTimeEq;
 
 use crate::canonical::canonical_payload_sha256;
@@ -147,6 +147,72 @@ impl ApprovalTokenStore {
         })
     }
 
+    /// Read-only preflight check validating that `raw_token` exists, has not
+    /// been consumed or expired, and matches `payload`, `expected_action_kind`,
+    /// and (when provided) `expected_item_id`.
+    ///
+    /// Does not consume the token; the authoritative single-use transition
+    /// still happens inside a `BEGIN IMMEDIATE` transaction via
+    /// [`consume_token_and_audit_tx`].
+    pub async fn verify_token_unconsumed(
+        &self,
+        raw_token: &str,
+        payload: &OutboundPayloadDto,
+        now_unix_secs: i64,
+        expected_item_id: Option<&str>,
+    ) -> Result<String, ApprovalError> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Err(ApprovalError::MissingToken);
+        }
+
+        let token_hash = sha256_hex(trimmed);
+        let payload_sha256 = canonical_payload_sha256(payload);
+        let action_kind = payload.action_kind();
+
+        let existing = sqlx::query(
+            r#"
+            SELECT id, item_id, action_kind, payload_sha256, expires_at, consumed_at
+            FROM approval_tokens
+            WHERE token_hash = ?1
+            "#,
+        )
+        .bind(&token_hash)
+        .fetch_optional(self.db.pool())
+        .await
+        .map_err(DbError::from)?;
+
+        let Some(row) = existing else {
+            return Err(ApprovalError::InvalidToken);
+        };
+
+        let token_id: String = row.try_get("id").map_err(DbError::from)?;
+        let stored_consumed: Option<i64> = row.try_get("consumed_at").map_err(DbError::from)?;
+        let stored_sha: String = row.try_get("payload_sha256").map_err(DbError::from)?;
+        let stored_action: String = row.try_get("action_kind").map_err(DbError::from)?;
+        let stored_item_id: Option<String> = row.try_get("item_id").map_err(DbError::from)?;
+        let stored_expires: i64 = row.try_get("expires_at").map_err(DbError::from)?;
+
+        if stored_consumed.is_some() {
+            return Err(ApprovalError::AlreadyConsumed);
+        }
+        if stored_action != action_kind.as_str() {
+            return Err(ApprovalError::PayloadMismatch);
+        }
+        if let Some(expected_item) = expected_item_id {
+            if stored_item_id.as_deref() != Some(expected_item) {
+                return Err(ApprovalError::PayloadMismatch);
+            }
+        }
+        if !bool::from(stored_sha.as_bytes().ct_eq(payload_sha256.as_bytes())) {
+            return Err(ApprovalError::PayloadMismatch);
+        }
+        if stored_expires <= now_unix_secs {
+            return Err(ApprovalError::ExpiredToken);
+        }
+        Ok(token_id)
+    }
+
     /// Atomically consumes a single-use approval token matching `payload` and
     /// appends an immutable `outbound_send_approved` entry to `audit_log`.
     ///
@@ -161,125 +227,186 @@ impl ApprovalTokenStore {
         actor: &str,
         extra_audit: serde_json::Value,
     ) -> Result<ConsumedApproval, ApprovalError> {
-        let trimmed = raw_token.trim();
-        if trimmed.is_empty() {
-            return Err(ApprovalError::MissingToken);
-        }
-
-        let token_hash = sha256_hex(trimmed);
-        let payload_sha256 = canonical_payload_sha256(payload);
-        let protocol = payload.protocol();
-        let action_kind = payload.action_kind();
-
         let mut conn = self.db.pool().acquire().await.map_err(DbError::from)?;
         let mut tx = conn
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(DbError::from)?;
 
-        let update_res = sqlx::query(
+        let consumed = match consume_token_and_audit_tx(
+            &mut tx,
+            raw_token,
+            payload,
+            None,
+            now_unix_secs,
+            actor,
+            extra_audit,
+        )
+        .await
+        {
+            Ok(consumed) => consumed,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+
+        tx.commit().await.map_err(DbError::from)?;
+        Ok(consumed)
+    }
+}
+
+/// Transactional single-use approval token consumption helper.
+///
+/// Must be called inside a `BEGIN IMMEDIATE` transaction so concurrent callers
+/// serialize cleanly and atomic side-effect rows (such as outbound submission
+/// records) can be inserted in the exact same SQLite commit.
+pub async fn consume_token_and_audit_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    raw_token: &str,
+    payload: &OutboundPayloadDto,
+    expected_item_id: Option<&str>,
+    now_unix_secs: i64,
+    actor: &str,
+    extra_audit: serde_json::Value,
+) -> Result<ConsumedApproval, ApprovalError> {
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() {
+        return Err(ApprovalError::MissingToken);
+    }
+
+    let token_hash = sha256_hex(trimmed);
+    let payload_sha256 = canonical_payload_sha256(payload);
+    let protocol = payload.protocol();
+    let action_kind = payload.action_kind();
+
+    let update_res = match expected_item_id {
+        Some(item_id) => sqlx::query(
             r#"
-            UPDATE approval_tokens
-            SET consumed_at = ?1
-            WHERE token_hash = ?2
-              AND payload_sha256 = ?3
-              AND consumed_at IS NULL
-              AND expires_at > ?1
-            "#,
+                UPDATE approval_tokens
+                SET consumed_at = ?1
+                WHERE token_hash = ?2
+                  AND payload_sha256 = ?3
+                  AND action_kind = ?4
+                  AND item_id = ?5
+                  AND consumed_at IS NULL
+                  AND expires_at > ?1
+                "#,
         )
         .bind(now_unix_secs)
         .bind(&token_hash)
         .bind(&payload_sha256)
-        .execute(&mut *tx)
+        .bind(action_kind.as_str())
+        .bind(item_id)
+        .execute(&mut **tx)
         .await
-        .map_err(DbError::from)?;
-
-        if update_res.rows_affected() == 0 {
-            let existing = sqlx::query(
-                r#"
-                SELECT payload_sha256, expires_at, consumed_at
-                FROM approval_tokens
-                WHERE token_hash = ?1
-                "#,
-            )
-            .bind(&token_hash)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(DbError::from)?;
-
-            let err = match existing {
-                None => ApprovalError::InvalidToken,
-                Some(row) => {
-                    let stored_consumed: Option<i64> =
-                        row.try_get("consumed_at").map_err(DbError::from)?;
-                    let stored_sha: String =
-                        row.try_get("payload_sha256").map_err(DbError::from)?;
-                    let stored_expires: i64 = row.try_get("expires_at").map_err(DbError::from)?;
-
-                    if stored_consumed.is_some() {
-                        ApprovalError::AlreadyConsumed
-                    } else if !bool::from(stored_sha.as_bytes().ct_eq(payload_sha256.as_bytes())) {
-                        ApprovalError::PayloadMismatch
-                    } else if stored_expires <= now_unix_secs {
-                        ApprovalError::ExpiredToken
-                    } else {
-                        ApprovalError::InvalidToken
-                    }
-                }
-            };
-            tx.rollback().await.map_err(DbError::from)?;
-            return Err(err);
-        }
-
-        let meta = sqlx::query(
+        .map_err(DbError::from)?,
+        None => sqlx::query(
             r#"
-            SELECT id, item_id, dry_run_audit_id
+                UPDATE approval_tokens
+                SET consumed_at = ?1
+                WHERE token_hash = ?2
+                  AND payload_sha256 = ?3
+                  AND action_kind = ?4
+                  AND consumed_at IS NULL
+                  AND expires_at > ?1
+                "#,
+        )
+        .bind(now_unix_secs)
+        .bind(&token_hash)
+        .bind(&payload_sha256)
+        .bind(action_kind.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(DbError::from)?,
+    };
+
+    if update_res.rows_affected() == 0 {
+        let existing = sqlx::query(
+            r#"
+            SELECT item_id, action_kind, payload_sha256, expires_at, consumed_at
             FROM approval_tokens
             WHERE token_hash = ?1
             "#,
         )
         .bind(&token_hash)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(DbError::from)?;
 
-        let token_id: String = meta.try_get("id").map_err(DbError::from)?;
-        let item_id: Option<String> = meta.try_get("item_id").map_err(DbError::from)?;
-        let dry_run_audit_id: Option<i64> =
-            meta.try_get("dry_run_audit_id").map_err(DbError::from)?;
+        let err = match existing {
+            None => ApprovalError::InvalidToken,
+            Some(row) => {
+                let stored_consumed: Option<i64> =
+                    row.try_get("consumed_at").map_err(DbError::from)?;
+                let stored_sha: String = row.try_get("payload_sha256").map_err(DbError::from)?;
+                let stored_action: String = row.try_get("action_kind").map_err(DbError::from)?;
+                let stored_item_id: Option<String> =
+                    row.try_get("item_id").map_err(DbError::from)?;
+                let stored_expires: i64 = row.try_get("expires_at").map_err(DbError::from)?;
 
-        let audit_payload = serde_json::to_string(&serde_json::json!({
-            "token_id": token_id,
-            "protocol": protocol,
-            "action_kind": action_kind,
-            "payload_sha256": payload_sha256,
-            "consumed_at": now_unix_secs,
-            "dry_run_audit_id": dry_run_audit_id,
-            "extra": extra_audit,
-        }))?;
-        let audit_id = append_audit_log_tx(
-            &mut tx,
-            &NewAuditLogEntry {
-                created_at: now_unix_secs,
-                actor: actor.to_owned(),
-                event_type: AuditEventKind::OutboundSendApproved,
-                item_id,
-                payload_json: audit_payload,
-            },
-        )
-        .await?;
-
-        tx.commit().await.map_err(DbError::from)?;
-
-        Ok(ConsumedApproval {
-            token_id,
-            audit_id,
-            protocol,
-            action_kind,
-            payload_sha256,
-            consumed_at: now_unix_secs,
-        })
+                if stored_consumed.is_some() {
+                    ApprovalError::AlreadyConsumed
+                } else if stored_action != action_kind.as_str()
+                    || expected_item_id.is_some_and(|exp| stored_item_id.as_deref() != Some(exp))
+                    || !bool::from(stored_sha.as_bytes().ct_eq(payload_sha256.as_bytes()))
+                {
+                    ApprovalError::PayloadMismatch
+                } else if stored_expires <= now_unix_secs {
+                    ApprovalError::ExpiredToken
+                } else {
+                    ApprovalError::InvalidToken
+                }
+            }
+        };
+        return Err(err);
     }
+
+    let meta = sqlx::query(
+        r#"
+        SELECT id, item_id, dry_run_audit_id
+        FROM approval_tokens
+        WHERE token_hash = ?1
+        "#,
+    )
+    .bind(&token_hash)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(DbError::from)?;
+
+    let token_id: String = meta.try_get("id").map_err(DbError::from)?;
+    let item_id: Option<String> = meta.try_get("item_id").map_err(DbError::from)?;
+    let dry_run_audit_id: Option<i64> = meta.try_get("dry_run_audit_id").map_err(DbError::from)?;
+
+    let audit_payload = serde_json::to_string(&serde_json::json!({
+        "token_id": token_id,
+        "protocol": protocol,
+        "action_kind": action_kind,
+        "payload_sha256": payload_sha256,
+        "consumed_at": now_unix_secs,
+        "dry_run_audit_id": dry_run_audit_id,
+        "extra": extra_audit,
+    }))?;
+    let audit_id = append_audit_log_tx(
+        tx,
+        &NewAuditLogEntry {
+            created_at: now_unix_secs,
+            actor: actor.to_owned(),
+            event_type: AuditEventKind::OutboundSendApproved,
+            item_id,
+            payload_json: audit_payload,
+        },
+    )
+    .await?;
+
+    Ok(ConsumedApproval {
+        token_id,
+        audit_id,
+        protocol,
+        action_kind,
+        payload_sha256,
+        consumed_at: now_unix_secs,
+    })
 }
 
 fn generate_random_hex_token() -> Result<String, ApprovalError> {

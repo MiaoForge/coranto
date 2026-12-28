@@ -162,7 +162,12 @@ async fn forward_migration_0001_to_0006_preserves_state_and_enforces_build_const
             .fetch_all(db.pool())
             .await
             .expect("query versions");
-    assert_eq!(versions, vec![1, 2, 3, 4, 5, 6]);
+    for expected in [1i64, 2, 3, 4, 5, 6] {
+        assert!(
+            versions.contains(&expected),
+            "expected migration {expected} in applied versions {versions:?}"
+        );
+    }
 
     let fk_check: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
         .fetch_all(db.pool())

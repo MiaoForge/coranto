@@ -7,6 +7,7 @@ use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub mod build;
 pub mod error;
+pub mod github_review;
 pub mod inbox;
 pub mod models;
 pub mod search;
@@ -16,10 +17,10 @@ pub mod worktree;
 pub use error::DbError;
 pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow};
 pub use models::{
-    AuditLogRecord, BuildRecipeRecord, DraftRecord, FileViewedStateRecord, ItemRecord,
-    MailMessageRecord, NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord,
-    PrDiffRecord, PrRecord, RepositoryRecord, SearchHit, SubscriptionRecord, VerificationRunRecord,
-    VerificationRunStepRecord, WorktreeRecord,
+    AuditLogRecord, BuildRecipeRecord, DraftRecord, FileViewedStateRecord,
+    GithubReviewSubmissionRecord, ItemRecord, MailMessageRecord, NewAuditLogEntry, PrCheckRecord,
+    PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord, RepositoryRecord, SearchHit,
+    SubscriptionRecord, VerificationRunRecord, VerificationRunStepRecord, WorktreeRecord,
 };
 pub use search::sanitize_fts_query;
 pub use store::{sha256_bytes_hex, sha256_hex};
@@ -317,6 +318,27 @@ impl Database {
         run_id: &str,
     ) -> Result<Vec<VerificationRunStepRecord>, DbError> {
         build::list_verification_run_steps(&self.pool, run_id).await
+    }
+
+    pub async fn list_github_review_submissions(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<GithubReviewSubmissionRecord>, DbError> {
+        github_review::list_submissions_for_item(&self.pool, item_id).await
+    }
+
+    pub async fn get_github_review_submission(
+        &self,
+        id: &str,
+    ) -> Result<Option<GithubReviewSubmissionRecord>, DbError> {
+        github_review::get_submission(&self.pool, id).await
+    }
+
+    pub async fn find_blocking_github_review_submission(
+        &self,
+        payload_sha256: &str,
+    ) -> Result<Option<GithubReviewSubmissionRecord>, DbError> {
+        github_review::find_blocking_submission_by_sha(&self.pool, payload_sha256).await
     }
 
     pub async fn save_draft_with_audit(

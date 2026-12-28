@@ -18,6 +18,7 @@ use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
 use coranto_db::{default_db_path, Database};
+use coranto_outbound_github::{GithubReviewSubmitConfig, GithubReviewSubmitter};
 use coranto_pty::{PtyConfig, PtyManager};
 use coranto_worktree::{
     default_worktree_root, ActiveWorktreeLeases, WorktreeConfig, WorktreeManager,
@@ -53,6 +54,9 @@ use crate::handlers_diff::{
 };
 use crate::handlers_discussion::get_item_discussion_handler;
 use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handler};
+use crate::handlers_outbound_github::{
+    list_github_review_submissions_handler, submit_github_pr_review_handler,
+};
 use crate::handlers_worktree::{
     delete_worktree_handler, list_worktrees_handler, prepare_worktree_handler,
 };
@@ -87,6 +91,7 @@ pub struct AppState {
     pub pty_manager: PtyManager,
     pub builds: ActiveBuildRegistry,
     pub build_tasks: BuildTaskTracker,
+    pub github_review_submitter: GithubReviewSubmitter,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
@@ -225,11 +230,19 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let sync = SyncManager::new(SyncCliPaths {
         lei_bin: config.lei_bin,
         b4_bin: config.b4_bin,
-        gh_bin: config.gh_bin,
+        gh_bin: config.gh_bin.clone(),
         timeout: config.cli_timeout,
         github_logins: config.github_logins,
         mail_addresses: config.mail_addresses,
     });
+    let github_review_submitter = GithubReviewSubmitter::new(
+        GithubReviewSubmitConfig {
+            gh_bin: config.gh_bin,
+            timeout: config.cli_timeout,
+            check_live_head_sha: true,
+        },
+        cli_runner.clone(),
+    );
 
     let worktree_root = match config.worktree_root {
         Some(path) => path,
@@ -265,6 +278,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         pty_manager: pty_manager.clone(),
         builds,
         build_tasks: build_tasks.clone(),
+        github_review_submitter,
     };
 
     let router = build_router(state);
@@ -417,6 +431,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/worktrees/:worktree_id", delete(delete_worktree_handler))
         .route("/outbound/dry-run", post(outbound_dry_run_handler))
         .route("/outbound/approve", post(outbound_approve_handler))
+        .route(
+            "/outbound/github/review",
+            post(submit_github_pr_review_handler),
+        )
+        .route(
+            "/items/:item_id/outbound/github/submissions",
+            get(list_github_review_submissions_handler),
+        )
         .route("/export", get(export_state_handler))
         .route("/pty/ws", get(pty_ws_handler))
         .route("/ws", get(ws_handler))

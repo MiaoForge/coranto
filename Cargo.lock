@@ -421,6 +421,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "coranto-outbound-github"
+version = "0.1.0"
+dependencies = [
+ "coranto-approval",
+ "coranto-cli",
+ "coranto-core",
+ "coranto-db",
+ "coranto-github",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.27",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "coranto-pty"
 version = "0.1.0"
 dependencies = [
@@ -472,6 +492,7 @@ dependencies = [
  "coranto-db",
  "coranto-github",
  "coranto-mail",
+ "coranto-outbound-github",
  "coranto-pty",
  "coranto-worktree",
  "futures-util",

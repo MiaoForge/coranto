@@ -23,6 +23,7 @@ coranto-core = { path = "../coranto-core" }
 coranto-db = { path = "../coranto-db" }
 coranto-github = { path = "../coranto-github" }
 coranto-mail = { path = "../coranto-mail" }
+coranto-outbound-github = { path = "../coranto-outbound-github" }
 coranto-pty = { path = "../coranto-pty" }
 coranto-worktree = { path = "../coranto-worktree" }
 getrandom.workspace = true

@@ -96,6 +96,14 @@ impl HttpError {
             message: message.into(),
         }
     }
+
+    pub fn with_status(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
 }
 
 impl IntoResponse for HttpError {
