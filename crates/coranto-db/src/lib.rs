@@ -12,7 +12,7 @@ pub mod search;
 pub mod store;
 
 pub use error::DbError;
-pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow};
+pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow};
 pub use models::{
     AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
     NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
@@ -244,6 +244,10 @@ impl Database {
         head_sha: &str,
     ) -> Result<Option<PrDiffRecord>, DbError> {
         store::get_pr_diff(&self.pool, item_id, head_sha).await
+    }
+
+    pub async fn list_pr_diff_metas(&self, item_id: &str) -> Result<Vec<PrDiffMetaRow>, DbError> {
+        inbox::list_pr_diff_metas(&self.pool, item_id).await
     }
 
     pub async fn get_draft(&self, draft_id: &str) -> Result<Option<DraftRecord>, DbError> {

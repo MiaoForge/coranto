@@ -851,6 +851,45 @@ fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams
     }
 }
 
+/// Lightweight metadata row for stored GitHub PR diffs (omits `raw_diff` body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDiffMetaRow {
+    pub item_id: String,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub base_ref: String,
+    pub updated_at: i64,
+}
+
+pub async fn list_pr_diff_metas(
+    pool: &SqlitePool,
+    item_id: &str,
+) -> Result<Vec<PrDiffMetaRow>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT item_id, head_sha, base_sha, base_ref, updated_at
+        FROM pr_diffs
+        WHERE item_id = ?1
+        ORDER BY updated_at ASC, head_sha ASC
+        "#,
+    )
+    .bind(item_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(PrDiffMetaRow {
+            item_id: row.try_get("item_id")?,
+            head_sha: row.try_get("head_sha")?,
+            base_sha: row.try_get("base_sha")?,
+            base_ref: row.try_get("base_ref")?,
+            updated_at: row.try_get("updated_at")?,
+        });
+    }
+    Ok(out)
+}
+
 fn non_neg_u64(v: i64) -> u64 {
     u64::try_from(v.max(0)).unwrap_or(0)
 }

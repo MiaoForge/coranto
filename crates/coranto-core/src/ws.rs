@@ -45,6 +45,15 @@ pub enum WsServerEvent {
         #[ts(type = "number")]
         updated_at: i64,
     },
+    FileViewedUpdated {
+        item_id: String,
+        repo_id: String,
+        revision: String,
+        file_path: String,
+        viewed: bool,
+        #[ts(type = "number")]
+        updated_at: i64,
+    },
     RepoUpdated {
         repo_id: String,
         action: String,

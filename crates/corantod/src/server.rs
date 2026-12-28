@@ -9,7 +9,7 @@ use axum::http::header::{ACCEPT, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post};
+use axum::routing::{any, get, patch, post, put};
 use axum::{Json, Router};
 use coranto_cli::CliRunner;
 use coranto_core::{
@@ -36,6 +36,10 @@ use crate::handlers::{
     sync_subscription_handler, update_item_role_handler, update_repo_handler,
     update_subscription_handler,
 };
+use crate::handlers_diff::{
+    get_diff_context_handler, get_item_diff_handler, get_range_diff_handler,
+    set_file_viewed_handler,
+};
 use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
 use crate::session::{
     constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now, SessionStore,
@@ -56,6 +60,8 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
+    pub git_bin: PathBuf,
+    pub cli_timeout: Duration,
     pub db: Database,
     pub events: EventBus,
     pub sync: SyncManager,
@@ -195,6 +201,8 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sessions: SessionStore::new(),
         shutdown: shutdown.clone(),
         cli_runner: cli_runner.clone(),
+        git_bin: config.git_bin,
+        cli_timeout: config.cli_timeout,
         db: db.clone(),
         events,
         sync,
@@ -314,6 +322,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/items/:item_id/checklist", get(get_item_checklist_handler))
         .route("/items/:item_id/triage", post(mutate_triage_handler))
         .route("/items/:item_id/role", patch(update_item_role_handler))
+        .route("/items/:item_id/diff", get(get_item_diff_handler))
+        .route(
+            "/items/:item_id/diff/context",
+            get(get_diff_context_handler),
+        )
+        .route("/items/:item_id/range-diff", get(get_range_diff_handler))
+        .route("/items/:item_id/viewed", put(set_file_viewed_handler))
         .route("/export", get(export_state_handler))
         .route("/ws", get(ws_handler))
         .fallback(api_not_found_handler);

@@ -42,6 +42,8 @@ pub struct DaemonConfig {
     pub b4_bin: PathBuf,
     /// Injectable `gh` binary path for read-only GitHub PR sync.
     pub gh_bin: PathBuf,
+    /// Injectable `git` binary path for read-only context expansion and range-diff.
+    pub git_bin: PathBuf,
     /// Per-command timeout for read-only sync CLI invocations.
     pub cli_timeout: Duration,
     /// Optional GitHub logins treated as the local user so synced PRs default to `Authored`.
@@ -64,6 +66,7 @@ impl Default for DaemonConfig {
             lei_bin: PathBuf::from("lei"),
             b4_bin: PathBuf::from("b4"),
             gh_bin: PathBuf::from("gh"),
+            git_bin: PathBuf::from("git"),
             cli_timeout: DEFAULT_CLI_TIMEOUT,
             github_logins: Vec::new(),
             mail_addresses: Vec::new(),
