@@ -492,6 +492,11 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "node script.js",
         "node script.js -e ok",
         "perl -i.bak script.pl",
+        "cargo test > out.log 2>&1",
+        "cat < Cargo.toml",
+        "git status >/dev/null 2>&1",
+        "echo '$HOME'",
+        "echo $HOME",
         "bash --rcfile /dev/null -c \"cargo test\"",
         "git config --get user.name",
         "git config --list",
@@ -578,6 +583,19 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git revert -sS HEAD",
         "git am -s -S patch.mbox",
         "git am -sS patch.mbox",
+        // Codex PR #50 P1 findings: unresolved shell/command/parameter expansions
+        "git $(printf push)",
+        "action=push; git $action",
+        "action=push; git ${action}",
+        "CMD=git; $CMD push",
+        "$(echo git) push",
+        "git `printf push`",
+        "b4 $cmd",
+        "gh $cmd",
+        "sh -c \"$var\"",
+        "eval \"$var\"",
+        "cd $dir",
+        "git -C $dir status",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -598,6 +616,19 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         format!("sudo -R {} git status", outside.display()),
         format!("sudo --chroot={} git status", outside.display()),
         format!("git config -f{} --get user.name", outside.display()),
+        // Codex PR #50 P1 findings: redirection target confinement & .git write protection
+        "cat < /etc/passwd".to_owned(),
+        "printf broken > .git".to_owned(),
+        "echo x >> .git/config".to_owned(),
+        "echo x <> .git".to_owned(),
+        "echo x &> .git".to_owned(),
+        "echo x >| .git".to_owned(),
+        "echo x >& .git".to_owned(),
+        format!("echo x > {}/pwn", outside.display()),
+        format!("echo x 2> {}/err.log", outside.display()),
+        format!("echo x &> {}/all.log", outside.display()),
+        "cat < $SECRET".to_owned(),
+        "echo x > $OUT".to_owned(),
     ];
     for cmd in r2_path_escapes {
         let req =

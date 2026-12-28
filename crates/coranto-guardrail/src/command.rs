@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::error::GuardrailViolation;
-use crate::path::ensure_confined_path;
+use crate::path::{ensure_confined_path, is_worktree_git_entry};
 use crate::trailer::restricted_trailer_key;
 
 const MAX_WRAP_DEPTH: usize = 16;
@@ -81,9 +81,22 @@ fn inspect_shell_string(
     }
 
     for seg in &parsed.segments {
+        // Validate every file redirection target (confinement, .git write protection,
+        // and unresolved expansions) before executing or discarding the redirection.
+        validate_redirections(
+            &seg.redirections,
+            raw_display,
+            canonical_worktree,
+            &current_cwd,
+        )?;
+
         if seg.words.is_empty() && seg.env_vars.is_empty() {
             continue;
         }
+
+        // Fail closed on unresolved expansions in executable or security-sensitive
+        // command positions (e.g. `$CMD push`, `git $(printf push)`, `git $action`).
+        validate_segment_expansions(seg, raw_display)?;
 
         // Propagate `export KEY=VALUE` assignments across chained segments.
         if let Some(first) = seg.words.first() {
@@ -976,6 +989,22 @@ fn inspect_env_split_string(
     let mut combined_env = inherited_env.to_vec();
     let mut combined_argv: Vec<String> = Vec::new();
     for seg in &parsed.segments {
+        validate_redirections(
+            &seg.redirections,
+            raw_display,
+            canonical_worktree,
+            effective_cwd,
+        )?;
+        if !seg.words.is_empty() {
+            validate_segment_expansions(seg, raw_display)?;
+        }
+        if seg.word_has_expansion.iter().any(|&flag| flag) {
+            return Err(forbidden(
+                raw_display,
+                "unresolved shell expansion",
+                "unresolved shell expansion inside `env -S` cannot be verified safely",
+            ));
+        }
         combined_env.extend(seg.env_vars.iter().cloned());
         combined_argv.extend(seg.words.iter().cloned());
     }
@@ -2344,10 +2373,30 @@ fn forbidden(command: &str, matched_rule: &str, reason: &str) -> GuardrailViolat
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirKind {
+    Read,
+    ReadWrite,
+    Write,
+    HereString,
+    HereDoc,
+    FdDup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShellRedirection {
+    op: String,
+    kind: RedirKind,
+    target: String,
+    has_expansion: bool,
+}
+
 #[derive(Debug, Default)]
 struct ParsedSegment {
     env_vars: Vec<(String, String)>,
     words: Vec<String>,
+    word_has_expansion: Vec<bool>,
+    redirections: Vec<ShellRedirection>,
     piped_in: bool,
     has_stdin_redir: bool,
 }
@@ -2358,63 +2407,255 @@ struct TokenizedShell {
     substitutions: Vec<String>,
 }
 
+fn is_sensitive_command_for_expansion(cmd_name: &str) -> bool {
+    matches!(
+        cmd_name,
+        "git"
+            | "git-commit"
+            | "git-tag"
+            | "git-send-email"
+            | "git-push"
+            | "git-send-pack"
+            | "git-http-push"
+            | "git-imap-send"
+            | "b4"
+            | "gh"
+            | "sendmail"
+            | "msmtp"
+            | "sh"
+            | "bash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "ash"
+            | "busybox"
+            | "eval"
+            | "env"
+            | "exec"
+            | "sudo"
+            | "command"
+            | "nohup"
+            | "setsid"
+            | "time"
+            | "builtin"
+            | "nice"
+            | "stdbuf"
+            | "timeout"
+            | "xargs"
+            | "find"
+            | "cd"
+            | "export"
+            | "perl"
+            | "ruby"
+            | "node"
+            | "nodejs"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+    ) || is_python_binary(cmd_name)
+}
+
+fn validate_segment_expansions(
+    seg: &ParsedSegment,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut cmd_idx = 0usize;
+    while cmd_idx < seg.words.len() && split_env_assignment(&seg.words[cmd_idx]).is_some() {
+        cmd_idx += 1;
+    }
+    let Some(cmd_raw) = seg.words.get(cmd_idx) else {
+        return Ok(());
+    };
+    if seg
+        .word_has_expansion
+        .get(cmd_idx)
+        .copied()
+        .unwrap_or(false)
+    {
+        return Err(forbidden(
+            raw_display,
+            "unresolved shell expansion",
+            "unresolved command or parameter expansion in executable position is forbidden",
+        ));
+    }
+    let cmd_name = executable_basename(cmd_raw);
+    if is_sensitive_command_for_expansion(&cmd_name) {
+        for (idx, has_exp) in seg.word_has_expansion.iter().enumerate().skip(cmd_idx + 1) {
+            if *has_exp {
+                let tok = &seg.words[idx];
+                return Err(forbidden(
+                    raw_display,
+                    "unresolved shell expansion",
+                    &format!(
+                        "unresolved expansion `{tok}` in `{cmd_name}` argument cannot be verified safely"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_redirections(
+    redirections: &[ShellRedirection],
+    raw_display: &str,
+    canonical_worktree: &Path,
+    current_cwd: &Path,
+) -> Result<(), GuardrailViolation> {
+    for redir in redirections {
+        match redir.kind {
+            RedirKind::HereString | RedirKind::HereDoc => continue,
+            RedirKind::FdDup => {
+                // Standard fd duplication (`>&1`, `2>&1`, `>&-`, `<&-`) has no file target.
+                if !redir.has_expansion
+                    && (redir.target == "-" || redir.target.chars().all(|c| c.is_ascii_digit()))
+                {
+                    continue;
+                }
+            }
+            RedirKind::Read | RedirKind::ReadWrite | RedirKind::Write => {}
+        }
+
+        if redir.has_expansion {
+            return Err(GuardrailViolation::PathEscape {
+                requested: redir.target.clone(),
+                resolved: redir.target.clone(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "redirection `{} {}` uses an unresolved expansion in `{raw_display}`",
+                    redir.op, redir.target
+                ),
+            });
+        }
+
+        let is_write = matches!(
+            redir.kind,
+            RedirKind::Write | RedirKind::ReadWrite | RedirKind::FdDup
+        );
+        if matches!(
+            redir.target.as_str(),
+            "/dev/null" | "/dev/stdout" | "/dev/stderr"
+        ) || (!is_write && redir.target == "/dev/stdin")
+        {
+            continue;
+        }
+
+        if redir.target.starts_with('~') {
+            return Err(GuardrailViolation::PathEscape {
+                requested: redir.target.clone(),
+                resolved: redir.target.clone(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "redirection `{} {}` uses unexpanded home path",
+                    redir.op, redir.target
+                ),
+            });
+        }
+
+        let resolved =
+            ensure_confined_path(canonical_worktree, current_cwd, Path::new(&redir.target))?;
+        if is_write && is_worktree_git_entry(canonical_worktree, &resolved) {
+            return Err(GuardrailViolation::PathEscape {
+                requested: redir.target.clone(),
+                resolved: resolved.display().to_string(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "redirection `{} {}` cannot modify worktree `.git` entry",
+                    redir.op, redir.target
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn is_shell_expansion_start(next: Option<char>) -> bool {
+    matches!(
+        next,
+        Some(
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '{' | '?' | '#' | '*' | '@' | '!' | '-' | '(',
+        )
+    )
+}
+
 /// Tokenizes a POSIX-like shell command string into chained command segments
 /// while decoding ANSI-C `$'...'` quotes, extracting `$(...)` and backtick
-/// command substitutions, stripping redirections (including `&>` / `&>>`), and
-/// tracking piped / stdin-redirected segments.
+/// command substitutions, preserving redirection targets (including `&>`, `&>>`,
+/// and `>|`), tracking unresolved shell expansions, and tracking piped /
+/// stdin-redirected segments.
 fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0usize;
     let mut out = TokenizedShell::default();
-    let mut current_words: Vec<String> = Vec::new();
+    let mut current_words: Vec<(String, bool)> = Vec::new();
+    let mut current_redirs: Vec<ShellRedirection> = Vec::new();
     let mut current_word = String::new();
+    let mut current_word_has_exp = false;
     let mut in_word = false;
-    let mut skip_next_redir_target = false;
+    let mut pending_redir: Option<(String, RedirKind)> = None;
     let mut cur_seg_piped_in = false;
     let mut cur_seg_stdin_redir = false;
 
-    let flush_word = |words: &mut Vec<String>,
+    let flush_word = |words: &mut Vec<(String, bool)>,
+                      redirs: &mut Vec<ShellRedirection>,
                       word: &mut String,
+                      has_exp: &mut bool,
                       in_word_flag: &mut bool,
-                      skip_redir: &mut bool| {
+                      pending: &mut Option<(String, RedirKind)>| {
         if *in_word_flag {
-            if *skip_redir {
-                *skip_redir = false;
+            if let Some((op, kind)) = pending.take() {
+                redirs.push(ShellRedirection {
+                    op,
+                    kind,
+                    target: std::mem::take(word),
+                    has_expansion: *has_exp,
+                });
             } else {
-                words.push(std::mem::take(word));
+                words.push((std::mem::take(word), *has_exp));
             }
             word.clear();
+            *has_exp = false;
             *in_word_flag = false;
         }
     };
 
     let flush_segment = |out: &mut TokenizedShell,
-                         words: &mut Vec<String>,
+                         words: &mut Vec<(String, bool)>,
+                         redirs: &mut Vec<ShellRedirection>,
+                         pending: &mut Option<(String, RedirKind)>,
                          piped_in: &mut bool,
                          stdin_redir: &mut bool,
-                         upcoming_piped: bool| {
-        if !words.is_empty() {
+                         upcoming_piped: bool|
+     -> Result<(), String> {
+        if let Some((op, _)) = pending.take() {
+            return Err(format!("redirection `{op}` is missing a target operand"));
+        }
+        if !words.is_empty() || !redirs.is_empty() {
             let mut seg = ParsedSegment {
                 piped_in: *piped_in,
                 has_stdin_redir: *stdin_redir,
+                redirections: std::mem::take(redirs),
                 ..ParsedSegment::default()
             };
             let drained = std::mem::take(words);
             let mut started_cmd = false;
-            for w in drained {
-                if !started_cmd && split_env_assignment(&w).is_some() {
+            for (w, has_exp) in drained {
+                if !started_cmd && !has_exp && split_env_assignment(&w).is_some() {
                     if let Some((k, v)) = split_env_assignment(&w) {
                         seg.env_vars.push((k.to_owned(), v.to_owned()));
                     }
                 } else {
                     started_cmd = true;
                     seg.words.push(w);
+                    seg.word_has_expansion.push(has_exp);
                 }
             }
             out.segments.push(seg);
         }
         *piped_in = upcoming_piped;
         *stdin_redir = false;
+        Ok(())
     };
 
     while i < chars.len() {
@@ -2423,9 +2664,11 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             ' ' | '\t' | '\r' => {
                 flush_word(
                     &mut current_words,
+                    &mut current_redirs,
                     &mut current_word,
+                    &mut current_word_has_exp,
                     &mut in_word,
-                    &mut skip_next_redir_target,
+                    &mut pending_redir,
                 );
                 i += 1;
             }
@@ -2437,18 +2680,21 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             '\n' | ';' => {
                 flush_word(
                     &mut current_words,
+                    &mut current_redirs,
                     &mut current_word,
+                    &mut current_word_has_exp,
                     &mut in_word,
-                    &mut skip_next_redir_target,
+                    &mut pending_redir,
                 );
                 flush_segment(
                     &mut out,
                     &mut current_words,
+                    &mut current_redirs,
+                    &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
                     false,
-                );
-                skip_next_redir_target = false;
+                )?;
                 if ch == ';' && chars.get(i + 1) == Some(&';') {
                     i += 2;
                 } else {
@@ -2458,18 +2704,21 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             '(' | ')' => {
                 flush_word(
                     &mut current_words,
+                    &mut current_redirs,
                     &mut current_word,
+                    &mut current_word_has_exp,
                     &mut in_word,
-                    &mut skip_next_redir_target,
+                    &mut pending_redir,
                 );
                 flush_segment(
                     &mut out,
                     &mut current_words,
+                    &mut current_redirs,
+                    &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
                     false,
-                );
-                skip_next_redir_target = false;
+                )?;
                 i += 1;
             }
             '{' | '}'
@@ -2483,11 +2732,12 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 flush_segment(
                     &mut out,
                     &mut current_words,
+                    &mut current_redirs,
+                    &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
                     false,
-                );
-                skip_next_redir_target = false;
+                )?;
                 i += 1;
             }
             '&' => {
@@ -2495,31 +2745,40 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 if chars.get(i + 1) == Some(&'>') {
                     flush_word(
                         &mut current_words,
+                        &mut current_redirs,
                         &mut current_word,
+                        &mut current_word_has_exp,
                         &mut in_word,
-                        &mut skip_next_redir_target,
+                        &mut pending_redir,
                     );
+                    if pending_redir.is_some() {
+                        return Err("unexpected redirection operator `&>`".to_owned());
+                    }
                     if chars.get(i + 2) == Some(&'>') {
+                        pending_redir = Some(("&>>".to_owned(), RedirKind::Write));
                         i += 3;
                     } else {
+                        pending_redir = Some(("&>".to_owned(), RedirKind::Write));
                         i += 2;
                     }
-                    skip_next_redir_target = true;
                 } else {
                     flush_word(
                         &mut current_words,
+                        &mut current_redirs,
                         &mut current_word,
+                        &mut current_word_has_exp,
                         &mut in_word,
-                        &mut skip_next_redir_target,
+                        &mut pending_redir,
                     );
                     flush_segment(
                         &mut out,
                         &mut current_words,
+                        &mut current_redirs,
+                        &mut pending_redir,
                         &mut cur_seg_piped_in,
                         &mut cur_seg_stdin_redir,
                         false,
-                    );
-                    skip_next_redir_target = false;
+                    )?;
                     if chars.get(i + 1) == Some(&'&') {
                         i += 2;
                     } else {
@@ -2530,19 +2789,22 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             '|' => {
                 flush_word(
                     &mut current_words,
+                    &mut current_redirs,
                     &mut current_word,
+                    &mut current_word_has_exp,
                     &mut in_word,
-                    &mut skip_next_redir_target,
+                    &mut pending_redir,
                 );
                 let is_pipe = chars.get(i + 1) != Some(&'|');
                 flush_segment(
                     &mut out,
                     &mut current_words,
+                    &mut current_redirs,
+                    &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
                     is_pipe,
-                );
-                skip_next_redir_target = false;
+                )?;
                 if matches!(chars.get(i + 1), Some('|' | '&')) {
                     i += 2;
                 } else {
@@ -2552,6 +2814,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             '>' | '<' => {
                 if in_word
                     && !current_word.is_empty()
+                    && !current_word_has_exp
                     && current_word.chars().all(|c| c.is_ascii_digit())
                 {
                     current_word.clear();
@@ -2559,29 +2822,48 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 } else {
                     flush_word(
                         &mut current_words,
+                        &mut current_redirs,
                         &mut current_word,
+                        &mut current_word_has_exp,
                         &mut in_word,
-                        &mut skip_next_redir_target,
+                        &mut pending_redir,
                     );
+                }
+                if pending_redir.is_some() {
+                    return Err(format!("unexpected redirection operator `{ch}`"));
                 }
                 if ch == '<' {
                     cur_seg_stdin_redir = true;
                 }
                 if ch == '<' && chars.get(i + 1) == Some(&'<') {
                     if chars.get(i + 2) == Some(&'<') {
+                        pending_redir = Some(("<<<".to_owned(), RedirKind::HereString));
                         i += 3;
                     } else {
+                        pending_redir = Some(("<<".to_owned(), RedirKind::HereDoc));
                         i += 2;
                     }
-                } else if (ch == '>' && chars.get(i + 1) == Some(&'>'))
-                    || matches!(chars.get(i + 1), Some('&'))
-                    || (ch == '<' && chars.get(i + 1) == Some(&'>'))
-                {
+                } else if ch == '>' && chars.get(i + 1) == Some(&'>') {
+                    pending_redir = Some((">>".to_owned(), RedirKind::Write));
+                    i += 2;
+                } else if ch == '>' && chars.get(i + 1) == Some(&'|') {
+                    pending_redir = Some((">|".to_owned(), RedirKind::Write));
+                    i += 2;
+                } else if chars.get(i + 1) == Some(&'&') {
+                    pending_redir = Some((format!("{ch}&"), RedirKind::FdDup));
+                    i += 2;
+                } else if ch == '<' && chars.get(i + 1) == Some(&'>') {
+                    pending_redir = Some(("<>".to_owned(), RedirKind::ReadWrite));
                     i += 2;
                 } else {
+                    let kind = if ch == '<' {
+                        RedirKind::Read
+                    } else {
+                        RedirKind::Write
+                    };
+                    pending_redir = Some((ch.to_string(), kind));
                     i += 1;
                 }
-                skip_next_redir_target = true;
             }
             '$' if chars.get(i + 1) == Some(&'\'') => {
                 in_word = true;
@@ -2636,12 +2918,19 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                             let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
                             out.substitutions.push(sub);
                             current_word.push_str("$(...)");
+                            current_word_has_exp = true;
                             i = next_idx;
+                        }
+                        '$' if is_shell_expansion_start(chars.get(i + 1).copied()) => {
+                            current_word.push('$');
+                            current_word_has_exp = true;
+                            i += 1;
                         }
                         '`' => {
                             let (sub, next_idx) = extract_backtick(&chars, i)?;
                             out.substitutions.push(sub);
                             current_word.push_str("`...`");
+                            current_word_has_exp = true;
                             i = next_idx;
                         }
                         other => {
@@ -2671,13 +2960,21 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
                 out.substitutions.push(sub);
                 current_word.push_str("$(...)");
+                current_word_has_exp = true;
                 i = next_idx;
+            }
+            '$' if is_shell_expansion_start(chars.get(i + 1).copied()) => {
+                in_word = true;
+                current_word.push('$');
+                current_word_has_exp = true;
+                i += 1;
             }
             '`' => {
                 in_word = true;
                 let (sub, next_idx) = extract_backtick(&chars, i)?;
                 out.substitutions.push(sub);
                 current_word.push_str("`...`");
+                current_word_has_exp = true;
                 i = next_idx;
             }
             other => {
@@ -2690,17 +2987,21 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
 
     flush_word(
         &mut current_words,
+        &mut current_redirs,
         &mut current_word,
+        &mut current_word_has_exp,
         &mut in_word,
-        &mut skip_next_redir_target,
+        &mut pending_redir,
     );
     flush_segment(
         &mut out,
         &mut current_words,
+        &mut current_redirs,
+        &mut pending_redir,
         &mut cur_seg_piped_in,
         &mut cur_seg_stdin_redir,
         false,
-    );
+    )?;
     Ok(out)
 }
 
