@@ -3,6 +3,7 @@ use ts_rs::TS;
 
 use crate::build::{BuildLogStream, VerificationRunStatus, VerificationStepStatus};
 use crate::domain::{ItemRole, TriageState};
+use crate::ensemble::EnsembleRunStatus;
 use crate::inbox::SyncStatus;
 use crate::mcp::{AgentBuildNoteDto, AgentProviderChoice, AgentReviewCommentDto, AgentRunStatus};
 
@@ -140,6 +141,17 @@ pub enum WsServerEvent {
         error: Option<String>,
         #[ts(type = "number")]
         completed_at: i64,
+    },
+    EnsembleRunUpdated {
+        run_id: String,
+        item_id: String,
+        revision: String,
+        status: EnsembleRunStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error_message: Option<String>,
+        #[ts(type = "number")]
+        updated_at: i64,
     },
     Error {
         code: String,

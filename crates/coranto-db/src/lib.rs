@@ -6,6 +6,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
 pub mod build;
+pub mod ensemble;
 pub mod error;
 pub mod github_review;
 pub mod inbox;
@@ -17,7 +18,7 @@ pub mod worktree;
 pub use error::DbError;
 pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow};
 pub use models::{
-    AuditLogRecord, BuildRecipeRecord, DraftRecord, FileViewedStateRecord,
+    AuditLogRecord, BuildRecipeRecord, DraftRecord, EnsembleRunRecord, FileViewedStateRecord,
     GithubReviewSubmissionRecord, ItemRecord, MailMessageRecord, NewAuditLogEntry, PrCheckRecord,
     PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord, RepositoryRecord, SearchHit,
     SubscriptionRecord, VerificationRunRecord, VerificationRunStepRecord, WorktreeRecord,
@@ -363,6 +364,21 @@ impl Database {
         payload_sha256: &str,
     ) -> Result<Option<GithubReviewSubmissionRecord>, DbError> {
         github_review::find_blocking_submission_by_sha(&self.pool, payload_sha256).await
+    }
+
+    pub async fn get_ensemble_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<EnsembleRunRecord>, DbError> {
+        ensemble::get_ensemble_run(&self.pool, run_id).await
+    }
+
+    pub async fn list_ensemble_runs(
+        &self,
+        item_id: &str,
+        revision: Option<&str>,
+    ) -> Result<Vec<EnsembleRunRecord>, DbError> {
+        ensemble::list_ensemble_runs(&self.pool, item_id, revision).await
     }
 
     pub async fn save_draft_with_audit(

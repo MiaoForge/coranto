@@ -523,6 +523,7 @@ dependencies = [
  "coranto-cli",
  "coranto-core",
  "coranto-db",
+ "coranto-ensemble",
  "coranto-github",
  "coranto-mail",
  "coranto-mcp",

@@ -1,12 +1,59 @@
+use std::collections::HashMap;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use coranto_ensemble::EnsembleProvider;
 use coranto_mcp::AgentTransportFactory;
 
 use crate::error::DaemonError;
 use crate::security::parse_trusted_origin;
+
+/// Thread-safe registry of configured Ensemble review providers keyed by
+/// canonical lowercase provider name (`"codex"`, `"omp"`, `"agy"`, `"generic_acp"`).
+#[derive(Clone, Default)]
+pub struct EnsembleProviderRegistry {
+    providers: Arc<HashMap<String, Arc<dyn EnsembleProvider>>>,
+}
+
+impl EnsembleProviderRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_providers(providers: Vec<Arc<dyn EnsembleProvider>>) -> Self {
+        let mut map = HashMap::with_capacity(providers.len());
+        for provider in providers {
+            let key = provider.name().trim().to_ascii_lowercase();
+            map.insert(key, provider);
+        }
+        Self {
+            providers: Arc::new(map),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn EnsembleProvider>> {
+        self.providers
+            .get(&name.trim().to_ascii_lowercase())
+            .cloned()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.providers.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+}
+
+impl fmt::Debug for EnsembleProviderRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnsembleProviderRegistry")
+            .field("providers", &self.names())
+            .finish()
+    }
+}
 
 /// Default loopback bind address for `corantod`.
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3737";
@@ -67,6 +114,9 @@ pub struct DaemonConfig {
     pub pty_kill_grace: Duration,
     /// Optional injectable Coding Agent ACP transport factory (used by offline tests).
     pub agent_transport_factory: Option<Arc<dyn AgentTransportFactory>>,
+    /// Injectable Multi-Agent Ensemble provider registry (allows deterministic
+    /// mock/fixture providers in offline tests without contacting live networks).
+    pub ensemble_providers: EnsembleProviderRegistry,
 }
 
 impl std::fmt::Debug for DaemonConfig {
@@ -99,6 +149,7 @@ impl std::fmt::Debug for DaemonConfig {
                 "has_agent_transport_factory",
                 &self.agent_transport_factory.is_some(),
             )
+            .field("ensemble_providers", &self.ensemble_providers)
             .finish()
     }
 }
@@ -137,6 +188,7 @@ impl Default for DaemonConfig {
             pty_max_sessions: coranto_pty::DEFAULT_MAX_SESSIONS,
             pty_kill_grace: coranto_pty::DEFAULT_KILL_GRACE,
             agent_transport_factory: None,
+            ensemble_providers: EnsembleProviderRegistry::default(),
         }
     }
 }
