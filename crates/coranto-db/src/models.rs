@@ -1,6 +1,7 @@
 use coranto_core::{
-    AuditEventKind, BuildRecipeKind, ItemRole, ProtocolKind, TriageState, VerificationRunStatus,
-    VerificationSource, VerificationStepStatus, WorktreeStatus,
+    AuditEventKind, BuildRecipeKind, GithubReviewDecision, GithubReviewSubmissionStatus, ItemRole,
+    ProtocolKind, TriageState, VerificationRunStatus, VerificationSource, VerificationStepStatus,
+    WorktreeStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,4 +261,23 @@ pub struct VerificationRunStepRecord {
     pub stderr_log: String,
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubReviewSubmissionRecord {
+    pub id: String,
+    pub item_id: String,
+    pub repo_slug: String,
+    pub pr_number: i64,
+    pub head_sha: String,
+    pub decision: GithubReviewDecision,
+    pub payload_sha256: String,
+    pub approval_token_id: String,
+    pub status: GithubReviewSubmissionStatus,
+    pub github_review_id: Option<String>,
+    pub github_html_url: Option<String>,
+    pub inline_comment_count: i64,
+    pub error_message: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }

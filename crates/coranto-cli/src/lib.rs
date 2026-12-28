@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +29,7 @@ pub struct CliSpec {
     pub env_clear: bool,
     pub env_set: BTreeMap<OsString, OsString>,
     pub env_remove: BTreeSet<OsString>,
+    pub stdin: Option<Vec<u8>>,
     pub timeout: Option<Duration>,
     pub kill_grace: Duration,
     /// Optional per-stream byte cap for captured stdout/stderr. Pipes continue
@@ -46,6 +47,7 @@ impl CliSpec {
             env_clear: false,
             env_set: BTreeMap::new(),
             env_remove: BTreeSet::new(),
+            stdin: None,
             timeout: None,
             kill_grace: DEFAULT_KILL_GRACE,
             max_output_bytes: None,
@@ -87,6 +89,13 @@ impl CliSpec {
         let key = key.into();
         self.env_set.remove(&key);
         self.env_remove.insert(key);
+        self
+    }
+
+    /// Passes raw bytes to the child process stdin pipe instead of `/dev/null`.
+    /// Useful for passing structured payloads without exposing them in `argv`.
+    pub fn stdin_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.stdin = Some(bytes.into());
         self
     }
 
@@ -287,6 +296,12 @@ impl CliRunner {
             source,
         })?;
 
+        let _stdin_writer = spec.stdin.as_ref().and_then(|bytes| {
+            child
+                .stdin
+                .take()
+                .map(|pipe| StdinWriter::spawn(pipe, bytes.clone()))
+        });
         let mut readers = ReaderHandles {
             stdout: PipeReader::spawn(
                 child.stdout.take(),
@@ -415,6 +430,29 @@ impl PipeBuffer {
     }
 }
 
+struct StdinWriter {
+    task: Option<JoinHandle<()>>,
+}
+
+impl StdinWriter {
+    fn spawn(mut pipe: tokio::process::ChildStdin, bytes: Vec<u8>) -> Self {
+        let task = tokio::spawn(async move {
+            let _ = pipe.write_all(&bytes).await;
+            let _ = pipe.shutdown().await;
+            drop(pipe);
+        });
+        Self { task: Some(task) }
+    }
+}
+
+impl Drop for StdinWriter {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 struct PipeReader {
     task: Option<JoinHandle<()>>,
     buf: Arc<Mutex<PipeBuffer>>,
@@ -526,7 +564,11 @@ fn build_command(spec: &CliSpec) -> Command {
     for (key, value) in &spec.env_set {
         cmd.env(key, value);
     }
-    cmd.stdin(Stdio::null());
+    if spec.stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // Disable tokio's leader-only kill_on_drop so ProcessGuard handles full process-group cleanup.

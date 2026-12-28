@@ -328,3 +328,114 @@ pub struct FakeSendResponse {
     #[ts(type = "number")]
     pub consumed_at: i64,
 }
+
+/// Lifecycle state of a persisted GitHub PR batched review submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubReviewSubmissionStatus {
+    InProgress,
+    Submitted,
+    Indeterminate,
+    Failed,
+}
+
+impl GithubReviewSubmissionStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Submitted => "submitted",
+            Self::Indeterminate => "indeterminate",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for GithubReviewSubmissionStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GithubReviewSubmissionStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "in_progress" => Ok(Self::InProgress),
+            "submitted" => Ok(Self::Submitted),
+            "indeterminate" => Ok(Self::Indeterminate),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown GitHub review submission status `{other}`")),
+        }
+    }
+}
+
+/// Persisted record of a GitHub PR batched review submission attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GithubReviewSubmissionDto {
+    pub id: String,
+    pub item_id: String,
+    pub repo_slug: String,
+    #[ts(type = "number")]
+    pub pr_number: u64,
+    pub head_sha: String,
+    pub decision: GithubReviewDecision,
+    pub payload_sha256: String,
+    pub approval_token_id: String,
+    pub status: GithubReviewSubmissionStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub github_review_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub github_html_url: Option<String>,
+    #[ts(type = "number")]
+    pub inline_comment_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error_message: Option<String>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+}
+
+/// Result of comparing a review payload's `head_sha` against cached SQLite and
+/// optional live GitHub pull request HEAD state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GithubHeadFreshnessDto {
+    pub payload_head_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub db_head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub live_head_sha: Option<String>,
+    pub is_fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub warning: Option<String>,
+}
+
+/// Request body for `POST /api/v1/outbound/github/review`.
+///
+/// Requires a single-use `approval_token` bound to the canonical SHA-256 of
+/// `payload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubmitGithubPrReviewRequest {
+    pub approval_token: String,
+    pub payload: OutboundPayloadDto,
+    #[serde(default)]
+    pub options: PreSendValidationOptionsDto,
+}
+
+/// Response body for `POST /api/v1/outbound/github/review`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SubmitGithubPrReviewResponse {
+    pub submission: GithubReviewSubmissionDto,
+    pub head_freshness: GithubHeadFreshnessDto,
+    #[ts(type = "number")]
+    pub approval_audit_id: i64,
+    #[ts(type = "number")]
+    pub result_audit_id: i64,
+}

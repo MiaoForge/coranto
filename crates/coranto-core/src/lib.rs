@@ -53,10 +53,12 @@ pub use inbox::{
     UpdateSubscriptionRequest,
 };
 pub use outbound::{
-    FakeSendRequest, FakeSendResponse, GithubDiffSide, GithubInlineCommentDto,
-    GithubReviewDecision, IssueApprovalTokenRequest, IssueApprovalTokenResponse,
+    FakeSendRequest, FakeSendResponse, GithubDiffSide, GithubHeadFreshnessDto,
+    GithubInlineCommentDto, GithubReviewDecision, GithubReviewSubmissionDto,
+    GithubReviewSubmissionStatus, IssueApprovalTokenRequest, IssueApprovalTokenResponse,
     MailingListPatchDto, OutboundActionKind, OutboundPayloadDto, PreSendCheckRequest,
     PreSendCheckResponse, PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto,
+    SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse,
 };
 pub use sandbox::{SandboxBackendKind, SandboxDiagnosticsDto};
 pub use worktree::{
