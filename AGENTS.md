@@ -123,6 +123,13 @@ agent processes. Preserve all four gates.
   - Inspect the staged diff before committing; never stage `.env*`, SMTP or
     GitHub tokens, SSH/GPG keys, raw private email/mbox dumps, `~/.coranto/`
     local state, or build outputs (`target/`, `dist/`, `node_modules/`).
+- **Issue titles and bodies**:
+  - Follow the existing templates in `.github/ISSUE_TEMPLATE/`.
+  - Write concise, natural English. Describe the requested feature or the
+    observed problem in user-facing terms.
+  - Include only necessary context and reproduction steps.
+  - Avoid redundant explanations, implementation details, proposed solutions,
+    and additional sections unless explicitly requested.
 - **PR descriptions and commit bodies**:
   - Write PR titles as Conventional Commits. Use the final PR description verbatim
     as the squash commit body. For individual commits, leave a blank line between
