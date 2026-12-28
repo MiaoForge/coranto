@@ -494,6 +494,12 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "perl -i.bak script.pl",
         "cargo test > out.log 2>&1",
         "cat < Cargo.toml",
+        "cat README.md",
+        "rm tmp.txt",
+        "ls -la",
+        "cargo test --workspace",
+        "make -j4",
+        "rg foo src/",
         "git status >/dev/null 2>&1",
         "echo '$HOME'",
         "echo $HOME",
@@ -572,6 +578,40 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
                 }
             ),
             "expected ForbiddenCommand for direct argv {argv:?}"
+        );
+    }
+
+    // Direct argv requests must enforce the same file confinement and .git protection.
+    let direct_argv_path_escapes = [
+        vec!["cat", "/etc/passwd"],
+        vec!["rm", ".git"],
+        vec!["rm", "-rf", ".git"],
+        vec!["unlink", ".git"],
+        vec!["mv", ".git", ".git.bak"],
+        vec!["truncate", "-s", "0", ".git"],
+        vec!["chmod", "000", ".git"],
+        vec!["cp", "/etc/passwd", "./p"],
+        vec!["dd", "if=/etc/passwd", "of=out"],
+        vec!["dd", "if=/dev/null", "of=.git"],
+        vec!["tee", ".git"],
+        vec!["sed", "-i", "s/a/b/", ".git"],
+        vec!["ls", "/etc"],
+        vec!["grep", "root", "/etc/passwd"],
+        vec!["head", "/etc/passwd"],
+    ];
+    for argv in direct_argv_path_escapes {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for direct argv {argv:?}"
         );
     }
 
@@ -661,6 +701,16 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git commit -C HEAD",
         "git commit -c HEAD",
         "git commit --amend",
+        // Codex PR #50 P1 findings (round 3): shell control-flow keywords & compound constructs
+        "if true; then git push; fi",
+        "for x in 1; do git push; done",
+        "while true; do git push; done",
+        "until false; do git push; done",
+        "case a in a) git push;; esac",
+        "{ git push; }",
+        "function f { git push; }; f",
+        "! git push",
+        "time git push",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -695,6 +745,25 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "cat < $SECRET".to_owned(),
         "echo x > $OUT".to_owned(),
         format!("xargs -a {}/args.txt wc -l", outside.display()),
+        // Codex PR #50 P1 findings (round 3): file command confinement & .git write protection
+        "cat /etc/passwd".to_owned(),
+        "rm .git".to_owned(),
+        "rm -rf .git".to_owned(),
+        "rm -f .git".to_owned(),
+        "unlink .git".to_owned(),
+        "mv .git .git.bak".to_owned(),
+        "truncate -s 0 .git".to_owned(),
+        "chmod 000 .git".to_owned(),
+        "cp /etc/passwd ./p".to_owned(),
+        "dd if=/etc/passwd of=out".to_owned(),
+        "dd if=/dev/null of=.git".to_owned(),
+        "tee .git".to_owned(),
+        "sed -i 's/a/b/' .git".to_owned(),
+        "ls /etc".to_owned(),
+        "grep root /etc/passwd".to_owned(),
+        "head /etc/passwd".to_owned(),
+        "foo /etc/passwd".to_owned(),
+        "foo .git".to_owned(),
     ];
     for cmd in r2_path_escapes {
         let req =
