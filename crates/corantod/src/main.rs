@@ -59,6 +59,10 @@ struct CliArgs {
     #[arg(long, env = "CORANTO_GH_BIN", default_value = "gh")]
     gh_bin: PathBuf,
 
+    /// Path to system `git` executable for read-only context expansion and range-diff.
+    #[arg(long, env = "CORANTO_GIT_BIN", default_value = "git")]
+    git_bin: PathBuf,
+
     /// GitHub login(s) belonging to the local user for automatic `Authored` role detection.
     #[arg(
         long = "github-login",
@@ -103,6 +107,7 @@ async fn run() -> Result<(), DaemonError> {
         lei_bin: args.lei_bin,
         b4_bin: args.b4_bin,
         gh_bin: args.gh_bin,
+        git_bin: args.git_bin,
         github_logins: args.github_logins,
         mail_addresses: args.mail_addresses,
         ..DaemonConfig::default()

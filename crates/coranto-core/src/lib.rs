@@ -1,4 +1,5 @@
 pub mod api;
+pub mod diff;
 pub mod domain;
 pub mod inbox;
 pub mod ws;
@@ -9,6 +10,12 @@ mod ts_export;
 pub use api::{
     ApiErrorBody, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo,
     SessionInfo, API_VERSION,
+};
+pub use diff::{
+    ContextExpandDirection, DiffContextLineDto, DiffContextResponse, DiffContextSide, DiffFileDto,
+    DiffFileStatus, DiffHunkDto, DiffLineDto, DiffLineKind, ItemDiffResponse, RangeDiffEntryDto,
+    RangeDiffEntryStatus, RangeDiffResponse, SetFileViewedRequest, SetFileViewedResponse,
+    UnavailableReason,
 };
 pub use domain::{AuditEventKind, FileLineRef, ItemRole, MailTrailer, ProtocolKind, TriageState};
 pub use inbox::{
