@@ -13,6 +13,14 @@ pub enum GuardrailViolation {
         worktree: String,
         reason: String,
     },
+    #[error("forbidden command `{command}` matched `{matched_rule}`: {reason}")]
+    ForbiddenCommand {
+        command: String,
+        matched_rule: String,
+        reason: String,
+    },
+    #[error("invalid command syntax for `{command}`: {reason}")]
+    InvalidCommand { command: String, reason: String },
     #[error("agent-authored Signed-off-by trailer is forbidden on line {line}")]
     AgentSignedOffByForbidden { line: usize, value: String },
     #[error("Tested-by trailer rejected on line {line}: {reason}")]
@@ -21,6 +29,8 @@ pub enum GuardrailViolation {
         value: String,
         reason: String,
     },
+    #[error("invalid permission request: {reason}")]
+    InvalidRequest { reason: String },
 }
 
 /// Top-level error type returned by `coranto-guardrail`.

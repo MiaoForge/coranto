@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use sqlx::{Sqlite, Transaction};
 
 use crate::error::{GuardrailError, GuardrailViolation};
+use crate::permission::{PermissionDecision, PermissionPolicyEngine, PermissionRequest};
 
 const REDACTED: &str = "[REDACTED]";
 
@@ -43,6 +44,32 @@ pub struct AuditRecorder;
 impl AuditRecorder {
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Evaluates a Gate 1 permission request and records an immutable
+    /// `permission_denied` row in `audit_log` if rejected.
+    pub async fn check_permission_with_audit(
+        &self,
+        db: &Database,
+        engine: &PermissionPolicyEngine,
+        request: &PermissionRequest,
+        actor: &AuditActor,
+        item_id: Option<&str>,
+        created_at: i64,
+    ) -> Result<PermissionDecision, GuardrailError> {
+        let decision = engine.evaluate(request);
+        if let PermissionDecision::Deny { violation } = &decision {
+            self.record_permission_denial(
+                db,
+                created_at,
+                actor,
+                item_id,
+                violation,
+                request.summary(),
+            )
+            .await?;
+        }
+        Ok(decision)
     }
 
     pub async fn record_permission_denial(
