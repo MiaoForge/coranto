@@ -1146,3 +1146,128 @@ async fn blocks_poisoned_dot_git_fsmonitor_restores_gitfile_and_never_creates_ma
         "trusted .git gitfile must be restored"
     );
 }
+
+#[tokio::test]
+async fn blocks_forbidden_trailer_introduced_by_verify_hook_and_rolls_back() {
+    // Case 1: verify hook appends `Signed-off-by:` to a tracked file without committing.
+    let (_dir1, wt_root1, wt_path1) = init_temp_repo_and_worktree();
+    let original_main = fs::read_to_string(wt_path1.join("main.c")).expect("read main.c");
+    let hook1 = wt_path1.join("hook-tracked.sh");
+    write_executable(
+        &hook1,
+        "#!/bin/sh\necho 'Signed-off-by: Agent <agent@example.com>' >> main.c\nexit 0\n",
+    );
+    run_git(&wt_path1, &["add", "hook-tracked.sh"]);
+    run_git(&wt_path1, &["commit", "-m", "add tracked trailer hook"]);
+
+    let transport1 =
+        MockAcpTransport::new("sess-hook-tracked").with_steps(vec![MockPromptStep::TextChunk {
+            text: "Done.".to_owned(),
+            is_thought: false,
+        }]);
+    let guard1 = AuthorPermissionGuard::new(&wt_path1).expect("guard1");
+    let (mut client1, _h1) = AcpClient::from_mock(
+        transport1,
+        Arc::new(guard1.clone()),
+        AcpClientConfig::default(),
+    );
+    let input1 = AuthorIterationInput {
+        item_id: "ml-hook-tracked".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        current_revision: "v1".to_owned(),
+        current_commit_index: None,
+        worktree_id: "wt-hook-tracked".to_owned(),
+        worktree_root: wt_root1,
+        worktree_path: wt_path1.clone(),
+        selected_feedback: sample_feedback(),
+        extra_instruction: None,
+        git_bin: "git".into(),
+        verify_hook: VerifyHook::Command {
+            program: hook1,
+            args: Vec::new(),
+            label: "tracked trailer hook".to_owned(),
+            timeout: Duration::from_secs(10),
+        },
+        sandbox: SandboxConfig::default(),
+        cli_timeout: Duration::from_secs(10),
+    };
+
+    let err1 = run_author_iteration(
+        &input1,
+        &mut client1,
+        &guard1,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("hook writing Signed-off-by to tracked file must fail closed");
+    assert!(
+        matches!(err1, AuthorError::GateBlocked { .. }),
+        "expected GateBlocked, got {err1:?}"
+    );
+    let main_after = fs::read_to_string(wt_path1.join("main.c")).expect("read rolled-back main.c");
+    assert_eq!(main_after, original_main);
+    assert!(!main_after.contains("Signed-off-by:"));
+
+    // Case 2: verify hook creates an untracked file containing `Tested-by:`.
+    let (_dir2, wt_root2, wt_path2) = init_temp_repo_and_worktree();
+    let hook2 = wt_path2.join("hook-untracked.sh");
+    write_executable(
+        &hook2,
+        "#!/bin/sh\necho 'Tested-by: Agent <agent@example.com>' > sneaky.txt\nexit 0\n",
+    );
+    run_git(&wt_path2, &["add", "hook-untracked.sh"]);
+    run_git(&wt_path2, &["commit", "-m", "add untracked trailer hook"]);
+
+    let transport2 =
+        MockAcpTransport::new("sess-hook-untracked").with_steps(vec![MockPromptStep::TextChunk {
+            text: "Done.".to_owned(),
+            is_thought: false,
+        }]);
+    let guard2 = AuthorPermissionGuard::new(&wt_path2).expect("guard2");
+    let (mut client2, _h2) = AcpClient::from_mock(
+        transport2,
+        Arc::new(guard2.clone()),
+        AcpClientConfig::default(),
+    );
+    let input2 = AuthorIterationInput {
+        item_id: "ml-hook-untracked".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        current_revision: "v1".to_owned(),
+        current_commit_index: None,
+        worktree_id: "wt-hook-untracked".to_owned(),
+        worktree_root: wt_root2,
+        worktree_path: wt_path2.clone(),
+        selected_feedback: sample_feedback(),
+        extra_instruction: None,
+        git_bin: "git".into(),
+        verify_hook: VerifyHook::Command {
+            program: hook2,
+            args: Vec::new(),
+            label: "untracked trailer hook".to_owned(),
+            timeout: Duration::from_secs(10),
+        },
+        sandbox: SandboxConfig::default(),
+        cli_timeout: Duration::from_secs(10),
+    };
+
+    let err2 = run_author_iteration(
+        &input2,
+        &mut client2,
+        &guard2,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("hook writing Tested-by to untracked file must fail closed");
+    assert!(
+        matches!(err2, AuthorError::GateBlocked { .. }),
+        "expected GateBlocked, got {err2:?}"
+    );
+    assert!(
+        !wt_path2.join("sneaky.txt").exists(),
+        "untracked file with forbidden trailer must be cleaned by rollback"
+    );
+}

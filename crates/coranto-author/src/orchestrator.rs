@@ -589,6 +589,65 @@ pub async fn run_author_iteration(
     )
     .await?;
 
+    // Reapply `.git` integrity check and Gate 2 forbidden-trailer scan after the
+    // verification hook runs, because the hook executes with in-worktree write access.
+    let mut post_head = post_head;
+    if verification.is_some() {
+        let post_hook_tamper = verify_or_restore_git_metadata(&canon_wt, &trusted_git)?;
+        post_head = git_head_sha_pinned(
+            &input.git_bin,
+            &canon_wt,
+            &trusted_git,
+            Some(&sandbox_ctx),
+            input.cli_timeout,
+            runner,
+            cancel.clone(),
+        )
+        .await?;
+
+        if let Some(reason) = post_hook_tamper {
+            rollback_worktree_to_pre_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                post_head.as_deref(),
+                input.cli_timeout,
+                runner,
+            )
+            .await;
+            return Err(AuthorError::GateBlocked {
+                reasons: vec![reason],
+            });
+        }
+
+        if let Err(err) = scan_worktree_for_forbidden_trailers(
+            &input.git_bin,
+            &sandbox_ctx,
+            pre_head.as_deref(),
+            post_head.as_deref(),
+            input.cli_timeout,
+            runner,
+            cancel.clone(),
+        )
+        .await
+        {
+            rollback_worktree_to_pre_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                post_head.as_deref(),
+                input.cli_timeout,
+                runner,
+            )
+            .await;
+            return Err(AuthorError::GateBlocked {
+                reasons: vec![format!("post-hook guardrail violation: {err}")],
+            });
+        }
+    }
+
     let modified_files = collect_modified_files(
         &input.git_bin,
         &sandbox_ctx,
@@ -830,6 +889,92 @@ async fn rollback_agent_commits_if_changed(
             }
         }
         _ => {}
+    }
+}
+
+async fn rollback_worktree_to_pre_head(
+    git_bin: &Path,
+    worktree_path: &Path,
+    trusted: &TrustedGitMetadata,
+    pre_head: Option<&str>,
+    post_head: Option<&str>,
+    timeout: Duration,
+    runner: &CliRunner,
+) {
+    // Re-restore `.git` gitfile before running rollback git commands.
+    if let Err(err) = verify_or_restore_git_metadata(worktree_path, trusted) {
+        eprintln!("coranto-author: failed to restore `.git` before rollback: {err}");
+    }
+    let fresh = CancellationToken::new();
+    match pre_head {
+        Some(pre) => {
+            // Reset unconditionally (even when `pre_head == post_head`) because the
+            // pre-agent worktree was verified clean, so any tracked edits came from
+            // this rejected iteration or its verification hook.
+            let spec = build_pinned_git_spec(
+                git_bin,
+                worktree_path,
+                trusted,
+                &["reset", "--hard", pre],
+                timeout,
+            );
+            match runner.run_with_cancel(&spec, fresh.clone()).await {
+                Ok(out) if out.success() => {}
+                Ok(out) => {
+                    eprintln!(
+                        "coranto-author: failed to reset worktree to {pre} (exit {:?}): {}",
+                        out.exit_code,
+                        out.stderr_lossy().trim()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("coranto-author: error resetting worktree to {pre}: {err}");
+                }
+            }
+        }
+        None => {
+            if let Some(post) = post_head {
+                let spec = build_pinned_git_spec(
+                    git_bin,
+                    worktree_path,
+                    trusted,
+                    &["update-ref", "-d", "HEAD"],
+                    timeout,
+                );
+                match runner.run_with_cancel(&spec, fresh.clone()).await {
+                    Ok(out) if out.success() => {}
+                    Ok(out) => {
+                        eprintln!(
+                            "coranto-author: failed to delete unborn HEAD commit {post} (exit {:?}): {}",
+                            out.exit_code,
+                            out.stderr_lossy().trim()
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "coranto-author: error deleting unborn HEAD commit {post}: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Also remove untracked files/directories created during the rejected iteration/hook.
+    let clean_spec =
+        build_pinned_git_spec(git_bin, worktree_path, trusted, &["clean", "-fd"], timeout);
+    match runner.run_with_cancel(&clean_spec, fresh).await {
+        Ok(out) if out.success() => {}
+        Ok(out) => {
+            eprintln!(
+                "coranto-author: failed to clean untracked files during rollback (exit {:?}): {}",
+                out.exit_code,
+                out.stderr_lossy().trim()
+            );
+        }
+        Err(err) => {
+            eprintln!("coranto-author: error cleaning untracked files during rollback: {err}");
+        }
     }
 }
 
