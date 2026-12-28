@@ -14,6 +14,232 @@ pub const DEFAULT_MESSAGE_ID_DOMAIN: &str = "coranto.invalid";
 /// RFC 5322 maximum header line length excluding CRLF.
 const RFC5322_MAX_HEADER_LINE_BYTES: usize = 998;
 
+/// Parsed `git format-patch` envelope extracted from a patch body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatPatchEnvelope {
+    /// Original patch author (`From:`) header value, when present in an envelope.
+    pub from: Option<String>,
+    /// Original patch timestamp (`Date:`) header value, when present in an envelope.
+    pub date: Option<String>,
+    /// Unwrapped commit-message-and-diff body with `\r\n` normalized to `\n`.
+    pub body: String,
+    /// `true` when an mbox separator or leading format-patch header block was stripped.
+    pub stripped: bool,
+}
+
+/// Parses and strips a leading `git format-patch` envelope (mbox `From <oid>`
+/// separator plus RFC 2822 headers, or a leading header block with at least two
+/// of `From`/`Date`/`Subject`) from a patch body.
+///
+/// Plain non-envelope bodies are returned intact (with only `\r\n` normalized
+/// to `\n` and `stripped == false`). Extracted `From:` and `Date:` values are
+/// validated against header injection and RFC 5322 line length limits.
+pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, OutboundMailError> {
+    let normalized = raw.replace("\r\n", "\n");
+    let (has_mbox_sep, after_mbox) = if let Some((first, rest)) = normalized.split_once('\n') {
+        if is_mbox_from_separator(first) {
+            (true, rest)
+        } else {
+            (false, normalized.as_str())
+        }
+    } else if is_mbox_from_separator(&normalized) {
+        return Err(OutboundMailError::MessageFormatting(
+            "format-patch envelope is missing headers and body".to_owned(),
+        ));
+    } else {
+        (false, normalized.as_str())
+    };
+
+    let Some((header_block, body_after_blank)) = after_mbox.split_once("\n\n") else {
+        if has_mbox_sep {
+            return Err(OutboundMailError::MessageFormatting(
+                "format-patch envelope is missing blank line separating headers and body"
+                    .to_owned(),
+            ));
+        }
+        return Ok(FormatPatchEnvelope {
+            from: None,
+            date: None,
+            body: normalized,
+            stripped: false,
+        });
+    };
+
+    let parsed_headers = match parse_envelope_headers(header_block) {
+        Ok(headers) => headers,
+        Err(err) => {
+            if has_mbox_sep {
+                return Err(err);
+            }
+            return Ok(FormatPatchEnvelope {
+                from: None,
+                date: None,
+                body: normalized,
+                stripped: false,
+            });
+        }
+    };
+
+    if !has_mbox_sep {
+        let Some((first_name, _)) = parsed_headers.first() else {
+            return Ok(FormatPatchEnvelope {
+                from: None,
+                date: None,
+                body: normalized,
+                stripped: false,
+            });
+        };
+        let starts_with_fp_header = matches!(first_name.as_str(), "from" | "date" | "subject");
+        let has_from = parsed_headers.iter().any(|(k, _)| k == "from");
+        let has_date = parsed_headers.iter().any(|(k, _)| k == "date");
+        let has_subject = parsed_headers.iter().any(|(k, _)| k == "subject");
+        let fp_header_count =
+            usize::from(has_from) + usize::from(has_date) + usize::from(has_subject);
+        if !starts_with_fp_header || fp_header_count < 2 {
+            return Ok(FormatPatchEnvelope {
+                from: None,
+                date: None,
+                body: normalized,
+                stripped: false,
+            });
+        }
+    }
+
+    let mut from: Option<String> = None;
+    let mut date: Option<String> = None;
+    for (name, value) in parsed_headers {
+        if name == "from" {
+            if from.is_some() {
+                return Err(OutboundMailError::MessageFormatting(
+                    "format-patch envelope contains duplicate From header".to_owned(),
+                ));
+            }
+            reject_header_value("patch.from", &value)?;
+            let trimmed = value.trim().to_owned();
+            ensure_rfc5322_line_len(&format!("From: {trimmed}"), "From")?;
+            from = Some(trimmed);
+        } else if name == "date" {
+            if date.is_some() {
+                return Err(OutboundMailError::MessageFormatting(
+                    "format-patch envelope contains duplicate Date header".to_owned(),
+                ));
+            }
+            reject_header_value("patch.date", &value)?;
+            let trimmed = value.trim().to_owned();
+            ensure_rfc5322_line_len(&format!("Date: {trimmed}"), "Date")?;
+            date = Some(trimmed);
+        }
+    }
+
+    Ok(FormatPatchEnvelope {
+        from,
+        date,
+        body: body_after_blank.to_owned(),
+        stripped: true,
+    })
+}
+
+fn is_mbox_from_separator(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("From ") else {
+        return false;
+    };
+    let oid = rest.split(' ').next().unwrap_or("");
+    oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_envelope_headers(header_block: &str) -> Result<Vec<(String, String)>, OutboundMailError> {
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in header_block.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            let Some((_, value)) = headers.last_mut() else {
+                return Err(OutboundMailError::MessageFormatting(
+                    "format-patch envelope starts with unexpected continuation line".to_owned(),
+                ));
+            };
+            let cont = line.trim_start_matches([' ', '\t']);
+            if !cont.is_empty() {
+                if !value.is_empty() {
+                    value.push(' ');
+                }
+                value.push_str(cont);
+            }
+            continue;
+        }
+        let Some((raw_name, raw_value)) = line.split_once(':') else {
+            return Err(OutboundMailError::MessageFormatting(
+                "format-patch envelope contains malformed header line".to_owned(),
+            ));
+        };
+        if !is_valid_rfc2822_header_name(raw_name) {
+            return Err(OutboundMailError::MessageFormatting(format!(
+                "format-patch envelope contains invalid header name `{raw_name}`"
+            )));
+        }
+        headers.push((
+            raw_name.to_ascii_lowercase(),
+            raw_value.trim_start_matches([' ', '\t']).to_owned(),
+        ));
+    }
+    Ok(headers)
+}
+
+fn is_valid_rfc2822_header_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Splits leading in-body `From:` and/or `Date:` headers (emitted when a patch
+/// envelope is preserved per `git format-patch --from`) from the remaining body.
+/// Returns `None` if no such leading header block exists.
+pub(crate) fn split_in_body_author_date(
+    normalized_body: &str,
+) -> Option<(Option<&str>, Option<&str>, &str)> {
+    let (header_block, rest) = normalized_body.split_once("\n\n")?;
+    let mut from: Option<&str> = None;
+    let mut date: Option<&str> = None;
+    for line in header_block.lines() {
+        if let Some(val) = line.strip_prefix("From:") {
+            if from.is_some() {
+                return None;
+            }
+            from = Some(val.trim());
+        } else {
+            let val = line.strip_prefix("Date:")?;
+            if date.is_some() {
+                return None;
+            }
+            date = Some(val.trim());
+        }
+    }
+    if from.is_none() && date.is_none() {
+        return None;
+    }
+    Some((from, date, rest))
+}
+
+fn prepend_in_body_headers(envelope: &FormatPatchEnvelope, body: String) -> String {
+    if envelope.from.is_none() && envelope.date.is_none() {
+        return body;
+    }
+    let mut out = String::new();
+    if let Some(ref from) = envelope.from {
+        out.push_str("From: ");
+        out.push_str(from);
+        out.push('\n');
+    }
+    if let Some(ref date) = envelope.date {
+        out.push_str("Date: ");
+        out.push_str(date);
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(&body);
+    out
+}
+
 /// Formatted RFC 2822 plain-text message ready for delivery via `git send-email`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedMessage {
@@ -163,6 +389,7 @@ pub fn validate_no_flag_or_header_injection(
             }
             for (idx, patch) in patches.iter().enumerate() {
                 reject_header_value(&format!("patches[{idx}].subject"), &patch.subject)?;
+                let _ = parse_format_patch_envelope(&patch.body)?;
             }
             validate_recipient_list("to", to)?;
             validate_recipient_list("cc", cc)?;
@@ -332,7 +559,9 @@ pub fn format_mailing_list_messages(
             for patch in patches {
                 let subject = patch.subject.trim().to_owned();
                 let message_id = make_message_id(delivery_id, seq);
-                let body = insert_trailers_patch(&patch.body, trailers);
+                let envelope = parse_format_patch_envelope(&patch.body)?;
+                let body_with_trailers = insert_trailers_patch(&envelope.body, trailers);
+                let body = prepend_in_body_headers(&envelope, body_with_trailers);
                 let raw_eml = render_rfc2822_message(
                     &message_id,
                     &clean_to,

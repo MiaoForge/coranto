@@ -8,7 +8,7 @@ use mail_parser::{Addr, Address, HeaderName, MessageParser};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::OutboundMailError;
-use crate::format::{normalize_message_id, PreparedMessage};
+use crate::format::{normalize_message_id, split_in_body_author_date, PreparedMessage};
 use crate::service::OutboundMailConfig;
 use crate::transport::{build_b4_output_spec, sanitize_transport_output};
 
@@ -193,9 +193,17 @@ pub async fn verify_b4_generated_series(
             ))
         })?;
         if got_body != exp_body {
-            return Err(OutboundMailError::B4SeriesMismatch(format!(
-                "{label} body does not match approved payload"
-            )));
+            // When the approved message carries in-body `From:`/`Date:` headers
+            // unwrapped from a `git format-patch` envelope, also allow `b4 send -o`
+            // to place those exact same author/date values in the outer RFC 2822
+            // headers, while keeping the commit+diff body comparison verbatim.
+            let matched_with_outer_headers =
+                compare_with_in_body_author_date(&parser, msg, &got_body, &exp_body);
+            if !matched_with_outer_headers {
+                return Err(OutboundMailError::B4SeriesMismatch(format!(
+                    "{label} body does not match approved payload"
+                )));
+            }
         }
     }
 
@@ -312,4 +320,87 @@ fn extract_normalized_body(raw: &[u8]) -> Option<String> {
     // Normalize only transport line endings and at most one trailing EOF
     // newline; preserve all spaces and tabs on every line verbatim.
     Some(body.strip_suffix('\n').unwrap_or(body).to_owned())
+}
+
+fn compare_with_in_body_author_date(
+    parser: &MessageParser,
+    got_msg: &mail_parser::Message<'_>,
+    got_body: &str,
+    exp_body: &str,
+) -> bool {
+    let Some((exp_from, exp_date, exp_rest)) = split_in_body_author_date(exp_body) else {
+        return false;
+    };
+    let (got_from_in_body, got_date_in_body, got_rest) = match split_in_body_author_date(got_body) {
+        Some(parts) => parts,
+        None => (None, None, got_body),
+    };
+    if got_rest != exp_rest {
+        return false;
+    }
+
+    if let Some(ef) = exp_from {
+        let from_ok = if let Some(gf) = got_from_in_body {
+            normalize_subject(gf) == normalize_subject(ef)
+                || parsed_single_sender(parser, ef) == parsed_single_sender(parser, gf)
+        } else {
+            let exp_sender = parsed_single_sender(parser, ef);
+            let got_sender = got_msg.from().and_then(single_address_key);
+            exp_sender.is_some() && exp_sender == got_sender
+        };
+        if !from_ok {
+            return false;
+        }
+    } else if got_from_in_body.is_some() {
+        return false;
+    }
+
+    if let Some(ed) = exp_date {
+        let date_ok = if let Some(gd) = got_date_in_body {
+            normalize_subject(gd) == normalize_subject(ed)
+                || parsed_date_timestamp(parser, ed)
+                    .is_some_and(|et| parsed_date_timestamp(parser, gd) == Some(et))
+        } else {
+            let exp_ts = parsed_date_timestamp(parser, ed);
+            let got_ts = got_msg.date().map(mail_parser::DateTime::to_timestamp);
+            match (exp_ts, got_ts) {
+                (Some(et), Some(gt)) => et == gt,
+                _ => got_msg
+                    .header(HeaderName::Date)
+                    .and_then(|h| h.as_text())
+                    .is_some_and(|raw_d| normalize_subject(raw_d) == normalize_subject(ed)),
+            }
+        };
+        if !date_ok {
+            return false;
+        }
+    } else if got_date_in_body.is_some() {
+        return false;
+    }
+
+    true
+}
+
+fn parsed_single_sender(parser: &MessageParser, raw_from: &str) -> Option<(String, String)> {
+    let probe = format!("From: {raw_from}\n\n");
+    let msg = parser.parse(probe.as_bytes())?;
+    msg.from().and_then(single_address_key)
+}
+
+fn single_address_key(addr: &Address<'_>) -> Option<(String, String)> {
+    match addr {
+        Address::List(list) if list.len() == 1 => {
+            let a = &list[0];
+            let email = a.address()?.trim().to_ascii_lowercase();
+            let name = a.name().map(normalize_subject).unwrap_or_default();
+            Some((name, email))
+        }
+        _ => None,
+    }
+}
+
+fn parsed_date_timestamp(parser: &MessageParser, raw_date: &str) -> Option<i64> {
+    let probe = format!("Date: {raw_date}\n\n");
+    let msg = parser.parse(probe.as_bytes())?;
+    msg.date().map(mail_parser::DateTime::to_timestamp)
 }

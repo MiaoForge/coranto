@@ -13,9 +13,10 @@ use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
 use coranto_db::{Database, ItemRecord, RepositoryRecord};
 use coranto_outbound_mail::{
     build_git_identity_query_spec, build_git_send_email_spec, build_transport_spec,
-    format_mailing_list_messages, parse_git_identity, resume_unsent_payload,
-    sanitize_transport_output, OutboundMailConfig, OutboundMailError, OutboundMailSender,
-    SendOutboundMailInput, DEFAULT_MESSAGE_ID_DOMAIN,
+    format_mailing_list_messages, parse_format_patch_envelope, parse_git_identity,
+    resume_unsent_payload, sanitize_transport_output, verify_b4_generated_series,
+    OutboundMailConfig, OutboundMailError, OutboundMailSender, SendOutboundMailInput,
+    DEFAULT_MESSAGE_ID_DOMAIN,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -1548,5 +1549,324 @@ async fn real_git_send_email_dry_run_isolates_identity_aliases_and_preserves_smt
     assert!(matches!(
         build_git_send_email_spec(&config, &msgs[0], &eml_path, Some("work\nfoo")),
         Err(OutboundMailError::FlagInjection { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn format_patch_envelope_unwraps_headers_and_preserves_author_in_git_mailinfo() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let patch_with_mbox = concat!(
+        "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n",
+        "From: Original Author <author@example.com>\n",
+        "Date: Mon, 1 Jan 2026 12:00:00 +0000\n",
+        "Subject: [PATCH 1/1] riscv: preserve authorship\n",
+        "MIME-Version: 1.0\n",
+        "Content-Type: text/plain; charset=UTF-8\n",
+        "Content-Transfer-Encoding: 8bit\n",
+        "\n",
+        "Tighten lock ordering in trap entry.\n",
+        "\n",
+        "Signed-off-by: Original Author <author@example.com>\n",
+        "---\n",
+        " a.c | 2 +-\n",
+        " 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+        "\n",
+        "diff --git a/a.c b/a.c\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/a.c\n",
+        "+++ b/a.c\n",
+        "@@ -1 +1 @@\n",
+        "-int old;\n",
+        "+int new;  \n",
+    );
+
+    let payload = OutboundPayloadDto::MailingListSeries {
+        item_id: "item-1".to_owned(),
+        cover_letter: None,
+        patches: vec![MailingListPatchDto {
+            index: 1,
+            subject: "[PATCH 1/1] riscv: preserve authorship".to_owned(),
+            body: patch_with_mbox.to_owned(),
+        }],
+        to: vec!["list@example.org".to_owned()],
+        cc: vec![],
+        trailers: vec![MailTrailer {
+            key: "Reviewed-by".to_owned(),
+            value: "Reviewer <rev@example.org>".to_owned(),
+        }],
+        target_revision: Some("v1".to_owned()),
+        total_patches: None,
+        in_reply_to: None,
+        references: vec![],
+    };
+
+    let msgs = format_mailing_list_messages(&payload, "dlv-mailinfo").expect("format");
+    assert_eq!(msgs.len(), 1);
+    let rendered = &msgs[0].raw_eml;
+    assert!(!rendered.contains("From 0000000000000000000000000000000000000000"));
+    assert!(!rendered.contains("\nSubject: [PATCH 1/1] riscv: preserve authorship\n\n"));
+
+    // Simulate `git send-email` adding a different outer From: header and feed into real `git mailinfo`.
+    let sent_eml = format!("From: Outer Sender <sender@example.org>\n{rendered}");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let msg_out = dir.path().join("msg.txt");
+    let patch_out = dir.path().join("patch.txt");
+
+    let mut child = Command::new("git")
+        .args(["mailinfo"])
+        .arg(&msg_out)
+        .arg(&patch_out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn git mailinfo");
+    child
+        .stdin
+        .as_mut()
+        .expect("stdin")
+        .write_all(sent_eml.as_bytes())
+        .expect("write eml");
+    let output = child.wait_with_output().expect("wait git mailinfo");
+    assert!(
+        output.status.success(),
+        "git mailinfo failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let info = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        info.contains("Author: Original Author\n"),
+        "unexpected mailinfo:\n{info}"
+    );
+    assert!(
+        info.contains("Email: author@example.com\n"),
+        "unexpected mailinfo:\n{info}"
+    );
+    assert!(
+        info.contains("Date: Mon, 1 Jan 2026 12:00:00 +0000"),
+        "unexpected mailinfo:\n{info}"
+    );
+    assert!(
+        info.contains("Subject: riscv: preserve authorship\n"),
+        "unexpected mailinfo:\n{info}"
+    );
+
+    let parsed_msg = fs::read_to_string(&msg_out).expect("read msg");
+    assert!(parsed_msg.contains("Tighten lock ordering in trap entry."));
+    assert!(parsed_msg.contains("Signed-off-by: Original Author <author@example.com>"));
+    assert!(parsed_msg.contains("Reviewed-by: Reviewer <rev@example.org>"));
+    for forbidden in [
+        "From 0000000000",
+        "From:",
+        "Date:",
+        "Subject:",
+        "MIME-Version:",
+        "Content-Type:",
+    ] {
+        assert!(
+            !parsed_msg.contains(forbidden),
+            "nested header `{forbidden}` leaked into commit message:\n{parsed_msg}"
+        );
+    }
+
+    let parsed_patch = fs::read_to_string(&patch_out).expect("read patch");
+    assert!(parsed_patch.contains("diff --git a/a.c b/a.c\n"));
+    assert!(
+        parsed_patch.contains("+int new;  \n"),
+        "significant trailing whitespace must stay intact:\n{parsed_patch}"
+    );
+
+    // Header block without mbox separator is also unwrapped cleanly.
+    let no_mbox = patch_with_mbox.split_once('\n').expect("first line").1;
+    let env_no_mbox = parse_format_patch_envelope(no_mbox).expect("parse without mbox");
+    assert!(env_no_mbox.stripped);
+    assert_eq!(
+        env_no_mbox.from.as_deref(),
+        Some("Original Author <author@example.com>")
+    );
+    assert_eq!(
+        env_no_mbox.date.as_deref(),
+        Some("Mon, 1 Jan 2026 12:00:00 +0000")
+    );
+    assert!(env_no_mbox
+        .body
+        .starts_with("Tighten lock ordering in trap entry."));
+
+    // Plain body (and single `From:` line without format-patch header set) stays untouched.
+    let plain = "Add helper for lock check.\n---\ndiff --git a/a.c b/a.c\n+int x;\n";
+    let env_plain = parse_format_patch_envelope(plain).expect("parse plain");
+    assert!(!env_plain.stripped);
+    assert_eq!(env_plain.from, None);
+    assert_eq!(env_plain.date, None);
+    assert_eq!(env_plain.body, plain);
+
+    let single_from = "From: Alice <alice@example.com>\n\nBody text.\n";
+    let env_single = parse_format_patch_envelope(single_from).expect("parse single from");
+    assert!(!env_single.stripped);
+    assert_eq!(env_single.body, single_from);
+
+    // Header injection inside envelope From:/Date: is rejected.
+    let injected = patch_with_mbox.replace(
+        "From: Original Author <author@example.com>",
+        "From: Original Author\u{2028}Bcc: evil@example.com",
+    );
+    assert!(matches!(
+        parse_format_patch_envelope(&injected),
+        Err(OutboundMailError::FlagInjection { .. })
+    ));
+
+    // Verify `b4 send -o` emitting outer From:/Date: matches the unwrapped preflight
+    // envelope while still rejecting author, date, or trailing whitespace drift.
+    let wt_dir = dir.path().join("b4-wt");
+    let mock_b4 = dir.path().join("mock-b4-env");
+    fs::create_dir_all(&wt_dir).expect("mkdir wt");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_dir = Path(args[args.index("-o") + 1])
+eml = json.loads((Path.cwd() / "msg.json").read_text())["eml"]
+(out_dir / "0001-patch.eml").write_text(eml)
+"#;
+        fs::write(&mock_b4, script).expect("write mock b4");
+        fs::set_permissions(&mock_b4, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let config = OutboundMailConfig {
+        git_bin: PathBuf::from("/nonexistent-git"),
+        b4_bin: mock_b4,
+        timeout: Duration::from_secs(10),
+    };
+    let runner = CliRunner::new();
+
+    let outer_b4_body = concat!(
+        "Tighten lock ordering in trap entry.\n",
+        "\n",
+        "Signed-off-by: Original Author <author@example.com>\n",
+        "\n",
+        "Reviewed-by: Reviewer <rev@example.org>\n",
+        "---\n",
+        " a.c | 2 +-\n",
+        " 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+        "\n",
+        "diff --git a/a.c b/a.c\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/a.c\n",
+        "+++ b/a.c\n",
+        "@@ -1 +1 @@\n",
+        "-int old;\n",
+        "+int new;  \n",
+    );
+    let make_b4_eml = |from: &str, date: &str, body: &str| {
+        format!(
+            "Message-ID: <b4-0@coranto.invalid>\nFrom: {from}\nDate: {date}\nTo: list@example.org\nSubject: [PATCH 1/1] riscv: preserve authorship\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\n\n{body}"
+        )
+    };
+
+    // Matching outer From:/Date: and exact body succeeds.
+    fs::write(
+        wt_dir.join("msg.json"),
+        serde_json::json!({
+            "eml": make_b4_eml(
+                "Original Author <author@example.com>",
+                "Mon, 1 Jan 2026 12:00:00 +0000",
+                outer_b4_body,
+            )
+        })
+        .to_string(),
+    )
+    .unwrap();
+    verify_b4_generated_series(
+        &config,
+        &wt_dir,
+        &payload,
+        &msgs,
+        &runner,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("matching outer From/Date b4 message should pass");
+
+    // Drifted author fails closed.
+    fs::write(
+        wt_dir.join("msg.json"),
+        serde_json::json!({
+            "eml": make_b4_eml(
+                "Impostor <evil@example.com>",
+                "Mon, 1 Jan 2026 12:00:00 +0000",
+                outer_b4_body,
+            )
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_b4_generated_series(
+            &config,
+            &wt_dir,
+            &payload,
+            &msgs,
+            &runner,
+            CancellationToken::new(),
+        )
+        .await,
+        Err(OutboundMailError::B4SeriesMismatch(_))
+    ));
+
+    // Drifted date fails closed.
+    fs::write(
+        wt_dir.join("msg.json"),
+        serde_json::json!({
+            "eml": make_b4_eml(
+                "Original Author <author@example.com>",
+                "Tue, 2 Jan 2026 12:00:00 +0000",
+                outer_b4_body,
+            )
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_b4_generated_series(
+            &config,
+            &wt_dir,
+            &payload,
+            &msgs,
+            &runner,
+            CancellationToken::new(),
+        )
+        .await,
+        Err(OutboundMailError::B4SeriesMismatch(_))
+    ));
+
+    // Drifted trailing whitespace still fails closed.
+    fs::write(
+        wt_dir.join("msg.json"),
+        serde_json::json!({
+            "eml": make_b4_eml(
+                "Original Author <author@example.com>",
+                "Mon, 1 Jan 2026 12:00:00 +0000",
+                &outer_b4_body.replace("+int new;  \n", "+int new;\n"),
+            )
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(matches!(
+        verify_b4_generated_series(
+            &config,
+            &wt_dir,
+            &payload,
+            &msgs,
+            &runner,
+            CancellationToken::new(),
+        )
+        .await,
+        Err(OutboundMailError::B4SeriesMismatch(_))
     ));
 }

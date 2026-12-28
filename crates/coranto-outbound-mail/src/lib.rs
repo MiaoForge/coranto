@@ -7,8 +7,9 @@ pub mod transport;
 pub use b4_verify::verify_b4_generated_series;
 pub use error::OutboundMailError;
 pub use format::{
-    format_mailing_list_messages, validate_no_flag_or_header_injection, PreparedMessage,
-    PrivateMessageDir, DEFAULT_MESSAGE_ID_DOMAIN,
+    format_mailing_list_messages, parse_format_patch_envelope,
+    validate_no_flag_or_header_injection, FormatPatchEnvelope, PreparedMessage, PrivateMessageDir,
+    DEFAULT_MESSAGE_ID_DOMAIN,
 };
 pub use service::{
     resume_unsent_payload, OutboundMailConfig, OutboundMailSender, SendOutboundMailInput,
