@@ -509,6 +509,8 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "tar -cf archive.tar README.md",
         "tar -tf payload.tar",
         "git diff --output=diff.patch HEAD",
+        "uniq input out.txt",
+        "uniq input",
         "sort README.md",
         "grep 'foo*' src/lib.rs",
         "rg \"bar[0-9]\" src/",
@@ -709,6 +711,18 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["git", "show", "--output=/tmp/out"],
         vec!["git", "diff", "--no-index", "/etc/passwd", "/dev/null"],
         vec!["git", "grep", "--no-index", "root", "/etc/passwd"],
+        vec!["uniq", "input", ".git"],
+        vec!["uniq", "-c", "input", ".git"],
+        vec!["uniq", "input", "/tmp/out"],
+        vec!["xxd", "input", ".git"],
+        vec!["tree", "-o", ".git"],
+        vec!["tree", "-o.git"],
+        vec!["less", "-o", ".git", "README.md"],
+        vec!["shuf", "-o", ".git", "input"],
+        vec!["iconv", "-o", ".git", "input"],
+        vec!["csplit", "-f", ".git", "input", "1"],
+        vec!["dos2unix", ".git"],
+        vec!["sponge", ".git"],
     ];
     for argv in direct_argv_find_escapes {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
@@ -983,6 +997,19 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git show --output=/tmp/out".to_owned(),
         "git diff --no-index /etc/passwd /dev/null".to_owned(),
         "git grep --no-index root /etc/passwd".to_owned(),
+        // Codex PR #50 P1 finding (round 9): positional & flag write outputs on uniq/xxd/tree/less/shuf
+        "uniq input .git".to_owned(),
+        "uniq -c input .git".to_owned(),
+        "uniq input /tmp/out".to_owned(),
+        "xxd input .git".to_owned(),
+        "tree -o .git".to_owned(),
+        "tree -o.git".to_owned(),
+        "less -o .git README.md".to_owned(),
+        "shuf -o .git input".to_owned(),
+        "iconv -o .git input".to_owned(),
+        "csplit -f .git input 1".to_owned(),
+        "dos2unix .git".to_owned(),
+        "sponge .git".to_owned(),
     ];
     for cmd in r2_path_escapes {
         let req =

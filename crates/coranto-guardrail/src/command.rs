@@ -742,7 +742,7 @@ fn inspect_file_command_or_fallback(
         | "dirname" | "uname" | "date" | "seq" | "expr" | "yes" | "whoami" | "id" => Ok(()),
 
         // Mutating / destructive file commands: all path operands must pass write confinement + .git protection.
-        "rm" | "unlink" | "rmdir" | "touch" | "shred" | "tee" => {
+        "rm" | "unlink" | "rmdir" | "touch" | "shred" | "tee" | "sponge" => {
             inspect_all_write_operands(args, canonical_worktree, resolved_cwd, raw_display, &[])
         }
         "truncate" => inspect_all_write_operands(
@@ -817,18 +817,45 @@ fn inspect_file_command_or_fallback(
         // `fd` file finder: reject `-x`/`-X` exec flags and validate search roots.
         "fd" => inspect_fd_operands(args, canonical_worktree, resolved_cwd, raw_display),
 
-        // Read-only file inspection commands with strict per-executable option arity.
-        "cat" | "head" | "tail" | "less" | "more" | "nl" | "tac" | "rev" | "wc" | "ls" | "dir"
-        | "stat" | "file" | "strings" | "hexdump" | "xxd" | "od" | "base64" | "sha256sum"
-        | "sha1sum" | "md5sum" | "cksum" | "sum" | "readlink" | "realpath" | "diff" | "cmp"
-        | "comm" | "cut" | "paste" | "join" | "uniq" | "fold" | "fmt" | "column" | "tree"
-        | "du" => inspect_read_operands(
-            cmd_name,
+        // Commands taking positional or flag-specified output files.
+        "uniq" => inspect_input_output_command(
+            "uniq",
             args,
             canonical_worktree,
             resolved_cwd,
             raw_display,
+            &['f', 's', 'w'],
+            &["--skip-fields", "--skip-chars", "--check-chars"],
         ),
+        "xxd" => inspect_input_output_command(
+            "xxd",
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+            &['c', 'g', 'l', 's', 'o', 'n'],
+            &[],
+        ),
+        "shuf" => inspect_shuf_operands(args, canonical_worktree, resolved_cwd, raw_display),
+        "iconv" => inspect_iconv_operands(args, canonical_worktree, resolved_cwd, raw_display),
+        "csplit" => inspect_csplit_operands(args, canonical_worktree, resolved_cwd, raw_display),
+        "dos2unix" | "unix2dos" => {
+            inspect_newline_conv_operands(args, canonical_worktree, resolved_cwd, raw_display)
+        }
+
+        // Read-only file inspection commands with strict per-executable option arity.
+        "cat" | "head" | "tail" | "less" | "more" | "nl" | "tac" | "rev" | "wc" | "ls" | "dir"
+        | "stat" | "file" | "strings" | "hexdump" | "od" | "base64" | "sha256sum"
+        | "sha1sum" | "md5sum" | "cksum" | "sum" | "readlink" | "realpath" | "diff" | "cmp"
+        | "comm" | "cut" | "paste" | "join" | "fold" | "fmt" | "column" | "tree" | "du" => {
+            inspect_read_operands(
+                cmd_name,
+                args,
+                canonical_worktree,
+                resolved_cwd,
+                raw_display,
+            )
+        }
 
         // Filter/expression tools where the first positional is an expression unless `-f` is used.
         "tr" | "jq" | "yq" => {
@@ -2686,6 +2713,39 @@ fn inspect_read_operands(
         if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
             let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
             for (pos, ch) in chars {
+                let short_str = format!("-{ch}");
+                if read_path_flags.contains(&short_str.as_str()) {
+                    let inline = &arg[1 + pos + ch.len_utf8()..];
+                    if !inline.is_empty() {
+                        let _ = validate_read_path(
+                            inline,
+                            canonical_worktree,
+                            resolved_cwd,
+                            raw_display,
+                        )?;
+                    } else if let Some(p) = args.get(i + 1) {
+                        let _ =
+                            validate_read_path(p, canonical_worktree, resolved_cwd, raw_display)?;
+                        i += 1;
+                    }
+                    break;
+                }
+                if write_path_flags.contains(&short_str.as_str()) {
+                    let inline = &arg[1 + pos + ch.len_utf8()..];
+                    if !inline.is_empty() {
+                        let _ = validate_write_path(
+                            inline,
+                            canonical_worktree,
+                            resolved_cwd,
+                            raw_display,
+                        )?;
+                    } else if let Some(p) = args.get(i + 1) {
+                        let _ =
+                            validate_write_path(p, canonical_worktree, resolved_cwd, raw_display)?;
+                        i += 1;
+                    }
+                    break;
+                }
                 if short_val_flags.contains(&ch) {
                     if 1 + pos + ch.len_utf8() == arg.len() {
                         i += 1;
@@ -2697,6 +2757,297 @@ fn inspect_read_operands(
             continue;
         }
         let _ = validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Validates `[INPUT [OUTPUT]]` commands such as `uniq` and `xxd` where the
+/// 1st positional is read, the 2nd positional is written (`.git` protected),
+/// and 3rd+ positionals fail closed.
+fn inspect_input_output_command(
+    cmd_name: &str,
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+    short_val_flags: &[char],
+    long_val_flags: &[&str],
+) -> Result<(), GuardrailViolation> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && long_val_flags.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if !after_ddash && arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
+            for (pos, ch) in chars {
+                if short_val_flags.contains(&ch) {
+                    if 1 + pos + ch.len_utf8() == arg.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        positionals.push(arg.as_str());
+        i += 1;
+    }
+
+    if positionals.len() > 2 {
+        return Err(forbidden(
+            raw_display,
+            &format!("{cmd_name} extra operands"),
+            &format!("unexpected extra positional operands for `{cmd_name}`"),
+        ));
+    }
+    if let Some(input) = positionals.first() {
+        if *input != "-" {
+            let _ = validate_read_path(input, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+    }
+    if let Some(output) = positionals.get(1) {
+        if *output != "-" {
+            let _ = validate_write_path(output, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+    }
+    Ok(())
+}
+
+fn inspect_shuf_operands(
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && (arg == "-o" || arg == "--output") {
+            let Some(out) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("shuf `{arg}` requires an output file path"),
+                });
+            };
+            let _ = validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 2;
+            continue;
+        }
+        if !after_ddash {
+            if let Some(out) = arg
+                .strip_prefix("--output=")
+                .or_else(|| arg.strip_prefix("-o"))
+            {
+                if !out.is_empty() {
+                    let _ =
+                        validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
+                    i += 1;
+                    continue;
+                }
+            }
+            if arg == "--random-source" {
+                if let Some(src) = args.get(i + 1) {
+                    let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(src) = arg.strip_prefix("--random-source=") {
+                let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
+            if matches!(arg.as_str(), "-i" | "--input-range" | "-n" | "--head-count") {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                i += 1;
+                continue;
+            }
+        }
+        if arg != "-" {
+            let _ = validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn inspect_iconv_operands(
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && (arg == "-o" || arg == "--output") {
+            let Some(out) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("iconv `{arg}` requires an output file path"),
+                });
+            };
+            let _ = validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 2;
+            continue;
+        }
+        if !after_ddash {
+            if let Some(out) = arg
+                .strip_prefix("--output=")
+                .or_else(|| arg.strip_prefix("-o"))
+            {
+                if !out.is_empty() {
+                    let _ =
+                        validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
+                    i += 1;
+                    continue;
+                }
+            }
+            if matches!(arg.as_str(), "-f" | "-t" | "--from-code" | "--to-code") {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                i += 1;
+                continue;
+            }
+        }
+        if arg != "-" {
+            let _ = validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn inspect_csplit_operands(
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && (arg == "-f" || arg == "--prefix") {
+            let Some(prefix) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("csplit `{arg}` requires a prefix path"),
+                });
+            };
+            let _ = validate_write_path(prefix, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 2;
+            continue;
+        }
+        if !after_ddash {
+            if let Some(prefix) = arg
+                .strip_prefix("--prefix=")
+                .or_else(|| arg.strip_prefix("-f"))
+            {
+                if !prefix.is_empty() {
+                    let _ =
+                        validate_write_path(prefix, canonical_worktree, resolved_cwd, raw_display)?;
+                    i += 1;
+                    continue;
+                }
+            }
+            if matches!(arg.as_str(), "-b" | "--suffix-format" | "-n" | "--digits") {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                i += 1;
+                continue;
+            }
+        }
+        positionals.push(arg.as_str());
+        i += 1;
+    }
+    if let Some(input) = positionals.first() {
+        if *input != "-" {
+            let _ = validate_read_path(input, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+    }
+    Ok(())
+}
+
+fn inspect_newline_conv_operands(
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && (arg == "-n" || arg == "--newfile") {
+            let Some(inp) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("`{arg}` requires INFILE and OUTFILE"),
+                });
+            };
+            let Some(out) = args.get(i + 2) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("`{arg}` requires OUTFILE"),
+                });
+            };
+            let _ = validate_read_path(inp, canonical_worktree, resolved_cwd, raw_display)?;
+            let _ = validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 3;
+            continue;
+        }
+        if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
+            i += 1;
+            continue;
+        }
+        let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
         i += 1;
     }
     Ok(())
