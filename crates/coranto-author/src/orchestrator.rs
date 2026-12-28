@@ -9,6 +9,7 @@ use coranto_core::{
     AcpPermissionDecision, AcpSessionEvent, AuthorFeedbackSelectionDto,
     AuthorVerificationOutcomeDto, AuthorVersionBumpDto, ProtocolKind, TrailerProvenance,
 };
+use coranto_sandbox::{SandboxConfig, SandboxSpec};
 use coranto_worktree::ActiveWorktreeLeases;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -52,6 +53,7 @@ pub struct AuthorIterationInput {
     pub extra_instruction: Option<String>,
     pub git_bin: PathBuf,
     pub verify_hook: VerifyHook,
+    pub sandbox: SandboxConfig,
     pub cli_timeout: Duration,
 }
 
@@ -296,8 +298,15 @@ pub async fn run_author_iteration(
         return Err(err);
     }
 
-    let verification =
-        run_verify_hook(&input.verify_hook, &canon_wt, runner, cancel.clone()).await?;
+    let verification = run_verify_hook(
+        &input.verify_hook,
+        &input.sandbox,
+        &input.worktree_root,
+        &canon_wt,
+        runner,
+        cancel.clone(),
+    )
+    .await?;
 
     let modified_files = collect_modified_files(
         &input.git_bin,
@@ -408,6 +417,8 @@ async fn rollback_agent_commits_if_changed(
 
 async fn run_verify_hook(
     hook: &VerifyHook,
+    sandbox_config: &SandboxConfig,
+    worktree_root: &Path,
     worktree_path: &Path,
     runner: &CliRunner,
     cancel: CancellationToken,
@@ -422,14 +433,44 @@ async fn run_verify_hook(
         return Ok(None);
     };
 
-    let mut spec = build_sanitized_cli_spec(program, worktree_path, *timeout);
-    spec = spec.args(args.iter().map(String::as_str));
+    let mut inner_spec = build_sanitized_cli_spec(program, worktree_path, *timeout);
+    inner_spec = inner_spec.args(args.iter().map(String::as_str));
 
-    let output = match runner.run_with_cancel(&spec, cancel).await {
+    // Allocate a private 0700 temp dir and wrap the hook in `coranto-sandbox`.
+    // Fail closed if OS write confinement (`bwrap` or Landlock) is unavailable —
+    // never execute a worktree-controlled build/check script unconfined.
+    let temp_dir = tempfile::Builder::new()
+        .prefix("coranto-author-verify-")
+        .tempdir()
+        .map_err(|err| AuthorError::SandboxUnavailable {
+            reason: format!("failed to create isolated temp directory: {err}"),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
+            |err| AuthorError::SandboxUnavailable {
+                reason: format!("failed to set 0700 permissions on temp directory: {err}"),
+            },
+        )?;
+    }
+
+    let prepared = SandboxSpec::new(sandbox_config.clone(), worktree_root, worktree_path)
+        .temp_dir(temp_dir.path())
+        .cwd(worktree_path)
+        .wrap_cli_spec(&inner_spec)
+        .map_err(|err| AuthorError::SandboxUnavailable {
+            reason: err.to_string(),
+        })?;
+
+    // Hold `prepared` and `temp_dir` alive for the full duration of execution.
+    let output = match runner.run_with_cancel(&prepared.cli_spec, cancel).await {
         Ok(out) => out,
         Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
         Err(err) => return Err(AuthorError::Cli(err)),
     };
+    drop(prepared);
+    drop(temp_dir);
 
     let passed = output.success();
     let mut hasher = Sha256::new();

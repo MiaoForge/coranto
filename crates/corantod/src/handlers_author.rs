@@ -74,6 +74,9 @@ fn map_author_err(err: AuthorError) -> HttpError {
         AuthorError::InvalidWorktree { reason, .. } => {
             HttpError::bad_request("invalid_worktree", reason)
         }
+        AuthorError::SandboxUnavailable { reason } => {
+            HttpError::service_unavailable("sandbox_unavailable", reason)
+        }
         AuthorError::DirtyWorktree => HttpError::conflict(
             "dirty_worktree",
             "worktree has uncommitted changes; clean or commit before running `b4 trailers -u`",
@@ -303,6 +306,19 @@ pub async fn author_iterate_handler(
         .open_client(&wt_path, guard.clone())
         .map_err(map_author_err)?;
 
+    let wt_root = state.worktrees.root().to_path_buf();
+    let coranto_home = wt_root
+        .parent()
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()) == Some(".coranto")
+                || p.join("coranto.db").is_file()
+        })
+        .map(Path::to_path_buf);
+    let sandbox = coranto_sandbox::SandboxConfig {
+        coranto_home,
+        ..coranto_sandbox::SandboxConfig::default()
+    };
+
     let verify_hook: VerifyHook = state.author_verify_hook.clone();
     let input = AuthorIterationInput {
         item_id: item.id.clone(),
@@ -310,12 +326,13 @@ pub async fn author_iterate_handler(
         current_revision: item.latest_revision.clone(),
         current_commit_index,
         worktree_id: wt.id.clone(),
-        worktree_root: state.worktrees.root().to_path_buf(),
+        worktree_root: wt_root,
         worktree_path: wt_path,
         selected_feedback,
         extra_instruction: req.extra_instruction,
         git_bin: state.git_bin.clone(),
         verify_hook,
+        sandbox,
         cli_timeout: state.cli_timeout,
     };
 

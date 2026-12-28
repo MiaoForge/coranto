@@ -105,7 +105,6 @@ pub struct AppState {
     pub cli_runner: CliRunner,
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
-    pub b4_bin: PathBuf,
     pub cli_timeout: Duration,
     pub author_verify_hook: coranto_author::VerifyHook,
     pub author_agent_factory: Arc<dyn AuthorAgentFactory>,
@@ -328,7 +327,6 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         cli_runner: cli_runner.clone(),
         b4_bin: config.b4_bin,
         git_bin: config.git_bin,
-        b4_bin: config.b4_bin,
         cli_timeout: config.cli_timeout,
         author_verify_hook: config.author_verify_hook,
         author_agent_factory: config

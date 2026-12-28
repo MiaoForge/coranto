@@ -15,6 +15,7 @@ use coranto_core::{
     AuthorFeedbackKind, AuthorFeedbackSelectionDto, CollectedTrailerDto, ProtocolKind,
     TrailerProvenance,
 };
+use coranto_sandbox::{probe_sandbox, BackendPreference, SandboxConfig};
 use coranto_worktree::ActiveWorktreeLeases;
 use tokio_util::sync::CancellationToken;
 
@@ -88,7 +89,7 @@ async fn mailing_list_iteration_verifies_bumps_v3_to_v4_and_generates_changelog(
     // Simulate an in-worktree edit performed by the coding agent.
     fs::write(wt_path.join("main.c"), "int main(void) { return -1; }\n").expect("edit file");
 
-    let verify_script = wt_root.parent().expect("root").join("verify.sh");
+    let verify_script = wt_path.join("verify.sh");
     write_executable(&verify_script, "#!/bin/sh\necho 'build ok'\nexit 0\n");
 
     let transport = MockAcpTransport::new("sess-ml-1").with_steps(vec![
@@ -131,6 +132,7 @@ async fn mailing_list_iteration_verifies_bumps_v3_to_v4_and_generates_changelog(
             label: "local build check".to_owned(),
             timeout: Duration::from_secs(10),
         },
+        sandbox: SandboxConfig::default(),
         cli_timeout: Duration::from_secs(10),
     };
 
@@ -197,6 +199,7 @@ async fn github_pr_iteration_bumps_commit_index_and_records_head_sha() {
         extra_instruction: Some("Keep patch minimal.".to_owned()),
         git_bin: "git".into(),
         verify_hook: VerifyHook::None,
+        sandbox: SandboxConfig::default(),
         cli_timeout: Duration::from_secs(10),
     };
 
@@ -260,6 +263,7 @@ async fn rejects_git_push_commit_sign_and_path_escape_fail_closed() {
             extra_instruction: None,
             git_bin: "git".into(),
             verify_hook: VerifyHook::None,
+            sandbox: SandboxConfig::default(),
             cli_timeout: Duration::from_secs(10),
         };
 
@@ -324,6 +328,7 @@ async fn rejects_agent_written_signed_off_by_and_tested_by_trailers() {
         extra_instruction: None,
         git_bin: "git".into(),
         verify_hook: VerifyHook::None,
+        sandbox: SandboxConfig::default(),
         cli_timeout: Duration::from_secs(10),
     };
 
@@ -775,6 +780,7 @@ async fn rejects_forbidden_trailer_hidden_in_binary_tracked_file_diff() {
         extra_instruction: None,
         git_bin: "git".into(),
         verify_hook: VerifyHook::None,
+        sandbox: SandboxConfig::default(),
         cli_timeout: Duration::from_secs(10),
     };
 
@@ -789,4 +795,154 @@ async fn rejects_forbidden_trailer_hidden_in_binary_tracked_file_diff() {
     .await
     .expect_err("must reject forbidden trailer inside binary tracked diff");
     assert!(matches!(err, AuthorError::ForbiddenTrailerDetected { .. }));
+}
+
+#[tokio::test]
+async fn verify_hook_fails_closed_when_sandbox_disabled() {
+    let (dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+    let marker = dir.path().join("must-not-exist");
+    let hook_script = dir.path().join("check-disabled.sh");
+    write_executable(
+        &hook_script,
+        &format!("#!/bin/sh\necho ran > '{}'\nexit 0\n", marker.display()),
+    );
+
+    let transport =
+        MockAcpTransport::new("sess-sbx-off").with_steps(vec![MockPromptStep::TextChunk {
+            text: "Done.".to_owned(),
+            is_thought: false,
+        }]);
+    let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+    let (mut client, _handle) = AcpClient::from_mock(
+        transport,
+        Arc::new(guard.clone()),
+        AcpClientConfig::default(),
+    );
+
+    let input = AuthorIterationInput {
+        item_id: "ml-sbx-off".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        current_revision: "v1".to_owned(),
+        current_commit_index: None,
+        worktree_id: "wt-sbx-off".to_owned(),
+        worktree_root: wt_root,
+        worktree_path: wt_path,
+        selected_feedback: sample_feedback(),
+        extra_instruction: None,
+        git_bin: "git".into(),
+        verify_hook: VerifyHook::Command {
+            program: hook_script,
+            args: Vec::new(),
+            label: "disabled sandbox check".to_owned(),
+            timeout: Duration::from_secs(10),
+        },
+        sandbox: SandboxConfig {
+            preference: BackendPreference::Disabled,
+            ..SandboxConfig::default()
+        },
+        cli_timeout: Duration::from_secs(10),
+    };
+
+    let err = run_author_iteration(
+        &input,
+        &mut client,
+        &guard,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("must fail closed when sandbox is disabled");
+    assert!(matches!(err, AuthorError::SandboxUnavailable { .. }));
+    assert!(
+        !marker.exists(),
+        "hook must never execute when sandbox is disabled"
+    );
+}
+
+#[tokio::test]
+async fn verify_hook_sandbox_blocks_outside_writes_and_allows_in_worktree_writes() {
+    let default_cfg = SandboxConfig::default();
+    let probe = probe_sandbox(&default_cfg);
+    if probe.backend.is_none() {
+        eprintln!(
+            "skipping kernel confinement assertion: sandbox unavailable ({:?})",
+            probe.diagnostics.unavailable_reason
+        );
+        return;
+    }
+
+    let (dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+    let outside_target = dir.path().join("escaped-write.txt");
+    let hook_script = wt_path.join("check-confinement.sh");
+    write_executable(
+        &hook_script,
+        &format!(
+            r#"#!/bin/sh
+echo ok > ./in-worktree.txt || exit 11
+if (echo pwned > '{outside}') 2>/dev/null; then
+  echo "escaped sandbox write succeeded!" >&2
+  exit 22
+fi
+exit 0
+"#,
+            outside = outside_target.display()
+        ),
+    );
+
+    let transport =
+        MockAcpTransport::new("sess-sbx-on").with_steps(vec![MockPromptStep::TextChunk {
+            text: "Done.".to_owned(),
+            is_thought: false,
+        }]);
+    let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+    let (mut client, _handle) = AcpClient::from_mock(
+        transport,
+        Arc::new(guard.clone()),
+        AcpClientConfig::default(),
+    );
+
+    let input = AuthorIterationInput {
+        item_id: "ml-sbx-on".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        current_revision: "v1".to_owned(),
+        current_commit_index: None,
+        worktree_id: "wt-sbx-on".to_owned(),
+        worktree_root: wt_root,
+        worktree_path: wt_path.clone(),
+        selected_feedback: sample_feedback(),
+        extra_instruction: None,
+        git_bin: "git".into(),
+        verify_hook: VerifyHook::Command {
+            program: hook_script,
+            args: Vec::new(),
+            label: "sandbox confinement check".to_owned(),
+            timeout: Duration::from_secs(10),
+        },
+        sandbox: default_cfg,
+        cli_timeout: Duration::from_secs(10),
+    };
+
+    let out = run_author_iteration(
+        &input,
+        &mut client,
+        &guard,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("sandboxed hook succeeds when outside write is denied");
+
+    let ver = out.verification.expect("verification outcome");
+    assert!(
+        ver.passed,
+        "expected confined hook pass, got: {}",
+        ver.summary
+    );
+    assert!(wt_path.join("in-worktree.txt").is_file());
+    assert!(
+        !outside_target.exists(),
+        "outside write must be blocked by sandbox"
+    );
 }

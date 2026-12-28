@@ -11,6 +11,8 @@ pub enum AuthorError {
     InvalidConfig(String),
     #[error("invalid worktree path `{path}`: {reason}")]
     InvalidWorktree { path: PathBuf, reason: String },
+    #[error("sandbox confinement unavailable: {reason}")]
+    SandboxUnavailable { reason: String },
     #[error("worktree is dirty; commit or stash local changes before running `b4 trailers -u`")]
     DirtyWorktree,
     #[error("worktree error: {0}")]

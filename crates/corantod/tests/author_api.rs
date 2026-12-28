@@ -306,8 +306,8 @@ echo "Tested-by: Community Lab <lab@linux.org>"
         worktree_root: Some(wt_root),
         b4_bin: mock_b4,
         author_verify_hook: VerifyHook::Command {
-            program: verify_script,
-            args: Vec::new(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".to_owned(), "echo 'unit tests passed'".to_owned()],
             label: "kernel self-test".to_owned(),
             timeout: Duration::from_secs(10),
         },
