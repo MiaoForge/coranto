@@ -21,36 +21,58 @@ pub struct FormatPatchEnvelope {
     pub from: Option<String>,
     /// Original patch timestamp (`Date:`) header value, when present in an envelope.
     pub date: Option<String>,
-    /// Unwrapped commit-message-and-diff body with `\r\n` normalized to `\n`.
+    /// Unwrapped commit-message-and-diff body with original bytes (including `\r`) intact.
     pub body: String,
     /// `true` when an mbox separator or leading format-patch header block was stripped.
     pub stripped: bool,
+}
+
+/// Splits `raw` at the first RFC 2822 header/body blank-line separator
+/// (`\r\n\r\n` or `\n\n`), returning the raw header slice and the exact
+/// untouched body slice.
+pub(crate) fn split_header_and_body(raw: &str) -> Option<(&str, &str)> {
+    let mut offset = 0usize;
+    for segment in raw.split_inclusive('\n') {
+        let line = segment.trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            let headers = raw[..offset]
+                .strip_suffix("\r\n")
+                .or_else(|| raw[..offset].strip_suffix('\n'))
+                .unwrap_or(&raw[..offset]);
+            let body = &raw[offset + segment.len()..];
+            return Some((headers, body));
+        }
+        offset += segment.len();
+    }
+    None
 }
 
 /// Parses and strips a leading `git format-patch` envelope (mbox `From <oid>`
 /// separator plus RFC 2822 headers, or a leading header block with at least two
 /// of `From`/`Date`/`Subject`) from a patch body.
 ///
-/// Plain non-envelope bodies are returned intact (with only `\r\n` normalized
-/// to `\n` and `stripped == false`). Extracted `From:` and `Date:` values are
-/// validated against header injection and RFC 5322 line length limits.
+/// Only the header block's CRLF framing is normalized; `envelope.body` (and any
+/// plain non-envelope body) preserves every byte verbatim, including `\r` in
+/// CRLF diff hunk lines. Extracted `From:` and `Date:` values are validated
+/// against header injection and RFC 5322 line length limits.
 pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, OutboundMailError> {
-    let normalized = raw.replace("\r\n", "\n");
-    let (has_mbox_sep, after_mbox) = if let Some((first, rest)) = normalized.split_once('\n') {
-        if is_mbox_from_separator(first) {
+    let (has_mbox_sep, after_mbox) = if let Some((first, rest)) = raw.split_once('\n') {
+        let first_line = first.strip_suffix('\r').unwrap_or(first);
+        if is_mbox_from_separator(first_line) {
             (true, rest)
         } else {
-            (false, normalized.as_str())
+            (false, raw)
         }
-    } else if is_mbox_from_separator(&normalized) {
+    } else if is_mbox_from_separator(raw.strip_suffix('\r').unwrap_or(raw)) {
         return Err(OutboundMailError::MessageFormatting(
             "format-patch envelope is missing headers and body".to_owned(),
         ));
     } else {
-        (false, normalized.as_str())
+        (false, raw)
     };
 
-    let Some((header_block, body_after_blank)) = after_mbox.split_once("\n\n") else {
+    let Some((header_block, body_after_blank)) = split_header_and_body(after_mbox) else {
         if has_mbox_sep {
             return Err(OutboundMailError::MessageFormatting(
                 "format-patch envelope is missing blank line separating headers and body"
@@ -60,12 +82,13 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
         return Ok(FormatPatchEnvelope {
             from: None,
             date: None,
-            body: normalized,
+            body: raw.to_owned(),
             stripped: false,
         });
     };
 
-    let parsed_headers = match parse_envelope_headers(header_block) {
+    let normalized_headers = header_block.replace("\r\n", "\n");
+    let parsed_headers = match parse_envelope_headers(&normalized_headers) {
         Ok(headers) => headers,
         Err(err) => {
             if has_mbox_sep {
@@ -74,7 +97,7 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
             return Ok(FormatPatchEnvelope {
                 from: None,
                 date: None,
-                body: normalized,
+                body: raw.to_owned(),
                 stripped: false,
             });
         }
@@ -85,7 +108,7 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
             return Ok(FormatPatchEnvelope {
                 from: None,
                 date: None,
-                body: normalized,
+                body: raw.to_owned(),
                 stripped: false,
             });
         };
@@ -99,7 +122,7 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
             return Ok(FormatPatchEnvelope {
                 from: None,
                 date: None,
-                body: normalized,
+                body: raw.to_owned(),
                 stripped: false,
             });
         }
@@ -273,14 +296,15 @@ fn is_valid_rfc2822_header_name(name: &str) -> bool {
 
 /// Splits leading in-body `From:` and/or `Date:` headers (emitted when a patch
 /// envelope is preserved per `git format-patch --from`) from the remaining body.
-/// Returns `None` if no such leading header block exists.
-pub(crate) fn split_in_body_author_date(
-    normalized_body: &str,
-) -> Option<(Option<&str>, Option<&str>, &str)> {
-    let (header_block, rest) = normalized_body.split_once("\n\n")?;
+/// Returns `None` if no such leading header block exists. Preserves the
+/// remaining body slice verbatim (including `\r` bytes in diff lines).
+pub(crate) fn split_in_body_author_date(body: &str) -> Option<(Option<&str>, Option<&str>, &str)> {
+    let (header_block, rest) = split_header_and_body(body)?;
     let mut from: Option<&str> = None;
     let mut date: Option<&str> = None;
-    for line in header_block.lines() {
+    for segment in header_block.split_inclusive('\n') {
+        let line = segment.trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if let Some(val) = line.strip_prefix("From:") {
             if from.is_some() {
                 return None;
@@ -314,6 +338,7 @@ fn parse_leading_in_body_headers(body: &str) -> Option<LeadingInBodyHeaders<'_>>
     let mut offset = 0usize;
     for segment in body.split_inclusive('\n') {
         let line = segment.trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.trim().is_empty() {
             offset += segment.len();
         } else {
@@ -330,6 +355,7 @@ fn parse_leading_in_body_headers(body: &str) -> Option<LeadingInBodyHeaders<'_>>
 
     for segment in body[start..].split_inclusive('\n') {
         let line = segment.trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
             if in_header {
                 rest_start = offset + segment.len();
@@ -1022,21 +1048,22 @@ fn append_trailers_plain(raw_body: &str, trailers: &[MailTrailer]) -> String {
 }
 
 fn insert_trailers_patch(raw_body: &str, trailers: &[MailTrailer]) -> String {
-    let normalized = raw_body.replace("\r\n", "\n");
     if trailers.is_empty() {
-        let mut out = normalized;
+        let mut out = raw_body.to_owned();
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         return out;
     }
 
-    // Locate patch diff boundary (`---` or `diff --git `) so trailers stay in
-    // the commit message block rather than corrupting the unified diff.
+    // Locate patch diff boundary (`---` or `diff --git `) by byte offset on
+    // raw bytes so trailers stay in the commit message block and the entire
+    // diff section (including CRLF bytes in patch contents) stays untouched.
     let mut split_at: Option<usize> = None;
     let mut offset = 0usize;
-    for segment in normalized.split_inclusive('\n') {
+    for segment in raw_body.split_inclusive('\n') {
         let line = segment.trim_end_matches('\n');
+        let line = line.strip_suffix('\r').unwrap_or(line);
         if line == "---" || line.starts_with("diff --git ") {
             split_at = Some(offset);
             break;
@@ -1044,21 +1071,38 @@ fn insert_trailers_patch(raw_body: &str, trailers: &[MailTrailer]) -> String {
         offset += segment.len();
     }
     if split_at.is_none() {
-        let tail = &normalized[offset..];
+        let tail = raw_body[offset..]
+            .strip_suffix('\r')
+            .unwrap_or(&raw_body[offset..]);
         if tail == "---" || tail.starts_with("diff --git ") {
             split_at = Some(offset);
         }
     }
 
     let Some(idx) = split_at else {
-        return append_trailers_plain(&normalized, trailers);
+        return append_trailers_preserve_cr(raw_body, trailers);
     };
 
-    let (head, tail) = normalized.split_at(idx);
-    let mut out = append_trailers_plain(head, trailers);
+    let (head, tail) = raw_body.split_at(idx);
+    let mut out = append_trailers_preserve_cr(head, trailers);
     out.push_str(tail);
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
     out
+}
+
+fn append_trailers_preserve_cr(raw_head: &str, trailers: &[MailTrailer]) -> String {
+    let mut body = raw_head.trim_end_matches('\n').to_owned();
+    let to_add = missing_trailers(&body, trailers);
+    if !to_add.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&to_add.join("\n"));
+    }
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body
 }

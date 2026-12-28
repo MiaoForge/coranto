@@ -8,7 +8,9 @@ use mail_parser::{Addr, Address, HeaderName, MessageParser};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::OutboundMailError;
-use crate::format::{normalize_message_id, split_in_body_author_date, PreparedMessage};
+use crate::format::{
+    normalize_message_id, split_header_and_body, split_in_body_author_date, PreparedMessage,
+};
 use crate::service::OutboundMailConfig;
 use crate::transport::{build_b4_output_spec, sanitize_transport_output};
 
@@ -315,10 +317,10 @@ fn extract_expected_addr_set(
 
 fn extract_normalized_body(raw: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(raw).ok()?;
-    let normalized = text.replace("\r\n", "\n");
-    let (_, body) = normalized.split_once("\n\n")?;
-    // Normalize only transport line endings and at most one trailing EOF
-    // newline; preserve all spaces and tabs on every line verbatim.
+    let (_, body) = split_header_and_body(text)?;
+    // Preserve every byte in the message body verbatim (including CR in CRLF
+    // patch diff lines and trailing spaces/tabs), stripping only at most one
+    // trailing EOF LF.
     Some(body.strip_suffix('\n').unwrap_or(body).to_owned())
 }
 

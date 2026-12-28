@@ -2262,3 +2262,221 @@ fn preserves_existing_in_body_authorship_and_merges_missing_headers_for_git_mail
     );
     assert!(!msg.contains("From:") && !msg.contains("Date:"), "{msg}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn preserves_crlf_bytes_in_patch_diffs_through_mailinfo_apply_and_b4_verify() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let run_git = |cwd: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "CRLF Author")
+            .env("GIT_AUTHOR_EMAIL", "crlf@example.com")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T12:00:00+0000")
+            .env("GIT_COMMITTER_NAME", "CRLF Author")
+            .env("GIT_COMMITTER_EMAIL", "crlf@example.com")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T12:00:00+0000")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).expect("utf8 stdout")
+    };
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.name", "CRLF Author"]);
+    run_git(&repo, &["config", "user.email", "crlf@example.com"]);
+    run_git(&repo, &["config", "core.autocrlf", "false"]);
+
+    // Base commit with an existing CRLF file.
+    fs::write(repo.join("existing.txt"), b"line1\r\nold\r\nline3\r\n").expect("write existing");
+    run_git(&repo, &["add", "existing.txt"]);
+    run_git(&repo, &["commit", "-m", "base"]);
+    let base_oid = run_git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Case A commit: add a new CRLF file.
+    fs::write(repo.join("added.txt"), b"hello\r\nworld\r\n").expect("write added");
+    run_git(&repo, &["add", "added.txt"]);
+    run_git(&repo, &["commit", "-m", "add crlf file"]);
+    let add_oid = run_git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Case B commit: edit the existing CRLF file.
+    fs::write(repo.join("existing.txt"), b"line1\r\nnew\r\nline3\r\n").expect("edit existing");
+    run_git(&repo, &["add", "existing.txt"]);
+    run_git(&repo, &["commit", "-m", "edit crlf file"]);
+
+    let format_and_apply = |name: &str, range: &str, subject: &str, parent: &str| {
+        let fp = run_git(&repo, &["format-patch", "--stdout", range]);
+        assert!(
+            fp.contains("\r\n"),
+            "format-patch should contain CRLF diff bytes"
+        );
+
+        let payload = OutboundPayloadDto::MailingListSeries {
+            item_id: "item-1".to_owned(),
+            cover_letter: None,
+            patches: vec![MailingListPatchDto {
+                index: 1,
+                subject: subject.to_owned(),
+                body: fp,
+            }],
+            to: vec!["list@example.org".to_owned()],
+            cc: vec![],
+            trailers: vec![MailTrailer {
+                key: "Reviewed-by".to_owned(),
+                value: "Reviewer <rev@example.org>".to_owned(),
+            }],
+            target_revision: Some("v1".to_owned()),
+            total_patches: None,
+            in_reply_to: None,
+            references: vec![],
+        };
+        let msgs = format_mailing_list_messages(&payload, &format!("dlv-{name}")).expect("format");
+        let rendered = &msgs[0].raw_eml;
+        assert!(
+            rendered.contains("\r\n"),
+            "rendered email lost CRLF diff bytes:\n{rendered:?}"
+        );
+
+        let sent = format!("From: Outer Sender <sender@example.org>\n{rendered}");
+        let msg_out = dir.path().join(format!("{name}.msg"));
+        let patch_out = dir.path().join(format!("{name}.patch"));
+        let mut child = Command::new("git")
+            .args(["mailinfo"])
+            .arg(&msg_out)
+            .arg(&patch_out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git mailinfo");
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(sent.as_bytes())
+            .expect("write eml");
+        let mi_out = child.wait_with_output().expect("wait mailinfo");
+        assert!(
+            mi_out.status.success(),
+            "git mailinfo failed: {}",
+            String::from_utf8_lossy(&mi_out.stderr)
+        );
+        let parsed_msg = fs::read_to_string(&msg_out).expect("read msg");
+        assert!(parsed_msg.contains("Reviewed-by: Reviewer <rev@example.org>"));
+
+        let apply_wt = dir.path().join(format!("apply-{name}"));
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                apply_wt.to_str().unwrap(),
+                parent,
+            ],
+        );
+        let apply_out = Command::new("git")
+            .arg("-C")
+            .arg(&apply_wt)
+            .args(["apply", "--index"])
+            .arg(&patch_out)
+            .output()
+            .expect("run git apply");
+        assert!(
+            apply_out.status.success(),
+            "git apply failed for {name}: {}",
+            String::from_utf8_lossy(&apply_out.stderr)
+        );
+        (apply_wt, payload, msgs)
+    };
+
+    // Case A: newly added CRLF file keeps exact `\r\n` bytes.
+    let (add_wt, add_payload, add_msgs) = format_and_apply(
+        "add-crlf",
+        &format!("{base_oid}..{add_oid}"),
+        "[PATCH] add crlf file",
+        &base_oid,
+    );
+    assert_eq!(
+        fs::read(add_wt.join("added.txt")).expect("read added.txt"),
+        b"hello\r\nworld\r\n"
+    );
+
+    // Case B: editing an existing CRLF file applies cleanly and keeps exact `\r\n` bytes.
+    let (edit_wt, _, _) = format_and_apply(
+        "edit-crlf",
+        &format!("{add_oid}..HEAD"),
+        "[PATCH] edit crlf file",
+        &add_oid,
+    );
+    assert_eq!(
+        fs::read(edit_wt.join("existing.txt")).expect("read existing.txt"),
+        b"line1\r\nnew\r\nline3\r\n"
+    );
+
+    // Case C: b4_verify accepts matching CRLF patch and rejects one with CR stripped.
+    let b4_wt = dir.path().join("b4-crlf-wt");
+    let mock_b4 = dir.path().join("mock-b4-crlf");
+    fs::create_dir_all(&b4_wt).expect("mkdir b4 wt");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = r#"#!/usr/bin/env python3
+import sys
+from pathlib import Path
+args = sys.argv[1:]
+out_dir = Path(args[args.index("-o") + 1])
+(out_dir / "0001-patch.eml").write_bytes((Path.cwd() / "msg.eml").read_bytes())
+"#;
+        fs::write(&mock_b4, script).expect("write mock b4");
+        fs::set_permissions(&mock_b4, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let config = OutboundMailConfig {
+        git_bin: PathBuf::from("/nonexistent-git"),
+        b4_bin: mock_b4,
+        timeout: Duration::from_secs(10),
+    };
+    let runner = CliRunner::new();
+
+    fs::write(b4_wt.join("msg.eml"), add_msgs[0].raw_eml.as_bytes()).unwrap();
+    verify_b4_generated_series(
+        &config,
+        &b4_wt,
+        &add_payload,
+        &add_msgs,
+        &runner,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("matching CRLF patch should pass b4_verify");
+
+    let stripped_eml = add_msgs[0].raw_eml.replace("\r\n", "\n");
+    fs::write(b4_wt.join("msg.eml"), stripped_eml.as_bytes()).unwrap();
+    assert!(
+        matches!(
+            verify_b4_generated_series(
+                &config,
+                &b4_wt,
+                &add_payload,
+                &add_msgs,
+                &runner,
+                CancellationToken::new(),
+            )
+            .await,
+            Err(OutboundMailError::B4SeriesMismatch(_))
+        ),
+        "b4_verify must reject patch whose CR bytes were stripped"
+    );
+}
