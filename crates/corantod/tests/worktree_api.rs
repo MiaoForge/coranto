@@ -1,0 +1,946 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Command;
+
+use coranto_core::{
+    CreateSessionRequest, ItemRole, PrepareWorktreeRequest, ProtocolKind, SessionInfo, TriageState,
+    WorktreeDto, WorktreeListResponse, WorktreeStatus,
+};
+use coranto_db::store::{
+    upsert_item_tx, upsert_mail_message_tx, upsert_pr_record_tx, upsert_repository_tx,
+};
+use coranto_db::worktree::upsert_worktree_tx;
+use coranto_db::{ItemRecord, MailMessageRecord, PrRecord, RepositoryRecord, WorktreeRecord};
+use corantod::{start_server, DaemonConfig, DaemonHandle};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+struct HttpResponse {
+    status: u16,
+    headers: HashMap<String, Vec<String>>,
+    body: String,
+}
+
+impl HttpResponse {
+    fn first_header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .and_then(|vals| vals.first())
+            .map(String::as_str)
+    }
+
+    fn cookie_pair(&self) -> Option<String> {
+        let set_cookie = self.first_header("set-cookie")?;
+        Some(set_cookie.split(';').next()?.trim().to_owned())
+    }
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).await.expect("connect to corantod");
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    let mut has_host = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_host {
+        req.push_str(&format!("Host: {addr}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.expect("write body");
+    }
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read response");
+    let raw_str = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_part) = raw_str
+        .split_once("\r\n\r\n")
+        .expect("HTTP response separator");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+
+    let mut header_map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            header_map
+                .entry(k.trim().to_ascii_lowercase())
+                .or_default()
+                .push(v.trim().to_owned());
+        }
+    }
+
+    HttpResponse {
+        status,
+        headers: header_map,
+        body: body_part.to_owned(),
+    }
+}
+
+async fn login(handle: &DaemonHandle) -> (String, String, String) {
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let body = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: handle.bootstrap_secret().to_owned(),
+    })
+    .expect("serialize login");
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Origin", &origin)],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "login failed: {}", resp.body);
+    let cookie = resp.cookie_pair().expect("session cookie");
+    let info: SessionInfo = serde_json::from_str(&resp.body).expect("session json");
+    (origin, cookie, info.csrf_token)
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_test_repo(dir: &Path) -> (String, String) {
+    fs::create_dir_all(dir).expect("mkdir repo");
+    git(dir, &["init", "-b", "main"]);
+    git(dir, &["config", "user.name", "Test User"]);
+    git(dir, &["config", "user.email", "test@example.org"]);
+    git(dir, &["config", "commit.gpgsign", "false"]);
+
+    fs::write(dir.join("app.c"), "int main(void) { return 0; }\n").expect("write app");
+    git(dir, &["add", "app.c"]);
+    git(dir, &["commit", "-m", "initial commit"]);
+    let base_sha = git(dir, &["rev-parse", "HEAD"]);
+
+    git(dir, &["checkout", "-b", "pr-42"]);
+    fs::write(dir.join("app.c"), "int main(void) { return 42; }\n").expect("write pr app");
+    git(dir, &["add", "app.c"]);
+    git(dir, &["commit", "-m", "return 42"]);
+    let pr_sha = git(dir, &["rev-parse", "HEAD"]);
+
+    git(dir, &["checkout", "main"]);
+    (base_sha, pr_sha)
+}
+
+#[tokio::test]
+async fn worktree_routes_enforce_auth_csrf_origin_and_safe_lifecycle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    let db_path = tmp.path().join("coranto.db");
+    let (base_sha, pr_sha) = init_test_repo(&repo_dir);
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path),
+        worktree_root: Some(wt_root.clone()),
+        static_dir: tmp.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    // Seed PR and Mailing List items pointing at local test repo.
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-gh".to_owned(),
+            slug: "org/project".to_owned(),
+            display_name: "Project".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: Some(0),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("gh repo");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: Some(1),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("ml repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-pr".to_owned(),
+            repo_id: "repo-gh".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:42".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Return 42".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: None,
+            latest_revision: pr_sha.clone(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("pr item");
+    upsert_pr_record_tx(
+        &mut tx,
+        &PrRecord {
+            item_id: "item-pr".to_owned(),
+            pr_number: 42,
+            author_login: "ada".to_owned(),
+            base_ref: "main".to_owned(),
+            base_sha: base_sha.clone(),
+            head_ref: "pr-42".to_owned(),
+            head_sha: pr_sha.clone(),
+            mergeable_state: Some("MERGEABLE".to_owned()),
+            ci_summary: None,
+            body_markdown: "pr body".to_owned(),
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("pr record");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-ml".to_owned(),
+            repo_id: "repo-ml".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "series:ml".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Add comment".to_owned(),
+            author_name: "Grace".to_owned(),
+            author_email: Some("grace@example.org".to_owned()),
+            latest_revision: "v1".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("ml item");
+    upsert_mail_message_tx(
+        &mut tx,
+        &MailMessageRecord {
+            id: "msg-cover".to_owned(),
+            item_id: "item-ml".to_owned(),
+            message_id: "<cover@example.org>".to_owned(),
+            in_reply_to: None,
+            references_json: "[]".to_owned(),
+            series_version: Some(1),
+            patch_index: Some(0),
+            patch_total: Some(1),
+            from_name: "Grace".to_owned(),
+            from_addr: "grace@example.org".to_owned(),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            subject: "[PATCH v1 0/1] cover".to_owned(),
+            body_text: "cover text".to_owned(),
+            raw_headers_json: r#"{"is_cover_letter":true,"has_diff_hunk":false}"#.to_owned(),
+            sent_at: 100,
+            created_at: 100,
+        },
+    )
+    .await
+    .expect("cover msg");
+    upsert_mail_message_tx(
+        &mut tx,
+        &MailMessageRecord {
+            id: "msg-patch".to_owned(),
+            item_id: "item-ml".to_owned(),
+            message_id: "<patch1@example.org>".to_owned(),
+            in_reply_to: Some("<cover@example.org>".to_owned()),
+            references_json: "[]".to_owned(),
+            series_version: Some(1),
+            patch_index: Some(1),
+            patch_total: Some(1),
+            from_name: "Grace".to_owned(),
+            from_addr: "grace@example.org".to_owned(),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            subject: "[PATCH v1 1/1] add readme".to_owned(),
+            body_text: concat!(
+                "Add readme file.\n",
+                "---\n",
+                " README.txt | 1 +\n",
+                " 1 file changed, 1 insertion(+)\n",
+                " create mode 100644 README.txt\n",
+                "\n",
+                "diff --git a/README.txt b/README.txt\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/README.txt\n",
+                "@@ -0,0 +1 @@\n",
+                "+hello from mail\n",
+                "-- \n",
+                "2.45.0\n",
+            )
+            .to_owned(),
+            raw_headers_json: r#"{"is_reply":false,"is_cover_letter":false,"has_diff_hunk":true}"#
+                .to_owned(),
+            sent_at: 101,
+            created_at: 101,
+        },
+    )
+    .await
+    .expect("patch msg");
+    tx.commit().await.expect("commit seed");
+
+    let addr = handle.addr();
+
+    // 1. Unauthenticated requests rejected with 401.
+    let unauth_list = send_http(addr, "GET", "/api/v1/worktrees", &[], None).await;
+    assert_eq!(unauth_list.status, 401);
+
+    // 2. Host guard rejects spoofed Host.
+    let bad_host = send_http(
+        addr,
+        "GET",
+        "/api/v1/worktrees",
+        &[("Host", "evil.example:3737")],
+        None,
+    )
+    .await;
+    assert_eq!(bad_host.status, 403);
+
+    let (origin, cookie, csrf) = login(&handle).await;
+
+    // 3. Mutation without Origin rejected (403); without CSRF rejected (403).
+    let no_origin = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr/worktree",
+        &[("Cookie", &cookie), ("X-Coranto-Csrf", &csrf)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(no_origin.status, 403);
+
+    let no_csrf = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr/worktree",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(no_csrf.status, 403);
+
+    let bad_origin = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", "https://attacker.example"),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(bad_origin.status, 403);
+
+    // 4. Prepare GitHub PR worktree.
+    let pr_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(pr_resp.status, 200, "prepare pr failed: {}", pr_resp.body);
+    let pr_wt: WorktreeDto = serde_json::from_str(&pr_resp.body).expect("pr wt dto");
+    assert_eq!(pr_wt.status, WorktreeStatus::Ready);
+    assert_eq!(pr_wt.base_commit, pr_sha);
+    assert!(pr_wt.disk_bytes > 0);
+    assert_eq!(
+        fs::read_to_string(Path::new(&pr_wt.path).join("app.c")).expect("read app.c"),
+        "int main(void) { return 42; }\n"
+    );
+
+    // 5. Prepare Mailing List worktree (cover letter excluded, patch applied).
+    let ml_req = serde_json::to_string(&PrepareWorktreeRequest {
+        base_ref: Some("main".to_owned()),
+        revision: Some("v1".to_owned()),
+        recreate: Some(false),
+    })
+    .expect("ml req");
+    let ml_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-ml/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&ml_req),
+    )
+    .await;
+    assert_eq!(ml_resp.status, 200, "prepare ml failed: {}", ml_resp.body);
+    let ml_wt: WorktreeDto = serde_json::from_str(&ml_resp.body).expect("ml wt dto");
+    assert_eq!(ml_wt.status, WorktreeStatus::Ready);
+    assert_eq!(ml_wt.base_commit, base_sha);
+    assert_eq!(ml_wt.applied_revision, "v1");
+    assert_eq!(
+        fs::read_to_string(Path::new(&ml_wt.path).join("README.txt")).expect("read readme"),
+        "hello from mail\n"
+    );
+
+    // Primary checkout remains clean on main.
+    assert_eq!(git(&repo_dir, &["branch", "--show-current"]), "main");
+    assert_eq!(git(&repo_dir, &["rev-parse", "HEAD"]), base_sha);
+    assert!(!repo_dir.join("README.txt").exists());
+
+    // 6. List worktrees reports total disk usage and live lease counts.
+    let lease = handle
+        .worktrees()
+        .leases()
+        .acquire(&pr_wt.id, Path::new(&pr_wt.path))
+        .expect("acquire lease");
+    let list_resp = send_http(
+        addr,
+        "GET",
+        "/api/v1/worktrees",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200);
+    let list: WorktreeListResponse = serde_json::from_str(&list_resp.body).expect("list json");
+    assert_eq!(list.disk_summary.worktree_count, 2);
+    assert_eq!(
+        list.disk_summary.total_disk_bytes,
+        pr_wt.disk_bytes + ml_wt.disk_bytes
+    );
+    let listed_pr = list
+        .worktrees
+        .iter()
+        .find(|w| w.id == pr_wt.id)
+        .expect("pr wt listed");
+    assert_eq!(listed_pr.active_leases, 1);
+
+    // 7. DELETE without CSRF rejected (403); DELETE while leased rejected (409 Conflict).
+    let del_no_csrf = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", pr_wt.id),
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(del_no_csrf.status, 403);
+
+    let del_busy = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", pr_wt.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(
+        del_busy.status, 409,
+        "busy worktree must return 409: {}",
+        del_busy.body
+    );
+    assert!(del_busy.body.contains("worktree_busy"));
+    assert!(Path::new(&pr_wt.path).exists());
+
+    // 8. Tampered DB path outside wt_root is rejected on DELETE (400).
+    let outside_dir = tmp.path().join("outside-keep");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside");
+    let canary = outside_dir.join("keep.txt");
+    fs::write(&canary, "safe").expect("write canary");
+    let mut tamper_tx = handle.db().begin().await.expect("begin tamper tx");
+    upsert_worktree_tx(
+        &mut tamper_tx,
+        &WorktreeRecord {
+            id: ml_wt.id.clone(),
+            item_id: ml_wt.item_id.clone(),
+            repo_id: ml_wt.repo_id.clone(),
+            path: outside_dir.display().to_string(),
+            base_commit: ml_wt.base_commit.clone(),
+            applied_revision: ml_wt.applied_revision.clone(),
+            status: ml_wt.status,
+            disk_bytes: ml_wt.disk_bytes as i64,
+            last_used_at: ml_wt.last_used_at,
+            created_at: ml_wt.created_at,
+            updated_at: ml_wt.updated_at,
+        },
+    )
+    .await
+    .expect("tamper path");
+    tamper_tx.commit().await.expect("commit tamper tx");
+    let del_escape = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", ml_wt.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_escape.status, 400);
+    assert!(del_escape.body.contains("worktree_path_escape"));
+    assert!(canary.exists());
+
+    // 9. Releasing lease permits safe DELETE (204) and prunes metadata.
+    drop(lease);
+    let del_ok = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", pr_wt.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_ok.status, 204);
+    assert!(!Path::new(&pr_wt.path).exists());
+    let wt_list = git(&repo_dir, &["worktree", "list", "--porcelain"]);
+    assert!(!wt_list.contains(&pr_wt.path));
+
+    // Confirm wt_root itself remained untouched and intact.
+    assert!(wt_root.is_dir());
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn worktree_api_rejects_depth1_and_mismatched_sibling_paths_and_handles_unversioned_mail_and_conflicts(
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    let db_path = tmp.path().join("coranto.db");
+    let (base_sha, pr_sha) = init_test_repo(&repo_dir);
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path),
+        worktree_root: Some(wt_root.clone()),
+        static_dir: tmp.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-gh".to_owned(),
+            slug: "org/project".to_owned(),
+            display_name: "Project".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: Some(0),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("gh repo");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-test".to_owned(),
+            display_name: "Linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: Some(1),
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("ml repo");
+
+    for (id, ext) in [("item-pr-a", "pr:1"), ("item-pr-b", "pr:2")] {
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: id.to_owned(),
+                repo_id: "repo-gh".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                external_id: ext.to_owned(),
+                role: ItemRole::ToReview,
+                title: format!("PR {ext}"),
+                author_name: "Ada".to_owned(),
+                author_email: None,
+                latest_revision: pr_sha.clone(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("pr item");
+        upsert_pr_record_tx(
+            &mut tx,
+            &PrRecord {
+                item_id: id.to_owned(),
+                pr_number: if id == "item-pr-a" { 1 } else { 2 },
+                author_login: "ada".to_owned(),
+                base_ref: "main".to_owned(),
+                base_sha: base_sha.clone(),
+                head_ref: "pr-42".to_owned(),
+                head_sha: pr_sha.clone(),
+                mergeable_state: Some("MERGEABLE".to_owned()),
+                ci_summary: None,
+                body_markdown: "body".to_owned(),
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("pr record");
+    }
+
+    // Single unversioned `[PATCH]` mailing list item (series_version == None).
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-ml-unver".to_owned(),
+            repo_id: "repo-ml".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "series:single".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Single unversioned patch".to_owned(),
+            author_name: "Linus".to_owned(),
+            author_email: Some("linus@example.org".to_owned()),
+            latest_revision: "v1".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("ml unver item");
+    upsert_mail_message_tx(
+        &mut tx,
+        &MailMessageRecord {
+            id: "msg-single".to_owned(),
+            item_id: "item-ml-unver".to_owned(),
+            message_id: "<single@example.org>".to_owned(),
+            in_reply_to: None,
+            references_json: "[]".to_owned(),
+            series_version: None,
+            patch_index: None,
+            patch_total: None,
+            from_name: "Linus".to_owned(),
+            from_addr: "linus@example.org".to_owned(),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            subject: "[PATCH] add single.txt".to_owned(),
+            body_text: concat!(
+                "Single patch.\n",
+                "---\n",
+                " single.txt | 1 +\n",
+                " 1 file changed, 1 insertion(+)\n",
+                " create mode 100644 single.txt\n",
+                "\n",
+                "diff --git a/single.txt b/single.txt\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/single.txt\n",
+                "@@ -0,0 +1 @@\n",
+                "+unversioned\n",
+                "-- \n",
+                "2.45.0\n",
+            )
+            .to_owned(),
+            raw_headers_json: r#"{"is_reply":false,"is_cover_letter":false,"has_diff_hunk":true}"#
+                .to_owned(),
+            sent_at: 100,
+            created_at: 100,
+        },
+    )
+    .await
+    .expect("single patch msg");
+    tx.commit().await.expect("commit");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+
+    // 1. Prepare two sibling PR worktrees.
+    let wt_a: WorktreeDto = serde_json::from_str(
+        &send_http(
+            addr,
+            "POST",
+            "/api/v1/items/item-pr-a/worktree",
+            &[
+                ("Cookie", &cookie),
+                ("Origin", &origin),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some("{}"),
+        )
+        .await
+        .body,
+    )
+    .expect("wt_a");
+    let wt_b: WorktreeDto = serde_json::from_str(
+        &send_http(
+            addr,
+            "POST",
+            "/api/v1/items/item-pr-b/worktree",
+            &[
+                ("Cookie", &cookie),
+                ("Origin", &origin),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some("{}"),
+        )
+        .await
+        .body,
+    )
+    .expect("wt_b");
+
+    // 2. Single unversioned mailing list patch applies cleanly.
+    let unver_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-ml-unver/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(
+        unver_resp.status, 200,
+        "unversioned patch failed: {}",
+        unver_resp.body
+    );
+    let wt_unver: WorktreeDto = serde_json::from_str(&unver_resp.body).expect("wt_unver");
+    assert_eq!(
+        fs::read_to_string(Path::new(&wt_unver.path).join("single.txt")).expect("single.txt"),
+        "unversioned\n"
+    );
+
+    // 3. Concurrent prepare & delete while an exclusive RemovalGuard is held both return 409.
+    let guard = handle
+        .worktrees()
+        .try_begin_exclusive(&wt_a.id, Path::new(&wt_a.path))
+        .expect("acquire exclusive guard");
+    let prepare_during_guard = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr-a/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(prepare_during_guard.status, 409);
+    assert!(prepare_during_guard.body.contains("worktree_removing"));
+
+    let delete_during_guard = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt_a.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(delete_during_guard.status, 409);
+    assert!(delete_during_guard.body.contains("worktree_removing"));
+    drop(guard);
+
+    // 4. Tampering wt_a DB path to depth-1 repo bucket is rejected with 400 (siblings safe).
+    let repo_bucket = Path::new(&wt_a.path)
+        .parent()
+        .expect("bucket")
+        .to_path_buf();
+    let mut tamper1 = handle.db().begin().await.expect("begin tamper1");
+    upsert_worktree_tx(
+        &mut tamper1,
+        &WorktreeRecord {
+            id: wt_a.id.clone(),
+            item_id: wt_a.item_id.clone(),
+            repo_id: wt_a.repo_id.clone(),
+            path: repo_bucket.display().to_string(),
+            base_commit: wt_a.base_commit.clone(),
+            applied_revision: wt_a.applied_revision.clone(),
+            status: wt_a.status,
+            disk_bytes: wt_a.disk_bytes as i64,
+            last_used_at: wt_a.last_used_at,
+            created_at: wt_a.created_at,
+            updated_at: wt_a.updated_at,
+        },
+    )
+    .await
+    .expect("tamper depth1");
+    tamper1.commit().await.expect("commit tamper1");
+
+    let del_depth1 = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt_a.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_depth1.status, 400);
+    assert!(del_depth1.body.contains("worktree_path_escape"));
+    assert!(Path::new(&wt_a.path).exists());
+    assert!(Path::new(&wt_b.path).exists());
+
+    // 5. Tampering wt_a DB path to a different depth-2 leaf inside wt_root is rejected with 400.
+    let other_leaf = repo_bucket.join("other-leaf-keep");
+    fs::create_dir_all(&other_leaf).expect("mkdir other leaf");
+    let other_canary = other_leaf.join("keep.txt");
+    fs::write(&other_canary, "safe").expect("write canary");
+    let mut tamper2 = handle.db().begin().await.expect("begin tamper2");
+    upsert_worktree_tx(
+        &mut tamper2,
+        &WorktreeRecord {
+            id: wt_a.id.clone(),
+            item_id: wt_a.item_id.clone(),
+            repo_id: wt_a.repo_id.clone(),
+            path: other_leaf.display().to_string(),
+            base_commit: wt_a.base_commit.clone(),
+            applied_revision: wt_a.applied_revision.clone(),
+            status: wt_a.status,
+            disk_bytes: wt_a.disk_bytes as i64,
+            last_used_at: wt_a.last_used_at,
+            created_at: wt_a.created_at,
+            updated_at: wt_a.updated_at,
+        },
+    )
+    .await
+    .expect("tamper mismatched leaf");
+    tamper2.commit().await.expect("commit tamper2");
+
+    let del_sibling = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt_a.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_sibling.status, 400);
+    assert!(del_sibling.body.contains("worktree_path_escape"));
+    assert!(other_canary.exists());
+
+    // 6. Double-delete: first succeeds (204), second returns 404.
+    let del_b1 = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt_b.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_b1.status, 204);
+    let del_b2 = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt_b.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_b2.status, 404);
+
+    assert!(wt_root.is_dir());
+    handle.shutdown().await.expect("shutdown");
+}

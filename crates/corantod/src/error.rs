@@ -26,6 +26,8 @@ pub enum DaemonError {
     ServerJoin(tokio::task::JoinError),
     #[error("database error: {0}")]
     Db(#[from] coranto_db::DbError),
+    #[error("worktree error: {0}")]
+    Worktree(#[from] coranto_worktree::WorktreeError),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }

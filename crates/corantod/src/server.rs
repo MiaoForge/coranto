@@ -9,13 +9,16 @@ use axum::http::header::{ACCEPT, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use coranto_cli::CliRunner;
 use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
 use coranto_db::{default_db_path, Database};
+use coranto_worktree::{
+    default_worktree_root, ActiveWorktreeLeases, WorktreeConfig, WorktreeManager,
+};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
@@ -41,6 +44,9 @@ use crate::handlers_diff::{
     set_file_viewed_handler,
 };
 use crate::handlers_discussion::get_item_discussion_handler;
+use crate::handlers_worktree::{
+    delete_worktree_handler, list_worktrees_handler, prepare_worktree_handler,
+};
 use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
 use crate::session::{
     constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now, SessionStore,
@@ -66,6 +72,7 @@ pub struct AppState {
     pub db: Database,
     pub events: EventBus,
     pub sync: SyncManager,
+    pub worktrees: WorktreeManager,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
@@ -77,6 +84,7 @@ pub struct DaemonHandle {
     shutdown: CancellationToken,
     cli_runner: CliRunner,
     db: Database,
+    worktrees: WorktreeManager,
     server_task: JoinHandle<Result<(), std::io::Error>>,
 }
 
@@ -105,6 +113,10 @@ impl DaemonHandle {
 
     pub fn cli_runner(&self) -> &CliRunner {
         &self.cli_runner
+    }
+
+    pub fn worktrees(&self) -> &WorktreeManager {
+        &self.worktrees
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -191,6 +203,16 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         mail_addresses: config.mail_addresses,
     });
 
+    let worktree_root = match config.worktree_root {
+        Some(path) => path,
+        None => default_worktree_root()?,
+    };
+    let worktrees = WorktreeManager::new(
+        WorktreeConfig::new(worktree_root, config.git_bin.clone(), config.cli_timeout),
+        cli_runner.clone(),
+        ActiveWorktreeLeases::new(),
+    );
+
     let state = AppState {
         bind_addr: local_addr,
         allowed_bind_ip,
@@ -207,6 +229,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         db: db.clone(),
         events,
         sync,
+        worktrees: worktrees.clone(),
     };
 
     let router = build_router(state);
@@ -224,6 +247,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         shutdown,
         cli_runner,
         db,
+        worktrees,
         server_task,
     })
 }
@@ -337,6 +361,9 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/items/:item_id/range-diff", get(get_range_diff_handler))
         .route("/items/:item_id/viewed", put(set_file_viewed_handler))
+        .route("/items/:item_id/worktree", post(prepare_worktree_handler))
+        .route("/worktrees", get(list_worktrees_handler))
+        .route("/worktrees/:worktree_id", delete(delete_worktree_handler))
         .route("/export", get(export_state_handler))
         .route("/ws", get(ws_handler))
         .fallback(api_not_found_handler);

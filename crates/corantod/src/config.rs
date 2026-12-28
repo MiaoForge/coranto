@@ -31,6 +31,9 @@ pub struct DaemonConfig {
     pub shutdown_grace: Duration,
     /// Optional SQLite database path. When `None`, defaults to `~/.coranto/coranto.db`.
     pub db_path: Option<PathBuf>,
+    /// Optional root directory for isolated review worktrees. When `None`,
+    /// defaults to `~/.coranto/wt`.
+    pub worktree_root: Option<PathBuf>,
     /// Additional explicitly trusted origins (e.g., Vite dev proxy rewriting
     /// `Host`, or Tauri shell origins such as `tauri://localhost`).
     /// By default empty: requests with an `Origin` header must match the
@@ -62,6 +65,7 @@ impl Default for DaemonConfig {
             session_ttl: DEFAULT_SESSION_TTL,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             db_path: None,
+            worktree_root: None,
             trusted_origins: Vec::new(),
             lei_bin: PathBuf::from("lei"),
             b4_bin: PathBuf::from("b4"),

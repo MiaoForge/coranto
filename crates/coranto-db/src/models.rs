@@ -1,4 +1,4 @@
-use coranto_core::{AuditEventKind, ItemRole, ProtocolKind, TriageState};
+use coranto_core::{AuditEventKind, ItemRole, ProtocolKind, TriageState, WorktreeStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryRecord {
@@ -190,4 +190,19 @@ pub struct SearchHit {
     pub snippet: String,
     /// SQLite FTS5 `bm25()` score (lower / more negative means more relevant).
     pub score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRecord {
+    pub id: String,
+    pub item_id: String,
+    pub repo_id: String,
+    pub path: String,
+    pub base_commit: String,
+    pub applied_revision: String,
+    pub status: WorktreeStatus,
+    pub disk_bytes: i64,
+    pub last_used_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
 }

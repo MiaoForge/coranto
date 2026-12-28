@@ -3,6 +3,7 @@ pub mod diff;
 pub mod domain;
 pub mod ensemble;
 pub mod inbox;
+pub mod worktree;
 pub mod ws;
 
 #[cfg(test)]
@@ -34,6 +35,10 @@ pub use inbox::{
     SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest,
     TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
     UpdateSubscriptionRequest,
+};
+pub use worktree::{
+    PrepareWorktreeRequest, WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse,
+    WorktreeStatus,
 };
 pub use ws::{WsClientMessage, WsServerEvent};
 
