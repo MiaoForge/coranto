@@ -17,6 +17,9 @@ pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Default maximum wait for in-flight HTTP connections to drain on shutdown.
 pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
+/// Default timeout for read-only external CLI sync commands (`lei`, `b4`, `gh`).
+pub const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Runtime configuration for starting `corantod`.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -33,6 +36,18 @@ pub struct DaemonConfig {
     /// By default empty: requests with an `Origin` header must match the
     /// request `Host` and effective port exactly.
     pub trusted_origins: Vec<String>,
+    /// Injectable `lei` binary path for read-only Mailing List sync.
+    pub lei_bin: PathBuf,
+    /// Injectable `b4` binary path for read-only Mailing List sync.
+    pub b4_bin: PathBuf,
+    /// Injectable `gh` binary path for read-only GitHub PR sync.
+    pub gh_bin: PathBuf,
+    /// Per-command timeout for read-only sync CLI invocations.
+    pub cli_timeout: Duration,
+    /// Optional GitHub logins treated as the local user so synced PRs default to `Authored`.
+    pub github_logins: Vec<String>,
+    /// Optional email addresses treated as the local user so synced mail series default to `Authored`.
+    pub mail_addresses: Vec<String>,
 }
 
 impl Default for DaemonConfig {
@@ -46,6 +61,12 @@ impl Default for DaemonConfig {
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             db_path: None,
             trusted_origins: Vec::new(),
+            lei_bin: PathBuf::from("lei"),
+            b4_bin: PathBuf::from("b4"),
+            gh_bin: PathBuf::from("gh"),
+            cli_timeout: DEFAULT_CLI_TIMEOUT,
+            github_logins: Vec::new(),
+            mail_addresses: Vec::new(),
         }
     }
 }

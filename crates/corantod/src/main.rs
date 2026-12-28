@@ -46,6 +46,34 @@ struct CliArgs {
         value_delimiter = ','
     )]
     trusted_origins: Vec<String>,
+
+    /// Path to system `lei` executable for read-only Mailing List sync.
+    #[arg(long, env = "CORANTO_LEI_BIN", default_value = "lei")]
+    lei_bin: PathBuf,
+
+    /// Path to system `b4` executable for read-only Mailing List sync.
+    #[arg(long, env = "CORANTO_B4_BIN", default_value = "b4")]
+    b4_bin: PathBuf,
+
+    /// Path to system `gh` executable for read-only GitHub PR sync.
+    #[arg(long, env = "CORANTO_GH_BIN", default_value = "gh")]
+    gh_bin: PathBuf,
+
+    /// GitHub login(s) belonging to the local user for automatic `Authored` role detection.
+    #[arg(
+        long = "github-login",
+        env = "CORANTO_GITHUB_LOGINS",
+        value_delimiter = ','
+    )]
+    github_logins: Vec<String>,
+
+    /// Email address(es) belonging to the local user for automatic `Authored` role detection.
+    #[arg(
+        long = "mail-address",
+        env = "CORANTO_MAIL_ADDRESSES",
+        value_delimiter = ','
+    )]
+    mail_addresses: Vec<String>,
 }
 
 #[tokio::main]
@@ -72,6 +100,11 @@ async fn run() -> Result<(), DaemonError> {
         bootstrap_secret: args.bootstrap_secret,
         db_path: args.db_path,
         trusted_origins: args.trusted_origins,
+        lei_bin: args.lei_bin,
+        b4_bin: args.b4_bin,
+        gh_bin: args.gh_bin,
+        github_logins: args.github_logins,
+        mail_addresses: args.mail_addresses,
         ..DaemonConfig::default()
     };
 

@@ -4,9 +4,16 @@ use std::path::PathBuf;
 use ts_rs::{Config, TS};
 
 use crate::{
-    ApiErrorBody, AuditEventKind, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth,
-    DaemonInfo, FileLineRef, ItemRole, MailTrailer, ProtocolKind, SessionInfo, TriageState,
-    WsClientMessage, WsServerEvent,
+    ApiErrorBody, AuditEventKind, AuthorChecklistEntryDto, AuthorFeedbackChecklistDto,
+    AuthorFeedbackKind, ConfirmCheckResponse, CreateRepositoryRequest, CreateSessionRequest,
+    CreateSubscriptionRequest, DaemonHealth, DaemonInfo, ExportBuildRecipeDto, ExportDraftDto,
+    ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto,
+    ExportViewedFileDto, FileLineRef, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter,
+    InboxView, ItemDetailResponse, ItemRole, MailTrailer, PinnedRepoTileDto,
+    PinnedRepoTilesResponse, ProtocolKind, RepositoryDto, SessionInfo, StateExportDto,
+    SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
+    TriageActionRequest, TriageMutationResponse, TriageState, UpdateItemRoleRequest,
+    UpdateRepositoryRequest, UpdateSubscriptionRequest, WsClientMessage, WsServerEvent,
 };
 
 fn export_dir() -> PathBuf {
@@ -34,16 +41,71 @@ fn export_ts_bindings() {
     let exports: Vec<(&str, ExportFn)> = vec![
         ("ApiErrorBody", ApiErrorBody::export_all),
         ("AuditEventKind", AuditEventKind::export_all),
+        (
+            "AuthorChecklistEntryDto",
+            AuthorChecklistEntryDto::export_all,
+        ),
+        (
+            "AuthorFeedbackChecklistDto",
+            AuthorFeedbackChecklistDto::export_all,
+        ),
+        ("AuthorFeedbackKind", AuthorFeedbackKind::export_all),
         ("ConfirmCheckResponse", ConfirmCheckResponse::export_all),
+        (
+            "CreateRepositoryRequest",
+            CreateRepositoryRequest::export_all,
+        ),
         ("CreateSessionRequest", CreateSessionRequest::export_all),
+        (
+            "CreateSubscriptionRequest",
+            CreateSubscriptionRequest::export_all,
+        ),
         ("DaemonHealth", DaemonHealth::export_all),
         ("DaemonInfo", DaemonInfo::export_all),
+        ("ExportBuildRecipeDto", ExportBuildRecipeDto::export_all),
+        ("ExportDraftDto", ExportDraftDto::export_all),
+        ("ExportRepositoryDto", ExportRepositoryDto::export_all),
+        ("ExportRoleOverrideDto", ExportRoleOverrideDto::export_all),
+        ("ExportSubscriptionDto", ExportSubscriptionDto::export_all),
+        (
+            "ExportTriageOverrideDto",
+            ExportTriageOverrideDto::export_all,
+        ),
+        ("ExportViewedFileDto", ExportViewedFileDto::export_all),
         ("FileLineRef", FileLineRef::export_all),
+        ("InboxItemSummaryDto", InboxItemSummaryDto::export_all),
+        ("InboxListResponse", InboxListResponse::export_all),
+        ("InboxTriageFilter", InboxTriageFilter::export_all),
+        ("InboxView", InboxView::export_all),
+        ("ItemDetailResponse", ItemDetailResponse::export_all),
         ("ItemRole", ItemRole::export_all),
         ("MailTrailer", MailTrailer::export_all),
+        ("PinnedRepoTileDto", PinnedRepoTileDto::export_all),
+        (
+            "PinnedRepoTilesResponse",
+            PinnedRepoTilesResponse::export_all,
+        ),
         ("ProtocolKind", ProtocolKind::export_all),
+        ("RepositoryDto", RepositoryDto::export_all),
         ("SessionInfo", SessionInfo::export_all),
+        ("StateExportDto", StateExportDto::export_all),
+        ("SubscriptionDto", SubscriptionDto::export_all),
+        ("SubscriptionKind", SubscriptionKind::export_all),
+        ("SyncRunResultDto", SyncRunResultDto::export_all),
+        ("SyncStatus", SyncStatus::export_all),
+        ("TriageAction", TriageAction::export_all),
+        ("TriageActionRequest", TriageActionRequest::export_all),
+        ("TriageMutationResponse", TriageMutationResponse::export_all),
         ("TriageState", TriageState::export_all),
+        ("UpdateItemRoleRequest", UpdateItemRoleRequest::export_all),
+        (
+            "UpdateRepositoryRequest",
+            UpdateRepositoryRequest::export_all,
+        ),
+        (
+            "UpdateSubscriptionRequest",
+            UpdateSubscriptionRequest::export_all,
+        ),
         ("WsClientMessage", WsClientMessage::export_all),
         ("WsServerEvent", WsServerEvent::export_all),
     ];

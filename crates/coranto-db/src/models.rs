@@ -67,6 +67,7 @@ pub struct MailMessageRecord {
 pub struct PrRecord {
     pub item_id: String,
     pub pr_number: i64,
+    pub author_login: String,
     pub base_ref: String,
     pub base_sha: String,
     pub head_ref: String,

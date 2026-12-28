@@ -896,6 +896,7 @@ async fn shutdown_returns_despite_incomplete_http_request_body() {
         shutdown_grace: Duration::from_secs(10),
         db_path: Some(temp.path().join("coranto-test.db")),
         trusted_origins: Vec::new(),
+        ..DaemonConfig::default()
     };
     let handle = start_server(config).await.expect("start daemon");
     let addr = handle.addr();

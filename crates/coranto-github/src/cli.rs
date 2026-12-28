@@ -282,15 +282,33 @@ impl GhClient {
         limit: u32,
         cancel: CancellationToken,
     ) -> Result<Vec<PullRequestSummary>, GithubError> {
-        let clamped = limit.clamp(1, 100);
-        let spec = CliSpec::new(&self.config.bin)
+        self.list_pull_requests_with_search(repo, None, limit, cancel)
+            .await
+    }
+
+    /// Lists pull requests using read-only `gh pr list`, optionally passing `--search <query>`.
+    pub async fn list_pull_requests_with_search(
+        &self,
+        repo: &GithubRepoSlug,
+        search_query: Option<&str>,
+        limit: u32,
+        cancel: CancellationToken,
+    ) -> Result<Vec<PullRequestSummary>, GithubError> {
+        let normalized_search = search_query.map(str::trim).filter(|s| !s.is_empty());
+        let state_flag = if normalized_search.is_some_and(query_specifies_state) {
+            "all"
+        } else {
+            "open"
+        };
+        let clamped = limit.clamp(1, 1000);
+        let mut spec = CliSpec::new(&self.config.bin)
             .args([
                 "pr",
                 "list",
                 "-R",
                 &repo.full_name(),
                 "--state",
-                "open",
+                state_flag,
                 "--limit",
                 &clamped.to_string(),
                 "--json",
@@ -298,6 +316,15 @@ impl GhClient {
             ])
             .timeout(self.config.timeout)
             .kill_grace(self.config.kill_grace);
+
+        if let Some(raw) = normalized_search {
+            if raw.starts_with('-') || raw.contains('\0') {
+                return Err(GithubError::InvalidInput(format!(
+                    "invalid GitHub PR search query `{raw}`"
+                )));
+            }
+            spec = spec.args(["--search", raw]);
+        }
 
         let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
         let raw_items: Vec<RawPrListItem> = serde_json::from_slice(&output.stdout)?;
@@ -683,6 +710,14 @@ impl GhClient {
         }
         Ok(())
     }
+}
+
+fn query_specifies_state(query: &str) -> bool {
+    query.split_whitespace().any(|tok| {
+        let lower = tok.to_ascii_lowercase();
+        let stripped = lower.trim_matches(|c| matches!(c, '(' | ')' | '"'));
+        matches!(stripped, "is:closed" | "is:merged" | "is:open") || stripped.starts_with("state:")
+    })
 }
 
 fn parse_pointer<T: for<'de> Deserialize<'de>>(
@@ -1157,5 +1192,15 @@ mod tests {
             assert_eq!(used, expected_set, "{label}: used vars mismatch");
             assert_eq!(declared, used, "{label}: declared vs used vars mismatch");
         }
+    }
+
+    #[test]
+    fn detects_state_qualifiers_in_pr_search_query() {
+        assert!(query_specifies_state("is:closed author:@me"));
+        assert!(query_specifies_state("is:merged"));
+        assert!(query_specifies_state("is:open label:bug"));
+        assert!(query_specifies_state("state:closed"));
+        assert!(!query_specifies_state("author:@me label:riscv"));
+        assert!(!query_specifies_state("fix timer"));
     }
 }
