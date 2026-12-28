@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod api;
+pub mod build;
 pub mod diff;
 pub mod domain;
 pub mod ensemble;
@@ -19,6 +20,14 @@ pub use acp::{
 pub use api::{
     ApiErrorBody, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo,
     SessionInfo, API_VERSION,
+};
+pub use build::{
+    evaluate_tested_by_eligibility, format_recipe_command_summary, is_credential_env_key,
+    is_sensitive_cli_flag, is_sensitive_export_env_key, redact_cli_arg_secrets, redact_recipe_env,
+    BuildLogStream, BuildRecipeDto, BuildRecipeKind, BuildRecipeStepDto, BuildRunListResponse,
+    CreateBuildRecipeRequest, StartBuildRequest, UpdateBuildRecipeRequest, VerificationRunDto,
+    VerificationRunStatus, VerificationRunStepDto, VerificationSource, VerificationStepStatus,
+    REDACTED_VALUE,
 };
 pub use diff::{
     ContextExpandDirection, DiffContextLineDto, DiffContextResponse, DiffContextSide, DiffFileDto,

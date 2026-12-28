@@ -7,6 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import type {
+  CreateBuildRecipeRequest,
   CreateRepositoryRequest,
   CreateSubscriptionRequest,
   SubscriptionDto,
@@ -102,6 +103,9 @@ export function App() {
   const clearStaleItemState = useUiStore((s) => s.clearStaleItemState);
   const setCodeJumpNotice = useUiStore((s) => s.setCodeJumpNotice);
   const setReplyTarget = useUiStore((s) => s.setReplyTarget);
+  const appendReplyDraftAttachment = useUiStore(
+    (s) => s.appendReplyDraftAttachment,
+  );
   const setToastMessage = useUiStore((s) => s.setToastMessage);
   const setSyncMessage = useUiStore((s) => s.setSyncMessage);
 
@@ -328,6 +332,142 @@ export function App() {
     enabled:
       authenticated && selectedItemId !== null && activeDiffRevision !== null,
   });
+
+  const activeRepoId = selectedItem?.repo_id ?? null;
+
+  const recipesQuery = useQuery({
+    queryKey: queryKeys.recipes(activeRepoId ?? ""),
+    queryFn: () => apiClient.listRecipes(activeRepoId ?? ""),
+    enabled: authenticated && activeRepoId !== null,
+  });
+
+  const buildsQuery = useQuery({
+    queryKey: queryKeys.itemBuilds(selectedItemId ?? ""),
+    queryFn: () => apiClient.listItemBuilds(selectedItemId ?? ""),
+    enabled: authenticated && selectedItemId !== null,
+  });
+
+  const worktreesQuery = useQuery({
+    queryKey: queryKeys.worktrees,
+    queryFn: () => apiClient.listWorktrees(),
+    enabled: authenticated,
+  });
+
+  const activeWorktree = useMemo(() => {
+    if (!selectedItemId) {
+      return null;
+    }
+    return (
+      worktreesQuery.data?.worktrees.find((wt) => wt.item_id === selectedItemId) ??
+      null
+    );
+  }, [selectedItemId, worktreesQuery.data?.worktrees]);
+
+  const prepareWorktreeMutation = useMutation({
+    mutationFn: (itemId: string) => apiClient.prepareWorktree(itemId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
+      setToastMessage("已准备隔离 Worktree");
+    },
+    onError: (err) => {
+      setToastMessage(err instanceof Error ? err.message : "准备 Worktree 失败");
+    },
+  });
+
+  const startBuildMutation = useMutation({
+    mutationFn: ({ itemId, recipeId }: { itemId: string; recipeId: string }) =>
+      apiClient.startBuild(itemId, { recipe_id: recipeId }),
+    onSuccess: (_run, vars) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemBuilds(vars.itemId),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
+      setToastMessage("已启动构建验证");
+    },
+    onError: (err) => {
+      setToastMessage(err instanceof Error ? err.message : "启动构建失败");
+    },
+  });
+
+  const cancelBuildMutation = useMutation({
+    mutationFn: ({ runId }: { runId: string; itemId: string }) =>
+      apiClient.cancelBuild(runId),
+    onSuccess: (_run, vars) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemBuilds(vars.itemId),
+      });
+      setToastMessage("已请求取消构建");
+    },
+    onError: (err) => {
+      setToastMessage(err instanceof Error ? err.message : "取消构建失败");
+    },
+  });
+
+  const resetPrepareWorktreeMutation = prepareWorktreeMutation.reset;
+  const resetStartBuildMutation = startBuildMutation.reset;
+  const resetCancelBuildMutation = cancelBuildMutation.reset;
+  useEffect(() => {
+    resetPrepareWorktreeMutation();
+    resetStartBuildMutation();
+    resetCancelBuildMutation();
+  }, [
+    selectedItemId,
+    resetPrepareWorktreeMutation,
+    resetStartBuildMutation,
+    resetCancelBuildMutation,
+  ]);
+
+  const handleCreateRecipe = useCallback(
+    async (payload: CreateBuildRecipeRequest) => {
+      if (!activeRepoId) {
+        return;
+      }
+      await apiClient.createRecipe(activeRepoId, payload);
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.recipes(activeRepoId),
+      });
+      setToastMessage("已保存构建配方");
+    },
+    [activeRepoId, queryClient, setToastMessage],
+  );
+
+  const handleDeleteRecipe = useCallback(
+    async (recipeId: string) => {
+      if (!activeRepoId) {
+        return;
+      }
+      await apiClient.deleteRecipe(recipeId);
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.recipes(activeRepoId),
+      });
+      setToastMessage("已删除构建配方");
+    },
+    [activeRepoId, queryClient, setToastMessage],
+  );
+
+  const handleAttachBuildToReply = useCallback(
+    (text: string, label: string) => {
+      if (!selectedItemId) {
+        return;
+      }
+      appendReplyDraftAttachment(selectedItemId, text);
+      setActiveTab("reply");
+      setToastMessage(label);
+    },
+    [appendReplyDraftAttachment, selectedItemId, setActiveTab, setToastMessage],
+  );
+
+  const buildError =
+    (startBuildMutation.error instanceof Error
+      ? startBuildMutation.error.message
+      : null) ??
+    (cancelBuildMutation.error instanceof Error
+      ? cancelBuildMutation.error.message
+      : null) ??
+    (prepareWorktreeMutation.error instanceof Error
+      ? prepareWorktreeMutation.error.message
+      : null) ??
+    (buildsQuery.error instanceof Error ? buildsQuery.error.message : null);
 
   const prevNavScopeRef = useRef<{
     itemId: string | null;
@@ -773,9 +913,16 @@ export function App() {
         discussion={discussionQuery.data ?? null}
         diff={diffQuery.data ?? null}
         navigationTargets={navigationTargets}
+        recipes={recipesQuery.data ?? []}
+        buildRuns={buildsQuery.data?.runs ?? []}
+        worktree={activeWorktree}
         isDetailLoading={detailQuery.isLoading}
         isDiscussionLoading={discussionQuery.isLoading}
         isDiffLoading={diffQuery.isLoading}
+        isBuildsLoading={buildsQuery.isLoading}
+        isStartingBuild={startBuildMutation.isPending}
+        isCancellingBuild={cancelBuildMutation.isPending}
+        isPreparingWorktree={prepareWorktreeMutation.isPending}
         discussionError={
           discussionQuery.error instanceof Error
             ? discussionQuery.error.message
@@ -784,12 +931,31 @@ export function App() {
         diffError={
           diffQuery.error instanceof Error ? diffQuery.error.message : null
         }
+        buildError={buildError}
         isSyncing={isSyncing}
         syncIsError={syncIsError}
         onRefresh={handleRefresh}
         onJumpToCode={handleJumpToCode}
         onReplyToFloor={handleReplyToFloor}
         onToggleViewed={handleToggleViewed}
+        onPrepareWorktree={() => {
+          if (selectedItemId) {
+            prepareWorktreeMutation.mutate(selectedItemId);
+          }
+        }}
+        onStartBuild={(recipeId) => {
+          if (selectedItemId) {
+            startBuildMutation.mutate({ itemId: selectedItemId, recipeId });
+          }
+        }}
+        onCancelBuild={(runId) => {
+          if (selectedItemId) {
+            cancelBuildMutation.mutate({ runId, itemId: selectedItemId });
+          }
+        }}
+        onCreateRecipe={handleCreateRecipe}
+        onDeleteRecipe={handleDeleteRecipe}
+        onAttachBuildToReply={handleAttachBuildToReply}
       />
 
       <CommandPalette items={orderedItems} repos={repos} onRefresh={handleRefresh} />

@@ -151,6 +151,10 @@ pub enum AuditEventKind {
     EnsembleVoteAdjudicated,
     EnsembleSuggestionAdopted,
     EnsembleSuggestionReturned,
+    BuildRecipeChanged,
+    BuildRunStarted,
+    BuildRunCompleted,
+    BuildRunCancelled,
 }
 
 impl AuditEventKind {
@@ -167,6 +171,10 @@ impl AuditEventKind {
             Self::EnsembleVoteAdjudicated => "ensemble_vote_adjudicated",
             Self::EnsembleSuggestionAdopted => "ensemble_suggestion_adopted",
             Self::EnsembleSuggestionReturned => "ensemble_suggestion_returned",
+            Self::BuildRecipeChanged => "build_recipe_changed",
+            Self::BuildRunStarted => "build_run_started",
+            Self::BuildRunCompleted => "build_run_completed",
+            Self::BuildRunCancelled => "build_run_cancelled",
         }
     }
 }
@@ -193,6 +201,10 @@ impl FromStr for AuditEventKind {
             "ensemble_vote_adjudicated" => Ok(Self::EnsembleVoteAdjudicated),
             "ensemble_suggestion_adopted" => Ok(Self::EnsembleSuggestionAdopted),
             "ensemble_suggestion_returned" => Ok(Self::EnsembleSuggestionReturned),
+            "build_recipe_changed" => Ok(Self::BuildRecipeChanged),
+            "build_run_started" => Ok(Self::BuildRunStarted),
+            "build_run_completed" => Ok(Self::BuildRunCompleted),
+            "build_run_cancelled" => Ok(Self::BuildRunCancelled),
             other => Err(format!("unknown audit event kind `{other}`")),
         }
     }

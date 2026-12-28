@@ -4,6 +4,7 @@ pub mod diff_parser;
 pub mod error;
 pub mod git_read;
 pub mod handlers;
+pub mod handlers_build;
 pub mod handlers_diff;
 pub mod handlers_discussion;
 pub mod handlers_outbound;

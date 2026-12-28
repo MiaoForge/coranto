@@ -1,5 +1,10 @@
 import type { QueryClient } from "@tanstack/react-query";
-import type { PtyServerFrame, WsClientMessage, WsServerEvent } from "../generated";
+import type {
+  BuildRunListResponse,
+  PtyServerFrame,
+  WsClientMessage,
+  WsServerEvent,
+} from "../generated";
 import { decodePtyServerFrame, decodeWsServerEvent } from "./decoders";
 
 export const queryKeys = {
@@ -9,6 +14,9 @@ export const queryKeys = {
   pinnedRepos: ["repos", "pinned"] as const,
   repos: ["repos", "list"] as const,
   subscriptions: ["subscriptions"] as const,
+  worktrees: ["worktrees"] as const,
+  recipes: (repoId: string) => ["recipes", repoId] as const,
+  itemBuilds: (itemId: string) => ["builds", itemId] as const,
   itemPrefix: ["item"] as const,
   itemDetail: (itemId: string) => ["item", itemId] as const,
   itemDiscussion: (itemId: string) => ["discussion", itemId] as const,
@@ -21,6 +29,77 @@ export const queryKeys = {
     overridesKey = "",
   ) => ["range-diff", itemId, fromRevision, toRevision, overridesKey] as const,
 };
+
+export const MAX_LIVE_LOG_CHARS = 512 * 1024;
+const LIVE_LOG_TRUNCATION_PREFIX = "[output truncated]\n";
+
+function appendBoundedLog(current: string, chunk: string): string {
+  if (!chunk) {
+    return current;
+  }
+  const combined = current + chunk;
+  if (combined.length <= MAX_LIVE_LOG_CHARS) {
+    return combined;
+  }
+  const tailBudget = Math.max(
+    1,
+    MAX_LIVE_LOG_CHARS - LIVE_LOG_TRUNCATION_PREFIX.length,
+  );
+  let start = combined.length - tailBudget;
+  // Avoid splitting a UTF-16 surrogate pair at the slice boundary.
+  const firstUnit = combined.charCodeAt(start);
+  if (firstUnit >= 0xdc00 && firstUnit <= 0xdfff && start + 1 < combined.length) {
+    start += 1;
+  }
+  return LIVE_LOG_TRUNCATION_PREFIX + combined.slice(start);
+}
+
+/**
+ * Applies a streamed `build_step_log` WebSocket event directly to the cached
+ * build runs query so live stdout/stderr chunks and step statuses render
+ * without reloading the entire run. Per-step buffers are tail-capped to
+ * `MAX_LIVE_LOG_CHARS` to prevent unbounded browser memory growth.
+ */
+export function applyBuildStepLogToCache(
+  queryClient: QueryClient,
+  event: Extract<WsServerEvent, { type: "build_step_log" }>,
+): void {
+  const { run_id, item_id, step_index, status, stream, chunk } = event.payload;
+  queryClient.setQueryData<BuildRunListResponse>(
+    queryKeys.itemBuilds(item_id),
+    (prev) => {
+      if (!prev) {
+        return prev;
+      }
+      let touched = false;
+      const runs = prev.runs.map((run) => {
+        if (run.id !== run_id) {
+          return run;
+        }
+        const steps = run.steps.map((step) => {
+          if (step.step_index !== step_index) {
+            return step;
+          }
+          touched = true;
+          return {
+            ...step,
+            status,
+            stdout:
+              stream === "stdout" && chunk
+                ? appendBoundedLog(step.stdout, chunk)
+                : step.stdout,
+            stderr:
+              stream === "stderr" && chunk
+                ? appendBoundedLog(step.stderr, chunk)
+                : step.stderr,
+          };
+        });
+        return touched ? { ...run, steps } : run;
+      });
+      return touched ? { runs } : prev;
+    },
+  );
+}
 
 /**
  * Derives the same-origin WebSocket URL from `window.location` so it matches
@@ -144,6 +223,17 @@ export function invalidateQueriesForWsEvent(
           queryKey: queryKeys.itemDiff(options.activeItemId),
         });
       }
+      break;
+    case "build_run_updated":
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemBuilds(event.payload.item_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.worktrees,
+      });
+      break;
+    case "build_step_log":
+      applyBuildStepLogToCache(queryClient, event);
       break;
     case "ready":
       if (options?.isReconnectReady) {

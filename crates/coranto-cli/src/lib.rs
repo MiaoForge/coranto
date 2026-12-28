@@ -31,6 +31,10 @@ pub struct CliSpec {
     pub env_remove: BTreeSet<OsString>,
     pub timeout: Option<Duration>,
     pub kill_grace: Duration,
+    /// Optional per-stream byte cap for captured stdout/stderr. Pipes continue
+    /// draining to EOF so children never deadlock on a full pipe, while memory
+    /// stays bounded (retaining the tail bytes with a truncation marker).
+    pub max_output_bytes: Option<usize>,
 }
 
 impl CliSpec {
@@ -44,6 +48,7 @@ impl CliSpec {
             env_remove: BTreeSet::new(),
             timeout: None,
             kill_grace: DEFAULT_KILL_GRACE,
+            max_output_bytes: None,
         }
     }
 
@@ -95,10 +100,27 @@ impl CliSpec {
         self
     }
 
+    /// Bounds per-stream in-memory output capture to `limit` bytes (retaining
+    /// the tail while continuing to drain stdout/stderr to EOF).
+    pub fn max_output_bytes(mut self, limit: usize) -> Self {
+        self.max_output_bytes = Some(limit);
+        self
+    }
+
     pub fn program_display(&self) -> String {
         self.program.to_string_lossy().into_owned()
     }
 }
+
+/// Output stream identifier for live CLI output callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliStream {
+    Stdout,
+    Stderr,
+}
+
+/// Optional callback invoked as stdout/stderr chunks are read from a child process.
+pub type LogCallback = Arc<dyn Fn(CliStream, &[u8]) + Send + Sync>;
 
 /// Captured result of a completed CLI process invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,6 +250,17 @@ impl CliRunner {
         spec: &CliSpec,
         cancel: CancellationToken,
     ) -> Result<CliOutput, CliError> {
+        self.run_with_cancel_streaming(spec, cancel, None).await
+    }
+
+    /// Runs `spec` with an external per-call [`CancellationToken`] and an
+    /// optional live stdout/stderr chunk callback.
+    pub async fn run_with_cancel_streaming(
+        &self,
+        spec: &CliSpec,
+        cancel: CancellationToken,
+        on_log: Option<LogCallback>,
+    ) -> Result<CliOutput, CliError> {
         let program = spec.program_display();
         // Acquire active admission BEFORE checking cancellation/shutdown so
         // `shutdown()` cannot observe `active == 0` while we proceed to spawn.
@@ -255,8 +288,18 @@ impl CliRunner {
         })?;
 
         let mut readers = ReaderHandles {
-            stdout: PipeReader::spawn(child.stdout.take()),
-            stderr: PipeReader::spawn(child.stderr.take()),
+            stdout: PipeReader::spawn(
+                child.stdout.take(),
+                CliStream::Stdout,
+                on_log.clone(),
+                spec.max_output_bytes,
+            ),
+            stderr: PipeReader::spawn(
+                child.stderr.take(),
+                CliStream::Stderr,
+                on_log,
+                spec.max_output_bytes,
+            ),
         };
         let mut guard = ProcessGuard::new(child, spec.kill_grace, active_guard);
 
@@ -295,17 +338,99 @@ impl CliRunner {
     }
 }
 
+const TRUNCATION_MARKER: &[u8] = b"\n...[output truncated]...\n";
+
+struct PipeBuffer {
+    bytes: Vec<u8>,
+    truncated: bool,
+    max_bytes: Option<usize>,
+}
+
+impl PipeBuffer {
+    fn new(max_bytes: Option<usize>) -> Self {
+        Self {
+            bytes: Vec::new(),
+            truncated: false,
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        match self.max_bytes {
+            None => self.bytes.extend_from_slice(chunk),
+            Some(0) => {
+                if !chunk.is_empty() {
+                    self.truncated = true;
+                }
+            }
+            Some(limit) => {
+                let tail_budget = limit.saturating_sub(TRUNCATION_MARKER.len()).max(1);
+                if !self.truncated && self.bytes.len().saturating_add(chunk.len()) <= limit {
+                    self.bytes.extend_from_slice(chunk);
+                    return;
+                }
+                self.truncated = true;
+                if chunk.len() >= tail_budget {
+                    self.bytes.clear();
+                    self.bytes
+                        .extend_from_slice(&chunk[chunk.len() - tail_budget..]);
+                } else {
+                    let keep_existing = tail_budget.saturating_sub(chunk.len());
+                    if self.bytes.len() > keep_existing {
+                        let drop_count = self.bytes.len() - keep_existing;
+                        self.bytes.drain(..drop_count);
+                    }
+                    self.bytes.extend_from_slice(chunk);
+                }
+                // Advance past any leading UTF-8 continuation bytes so tail-truncated
+                // multi-byte output (e.g. CJK diagnostics) never begins with U+FFFD.
+                let leading_cont = self
+                    .bytes
+                    .iter()
+                    .take(3)
+                    .take_while(|&&b| (b & 0b1100_0000) == 0b1000_0000)
+                    .count();
+                if leading_cont > 0 {
+                    self.bytes.drain(..leading_cont);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        let raw = std::mem::take(&mut self.bytes);
+        if !self.truncated {
+            return raw;
+        }
+        self.truncated = false;
+        let mut out = Vec::with_capacity(TRUNCATION_MARKER.len() + raw.len());
+        out.extend_from_slice(TRUNCATION_MARKER);
+        out.extend_from_slice(&raw);
+        if let Some(limit) = self.max_bytes {
+            if limit > 0 && out.len() > limit {
+                out.truncate(limit);
+            }
+        }
+        out
+    }
+}
+
 struct PipeReader {
     task: Option<JoinHandle<()>>,
-    buf: Arc<Mutex<Vec<u8>>>,
+    buf: Arc<Mutex<PipeBuffer>>,
 }
 
 impl PipeReader {
-    fn spawn<R>(pipe: Option<R>) -> Self
+    fn spawn<R>(
+        pipe: Option<R>,
+        stream: CliStream,
+        on_log: Option<LogCallback>,
+        max_bytes: Option<usize>,
+    ) -> Self
     where
         R: tokio::io::AsyncRead + Unpin + Send + 'static,
     {
-        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf = Arc::new(Mutex::new(PipeBuffer::new(max_bytes)));
         let buf_clone = Arc::clone(&buf);
         let task = pipe.map(|mut reader| {
             tokio::spawn(async move {
@@ -314,8 +439,14 @@ impl PipeReader {
                     match reader.read(&mut chunk).await {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let mut guard = buf_clone.lock().unwrap_or_else(|p| p.into_inner());
-                            guard.extend_from_slice(&chunk[..n]);
+                            let bytes = &chunk[..n];
+                            {
+                                let mut guard = buf_clone.lock().unwrap_or_else(|p| p.into_inner());
+                                guard.push(bytes);
+                            }
+                            if let Some(cb) = &on_log {
+                                cb(stream, bytes);
+                            }
                         }
                     }
                 }
@@ -348,7 +479,7 @@ impl PipeReader {
 
     fn take_bytes(&self) -> Vec<u8> {
         let mut guard = self.buf.lock().unwrap_or_else(|p| p.into_inner());
-        std::mem::take(&mut *guard)
+        guard.take()
     }
 }
 
@@ -622,4 +753,30 @@ fn exit_signal(_status: &std::process::ExitStatus) -> Option<i32> {
 /// Helper for checking whether a specific env var name is excluded by `spec`.
 pub fn spec_has_env_override(spec: &CliSpec, key: &OsStr) -> bool {
     spec.env_set.contains_key(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PipeBuffer;
+
+    #[test]
+    fn pipe_buffer_tail_truncation_aligns_utf8_cjk_boundaries() {
+        // Test multiple odd byte limits so truncation lands on every byte offset
+        // inside a 3-byte CJK UTF-8 character.
+        let sample = "构建失败诊断日志".repeat(20);
+        for limit in [64usize, 65, 66, 67, 68, 69] {
+            let mut buf = PipeBuffer::new(Some(limit));
+            for chunk in sample.as_bytes().chunks(17) {
+                buf.push(chunk);
+            }
+            let out = buf.take();
+            assert!(out.len() <= limit, "limit={limit} exceeded: {}", out.len());
+            let decoded = String::from_utf8_lossy(&out);
+            assert!(
+                !decoded.contains('\u{FFFD}'),
+                "limit={limit} produced U+FFFD replacement char: {decoded:?}"
+            );
+            assert!(decoded.contains("[output truncated]"));
+        }
+    }
 }

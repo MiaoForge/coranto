@@ -17,6 +17,7 @@ path = "src/main.rs"
 axum.workspace = true
 clap.workspace = true
 coranto-approval = { path = "../coranto-approval" }
+coranto-build = { path = "../coranto-build" }
 coranto-cli = { path = "../coranto-cli" }
 coranto-core = { path = "../coranto-core" }
 coranto-db = { path = "../coranto-db" }

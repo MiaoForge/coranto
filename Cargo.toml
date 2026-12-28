@@ -12,6 +12,7 @@ members = [
   "crates/coranto-pty",
   "crates/coranto-worktree",
   "crates/coranto-approval",
+  "crates/coranto-build",
   "crates/corantod",
 ]
 
