@@ -1,0 +1,56 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Current HTTP/WS API version served by `corantod`.
+pub const API_VERSION: &str = "v1";
+
+/// Minimal unauthenticated liveness payload returned by `GET /api/v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DaemonHealth {
+    pub status: String,
+    pub version: String,
+}
+
+/// Authenticated daemon metadata returned by `GET /api/v1/info`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DaemonInfo {
+    pub name: String,
+    pub version: String,
+    pub api_version: String,
+    pub bind_addr: String,
+    pub static_assets_available: bool,
+}
+
+/// Structured error body returned by all HTTP API error responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ApiErrorBody {
+    pub code: String,
+    pub message: String,
+}
+
+/// Request payload for exchanging a bootstrap secret for a local session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CreateSessionRequest {
+    pub bootstrap_secret: String,
+}
+
+/// Session metadata returned after a successful `POST /api/v1/auth/session`.
+///
+/// The session identifier itself is stored solely in an `HttpOnly; SameSite=Strict`
+/// cookie and is never echoed in the JSON body. State-changing endpoints require
+/// the client to echo `csrf_token` in the `X-Coranto-Csrf` header alongside a
+/// validated loopback/tauri `Origin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SessionInfo {
+    pub csrf_token: String,
+    #[ts(type = "number")]
+    pub expires_at_unix_secs: u64,
+}
+
+/// Response returned by the guarded `POST /api/v1/confirm/check` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ConfirmCheckResponse {
+    pub ok: bool,
+    #[ts(type = "number")]
+    pub checked_at_unix_secs: u64,
+}

@@ -1,0 +1,978 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use coranto_core::{
+    ApiErrorBody, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo,
+    SessionInfo, WsClientMessage, WsServerEvent, API_VERSION,
+};
+use corantod::{
+    ensure_private_dir, start_server, write_secret_file, DaemonConfig, DaemonError, DaemonHandle,
+};
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{COOKIE, HOST, ORIGIN};
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+struct HttpResponse {
+    status: u16,
+    headers: HashMap<String, Vec<String>>,
+    body: String,
+}
+
+impl HttpResponse {
+    fn first_header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .and_then(|vals| vals.first())
+            .map(String::as_str)
+    }
+
+    fn cookie_pair(&self) -> Option<String> {
+        let set_cookie = self.first_header("set-cookie")?;
+        let pair = set_cookie.split(';').next()?.trim();
+        Some(pair.to_owned())
+    }
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).await.expect("connect to corantod");
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    let mut has_host = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("host") {
+            has_host = true;
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !has_host {
+        req.push_str(&format!("Host: {addr}\r\n"));
+    }
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.expect("write body");
+    }
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read response");
+    let raw_str = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body_part) = raw_str
+        .split_once("\r\n\r\n")
+        .expect("HTTP response separator");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+
+    let mut header_map: HashMap<String, Vec<String>> = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            header_map
+                .entry(k.trim().to_ascii_lowercase())
+                .or_default()
+                .push(v.trim().to_owned());
+        }
+    }
+
+    HttpResponse {
+        status,
+        headers: header_map,
+        body: body_part.to_owned(),
+    }
+}
+
+async fn start_test_daemon(static_dir: PathBuf) -> DaemonHandle {
+    start_test_daemon_with(static_dir, Vec::new(), Duration::from_secs(300)).await
+}
+
+async fn start_test_daemon_with(
+    static_dir: PathBuf,
+    trusted_origins: Vec<String>,
+    session_ttl: Duration,
+) -> DaemonHandle {
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        allow_non_loopback: false,
+        static_dir,
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
+        session_ttl,
+        trusted_origins,
+        ..DaemonConfig::default()
+    };
+    start_server(config).await.expect("start test daemon")
+}
+
+async fn create_session(addr: SocketAddr, host: &str, origin: &str) -> (String, SessionInfo) {
+    let payload = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: "test-bootstrap-secret".to_owned(),
+    })
+    .expect("serialize");
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Host", host), ("Origin", origin)],
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(res.status, 200, "unexpected session body: {}", res.body);
+    let set_cookie = res.first_header("set-cookie").expect("Set-Cookie header");
+    assert!(
+        set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"),
+        "cookie missing security flags: {set_cookie}"
+    );
+    let cookie = res.cookie_pair().expect("cookie pair");
+    let info: SessionInfo = serde_json::from_str(&res.body).expect("SessionInfo json");
+    let cookie_val = cookie.split_once('=').expect("k=v").1;
+    assert!(
+        !res.body.contains(cookie_val),
+        "session ID must never be echoed in JSON body"
+    );
+    (cookie, info)
+}
+
+#[tokio::test]
+async fn refuses_non_loopback_bind_without_opt_in() {
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+        allow_non_loopback: false,
+        ..DaemonConfig::default()
+    };
+    let err = match start_server(config).await {
+        Ok(_) => panic!("non-loopback bind must be refused"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, DaemonError::NonLoopbackBindRefused(_)),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn refuses_wildcard_bind_even_with_non_loopback_opt_in() {
+    for addr in [
+        SocketAddr::from(([0, 0, 0, 0], 0)),
+        SocketAddr::from(([0u16; 8], 0)),
+    ] {
+        let config = DaemonConfig {
+            bind_addr: addr,
+            allow_non_loopback: true,
+            ..DaemonConfig::default()
+        };
+        let err = match start_server(config).await {
+            Ok(_) => panic!("wildcard bind `{addr}` must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, DaemonError::InvalidConfig(ref msg) if msg.contains("wildcard")),
+            "expected InvalidConfig for `{addr}`, got {err:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn enforces_same_origin_by_default_and_supports_explicit_trusted_origins() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let handle = start_test_daemon(missing_dir.clone()).await;
+    let addr = handle.addr();
+
+    // Direct 127.0.0.1 same-origin access.
+    let direct_host = addr.to_string();
+    let direct_origin = format!("http://{direct_host}");
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", &direct_host), ("Origin", &direct_origin)],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(res.first_header("access-control-allow-origin").is_none());
+
+    // Simulated SSH local port forward (`ssh -L 13737:127.0.0.1:<port>`): matching Host+Origin.
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[
+            ("Host", "localhost:13737"),
+            ("Origin", "http://localhost:13737"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+
+    // IPv6 loopback matching Host+Origin.
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", "[::1]:13737"), ("Origin", "http://[::1]:13737")],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+
+    // Effective port normalization: default HTTP port 80 matches explicit `:80`.
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", "localhost"), ("Origin", "http://localhost:80")],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+
+    // Cross-port localhost Origin and Tauri origins are REJECTED by default!
+    for (host, origin) in [
+        ("localhost:13737", "http://localhost:9999"),
+        (&*direct_host, "http://localhost:5173"),
+        ("localhost:3737", "tauri://localhost"),
+        ("localhost:3737", "http://tauri.localhost"),
+    ] {
+        let res = send_http(
+            addr,
+            "GET",
+            "/api/v1/health",
+            &[("Host", host), ("Origin", origin)],
+            None,
+        )
+        .await;
+        assert_eq!(
+            res.status, 403,
+            "expected default rejection for host={host}, origin={origin}: {}",
+            res.body
+        );
+        let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+        assert_eq!(err.code, "invalid_origin");
+    }
+
+    // Authenticated cookie from localhost:13737 CANNOT be used by localhost:9999 (API or WS).
+    let (cookie, session) = create_session(addr, "localhost:13737", "http://localhost:13737").await;
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/info",
+        &[
+            ("Host", "localhost:13737"),
+            ("Origin", "http://localhost:9999"),
+            ("Cookie", &cookie),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403);
+
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/confirm/check",
+        &[
+            ("Host", "localhost:13737"),
+            ("Origin", "http://localhost:9999"),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &session.csrf_token),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403);
+
+    let ws_url = format!("ws://{addr}/api/v1/ws");
+    let mut bad_ws_req = ws_url.into_client_request().expect("ws req");
+    bad_ws_req
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_static("localhost:13737"));
+    bad_ws_req
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_static("http://localhost:9999"));
+    bad_ws_req
+        .headers_mut()
+        .insert(COOKIE, HeaderValue::from_str(&cookie).expect("cookie"));
+    assert!(
+        tokio_tungstenite::connect_async(bad_ws_req).await.is_err(),
+        "cross-port localhost WS upgrade must be rejected by default"
+    );
+
+    handle.shutdown().await.expect("clean shutdown");
+
+    // With explicit trusted origins, rewritten-Host Vite proxy & Tauri shell work.
+    let trusted_handle = start_test_daemon_with(
+        missing_dir,
+        vec![
+            "http://localhost:5173".to_owned(),
+            "tauri://localhost".to_owned(),
+        ],
+        Duration::from_secs(300),
+    )
+    .await;
+    let trusted_addr = trusted_handle.addr();
+    let trusted_host = trusted_addr.to_string();
+
+    let (vite_cookie, _) =
+        create_session(trusted_addr, &trusted_host, "http://localhost:5173").await;
+    let res = send_http(
+        trusted_addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", &trusted_host), ("Origin", "tauri://localhost")],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+
+    let vite_ws_url = format!("ws://{trusted_addr}/api/v1/ws");
+    let mut vite_ws_req = vite_ws_url.into_client_request().expect("vite ws req");
+    vite_ws_req
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_str(&trusted_host).expect("host"));
+    vite_ws_req
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_static("http://localhost:5173"));
+    vite_ws_req
+        .headers_mut()
+        .insert(COOKIE, HeaderValue::from_str(&vite_cookie).expect("cookie"));
+    let (mut ws, _) = tokio_tungstenite::connect_async(vite_ws_req)
+        .await
+        .expect("explicitly trusted Vite origin WS must succeed");
+    let ready = ws.next().await.expect("ready").expect("ws ok");
+    assert!(matches!(ready, WsMessage::Text(_)));
+    trusted_handle.shutdown().await.expect("shutdown trusted");
+}
+
+#[tokio::test]
+async fn rejects_invalid_host_origin_and_missing_origin_on_sensitive_routes() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let handle = start_test_daemon(missing_dir).await;
+    let addr = handle.addr();
+
+    // Invalid Host header.
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", "evil.example")],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403);
+    let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+    assert_eq!(err.code, "invalid_host");
+
+    // Invalid Origin headers.
+    for bad_origin in [
+        "https://evil.example",
+        "null",
+        "http://localhost.evil.com",
+        "http://localhost@evil.com",
+    ] {
+        let res = send_http(
+            addr,
+            "GET",
+            "/api/v1/health",
+            &[("Origin", bad_origin)],
+            None,
+        )
+        .await;
+        assert_eq!(res.status, 403, "origin {bad_origin} must be rejected");
+        let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+        assert_eq!(err.code, "invalid_origin");
+    }
+
+    // Missing Origin on bootstrap endpoint.
+    let payload = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: "test-bootstrap-secret".to_owned(),
+    })
+    .expect("serialize");
+    let res = send_http(addr, "POST", "/api/v1/auth/session", &[], Some(&payload)).await;
+    assert_eq!(res.status, 403);
+    let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+    assert_eq!(err.code, "origin_required");
+
+    // Missing Origin on confirm endpoint.
+    let res = send_http(addr, "POST", "/api/v1/confirm/check", &[], None).await;
+    assert_eq!(res.status, 403);
+    let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+    assert_eq!(err.code, "origin_required");
+
+    // Missing Origin on WebSocket endpoint.
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/ws",
+        &[
+            ("Connection", "Upgrade"),
+            ("Upgrade", "websocket"),
+            ("Sec-WebSocket-Version", "13"),
+            ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403);
+    let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+    assert_eq!(err.code, "origin_required");
+
+    handle.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn auth_flow_session_cookie_and_csrf_guards() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let handle = start_test_daemon(missing_dir).await;
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+
+    // Public health probe works without auth.
+    let res = send_http(addr, "GET", "/api/v1/health", &[], None).await;
+    assert_eq!(res.status, 200);
+    let health: DaemonHealth = serde_json::from_str(&res.body).expect("health json");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
+
+    // Protected endpoints reject unauthenticated callers.
+    assert_eq!(
+        send_http(addr, "GET", "/api/v1/info", &[], None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/v1/confirm/check",
+            &[("Host", &host), ("Origin", &origin)],
+            None
+        )
+        .await
+        .status,
+        401
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            "/api/v1/ws",
+            &[("Host", &host), ("Origin", &origin)],
+            None
+        )
+        .await
+        .status,
+        401
+    );
+
+    // Wrong bootstrap secret rejected.
+    let bad_payload = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: "wrong-secret".to_owned(),
+    })
+    .expect("serialize");
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Host", &host), ("Origin", &origin)],
+        Some(&bad_payload),
+    )
+    .await;
+    assert_eq!(res.status, 401);
+
+    // Valid bootstrap exchange.
+    let (cookie, session) = create_session(addr, &host, &origin).await;
+
+    // Authenticated info endpoint succeeds.
+    let res = send_http(addr, "GET", "/api/v1/info", &[("Cookie", &cookie)], None).await;
+    assert_eq!(res.status, 200);
+    let info: DaemonInfo = serde_json::from_str(&res.body).expect("DaemonInfo json");
+    assert_eq!(info.name, "corantod");
+    assert_eq!(info.api_version, API_VERSION);
+    assert!(!info.static_assets_available);
+
+    // Confirm check requires matching CSRF token.
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/confirm/check",
+        &[("Host", &host), ("Origin", &origin), ("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403);
+
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/confirm/check",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", "wrong-csrf"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403);
+
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/confirm/check",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &session.csrf_token),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let confirm: ConfirmCheckResponse =
+        serde_json::from_str(&res.body).expect("ConfirmCheckResponse json");
+    assert!(confirm.ok);
+
+    handle.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn websocket_typed_ping_pong_and_graceful_shutdown() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let handle = start_test_daemon(missing_dir).await;
+    let addr = handle.addr();
+    let host = "localhost:13737";
+    let origin = "http://localhost:13737";
+    let (cookie, _session) = create_session(addr, host, origin).await;
+
+    let url = format!("ws://{addr}/api/v1/ws");
+    let mut request = url.into_client_request().expect("ws request");
+    request
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_static(host));
+    request
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_static(origin));
+    request.headers_mut().insert(
+        COOKIE,
+        HeaderValue::from_str(&cookie).expect("cookie header"),
+    );
+
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ws connect");
+
+    let first = ws.next().await.expect("ready msg").expect("ws ok");
+    let WsMessage::Text(text) = first else {
+        panic!("expected text frame, got {first:?}");
+    };
+    let event: WsServerEvent = serde_json::from_str(&text).expect("WsServerEvent json");
+    assert!(
+        matches!(event, WsServerEvent::Ready { ref api_version, .. } if api_version == API_VERSION),
+        "unexpected ready event: {event:?}"
+    );
+
+    let ping = serde_json::to_string(&WsClientMessage::Ping {
+        nonce: Some("ping-42".to_owned()),
+    })
+    .expect("serialize ping");
+    ws.send(WsMessage::Text(ping.into()))
+        .await
+        .expect("send ping");
+
+    let reply = ws.next().await.expect("pong msg").expect("ws ok");
+    let WsMessage::Text(text) = reply else {
+        panic!("expected text pong, got {reply:?}");
+    };
+    let event: WsServerEvent = serde_json::from_str(&text).expect("WsServerEvent json");
+    assert_eq!(
+        event,
+        WsServerEvent::Pong {
+            nonce: Some("ping-42".to_owned())
+        }
+    );
+
+    ws.send(WsMessage::Text("{not-json".into()))
+        .await
+        .expect("send invalid");
+    let err_msg = ws.next().await.expect("err msg").expect("ws ok");
+    let WsMessage::Text(text) = err_msg else {
+        panic!("expected text error, got {err_msg:?}");
+    };
+    let event: WsServerEvent = serde_json::from_str(&text).expect("WsServerEvent json");
+    assert!(matches!(event, WsServerEvent::Error { code, .. } if code == "invalid_message"));
+
+    let shutdown_task = tokio::spawn(async move { handle.shutdown().await });
+    let closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("ws close should arrive before timeout");
+    match closed {
+        Some(Ok(WsMessage::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), 1001);
+        }
+        Some(Ok(WsMessage::Close(None))) | None => {}
+        other => panic!("expected close frame on shutdown, got {other:?}"),
+    }
+    shutdown_task
+        .await
+        .expect("shutdown task join")
+        .expect("shutdown ok");
+}
+
+#[tokio::test(start_paused = true)]
+async fn websocket_closes_when_session_ttl_expires() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    // Clock is paused; the session stays valid through handshake and ping until advanced.
+    let ttl = Duration::from_secs(60);
+    let handle = start_test_daemon_with(missing_dir, Vec::new(), ttl).await;
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+    let (cookie, _session) = create_session(addr, &host, &origin).await;
+
+    let url = format!("ws://{addr}/api/v1/ws");
+    let mut request = url.into_client_request().expect("ws request");
+    request
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_str(&host).expect("host"));
+    request
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_str(&origin).expect("origin"));
+    request
+        .headers_mut()
+        .insert(COOKIE, HeaderValue::from_str(&cookie).expect("cookie"));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ws connect");
+    let ready = ws.next().await.expect("ready msg").expect("ws ok");
+    assert!(matches!(ready, WsMessage::Text(_)));
+
+    // Confirm WS works before expiry under the paused clock.
+    let ping = serde_json::to_string(&WsClientMessage::Ping {
+        nonce: Some("pre-expiry".to_owned()),
+    })
+    .expect("serialize ping");
+    ws.send(WsMessage::Text(ping.into()))
+        .await
+        .expect("send ping");
+    let pong = ws.next().await.expect("pong msg").expect("ws ok");
+    let WsMessage::Text(text) = pong else {
+        panic!("expected text pong, got {pong:?}");
+    };
+    let event: WsServerEvent = serde_json::from_str(&text).expect("WsServerEvent json");
+    assert_eq!(
+        event,
+        WsServerEvent::Pong {
+            nonce: Some("pre-expiry".to_owned())
+        }
+    );
+
+    // Deterministically advance the paused clock past the session TTL.
+    tokio::time::advance(ttl + Duration::from_secs(1)).await;
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
+        .await
+        .expect("ws should close on session expiry");
+    match closed {
+        Some(Ok(WsMessage::Close(Some(frame)))) => {
+            assert_eq!(u16::from(frame.code), 1008);
+        }
+        other => panic!("expected Close(1008) on expiry, got {other:?}"),
+    }
+
+    handle.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn static_assets_missing_and_present_modes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let missing_dir = temp.path().join("does-not-exist");
+    let handle = start_test_daemon(missing_dir).await;
+    let addr = handle.addr();
+    assert!(!handle.static_assets_available());
+
+    assert_eq!(
+        send_http(addr, "GET", "/api/v1/health", &[], None)
+            .await
+            .status,
+        200
+    );
+    let root = send_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(root.status, 503);
+    assert!(root.body.contains("not built"));
+
+    let unknown_api = send_http(addr, "GET", "/api/v1/unknown", &[], None).await;
+    assert_eq!(unknown_api.status, 404);
+    let err: ApiErrorBody = serde_json::from_str(&unknown_api.body).expect("ApiErrorBody json");
+    assert_eq!(err.code, "not_found");
+
+    let unknown_api_post = send_http(addr, "POST", "/api/other", &[], None).await;
+    assert_eq!(unknown_api_post.status, 404);
+    handle.shutdown().await.expect("shutdown missing mode");
+
+    let static_dir = temp.path().join("dist");
+    std::fs::create_dir_all(&static_dir).expect("create dist");
+    std::fs::write(static_dir.join("index.html"), "<html>coranto-spa</html>").expect("write index");
+    std::fs::write(static_dir.join("app.js"), "console.log('coranto');").expect("write js");
+
+    let handle = start_test_daemon(static_dir).await;
+    let addr = handle.addr();
+    assert!(handle.static_assets_available());
+
+    let asset = send_http(addr, "GET", "/app.js", &[], None).await;
+    assert_eq!(asset.status, 200);
+    assert!(asset.body.contains("console.log('coranto');"));
+
+    // HTML navigation falls back to index.html with 200.
+    let spa = send_http(
+        addr,
+        "GET",
+        "/inbox/item-42",
+        &[("Accept", "text/html,application/xhtml+xml")],
+        None,
+    )
+    .await;
+    assert_eq!(spa.status, 200);
+    assert!(spa.body.contains("coranto-spa"));
+
+    // Missing static assets return real 404 even when Accept includes text/html.
+    let missing_js = send_http(
+        addr,
+        "GET",
+        "/assets/missing.js",
+        &[("Accept", "text/html,*/*")],
+        None,
+    )
+    .await;
+    assert_eq!(missing_js.status, 404);
+    let err: ApiErrorBody = serde_json::from_str(&missing_js.body).expect("ApiErrorBody json");
+    assert_eq!(err.code, "not_found");
+
+    // Non-HTML request to an unknown route returns 404 instead of index.html.
+    let non_html = send_http(
+        addr,
+        "GET",
+        "/inbox/item-42",
+        &[("Accept", "application/json")],
+        None,
+    )
+    .await;
+    assert_eq!(non_html.status, 404);
+
+    let unknown_api = send_http(addr, "GET", "/api/v1/missing", &[], None).await;
+    assert_eq!(unknown_api.status, 404);
+    let err: ApiErrorBody = serde_json::from_str(&unknown_api.body).expect("ApiErrorBody json");
+    assert_eq!(err.code, "not_found");
+
+    handle.shutdown().await.expect("shutdown present mode");
+}
+
+#[test]
+fn help_does_not_leak_bootstrap_secret_env() {
+    let secret = "synthetic-secret-do-not-leak-xyz";
+    let output = Command::new(env!("CARGO_BIN_EXE_corantod"))
+        .arg("--help")
+        .env("CORANTO_BOOTSTRAP_SECRET", secret)
+        .output()
+        .expect("run corantod --help");
+    assert!(output.status.success(), "corantod --help failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains(secret) && !stderr.contains(secret),
+        "bootstrap secret leaked in --help output"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn write_secret_file_replaces_0644_with_0600_and_rejects_symlink() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let private_dir = temp.path().join("run");
+    ensure_private_dir(&private_dir).expect("ensure private dir");
+    let dir_mode = std::fs::metadata(&private_dir)
+        .expect("dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700, "private dir must be 0700");
+
+    // Existing looser-permission file (0644) must be atomically replaced with 0600.
+    let target = private_dir.join("bootstrap-secret");
+    std::fs::write(&target, "old-secret").expect("write old secret");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    write_secret_file(&target, "new-secret").expect("atomic replace");
+    let content = std::fs::read_to_string(&target).expect("read new secret");
+    assert_eq!(content, "new-secret");
+    let file_mode = std::fs::metadata(&target)
+        .expect("file meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(file_mode, 0o600, "secret file must be replaced with 0600");
+
+    // Symlink target must be rejected without touching the link destination.
+    let victim = temp.path().join("victim");
+    std::fs::write(&victim, "untouched").expect("write victim");
+    let symlink = private_dir.join("symlink-secret");
+    std::os::unix::fs::symlink(&victim, &symlink).expect("create symlink");
+    let err = write_secret_file(&symlink, "evil").expect_err("symlink target must fail");
+    assert!(
+        matches!(err, DaemonError::InvalidConfig(_)),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&victim).expect("read victim"),
+        "untouched"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_returns_despite_incomplete_http_request_body() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        allow_non_loopback: false,
+        static_dir: missing_dir,
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
+        session_ttl: Duration::from_secs(300),
+        shutdown_grace: Duration::from_secs(10),
+        trusted_origins: Vec::new(),
+    };
+    let handle = start_server(config).await.expect("start daemon");
+    let addr = handle.addr();
+
+    // Open a raw TCP connection and send headers with a nonzero Content-Length but no body.
+    let mut stalled = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "POST /api/v1/auth/session HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n"
+    );
+    stalled
+        .write_all(req.as_bytes())
+        .await
+        .expect("write partial request");
+    stalled.flush().await.expect("flush partial request");
+
+    // Confirm the server is actively serving and has accepted the stalled socket.
+    let health = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", &addr.to_string())],
+        None,
+    )
+    .await;
+    assert_eq!(health.status, 200);
+
+    // Pause clock, trigger shutdown, and deterministically advance past `shutdown_grace`.
+    tokio::time::pause();
+    let shutdown_task = tokio::spawn(async move { handle.shutdown().await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(11)).await;
+    tokio::time::resume();
+
+    shutdown_task
+        .await
+        .expect("shutdown task join")
+        .expect("shutdown must return once shutdown_grace elapses");
+
+    // Verify the stalled connection task was actually aborted and the peer sees EOF/error
+    // rather than an HTTP response if it tries to finish sending the body.
+    let _ = stalled.write_all(&vec![b' '; 1024]).await;
+    let mut resp = Vec::new();
+    let read_res = tokio::time::timeout(Duration::from_secs(2), stalled.read_to_end(&mut resp))
+        .await
+        .expect("stalled socket must close after shutdown");
+    match read_res {
+        Ok(0) => {}
+        Err(_) => {}
+        Ok(n) => panic!(
+            "aborted connection must not produce an HTTP response after shutdown (got {n} bytes: {})",
+            String::from_utf8_lossy(&resp)
+        ),
+    }
+    drop(stalled);
+}
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn allows_configured_alternate_loopback_bind_ip() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 2], 0)),
+        allow_non_loopback: false,
+        static_dir: missing_dir,
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
+        ..DaemonConfig::default()
+    };
+    let handle = start_server(config)
+        .await
+        .expect("start daemon on 127.0.0.2");
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+
+    let health = send_http(addr, "GET", "/api/v1/health", &[("Host", &host)], None).await;
+    assert_eq!(health.status, 200, "unexpected body: {}", health.body);
+
+    let (cookie, _session) = create_session(addr, &host, &origin).await;
+    let url = format!("ws://{addr}/api/v1/ws");
+    let mut request = url.into_client_request().expect("ws request");
+    request
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_str(&host).expect("host"));
+    request
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_str(&origin).expect("origin"));
+    request
+        .headers_mut()
+        .insert(COOKIE, HeaderValue::from_str(&cookie).expect("cookie"));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ws connect on 127.0.0.2");
+    let ready = ws.next().await.expect("ready msg").expect("ws ok");
+    assert!(matches!(ready, WsMessage::Text(_)));
+
+    // Unrelated alternate loopback IP must still be rejected.
+    let other_host = format!("127.0.0.3:{}", addr.port());
+    let rejected = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", &other_host)],
+        None,
+    )
+    .await;
+    assert_eq!(rejected.status, 403);
+
+    handle.shutdown().await.expect("clean shutdown");
+}

@@ -1,0 +1,129 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::Parser;
+use corantod::{
+    default_bootstrap_secret_path, ensure_private_dir, start_server, write_secret_file,
+    DaemonConfig, DaemonError, DEFAULT_BIND_ADDR, DEFAULT_STATIC_DIR,
+};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Parser)]
+#[command(name = "corantod", version, about = "Coranto local daemon")]
+struct CliArgs {
+    /// Socket address to listen on (must be loopback unless --allow-non-loopback is set).
+    #[arg(long, env = "CORANTO_BIND", default_value = DEFAULT_BIND_ADDR)]
+    bind: SocketAddr,
+
+    /// Explicitly opt into binding a non-loopback address.
+    #[arg(long, env = "CORANTO_ALLOW_NON_LOOPBACK", default_value_t = false)]
+    allow_non_loopback: bool,
+
+    /// Directory containing built frontend static assets (checked at runtime).
+    #[arg(long, env = "CORANTO_STATIC_DIR", default_value = DEFAULT_STATIC_DIR)]
+    static_dir: PathBuf,
+
+    /// Optional bootstrap secret used to exchange for a local session cookie.
+    /// When omitted, a CSPRNG secret is generated and stored in a 0600 file.
+    #[arg(long, env = "CORANTO_BOOTSTRAP_SECRET", hide_env_values = true)]
+    bootstrap_secret: Option<String>,
+
+    /// Optional file path where the active bootstrap secret is written (mode 0600 on Unix).
+    /// When both this and --bootstrap-secret are omitted, defaults to a private runtime path.
+    #[arg(long, env = "CORANTO_BOOTSTRAP_SECRET_FILE")]
+    bootstrap_secret_file: Option<PathBuf>,
+
+    /// Additional trusted origins allowed to access the daemon across ports/schemes
+    /// (e.g., `http://localhost:5173` for a Host-rewriting Vite proxy or `tauri://localhost`).
+    #[arg(
+        long = "trusted-origin",
+        env = "CORANTO_TRUSTED_ORIGINS",
+        value_delimiter = ','
+    )]
+    trusted_origins: Vec<String>,
+}
+
+#[tokio::main]
+async fn main() {
+    init_tracing();
+    if let Err(err) = run().await {
+        eprintln!("corantod: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+async fn run() -> Result<(), DaemonError> {
+    let args = CliArgs::parse();
+    let secret_was_explicit = args.bootstrap_secret.is_some();
+    let config = DaemonConfig {
+        bind_addr: args.bind,
+        allow_non_loopback: args.allow_non_loopback,
+        static_dir: args.static_dir,
+        bootstrap_secret: args.bootstrap_secret,
+        trusted_origins: args.trusted_origins,
+        ..DaemonConfig::default()
+    };
+
+    let handle = start_server(config).await?;
+    let secret_file_path = match args.bootstrap_secret_file {
+        Some(path) => Some(path),
+        None if !secret_was_explicit => {
+            let path = default_bootstrap_secret_path()?;
+            if let Some(parent) = path.parent() {
+                ensure_private_dir(parent)?;
+            }
+            Some(path)
+        }
+        None => None,
+    };
+
+    if let Some(path) = secret_file_path.as_deref() {
+        write_secret_file(path, handle.bootstrap_secret())?;
+        info!(
+            bootstrap_secret_file = %path.display(),
+            "wrote bootstrap secret file (mode 0600); secret value is never logged"
+        );
+    }
+
+    info!(
+        listen_addr = %handle.addr(),
+        static_assets_available = handle.static_assets_available(),
+        "corantod listening"
+    );
+    if !handle.static_assets_available() {
+        warn!("frontend static directory not found; serving API/WS only until frontend is built");
+    }
+
+    wait_for_shutdown_signal().await;
+    info!("shutdown signal received, stopping corantod");
+    handle.shutdown().await?;
+    Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(stream) = &mut sigterm {
+                    let _ = stream.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}

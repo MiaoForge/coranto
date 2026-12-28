@@ -1,0 +1,99 @@
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::error::DaemonError;
+use crate::security::parse_trusted_origin;
+
+/// Default loopback bind address for `corantod`.
+pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:3737";
+
+/// Default runtime path checked for built frontend assets.
+pub const DEFAULT_STATIC_DIR: &str = "frontend/dist";
+
+/// Default lifetime of an authenticated local browser session.
+pub const DEFAULT_SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+
+/// Default maximum wait for in-flight HTTP connections to drain on shutdown.
+pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Runtime configuration for starting `corantod`.
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub bind_addr: SocketAddr,
+    pub allow_non_loopback: bool,
+    pub static_dir: PathBuf,
+    pub bootstrap_secret: Option<String>,
+    pub session_ttl: Duration,
+    pub shutdown_grace: Duration,
+    /// Additional explicitly trusted origins (e.g., Vite dev proxy rewriting
+    /// `Host`, or Tauri shell origins such as `tauri://localhost`).
+    /// By default empty: requests with an `Origin` header must match the
+    /// request `Host` and effective port exactly.
+    pub trusted_origins: Vec<String>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 3737)),
+            allow_non_loopback: false,
+            static_dir: PathBuf::from(DEFAULT_STATIC_DIR),
+            bootstrap_secret: None,
+            session_ttl: DEFAULT_SESSION_TTL,
+            shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
+            trusted_origins: Vec::new(),
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// Validates bind address policy, bootstrap secret, and trusted origins.
+    pub fn validate(&self) -> Result<(), DaemonError> {
+        if !self.bind_addr.ip().is_loopback() && !self.allow_non_loopback {
+            return Err(DaemonError::NonLoopbackBindRefused(self.bind_addr));
+        }
+        if self.bind_addr.ip().is_unspecified() {
+            return Err(DaemonError::InvalidConfig(format!(
+                "wildcard bind address `{}` is not supported; specify a concrete loopback or interface IP",
+                self.bind_addr
+            )));
+        }
+        if let Some(secret) = &self.bootstrap_secret {
+            if secret.trim().is_empty() {
+                return Err(DaemonError::InvalidConfig(
+                    "bootstrap secret must not be empty".to_owned(),
+                ));
+            }
+        }
+        for origin in &self.trusted_origins {
+            if parse_trusted_origin(origin).is_none() {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "invalid trusted origin `{origin}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Concrete bind IP allowed in the HTTP `Host` header in addition to
+    /// `localhost`, `127.0.0.1`, and `[::1]`. Covers alternate loopback
+    /// addresses (e.g. `127.0.0.2`) as well as an explicitly opted-in
+    /// concrete non-loopback bind IP.
+    pub fn allowed_bind_ip(&self) -> Option<IpAddr> {
+        let ip = self.bind_addr.ip();
+        if ip.is_unspecified() {
+            return None;
+        }
+        if ip.is_loopback() || self.allow_non_loopback {
+            Some(ip)
+        } else {
+            None
+        }
+    }
+
+    /// Runtime check for whether static frontend assets exist on disk.
+    pub fn static_assets_available(&self) -> bool {
+        self.static_dir.join("index.html").is_file()
+    }
+}

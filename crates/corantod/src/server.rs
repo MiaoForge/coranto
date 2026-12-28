@@ -1,0 +1,419 @@
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Request, State};
+use axum::http::header::{ACCEPT, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use coranto_cli::CliRunner;
+use coranto_core::{
+    ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
+};
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
+use tokio::net::TcpListener;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
+use tower_http::services::{ServeDir, ServeFile};
+
+use crate::config::DaemonConfig;
+use crate::error::{DaemonError, HttpError};
+use crate::security::{
+    extract_session_cookie, extract_single_header, host_origin_guard, parse_trusted_origin,
+    validate_required_origin, NormalizedOrigin,
+};
+use crate::session::{
+    constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now,
+    SessionStore, CSRF_HEADER_NAME,
+};
+use crate::ws::ws_handler;
+
+/// Shared runtime state injected into all Axum handlers and middleware.
+#[derive(Clone)]
+pub struct AppState {
+    pub bind_addr: SocketAddr,
+    pub allowed_bind_ip: Option<IpAddr>,
+    pub trusted_origins: Arc<HashSet<NormalizedOrigin>>,
+    pub static_dir: PathBuf,
+    pub static_assets_available: bool,
+    pub session_ttl: Duration,
+    bootstrap_secret: Arc<String>,
+    pub sessions: SessionStore,
+    pub shutdown: CancellationToken,
+    pub cli_runner: CliRunner,
+}
+
+/// Handle to a running `corantod` HTTP/WS server instance.
+pub struct DaemonHandle {
+    addr: SocketAddr,
+    static_assets_available: bool,
+    bootstrap_secret: String,
+    shutdown: CancellationToken,
+    cli_runner: CliRunner,
+    server_task: JoinHandle<Result<(), std::io::Error>>,
+}
+
+impl DaemonHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn static_assets_available(&self) -> bool {
+        self.static_assets_available
+    }
+
+    /// Returns the active bootstrap secret so callers/tests can exchange it for a session.
+    /// Callers must never expose this value in logs or unauthenticated HTTP responses.
+    pub fn bootstrap_secret(&self) -> &str {
+        &self.bootstrap_secret
+    }
+
+    pub fn cli_runner(&self) -> &CliRunner {
+        &self.cli_runner
+    }
+
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.child_token()
+    }
+
+    /// Initiates graceful shutdown for HTTP connections, open WebSockets, and any
+    /// active child process groups managed by `CliRunner`. Stalled HTTP connections
+    /// (such as incomplete request bodies) are aborted once `shutdown_grace` elapses.
+    pub async fn shutdown(self) -> Result<(), DaemonError> {
+        self.shutdown.cancel();
+        self.cli_runner.shutdown().await;
+        match self.server_task.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(DaemonError::Io(err)),
+            Err(join_err) => Err(DaemonError::ServerJoin(join_err)),
+        }
+    }
+}
+
+/// Validates configuration, binds the TCP listener, and starts serving `corantod`.
+pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+    config.validate()?;
+
+    let mut trusted_origins = HashSet::new();
+    for raw in &config.trusted_origins {
+        let Some(parsed) = parse_trusted_origin(raw) else {
+            return Err(DaemonError::InvalidConfig(format!(
+                "invalid trusted origin `{raw}`"
+            )));
+        };
+        trusted_origins.insert(parsed);
+    }
+
+    let static_assets_available = config.static_assets_available();
+    let allowed_bind_ip = config.allowed_bind_ip();
+    let bootstrap_secret = match config.bootstrap_secret {
+        Some(secret) => secret,
+        None => generate_random_hex_token()?,
+    };
+
+    let listener = TcpListener::bind(config.bind_addr)
+        .await
+        .map_err(|source| DaemonError::Bind {
+            addr: config.bind_addr,
+            source,
+        })?;
+    let local_addr = listener.local_addr().map_err(DaemonError::LocalAddr)?;
+
+    let shutdown = CancellationToken::new();
+    let cli_runner = CliRunner::with_shutdown_token(shutdown.child_token());
+
+    let state = AppState {
+        bind_addr: local_addr,
+        allowed_bind_ip,
+        trusted_origins: Arc::new(trusted_origins),
+        static_dir: config.static_dir,
+        static_assets_available,
+        session_ttl: config.session_ttl,
+        bootstrap_secret: Arc::new(bootstrap_secret.clone()),
+        sessions: SessionStore::new(),
+        shutdown: shutdown.clone(),
+        cli_runner: cli_runner.clone(),
+    };
+
+    let router = build_router(state);
+    let server_shutdown = shutdown.clone();
+    let shutdown_grace = config.shutdown_grace;
+    let server_task = tokio::spawn(async move {
+        serve_with_tracked_connections(listener, router, server_shutdown, shutdown_grace).await
+    });
+
+    Ok(DaemonHandle {
+        addr: local_addr,
+        static_assets_available,
+        bootstrap_secret,
+        shutdown,
+        cli_runner,
+        server_task,
+    })
+}
+
+async fn serve_with_tracked_connections(
+    listener: TcpListener,
+    router: Router,
+    shutdown: CancellationToken,
+    shutdown_grace: Duration,
+) -> Result<(), std::io::Error> {
+    let mut connections = JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                let (stream, _remote) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) if is_transient_accept_error(&err) => continue,
+                    Err(err) => return Err(err),
+                };
+                let service = TowerToHyperService::new(router.clone());
+                let conn_shutdown = shutdown.clone();
+                connections.spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let mut conn = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, service)
+                        .with_upgrades();
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = conn_shutdown.cancelled() => {
+                            Pin::new(&mut conn).graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    drop(listener);
+
+    let _ = tokio::time::timeout(shutdown_grace, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+
+    Ok(())
+}
+
+fn is_transient_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    )
+}
+
+/// Constructs the complete Axum router with Host/Origin guards, API routes,
+/// WebSocket upgrade, and runtime-checked static frontend serving.
+pub fn build_router(state: AppState) -> Router {
+    let api_router = Router::new()
+        .route("/health", get(health_handler))
+        .route("/auth/session", post(create_session_handler))
+        .route("/info", get(info_handler))
+        .route("/confirm/check", post(confirm_check_handler))
+        .route("/ws", get(ws_handler))
+        .fallback(api_not_found_handler);
+
+    let router = Router::new()
+        .nest("/api/v1", api_router)
+        .route("/api", any(api_not_found_handler))
+        .route("/api/*path", any(api_not_found_handler));
+
+    let router = if state.static_assets_available {
+        router.fallback(static_assets_handler)
+    } else {
+        router.fallback(missing_static_assets_handler)
+    };
+
+    router
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            host_origin_guard,
+        ))
+        .with_state(state)
+}
+
+async fn health_handler() -> Json<DaemonHealth> {
+    Json(DaemonHealth {
+        status: "ok".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+}
+
+async fn create_session_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateSessionRequest>,
+) -> Result<Response, HttpError> {
+    validate_required_origin(&headers, &state.trusted_origins)?;
+
+    if !constant_time_eq(
+        payload.bootstrap_secret.as_bytes(),
+        state.bootstrap_secret.as_bytes(),
+    ) {
+        return Err(HttpError::unauthorized(
+            "invalid_bootstrap_secret",
+            "invalid bootstrap secret",
+        ));
+    }
+
+    let (session_id, info): (String, SessionInfo) = state
+        .sessions
+        .create(state.session_ttl)
+        .map_err(|err| HttpError::internal("session_error", err.to_string()))?;
+
+    let cookie_value = HeaderValue::from_str(&format_session_cookie(&session_id))
+        .map_err(|_| HttpError::internal("cookie_error", "failed to encode session cookie"))?;
+
+    let mut response = (StatusCode::OK, Json(info)).into_response();
+    response.headers_mut().append(SET_COOKIE, cookie_value);
+    Ok(response)
+}
+
+async fn info_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<DaemonInfo>, HttpError> {
+    let session_id = extract_session_cookie(&headers)
+        .ok_or_else(|| HttpError::unauthorized("unauthorized", "valid session cookie required"))?;
+    if state.sessions.get(&session_id).is_none() {
+        return Err(HttpError::unauthorized(
+            "unauthorized",
+            "session is invalid or expired",
+        ));
+    }
+
+    Ok(Json(DaemonInfo {
+        name: "corantod".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        api_version: API_VERSION.to_owned(),
+        bind_addr: state.bind_addr.to_string(),
+        static_assets_available: state.static_assets_available,
+    }))
+}
+
+async fn confirm_check_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ConfirmCheckResponse>, HttpError> {
+    validate_required_origin(&headers, &state.trusted_origins)?;
+
+    let session_id = extract_session_cookie(&headers)
+        .ok_or_else(|| HttpError::unauthorized("unauthorized", "valid session cookie required"))?;
+    if state.sessions.get(&session_id).is_none() {
+        return Err(HttpError::unauthorized(
+            "unauthorized",
+            "session is invalid or expired",
+        ));
+    }
+
+    let csrf_header_name = HeaderName::from_static(CSRF_HEADER_NAME);
+    let csrf_token = extract_single_header(&headers, csrf_header_name).ok_or_else(|| {
+        HttpError::forbidden("csrf_required", "missing or invalid X-Coranto-Csrf header")
+    })?;
+    if !state.sessions.verify_csrf(&session_id, csrf_token) {
+        return Err(HttpError::forbidden(
+            "invalid_csrf",
+            "CSRF token does not match active session",
+        ));
+    }
+
+    Ok(Json(ConfirmCheckResponse {
+        ok: true,
+        checked_at_unix_secs: unix_secs_now(),
+    }))
+}
+
+async fn api_not_found_handler() -> HttpError {
+    HttpError::not_found("not_found", "API route not found")
+}
+
+async fn static_assets_handler(State(state): State<AppState>, req: Request) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let wants_html = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("text/html"));
+
+    let index_path = state.static_dir.join("index.html");
+    let serve_dir = ServeDir::new(&state.static_dir);
+    let is_spa_fallback = is_spa_navigation_request(&method, &path, wants_html);
+
+    let fallback_req = if is_spa_fallback {
+        Request::builder()
+            .method(method)
+            .uri("/index.html")
+            .body(axum::body::Body::empty())
+            .ok()
+    } else {
+        None
+    };
+
+    match serve_dir.oneshot(req).await {
+        Ok(resp) if resp.status() != StatusCode::NOT_FOUND => resp.into_response(),
+        Ok(_) if is_spa_fallback => {
+            if let Some(index_req) = fallback_req {
+                match ServeFile::new(index_path).oneshot(index_req).await {
+                    Ok(resp) => resp.into_response(),
+                    Err(_) => {
+                        HttpError::not_found("not_found", "static asset not found").into_response()
+                    }
+                }
+            } else {
+                HttpError::not_found("not_found", "static asset not found").into_response()
+            }
+        }
+        Ok(_) => HttpError::not_found("not_found", "static asset not found").into_response(),
+        Err(_) => {
+            HttpError::internal("static_error", "failed to serve static asset").into_response()
+        }
+    }
+}
+
+/// Only `GET`/`HEAD` requests explicitly accepting `text/html` without a
+/// non-HTML asset file extension fall back to the SPA `index.html`.
+fn is_spa_navigation_request(method: &Method, path: &str, wants_html: bool) -> bool {
+    if !wants_html || !matches!(*method, Method::GET | Method::HEAD) {
+        return false;
+    }
+    let last_segment = path.rsplit('/').next().unwrap_or("");
+    if let Some((_stem, ext)) = last_segment.rsplit_once('.') {
+        if !ext.is_empty() && !ext.eq_ignore_ascii_case("html") {
+            return false;
+        }
+    }
+    true
+}
+
+async fn missing_static_assets_handler(req: Request) -> Response {
+    let message =
+        "Coranto frontend assets are not built yet. Run the frontend build or pass --static-dir.";
+    let wants_json = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/json"));
+
+    if wants_json {
+        HttpError::service_unavailable("frontend_not_built", message).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
+    }
+}
