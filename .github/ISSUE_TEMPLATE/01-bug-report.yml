@@ -1,0 +1,59 @@
+name: Bug report
+description: Report unexpected behavior with a reproducible example.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Give the issue a title that names the action and the unexpected result.
+        Use public or synthetic examples. Remove private mail, addresses, tokens,
+        and local paths from logs and screenshots. Keep security reports private.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Start from a known state. Include a small sample if the input matters.
+      placeholder: |
+        1. Open a mailing list patch with replies from two people.
+        2. Select Reply on the second person's margin comment.
+        3. Open the reply preview.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Describe what you saw and how often it happens.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: Affected workflow
+      options:
+        - Mailing List
+        - GitHub PR
+        - Both
+        - Other or unsure
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where did this happen?
+      options:
+        - Static prototype
+        - Browser connected to a local daemon
+        - Browser connected over SSH
+        - Tauri desktop app
+        - Daemon or CLI
+        - Other or unsure
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include the Coranto version or commit, OS, and browser if known.
+      placeholder: Prototype at 1f2364e, Linux, Firefox
