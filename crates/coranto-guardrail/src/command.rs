@@ -797,7 +797,23 @@ fn inspect_file_command_or_fallback(
         "cpio" => inspect_cpio_command(args, raw_display),
         "ar" => inspect_ar_command(args, raw_display),
         "pax" => inspect_pax_command(args, raw_display),
-        "patch" | "gzip" | "gunzip" | "bzip2" | "xz" | "split" => inspect_archive_command(
+        "patch" | "uudecode" | "ed" | "ex" => Err(forbidden(
+            raw_display,
+            cmd_name,
+            "content-derived file writes via this command are forbidden because target paths cannot be verified safely",
+        )),
+        "gzip" | "gunzip" | "bzip2" | "bunzip2" | "xz" | "unxz" | "zstd" | "unzstd" | "lz4"
+        | "unlz4" | "lzma" | "unlzma" | "compress" | "uncompress" => {
+            inspect_compress_stdout_only(cmd_name, args, canonical_worktree, resolved_cwd, raw_display)
+        }
+        "zcat" | "gzcat" | "bzcat" | "xzcat" | "zstdcat" | "lzcat" => inspect_read_operands(
+            cmd_name,
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+        ),
+        "split" => inspect_archive_command(
             cmd_name,
             args,
             canonical_worktree,
@@ -3098,27 +3114,133 @@ fn inspect_expr_file_operands(
     Ok(())
 }
 
+fn inspect_compress_stdout_only(
+    cmd_name: &str,
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut stdout_or_check = false;
+    let mut inputs: Vec<&str> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash {
+            if matches!(arg.as_str(), "-o" | "--output" | "-N" | "--name")
+                || arg.starts_with("--output=")
+                || (arg.starts_with("-o") && arg.len() > 2)
+            {
+                return Err(forbidden(
+                    raw_display,
+                    &format!("{cmd_name} {arg}"),
+                    "file-writing or header-derived output options in compression tools are forbidden for agents",
+                ));
+            }
+            if matches!(
+                arg.as_str(),
+                "-c" | "--stdout" | "--to-stdout" | "-t" | "--test" | "-l" | "--list"
+            ) {
+                stdout_or_check = true;
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                let flags = &arg[1..];
+                if flags.contains('N') || flags.contains('o') {
+                    return Err(forbidden(
+                        raw_display,
+                        &format!("{cmd_name} {arg}"),
+                        "file-writing or header-derived output options in compression tools are forbidden for agents",
+                    ));
+                }
+                if flags.chars().any(|ch| matches!(ch, 'c' | 't' | 'l')) {
+                    stdout_or_check = true;
+                }
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                i += 1;
+                continue;
+            }
+        }
+        inputs.push(arg.as_str());
+        i += 1;
+    }
+
+    if !stdout_or_check {
+        return Err(forbidden(
+            raw_display,
+            cmd_name,
+            "in-place compression/decompression writes to derived paths and is forbidden; use -c/--stdout, -t, or -l",
+        ));
+    }
+
+    for input in inputs {
+        if input != "-" {
+            let _ = validate_read_path(input, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+    }
+    Ok(())
+}
+
 fn inspect_fallback_operands(
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
-    for arg in args {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
         if arg == "--" || arg == "-" {
+            i += 1;
             continue;
+        }
+        if matches!(arg.as_str(), "-o" | "--output" | "--out-dir") {
+            let Some(out) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("option `{arg}` requires an output path"),
+                });
+            };
+            let _ = validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 2;
+            continue;
+        }
+        if let Some(out) = arg
+            .strip_prefix("--output=")
+            .or_else(|| arg.strip_prefix("--out-dir="))
+            .or_else(|| arg.strip_prefix("-o"))
+        {
+            if !out.is_empty() && (arg.starts_with("--") || out.contains('/') || out == ".git") {
+                let _ = validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
         }
         if arg.starts_with('-') {
             if let Some((_, val)) = arg.split_once('=') {
                 check_fallback_operand(val, canonical_worktree, resolved_cwd, raw_display)?;
             }
+            i += 1;
             continue;
         }
         if let Some((_, val)) = arg.split_once('=') {
             check_fallback_operand(val, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 1;
             continue;
         }
         check_fallback_operand(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        i += 1;
     }
     Ok(())
 }
@@ -4604,6 +4726,32 @@ fn inspect_git_subcmd_files(
                     &format!("git {subcmd} {arg}"),
                     "external diff/textconv helpers are forbidden for agents",
                 ));
+            }
+            if subcmd == "apply" && arg == "--unsafe-paths" {
+                return Err(forbidden(
+                    raw_display,
+                    "git apply --unsafe-paths",
+                    "`git apply --unsafe-paths` is forbidden for agents",
+                ));
+            }
+            if subcmd == "apply" && arg == "--directory" {
+                let Some(dir) = args.get(i + 1) else {
+                    return Err(GuardrailViolation::InvalidCommand {
+                        command: raw_display.to_owned(),
+                        reason: "git apply `--directory` requires a path argument".to_owned(),
+                    });
+                };
+                let _ = validate_write_path(dir, canonical_worktree, effective_cwd, raw_display)?;
+                i += 2;
+                continue;
+            }
+            if subcmd == "apply" {
+                if let Some(dir) = arg.strip_prefix("--directory=") {
+                    let _ =
+                        validate_write_path(dir, canonical_worktree, effective_cwd, raw_display)?;
+                    i += 1;
+                    continue;
+                }
             }
             if arg == "--no-index" {
                 has_no_index = true;

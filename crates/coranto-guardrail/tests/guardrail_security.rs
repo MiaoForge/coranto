@@ -511,6 +511,9 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git diff --output=diff.patch HEAD",
         "uniq input out.txt",
         "uniq input",
+        "gunzip -c data.txt.gz",
+        "gzip -dc data.txt.gz",
+        "zcat data.txt.gz",
         "sort README.md",
         "grep 'foo*' src/lib.rs",
         "rg \"bar[0-9]\" src/",
@@ -658,6 +661,14 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["tar", "--extract", "-f", "payload.tar"],
         vec!["unzip", "payload.zip"],
         vec!["cpio", "-i"],
+        vec!["patch", "-p0", "-i", "payload.patch"],
+        vec!["gunzip", "-f", ".git.gz"],
+        vec!["gzip", "-d", ".git.gz"],
+        vec!["bunzip2", "-f", ".git.bz2"],
+        vec!["unxz", "-f", ".git.xz"],
+        vec!["unzstd", "-f", ".git.zst"],
+        vec!["git", "apply", "--unsafe-paths", "fix.patch"],
+        vec!["uudecode", "payload.uu"],
     ];
     for argv in direct_argv_sed_awk_denied {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
@@ -723,6 +734,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["csplit", "-f", ".git", "input", "1"],
         vec!["dos2unix", ".git"],
         vec!["sponge", ".git"],
+        vec!["cc", "-o", ".git", "main.c"],
     ];
     for argv in direct_argv_find_escapes {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
@@ -923,6 +935,16 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "tar --extract -f payload.tar",
         "unzip payload.zip",
         "cpio -i",
+        // Codex PR #50 P1 findings (round 10): patch & derived decompression writes
+        "patch -p0 -i payload.patch",
+        "patch < payload.patch",
+        "gunzip -f .git.gz",
+        "gzip -d .git.gz",
+        "bunzip2 -f .git.bz2",
+        "unxz -f .git.xz",
+        "unzstd -f .git.zst",
+        "git apply --unsafe-paths fix.patch",
+        "uudecode payload.uu",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -1010,6 +1032,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "csplit -f .git input 1".to_owned(),
         "dos2unix .git".to_owned(),
         "sponge .git".to_owned(),
+        "cc -o .git main.c".to_owned(),
     ];
     for cmd in r2_path_escapes {
         let req =
