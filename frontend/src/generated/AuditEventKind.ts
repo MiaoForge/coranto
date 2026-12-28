@@ -3,4 +3,4 @@
 /**
  * Event kinds recorded in the append-only `audit_log` table.
  */
-export type AuditEventKind = "human_draft_edit" | "dry_run_snapshot" | "item_ingested" | "triage_changed" | "role_changed" | "ensemble_run_summary" | "ensemble_vote_adjudicated" | "ensemble_suggestion_adopted" | "ensemble_suggestion_returned";
+export type AuditEventKind = "human_draft_edit" | "dry_run_snapshot" | "approval_token_issued" | "outbound_send_approved" | "item_ingested" | "triage_changed" | "role_changed" | "ensemble_run_summary" | "ensemble_vote_adjudicated" | "ensemble_suggestion_adopted" | "ensemble_suggestion_returned";

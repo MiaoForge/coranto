@@ -11,6 +11,7 @@ use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
+use coranto_approval::ApprovalTokenStore;
 use coranto_cli::CliRunner;
 use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
@@ -44,6 +45,7 @@ use crate::handlers_diff::{
     set_file_viewed_handler,
 };
 use crate::handlers_discussion::get_item_discussion_handler;
+use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handler};
 use crate::handlers_worktree::{
     delete_worktree_handler, list_worktrees_handler, prepare_worktree_handler,
 };
@@ -70,6 +72,7 @@ pub struct AppState {
     pub git_bin: PathBuf,
     pub cli_timeout: Duration,
     pub db: Database,
+    pub approval_tokens: ApprovalTokenStore,
     pub events: EventBus,
     pub sync: SyncManager,
     pub worktrees: WorktreeManager,
@@ -227,6 +230,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         git_bin: config.git_bin,
         cli_timeout: config.cli_timeout,
         db: db.clone(),
+        approval_tokens: ApprovalTokenStore::new(db.clone()),
         events,
         sync,
         worktrees: worktrees.clone(),
@@ -364,6 +368,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/items/:item_id/worktree", post(prepare_worktree_handler))
         .route("/worktrees", get(list_worktrees_handler))
         .route("/worktrees/:worktree_id", delete(delete_worktree_handler))
+        .route("/outbound/dry-run", post(outbound_dry_run_handler))
+        .route("/outbound/approve", post(outbound_approve_handler))
         .route("/export", get(export_state_handler))
         .route("/ws", get(ws_handler))
         .fallback(api_not_found_handler);
