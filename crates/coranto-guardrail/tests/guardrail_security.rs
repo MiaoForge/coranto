@@ -521,7 +521,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git status >/dev/null 2>&1",
         "echo '$HOME'",
         "echo $HOME",
-        "xargs wc -l",
         "git commit -m 'normal commit message'",
         "git commit -am 'fix typo'",
         "git commit --allow-empty -m 'wip'",
@@ -530,7 +529,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "git config --list",
         "gh api repos/o/r/pulls/1",
         "gh api -X GET -f page=2 repos/o/r/pulls",
-        "find src -name '*.rs' -exec wc -l {} +",
+        "find . -name '*.rs' -type f",
         "awk '{ print $1 }' file.txt",
         "cd src && git status",
     ];
@@ -543,7 +542,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         );
     }
 
-    // Regression: malformed `find -exec` without terminator fails closed.
+    // Regression: `find -exec` is forbidden unconditionally (even without terminator).
     let bad_find = PermissionRequest::Command(CommandInvocation::from_shell(
         "find . -exec git status",
         wt.clone(),
@@ -551,7 +550,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
     assert!(matches!(
         engine.evaluate(&bad_find),
         PermissionDecision::Deny {
-            violation: GuardrailViolation::InvalidCommand { .. }
+            violation: GuardrailViolation::ForbiddenCommand { .. }
         }
     ));
 
@@ -945,6 +944,22 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "unzstd -f .git.zst",
         "git apply --unsafe-paths fix.patch",
         "uudecode payload.uu",
+        // Codex PR #50 P1 findings (round 11): git helper exec flags, find -exec, and xargs
+        "git fetch --upload-pack='git push' . HEAD",
+        "git pull --upload-pack=sh . main",
+        "git clone --upload-pack=sh . out",
+        "git ls-remote --upload-pack=sh .",
+        "git grep -nOsh PATTERN -- file.sh",
+        "git bisect run sh -c id",
+        "git difftool -x sh",
+        "git --pager=sh status",
+        "find . -type l -exec cat '{}' ';'",
+        "find . -name .git -exec rm '{}' ';'",
+        "find . -execdir head '{}' '+'",
+        "find src -name '*.rs' -exec wc -l {} +",
+        "xargs cat",
+        "xargs rm",
+        "xargs wc -l",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));

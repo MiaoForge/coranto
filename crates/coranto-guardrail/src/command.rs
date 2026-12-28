@@ -551,24 +551,10 @@ fn inspect_argv(
             );
         }
         "xargs" => {
-            return inspect_xargs(
-                rest,
-                &env_pairs,
-                raw_display,
-                canonical_worktree,
-                resolved_cwd,
-                depth,
-            );
+            return inspect_xargs(rest, raw_display, canonical_worktree, resolved_cwd);
         }
         "find" => {
-            return inspect_find(
-                rest,
-                &env_pairs,
-                raw_display,
-                canonical_worktree,
-                resolved_cwd,
-                depth,
-            );
+            return inspect_find(rest, raw_display, canonical_worktree, resolved_cwd);
         }
         _ => {}
     }
@@ -3868,17 +3854,14 @@ fn inspect_sudo_wrapper(
 
 fn inspect_xargs(
     args: &[String],
-    inherited_env: &[(String, String)],
     raw_display: &str,
     canonical_worktree: &Path,
     resolved_cwd: &Path,
-    depth: usize,
 ) -> Result<(), GuardrailViolation> {
     let mut j = 0usize;
     while j < args.len() {
         let arg = &args[j];
         if arg == "--" {
-            j += 1;
             break;
         }
         if arg == "-a" || arg == "--arg-file" {
@@ -3928,43 +3911,18 @@ fn inspect_xargs(
         break;
     }
 
-    if j >= args.len() {
-        // Default xargs command is `echo`; safe once any `-a` path is confined.
-        return Ok(());
-    }
-
-    let target_cmd = &args[j..];
-    let cmd_raw = &target_cmd[0];
-    let cmd_name = executable_basename(cmd_raw);
-    if split_env_assignment(cmd_raw).is_some() || is_sensitive_command_for_expansion(&cmd_name) {
-        return Err(forbidden(
-            raw_display,
-            "xargs dynamic command",
-            &format!(
-                "xargs cannot pass unverified dynamic arguments to security-sensitive command `{cmd_name}`"
-            ),
-        ));
-    }
-
-    inspect_argv(
-        target_cmd,
-        inherited_env,
-        false,
-        false,
+    Err(forbidden(
         raw_display,
-        canonical_worktree,
-        resolved_cwd,
-        depth + 1,
-    )
+        "xargs",
+        "dynamic argument execution via xargs is forbidden for agents",
+    ))
 }
 
 fn inspect_find(
     args: &[String],
-    inherited_env: &[(String, String)],
     raw_display: &str,
     canonical_worktree: &Path,
     resolved_cwd: &Path,
-    depth: usize,
 ) -> Result<(), GuardrailViolation> {
     let mut i = 0usize;
 
@@ -4046,43 +4004,11 @@ fn inspect_find(
             continue;
         }
         if matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
-            let start = i + 1;
-            let mut end = start;
-            while end < args.len() && !matches!(args[end].as_str(), ";" | "+") {
-                end += 1;
-            }
-            if start >= end || end >= args.len() {
-                return Err(GuardrailViolation::InvalidCommand {
-                    command: raw_display.to_owned(),
-                    reason: format!("find {arg} is missing command or terminator (`;` or `+`)"),
-                });
-            }
-            let exec_argv = &args[start..end];
-            let exec_name = executable_basename(&exec_argv[0]);
-            if (split_env_assignment(&exec_argv[0]).is_some()
-                || is_sensitive_command_for_expansion(&exec_name))
-                && exec_argv[1..].iter().any(|tok| tok.contains("{}"))
-            {
-                return Err(forbidden(
-                    raw_display,
-                    "find -exec dynamic arg",
-                    &format!(
-                        "find {arg} cannot pass dynamic `{{}}` arguments to security-sensitive command `{exec_name}`"
-                    ),
-                ));
-            }
-            inspect_argv(
-                exec_argv,
-                inherited_env,
-                false,
-                false,
+            return Err(forbidden(
                 raw_display,
-                canonical_worktree,
-                resolved_cwd,
-                depth + 1,
-            )?;
-            i = end + 1;
-            continue;
+                &format!("find {arg}"),
+                "executing commands via find -exec/-execdir/-ok/-okdir is forbidden for agents",
+            ));
         }
         i += 1;
     }
@@ -4580,6 +4506,7 @@ fn inspect_git(
                 "overriding git --exec-path is forbidden for agents",
             ));
         }
+        check_forbidden_git_helper_flag(arg, "global", raw_display)?;
         if arg == "--git-dir" || arg == "--work-tree" {
             if let Some(dir) = args.get(i + 1) {
                 let _ = check_flag_dir(canonical_worktree, &effective_cwd, dir, arg)?;
@@ -4650,11 +4577,17 @@ fn inspect_git(
             "git imap-send",
             "sending emails via git imap-send is forbidden for agents",
         )),
-        "worktree" | "submodule" | "replace" | "notes" => Err(forbidden(
-            raw_display,
-            &format!("git {subcmd}"),
-            &format!("`git {subcmd}` is forbidden for agents"),
-        )),
+        "fetch" | "pull" | "clone" | "ls-remote" | "difftool" | "mergetool" | "daemon"
+        | "instaweb" | "request-pull" | "http-fetch" | "http-backend" | "upload-pack"
+        | "receive-pack" | "upload-archive" | "shell" | "credential" | "credential-store"
+        | "credential-cache" | "filter-branch" | "bisect" | "submodule" | "worktree"
+        | "replace" | "notes" | "svn" | "p4" | "cvsimport" | "fast-import" | "archimport" => {
+            Err(forbidden(
+                raw_display,
+                &format!("git {subcmd}"),
+                &format!("`git {subcmd}` is forbidden for agents"),
+            ))
+        }
         "config" => inspect_git_config(sub_args, raw_display, canonical_worktree, &effective_cwd),
         "commit" => inspect_git_commit(sub_args, raw_display),
         "tag" => {
@@ -4685,6 +4618,39 @@ fn inspect_git(
             &effective_cwd,
         ),
     }
+}
+
+fn check_forbidden_git_helper_flag(
+    arg: &str,
+    subcmd: &str,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let flag_name = arg.split_once('=').map(|(k, _)| k).unwrap_or(arg);
+    let is_forbidden_long = matches!(
+        flag_name,
+        "--upload-pack"
+            | "--receive-pack"
+            | "--exec"
+            | "--open-files-in-pager"
+            | "--pager"
+            | "--tool"
+            | "--extcmd"
+            | "--ext-diff"
+            | "--textconv"
+            | "--remote"
+            | "--filter"
+            | "--gui"
+    );
+    let is_forbidden_short_o =
+        arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('O');
+    if is_forbidden_long || is_forbidden_short_o {
+        return Err(forbidden(
+            raw_display,
+            &format!("git {subcmd} {flag_name}"),
+            &format!("execution-bearing git option `{flag_name}` is forbidden for agents"),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates filesystem options and path operands for allowed `git` subcommands
@@ -4720,13 +4686,7 @@ fn inspect_git_subcmd_files(
             continue;
         }
         if !after_ddash {
-            if matches!(arg.as_str(), "--ext-diff" | "--textconv") {
-                return Err(forbidden(
-                    raw_display,
-                    &format!("git {subcmd} {arg}"),
-                    "external diff/textconv helpers are forbidden for agents",
-                ));
-            }
+            check_forbidden_git_helper_flag(arg, subcmd, raw_display)?;
             if subcmd == "apply" && arg == "--unsafe-paths" {
                 return Err(forbidden(
                     raw_display,
