@@ -70,7 +70,13 @@ fn inspect_shell_string(
     let mut shell_env = inherited_env.to_vec();
     let mut reachable_cwds: Vec<PathBuf> = vec![resolved_cwd.to_path_buf()];
 
-    for seg in &parsed.segments {
+    // A later sequence, pipeline or alternative can run even after failure.
+    let success_suffix = parsed
+        .segments
+        .windows(2)
+        .rposition(|pair| !pair[0].followed_by_and)
+        .map_or(0, |last| last + 1);
+    for (index, seg) in parsed.segments.iter().enumerate() {
         // Validate every file redirection target under EVERY reachable cwd
         // (confinement, .git write protection, and unresolved expansions).
         for cwd in &reachable_cwds {
@@ -132,9 +138,9 @@ fn inspect_shell_string(
                         next_targets.push(target);
                     }
                 }
-                if seg.preceded_by_conditional {
-                    // Conditional `cd` (after `&&`, `||`, `|`, or `&`) may or may not
-                    // execute, so union its destinations with all previously reachable cwds.
+                // Failure keeps the old cwd, even for an existing directory. Only
+                // drop it when every remaining segment depends on success.
+                if seg.preceded_by_conditional || index < success_suffix {
                     for target in next_targets {
                         if !reachable_cwds.contains(&target) {
                             reachable_cwds.push(target);
@@ -240,7 +246,6 @@ fn inspect_cd(
     } else {
         current_cwd.to_path_buf()
     };
-    let mut saw_missing = false;
     for comp in target_path.components() {
         match comp {
             std::path::Component::RootDir => {
@@ -254,34 +259,27 @@ fn inspect_cd(
             }
             std::path::Component::Normal(seg) => {
                 walk.push(seg);
-                if !saw_missing {
-                    match std::fs::symlink_metadata(&walk) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(GuardrailViolation::PathEscape {
-                                requested: target.clone(),
-                                resolved: walk.display().to_string(),
-                                worktree: canonical_worktree.display().to_string(),
-                                reason: format!(
-                                    "`cd` traversing symlink `{}` in `{raw_display}` is forbidden because logical and physical cwd diverge",
-                                    walk.display()
-                                ),
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            saw_missing = true;
-                        }
-                        Err(err) => {
-                            return Err(GuardrailViolation::PathEscape {
-                                requested: target.clone(),
-                                resolved: walk.display().to_string(),
-                                worktree: canonical_worktree.display().to_string(),
-                                reason: format!(
-                                    "failed to inspect directory component `{}` in `cd`: {err}",
-                                    walk.display()
-                                ),
-                            });
-                        }
+                match std::fs::symlink_metadata(&walk) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(GuardrailViolation::PathEscape {
+                            requested: target.clone(),
+                            resolved: walk.display().to_string(),
+                            worktree: canonical_worktree.display().to_string(),
+                            reason: "cd requires real directory components, not links or files"
+                                .to_owned(),
+                        })
+                    }
+                    Err(err) => {
+                        return Err(GuardrailViolation::PathEscape {
+                            requested: target.clone(),
+                            resolved: walk.display().to_string(),
+                            worktree: canonical_worktree.display().to_string(),
+                            reason: format!(
+                                "failed to inspect directory component `{}` in `cd`: {err}",
+                                walk.display()
+                            ),
+                        });
                     }
                 }
             }
@@ -305,19 +303,20 @@ fn inspect_cd(
             ),
         });
     }
-    if let Ok(physical_dest) = std::fs::canonicalize(&lexical_dest) {
-        if physical_dest != lexical_dest {
-            return Err(GuardrailViolation::PathEscape {
-                requested: target.clone(),
-                resolved: physical_dest.display().to_string(),
-                worktree: canonical_worktree.display().to_string(),
-                reason: format!(
-                    "`cd` logical destination `{}` differs from canonical destination `{}`",
-                    lexical_dest.display(),
-                    physical_dest.display()
-                ),
-            });
-        }
+    let physical_dest =
+        std::fs::canonicalize(&lexical_dest).map_err(|err| GuardrailViolation::PathEscape {
+            requested: target.clone(),
+            resolved: lexical_dest.display().to_string(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: format!("cannot confirm cd destination: {err}"),
+        })?;
+    if physical_dest != lexical_dest {
+        return Err(GuardrailViolation::PathEscape {
+            requested: target.clone(),
+            resolved: physical_dest.display().to_string(),
+            worktree: canonical_worktree.display().to_string(),
+            reason: "cd logical and physical destinations differ".to_owned(),
+        });
     }
     if is_worktree_git_entry(canonical_worktree, &resolved) {
         return Err(GuardrailViolation::PathEscape {
@@ -859,6 +858,48 @@ fn inspect_file_command_or_fallback(
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
+    // File utilities must opt into long options explicitly. The per-command
+    // parsers below still validate values, paths and positional operands.
+    let long_options: Option<&[&str]> = match cmd_name {
+        "date" => Some(&["--file", "--reference", "--date", "--utc", "--iso-8601"]),
+        "sed" => Some(&[
+            "--sandbox",
+            "--quiet",
+            "--silent",
+            "--expression",
+            "--regexp-extended",
+        ]),
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => Some(&[
+            "--color",
+            "--ignore-case",
+            "--line-number",
+            "--fixed-strings",
+            "--word-regexp",
+            "--invert-match",
+            "--files-with-matches",
+            "--count",
+            "--recursive",
+            "--hidden",
+        ]),
+        "chmod" | "chown" | "chgrp" | "cp" | "mv" | "ln" | "install" | "mktemp" | "tar"
+        | "bsdtar" | "shuf" | "split" | "csplit" | "iconv" | "fd" | "rsync" | "gzip" | "gunzip"
+        | "xz" | "unxz" | "bzip2" | "bunzip2" | "zstd" | "unzstd" | "lz4" | "unlz4" | "lzma"
+        | "unlzma" | "compress" | "uncompress" | "link" | "dd" | "zip" | "7z" | "7za" | "7zr"
+        | "ar" | "pax" | "xxd" | "dos2unix" | "unix2dos" | "tr" | "jq" | "yq" => Some(&[]),
+        _ => None,
+    };
+    if let Some(allowed) = long_options {
+        for arg in args.iter().take_while(|arg| *arg != "--") {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            if flag.starts_with("--") && !allowed.contains(&flag) {
+                return Err(forbidden(
+                    raw_display,
+                    cmd_name,
+                    "unsupported long option for file utility",
+                ));
+            }
+        }
+    }
     match cmd_name {
         // Pure text / status builtins that do not treat operands as file paths
         // (any shell redirections on these commands are already validated).
@@ -871,38 +912,8 @@ fn inspect_file_command_or_fallback(
 
         // Mutating / destructive file commands: all path operands must pass write confinement + .git protection.
         // Reject targeting the active worktree root itself on destructive commands.
-        "rm" | "unlink" | "rmdir" | "shred" | "tee" | "sponge" => inspect_all_write_operands(
-            args,
-            canonical_worktree,
-            resolved_cwd,
-            raw_display,
-            &[],
-            true,
-        ),
-        "touch" => inspect_all_write_operands(
-            args,
-            canonical_worktree,
-            resolved_cwd,
-            raw_display,
-            &[],
-            false,
-        ),
-        "truncate" => inspect_all_write_operands(
-            args,
-            canonical_worktree,
-            resolved_cwd,
-            raw_display,
-            &["-s", "--size", "-r", "--reference"],
-            true,
-        ),
-        "mkdir" => inspect_all_write_operands(
-            args,
-            canonical_worktree,
-            resolved_cwd,
-            raw_display,
-            &["-m", "--mode"],
-            false,
-        ),
+        "rm" | "unlink" | "rmdir" | "shred" | "tee" | "sponge" | "touch" | "truncate" | "mkdir" =>
+            inspect_all_write_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
         "mktemp" => inspect_mktemp_operands(args, canonical_worktree, resolved_cwd, raw_display),
         "chmod" | "chown" | "chgrp" => inspect_mode_or_owner_command(
             args,
@@ -1025,15 +1036,23 @@ fn inspect_file_command_or_fallback(
             inspect_expr_file_operands(args, canonical_worktree, resolved_cwd, raw_display)
         }
 
-        // Fallback for unrecognized commands (cargo, make, pytest, etc.):
-        // keep normal in-worktree invocations working while rejecting escapes and `.git` operands.
-        _ => inspect_fallback_operands(
-            cmd_name,
-            args,
-            canonical_worktree,
-            resolved_cwd,
-            raw_display,
-        ),
+        "test" | "[" => inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
+
+        // Build tools still require the launch sandbox. Do not silently
+        // assign their operand policy to an arbitrary executable.
+        "cargo" | "make" | "gmake" | "cmake" | "ninja" | "meson" | "pytest" | "go"
+        | "npm" | "pnpm" | "yarn" | "rustfmt" | "clippy-driver" | "clang-format"
+        | "clang-tidy" | "rustdoc" | "c++" | "ccache" | "ctest" | "gradle" | "mvn"
+        | "qemu-system-riscv64" | "qemu-system-riscv32" | "qemu-system-x86_64"
+        | "qemu-system-aarch64" | "qemu-system-arm" | "qemu-riscv64" =>
+            inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
+        name if is_response_file_tool(name) =>
+            inspect_fallback_operands(name, args, canonical_worktree, resolved_cwd, raw_display),
+        _ => {
+            // Preserve specific path denials in the audit record.
+            inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display)?;
+            Err(forbidden(raw_display, cmd_name, "no command policy for this executable"))
+        }
     }
 }
 
@@ -1173,39 +1192,57 @@ fn inspect_date_operands(
 }
 
 fn inspect_all_write_operands(
+    cmd: &str,
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     raw_display: &str,
-    skip_value_flags: &[&str],
-    forbid_worktree_root: bool,
 ) -> Result<(), GuardrailViolation> {
-    let mut after_ddash = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_ddash && arg == "--" {
-            after_ddash = true;
-            i += 1;
+    let forbid_worktree_root = !matches!(cmd, "mkdir" | "touch");
+    let switches = match cmd {
+        "rm" => "dfiIrRv",
+        "rmdir" | "mkdir" => "pv",
+        "tee" => "ai",
+        "sponge" => "a",
+        "shred" => "fuvxz",
+        "touch" => "acm",
+        "truncate" => "co",
+        _ => "",
+    };
+    let invalid = || forbidden(raw_display, cmd, "unsupported or incomplete file option");
+    let mut options = true;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if options && arg == "--" {
+            options = false;
             continue;
         }
-        if !after_ddash && skip_value_flags.contains(&arg.as_str()) {
-            i += 2;
-            continue;
-        }
-        if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
-            if let Some((flag, val)) = arg.split_once('=') {
-                if flag == "--reference" {
-                    let _ = validate_read_path(val, canonical_worktree, resolved_cwd, raw_display)?;
+        if options && arg.starts_with('-') && arg != "-" {
+            let (name, attached) = arg
+                .split_once('=')
+                .filter(|(name, _)| name.starts_with("--"))
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            match (cmd, name) {
+                ("touch" | "truncate", "-r" | "--reference") => {
+                    let path = attached.or_else(|| args.next()).ok_or_else(invalid)?;
+                    validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
                 }
+                ("mkdir", "-m" | "--mode") | ("truncate", "-s" | "--size") => {
+                    attached.or_else(|| args.next()).ok_or_else(invalid)?;
+                }
+                ("rm", "--force" | "--recursive" | "--verbose")
+                | ("mkdir" | "rmdir", "--parents" | "--verbose")
+                | ("tee", "--append")
+                    if attached.is_none() => {}
+                _ if arg[1..].chars().all(|c| switches.contains(c)) => {}
+                _ => return Err(invalid()),
             }
-            i += 1;
             continue;
         }
         let resolved = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
         if forbid_worktree_root && is_worktree_root_or_ancestor(canonical_worktree, &resolved) {
             return Err(GuardrailViolation::PathEscape {
-                requested: arg.clone(),
+                requested: arg.to_owned(),
                 resolved: resolved.display().to_string(),
                 worktree: canonical_worktree.display().to_string(),
                 reason: format!(
@@ -1213,7 +1250,6 @@ fn inspect_all_write_operands(
                 ),
             });
         }
-        i += 1;
     }
     Ok(())
 }
@@ -1951,62 +1987,63 @@ fn inspect_sort_operands(
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
-    let mut after_ddash = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_ddash && arg == "--" {
-            after_ddash = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash && (arg == "-o" || arg == "--output") {
-            if let Some(out) = args.get(i + 1) {
-                let _ = validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
-                i += 2;
-                continue;
+    // GNU long options accept unique prefixes. Only admit exact spellings
+    // with known arity, and never infer that an unknown flag is harmless.
+    let mut args = args.iter().map(String::as_str);
+    let invalid = || forbidden(raw_display, "sort", "unsupported or incomplete sort option");
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => {
+                for path in args {
+                    validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+                }
+                break;
             }
-        }
-        if !after_ddash {
-            if let Some(out) = arg
-                .strip_prefix("--output=")
-                .or_else(|| arg.strip_prefix("-o"))
-            {
-                if !out.is_empty() {
-                    let _ =
-                        validate_write_path(out, canonical_worktree, resolved_cwd, raw_display)?;
-                    i += 1;
-                    continue;
+            "-o" | "--output" => {
+                validate_write_path(
+                    args.next().ok_or_else(invalid)?,
+                    canonical_worktree,
+                    resolved_cwd,
+                    raw_display,
+                )?;
+            }
+            "-k" | "-t" | "-S" | "--key" | "--field-separator" | "--buffer-size" => {
+                args.next().ok_or_else(invalid)?;
+            }
+            "--reverse"
+            | "--unique"
+            | "--numeric-sort"
+            | "--human-numeric-sort"
+            | "--stable"
+            | "--ignore-case"
+            | "--version-sort"
+            | "--zero-terminated"
+            | "--check"
+            | "--merge"
+            | "--ignore-leading-blanks" => {}
+            "-" => {}
+            _ if arg.starts_with('-') => {
+                if let Some(path) = arg
+                    .strip_prefix("--output=")
+                    .or_else(|| arg.strip_prefix("-o"))
+                {
+                    validate_write_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+                } else if !(arg[1..].chars().all(|c| "bdfgiMhnRrVcmCsuz".contains(c))
+                    || matches!(
+                        arg.split_once('='),
+                        Some(("--key" | "--field-separator" | "--buffer-size", _))
+                    )
+                    || arg.starts_with("-k")
+                    || arg.starts_with("-t")
+                    || arg.starts_with("-S"))
+                {
+                    return Err(invalid());
                 }
             }
-            if arg == "--files0-from" || arg.starts_with("--files0-from=") {
-                return Err(forbidden(
-                    raw_display,
-                    "sort --files0-from",
-                    "file-supplied input path lists via `sort --files0-from` are forbidden for agents",
-                ));
-            }
-            if arg == "--compress-program" || arg.starts_with("--compress-program=") {
-                return Err(forbidden(
-                    raw_display,
-                    "sort --compress-program",
-                    "external command execution via `sort --compress-program` is forbidden for agents",
-                ));
-            }
-            if matches!(
-                arg.as_str(),
-                "-k" | "-t" | "-T" | "-S" | "--key" | "--field-separator"
-            ) {
-                i += 2;
-                continue;
-            }
-            if arg.starts_with('-') && arg.len() > 1 {
-                i += 1;
-                continue;
+            _ => {
+                validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
             }
         }
-        let _ = validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
-        i += 1;
     }
     Ok(())
 }
@@ -3191,6 +3228,27 @@ fn inspect_read_operands(
             continue;
         }
         if !after_ddash && arg.starts_with("--") {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            if !long_val_flags.contains(&name)
+                && !read_path_flags.contains(&name)
+                && !write_path_flags.contains(&name)
+                && !matches!(
+                    (cmd_name, name),
+                    (
+                        "diff",
+                        "--no-dereference" | "--unified" | "--brief" | "--recursive"
+                    ) | ("ls", "--color" | "--all" | "--almost-all" | "--long")
+                        | ("wc", "--lines" | "--bytes" | "--words" | "--chars")
+                        | ("cat", "--number" | "--show-all")
+                        | (_, "--help" | "--version")
+                )
+            {
+                return Err(forbidden(
+                    raw_display,
+                    cmd_name,
+                    "unsupported long option for read utility",
+                ));
+            }
             if let Some((flag, val)) = arg.split_once('=') {
                 if read_path_flags.contains(&flag) {
                     let _ = validate_read_path(val, canonical_worktree, resolved_cwd, raw_display)?;
@@ -6081,6 +6139,7 @@ struct ParsedSegment {
     piped_in: bool,
     has_stdin_redir: bool,
     preceded_by_conditional: bool,
+    followed_by_and: bool,
 }
 
 #[derive(Debug, Default)]
@@ -6585,6 +6644,9 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                         true,
                     )?;
                     if chars.get(i + 1) == Some(&'&') {
+                        if let Some(segment) = out.segments.last_mut() {
+                            segment.followed_by_and = true;
+                        }
                         i += 2;
                     } else {
                         i += 1;

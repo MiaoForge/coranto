@@ -1661,8 +1661,8 @@ fn gate1_prevents_logical_cd_symlink_divergence() {
     }
 
     for cmd in [
-        "cd sub; cd ..; cat README.md",
-        "cd sub/deep; cd ../..; cat README.md",
+        "cd sub && cd .. && cat README.md",
+        "cd sub/deep && cd ../.. && cat README.md",
         "cd .",
     ] {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -2203,4 +2203,69 @@ fn launch_guard_requires_m2_1a_m2_3_and_m2_5a_bound_to_same_worktree() {
         AgentLaunchGuard::new(valid_conf, valid_sandbox, wrong_policy),
         Err(LaunchReadinessError::PolicyMismatch(_))
     ));
+}
+
+#[test]
+fn gate1_requires_confined_cd_and_explicit_sort_options() {
+    let (_tmp, wt, _) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    fs::create_dir_all(wt.join("sub/deep")).expect("subdirectories");
+    for cmd in [
+        "cd missing; cat ../outside/secret.txt",
+        "cd missing; printf broken > .git",
+        "cd src/lib.rs; printf broken > .git",
+        "cd src; printf broken > .git",
+        "cd src || cat ../outside/secret.txt",
+        "cd sub; cd ..; cat README.md",
+        "cd sub/deep; cd ../..; cat README.md",
+    ] {
+        for invocation in [
+            CommandInvocation::from_shell(cmd, wt.clone()),
+            CommandInvocation::from_argv(vec!["bash".into(), "-c".into(), cmd.into()], wt.clone()),
+        ] {
+            assert!(
+                !engine
+                    .evaluate(&PermissionRequest::Command(invocation))
+                    .is_allowed(),
+                "{cmd}"
+            );
+        }
+    }
+    for (cmd, allowed) in [
+        ("sort --compress-prog=sh -S 1b input", false),
+        ("sort --comp=sh input", false),
+        ("sort --out=result input", false),
+        ("sort --files0=list", false),
+        ("sort --unknown input", false),
+        ("unknown-utility input", false),
+        ("wc --unknown input", false),
+        ("cp --unknown src/lib.rs output", false),
+        ("mkdir --parents build/out", true),
+        ("truncate --size=10 output", true),
+        ("touch --reference=src/lib.rs output", true),
+        ("truncate -r ../outside/secret.txt output", false),
+        ("touch --reference=../outside/secret.txt output", false),
+        ("qemu-system-riscv64 -nographic -kernel build/Image", true),
+        ("wc --lines src/lib.rs", true),
+        ("sort -ru -k 2 --output=result input", true),
+        ("sort --reverse --unique -- input", true),
+        ("sort --output=.git input", false),
+        ("sort --reverse ../outside/secret.txt", false),
+    ] {
+        for invocation in [
+            CommandInvocation::from_shell(cmd, wt.clone()),
+            CommandInvocation::from_argv(
+                cmd.split_whitespace().map(str::to_owned).collect(),
+                wt.clone(),
+            ),
+        ] {
+            assert_eq!(
+                engine
+                    .evaluate(&PermissionRequest::Command(invocation))
+                    .is_allowed(),
+                allowed,
+                "{cmd}"
+            );
+        }
+    }
 }
