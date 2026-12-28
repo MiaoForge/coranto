@@ -110,13 +110,24 @@ agent processes. Preserve all four gates.
   - Keep each commit focused on one logical, verified milestone. Mark breaking
     schema, API, or protocol changes with `!` and explain migration steps in a
     `BREAKING CHANGE:` footer.
-  - When a body is needed, write 1–2 short factual paragraphs explaining prior
-    behavior, motivation, and new behavior. Avoid stock filler, diff
-    restatements, and cargo/test output logs inside commit messages.
   - Inspect the staged diff before committing; never stage `.env*`, SMTP or
     GitHub tokens, SSH/GPG keys, raw private email/mbox dumps, `~/.coranto/`
     local state, or build outputs (`target/`, `dist/`, `node_modules/`).
-- **Handoff summary** (always in conversation, separate from commit messages):
+- **PR descriptions and commit bodies**:
+  - Write PR titles as Conventional Commits. Use the final PR description verbatim
+    as the squash commit body. For individual commits, leave a blank line between
+    the subject and any body.
+  - Write 1–2 short, factual paragraphs in English. Describe the previous behavior
+    in the past tense, explain its cause or impact, and state what happens now.
+    Make the motivation clear to a reader of `git log` without the diff.
+  - Omit stock headings, filler, file lists, and implementation walkthroughs.
+    Keep build details, validation commands, results, and coverage in the handoff.
+    Avoid `verify`, `test`, `testing`, and their variants in either body. If an
+    essential identifier or quotation conflicts with this rule, ask before editing it.
+  - Wrap prose at 80 columns. Use backticks for identifiers, paths, options, and
+    literal code. Preserve quoted diagnostic line breaks. Include issue references
+    and attribution only when supported.
+- **Handoff summary** (always in conversation, separate from PR and commit bodies):
   concisely report the root cause or change, affected crates/frontend
   modules/protocols, test coverage rationale, exact verification commands and
   results, and any remaining gaps.
