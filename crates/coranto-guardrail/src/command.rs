@@ -742,7 +742,11 @@ fn inspect_file_command_or_fallback(
         // Pure text / status builtins that do not treat operands as file paths
         // (any shell redirections on these commands are already validated).
         "echo" | "printf" | "true" | "false" | "pwd" | "sleep" | "exit" | "return" | "basename"
-        | "dirname" | "uname" | "date" | "seq" | "expr" | "yes" | "whoami" | "id" => Ok(()),
+        | "dirname" | "uname" | "seq" | "expr" | "yes" | "whoami" | "id" => Ok(()),
+
+        // `date` reads files via `-f`/`--file`, stats files via `-r`/`--reference`,
+        // and mutates system clock via `-s`/`--set`.
+        "date" => inspect_date_operands(args, canonical_worktree, resolved_cwd, raw_display),
 
         // Mutating / destructive file commands: all path operands must pass write confinement + .git protection.
         // Reject targeting the active worktree root itself on destructive commands.
@@ -910,6 +914,141 @@ fn inspect_file_command_or_fallback(
             raw_display,
         ),
     }
+}
+
+fn inspect_date_operands(
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && matches!(arg.as_str(), "-s" | "--set") {
+            return Err(forbidden(
+                raw_display,
+                &format!("date {arg}"),
+                "modifying the system clock via `date -s/--set` is forbidden for agents",
+            ));
+        }
+        if !after_ddash && arg.starts_with("--set=") {
+            return Err(forbidden(
+                raw_display,
+                "date --set",
+                "modifying the system clock via `date -s/--set` is forbidden for agents",
+            ));
+        }
+        if !after_ddash && matches!(arg.as_str(), "-f" | "--file" | "-r" | "--reference") {
+            let Some(path) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("date `{arg}` requires a path argument"),
+                });
+            };
+            if !(matches!(arg.as_str(), "-f" | "--file") && path == "-") {
+                let _ = validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+            }
+            i += 2;
+            continue;
+        }
+        if !after_ddash {
+            if let Some(path) = arg
+                .strip_prefix("--file=")
+                .or_else(|| arg.strip_prefix("--reference="))
+            {
+                if !(arg.starts_with("--file=") && path == "-") {
+                    let _ =
+                        validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(arg.as_str(), "-d" | "--date") {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with("--date=")
+                || arg.starts_with("--iso-8601")
+                || arg.starts_with("--rfc-3339")
+                || matches!(
+                    arg.as_str(),
+                    "--debug" | "--resolution" | "--rfc-email" | "--utc" | "--universal"
+                )
+            {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
+                for (pos, ch) in chars {
+                    if ch == 's' {
+                        return Err(forbidden(
+                            raw_display,
+                            "date -s",
+                            "modifying the system clock via `date -s/--set` is forbidden for agents",
+                        ));
+                    }
+                    if ch == 'f' || ch == 'r' {
+                        let inline = &arg[1 + pos + ch.len_utf8()..];
+                        if !inline.is_empty() {
+                            if !(ch == 'f' && inline == "-") {
+                                let _ = validate_read_path(
+                                    inline,
+                                    canonical_worktree,
+                                    resolved_cwd,
+                                    raw_display,
+                                )?;
+                            }
+                        } else if let Some(path) = args.get(i + 1) {
+                            if !(ch == 'f' && path == "-") {
+                                let _ = validate_read_path(
+                                    path,
+                                    canonical_worktree,
+                                    resolved_cwd,
+                                    raw_display,
+                                )?;
+                            }
+                            i += 1;
+                        } else {
+                            return Err(GuardrailViolation::InvalidCommand {
+                                command: raw_display.to_owned(),
+                                reason: format!("date `-{ch}` requires a path argument"),
+                            });
+                        }
+                        break;
+                    }
+                    if ch == 'd' {
+                        if 1 + pos + ch.len_utf8() == arg.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    if ch == 'I' {
+                        // `-I` accepts an optional *attached* TIMESPEC only (e.g. `-Iseconds`).
+                        break;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if !arg.starts_with('+') {
+            return Err(forbidden(
+                raw_display,
+                "date positional",
+                "unexpected positional operand to `date` is forbidden for agents",
+            ));
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn inspect_all_write_operands(
@@ -4652,7 +4791,7 @@ fn check_dangerous_env(
                         Some((k, v)) => (k.trim(), Some(v.trim())),
                         None => (trimmed, None),
                     };
-                    if is_always_forbidden_git_config_key(ck) {
+                    if !is_allowed_git_config_override(ck, cv_opt) {
                         return Err(forbidden(
                             raw_display,
                             "GIT_CONFIG_PARAMETERS",
@@ -4660,16 +4799,6 @@ fn check_dangerous_env(
                                 "overriding git config `{ck}` via GIT_CONFIG_PARAMETERS is forbidden"
                             ),
                         ));
-                    }
-                    if is_gpgsign_git_config_key(ck) {
-                        let truthy = cv_opt.is_none_or(is_git_bool_truthy);
-                        if truthy {
-                            return Err(forbidden(
-                                raw_display,
-                                "git commit.gpgsign",
-                                "enabling gpgsign via GIT_CONFIG_PARAMETERS is forbidden for agents",
-                            ));
-                        }
                     }
                 }
                 if lower.contains("alias.") {
@@ -4696,51 +4825,56 @@ fn check_dangerous_env(
 
     for (idx, cfg_key) in indexed_keys {
         let trimmed = cfg_key.trim();
-        if is_always_forbidden_git_config_key(trimmed) {
+        let cfg_val = indexed_vals.get(&idx).map(String::as_str);
+        if !is_allowed_git_config_override(trimmed, cfg_val) {
             return Err(forbidden(
                 raw_display,
                 "GIT_CONFIG_*",
                 &format!("overriding git config `{trimmed}` via GIT_CONFIG_* is forbidden"),
             ));
         }
-        if is_gpgsign_git_config_key(trimmed) {
-            let cfg_val = indexed_vals.get(&idx).map(String::as_str).unwrap_or("true");
-            if is_git_bool_truthy(cfg_val) {
-                return Err(forbidden(
-                    raw_display,
-                    "git commit.gpgsign",
-                    "enabling gpgsign via GIT_CONFIG_* environment variables is forbidden for agents",
-                ));
-            }
-        }
     }
 
     Ok(())
 }
 
-fn is_gpgsign_git_config_key(key: &str) -> bool {
+fn is_allowed_git_config_override(key: &str, val_opt: Option<&str>) -> bool {
     let lower = key.trim().to_ascii_lowercase();
-    matches!(lower.as_str(), "commit.gpgsign" | "tag.gpgsign")
-}
+    let val_lower = val_opt.map(|v| v.trim().to_ascii_lowercase());
 
-fn is_always_forbidden_git_config_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    lower.starts_with("alias.")
-        || lower.starts_with("includeif.")
-        || lower.starts_with("credential.")
-        || lower.starts_with("sendemail.")
-        || lower.starts_with("gpg.")
-        || lower.starts_with("filter.")
-        || matches!(
-            lower.as_str(),
-            "core.hookspath"
-                | "core.editor"
-                | "core.pager"
-                | "core.fsmonitor"
-                | "core.sshcommand"
-                | "include.path"
-                | "diff.external"
-        )
+    // Only explicit disabling of gpgsign is permitted for commit/tag signing keys.
+    if matches!(lower.as_str(), "commit.gpgsign" | "tag.gpgsign") {
+        return matches!(val_lower.as_deref(), Some("false" | "0" | "no" | "off"));
+    }
+
+    // `pager.<subcmd>` is permitted only when explicitly set to `false`.
+    if let Some(rest) = lower.strip_prefix("pager.") {
+        return !rest.is_empty() && matches!(val_lower.as_deref(), Some("false"));
+    }
+
+    if lower.starts_with("color.") || lower.starts_with("advice.") {
+        return true;
+    }
+
+    matches!(
+        lower.as_str(),
+        "log.date"
+            | "diff.algorithm"
+            | "diff.colormoved"
+            | "diff.context"
+            | "diff.noprefix"
+            | "diff.renames"
+            | "diff.statgraphwidth"
+            | "status.short"
+            | "status.branch"
+            | "status.showuntrackedfiles"
+            | "grep.linenumber"
+            | "grep.extendedregexp"
+            | "core.quotepath"
+            | "core.abbrev"
+            | "user.name"
+            | "user.email"
+    )
 }
 
 fn inspect_git(
@@ -4817,21 +4951,15 @@ fn inspect_git(
             i += 1;
             continue;
         }
-        if matches!(
-            arg.as_str(),
-            "--namespace" | "--super-prefix" | "--config-env"
-        ) {
-            if arg == "--config-env" {
-                if let Some(spec) = args.get(i + 1) {
-                    check_git_config_env_spec(spec, raw_display)?;
-                }
-            }
-            i += 2;
-            continue;
+        if arg == "--config-env" || arg.starts_with("--config-env=") {
+            return Err(forbidden(
+                raw_display,
+                "git --config-env",
+                "setting git config from environment variables via --config-env is forbidden for agents",
+            ));
         }
-        if let Some(spec) = arg.strip_prefix("--config-env=") {
-            check_git_config_env_spec(spec, raw_display)?;
-            i += 1;
+        if matches!(arg.as_str(), "--namespace" | "--super-prefix") {
+            i += 2;
             continue;
         }
         if arg.starts_with('-') && arg.len() > 1 {
@@ -5161,41 +5289,16 @@ fn inspect_git_subcmd_files(
     Ok(())
 }
 
-fn check_git_config_env_spec(spec: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
-    let cfg_key = spec.split_once('=').map(|(k, _)| k).unwrap_or(spec).trim();
-    if is_gpgsign_git_config_key(cfg_key) || is_always_forbidden_git_config_key(cfg_key) {
-        return Err(forbidden(
-            raw_display,
-            "git --config-env",
-            &format!("overriding git config `{cfg_key}` via --config-env is forbidden for agents"),
-        ));
-    }
-    Ok(())
-}
-
 fn check_git_config_override(kv: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
     let (key, val_opt) = match kv.split_once('=') {
         Some((k, v)) => (k.trim(), Some(v.trim())),
         None => (kv.trim(), None),
     };
-    if is_gpgsign_git_config_key(key) {
-        let truthy = match val_opt {
-            None => true,
-            Some(v) => is_git_bool_truthy(v),
-        };
-        if truthy {
-            return Err(forbidden(
-                raw_display,
-                "git -c commit.gpgsign=true",
-                "enabling GPG signing via git -c is forbidden for agents",
-            ));
-        }
-    }
-    if is_always_forbidden_git_config_key(key) {
+    if !is_allowed_git_config_override(key, val_opt) {
         return Err(forbidden(
             raw_display,
             "git -c",
-            &format!("overriding git config `{key}` via -c is forbidden for agents"),
+            &format!("overriding git config `{key}` via -c is not on the allowed list for agents"),
         ));
     }
     Ok(())
@@ -5801,11 +5904,6 @@ fn executable_basename(raw: &str) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or(trimmed)
         .to_owned()
-}
-
-fn is_git_bool_truthy(val: &str) -> bool {
-    let lower = val.trim().to_ascii_lowercase();
-    !matches!(lower.as_str(), "false" | "0" | "no" | "off" | "")
 }
 
 fn split_env_assignment(token: &str) -> Option<(&str, &str)> {

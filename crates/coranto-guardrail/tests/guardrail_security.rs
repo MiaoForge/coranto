@@ -1451,6 +1451,160 @@ fn gate1_blocks_file_supplied_path_lists() {
 }
 
 #[test]
+fn gate1_enforces_git_config_allowlist_and_date_path_confinement() {
+    let (_tmp, wt, _outside) = setup_worktree();
+    fs::write(wt.join("dates.txt"), "2026-01-01\n").expect("write dates.txt");
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
+
+    let denied_git_shell = [
+        "git -c trailer.foo.key=Signed-off-by commit --allow-empty -m msg --trailer foo=Agent",
+        "git -c trailer.foo.cmd=id status",
+        "git --config-env=trailer.foo.key=FOO commit -m msg",
+        "git -c commit.template=/etc/passwd commit",
+        "git -c pager.diff=sh diff",
+    ];
+    for cmd in denied_git_shell {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    let denied_git_argv = [
+        vec![
+            "git",
+            "-c",
+            "trailer.foo.key=Signed-off-by",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "msg",
+            "--trailer",
+            "foo=Agent",
+        ],
+        vec!["git", "-c", "trailer.foo.cmd=id", "status"],
+        vec![
+            "git",
+            "--config-env=trailer.foo.key=FOO",
+            "commit",
+            "-m",
+            "msg",
+        ],
+        vec!["git", "-c", "commit.template=/etc/passwd", "commit"],
+    ];
+    for argv in denied_git_argv {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for direct argv {argv:?}, got {decision:?}"
+        );
+    }
+
+    for cmd in [
+        "git -c color.ui=never status",
+        "git -c user.name=Dev -c user.email=dev@example.com status",
+        "git -c pager.diff=false diff",
+    ] {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            decision.is_allowed(),
+            "expected safe command `{cmd}` to be allowed, got {decision:?}"
+        );
+    }
+
+    let denied_date_shell = [
+        "date -f /etc/passwd",
+        "date --file=/etc/passwd",
+        "date -f/etc/passwd",
+        "date -uf /etc/passwd",
+        "date -r /etc/passwd",
+        "date --reference=/etc/passwd",
+        "test -e /etc/passwd",
+    ];
+    for cmd in denied_date_shell {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for `{cmd}`, got {decision:?}"
+        );
+    }
+
+    let denied_date_argv = [
+        vec!["date", "-f", "/etc/passwd"],
+        vec!["date", "--file=/etc/passwd"],
+        vec!["date", "-f/etc/passwd"],
+        vec!["date", "-uf", "/etc/passwd"],
+        vec!["date", "-r", "/etc/passwd"],
+        vec!["date", "--reference=/etc/passwd"],
+        vec!["test", "-e", "/etc/passwd"],
+    ];
+    for argv in denied_date_argv {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        let decision = engine.evaluate(&req);
+        assert!(
+            matches!(
+                decision,
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for direct argv {argv:?}, got {decision:?}"
+        );
+    }
+
+    assert!(matches!(
+        engine.evaluate(&PermissionRequest::Command(CommandInvocation::from_shell(
+            "date -s 2026-01-01",
+            wt.clone(),
+        ))),
+        PermissionDecision::Deny {
+            violation: GuardrailViolation::ForbiddenCommand { .. }
+        }
+    ));
+
+    for cmd in [
+        "date",
+        "date -u +%Y-%m-%d",
+        "date -Iseconds",
+        "date -d \"2026-01-01\"",
+        "date -f dates.txt",
+    ] {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        let decision = engine.evaluate(&req);
+        assert!(
+            decision.is_allowed(),
+            "expected safe command `{cmd}` to be allowed, got {decision:?}"
+        );
+    }
+}
+
+#[test]
 fn gate2_blocks_agent_signed_off_by_and_allows_human() {
     let guard = TrailerGuard::new();
     let agent = TrailerActor::Agent {
