@@ -1,0 +1,32 @@
+name: Clean up merged branches
+
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+  # Merges made with GITHUB_TOKEN may not generate a closed workflow run.
+  schedule:
+    - cron: '23 * * * *'
+
+permissions: {}
+
+jobs:
+  cleanup:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event.pull_request.merged &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+      - name: Delete unchanged merged heads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/cleanup_branches.py
