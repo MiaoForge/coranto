@@ -4,6 +4,7 @@ use ts_rs::TS;
 use crate::build::{BuildLogStream, VerificationRunStatus, VerificationStepStatus};
 use crate::domain::{ItemRole, TriageState};
 use crate::inbox::SyncStatus;
+use crate::mcp::{AgentBuildNoteDto, AgentProviderChoice, AgentReviewCommentDto, AgentRunStatus};
 
 /// Typed client-to-daemon WebSocket messages sent over `GET /api/v1/ws`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -111,6 +112,34 @@ pub enum WsServerEvent {
         chunk: String,
         #[ts(type = "number")]
         timestamp: i64,
+    },
+    AgentRunProgress {
+        run_id: String,
+        session_id: String,
+        item_id: String,
+        revision: String,
+        provider: AgentProviderChoice,
+        stage: String,
+        message: String,
+    },
+    AgentReviewCommentEmitted {
+        comment: AgentReviewCommentDto,
+    },
+    AgentBuildNoteReported {
+        note: AgentBuildNoteDto,
+    },
+    AgentRunCompleted {
+        run_id: String,
+        session_id: String,
+        item_id: String,
+        revision: String,
+        provider: AgentProviderChoice,
+        status: AgentRunStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error: Option<String>,
+        #[ts(type = "number")]
+        completed_at: i64,
     },
     Error {
         code: String,

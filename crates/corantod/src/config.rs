@@ -1,6 +1,9 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
+
+use coranto_mcp::AgentTransportFactory;
 
 use crate::error::DaemonError;
 use crate::security::parse_trusted_origin;
@@ -21,7 +24,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 pub const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runtime configuration for starting `corantod`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub bind_addr: SocketAddr,
     pub allow_non_loopback: bool,
@@ -62,6 +65,42 @@ pub struct DaemonConfig {
     pub pty_max_sessions: usize,
     /// Grace period between `SIGTERM` and `SIGKILL` when shutting down a PTY session.
     pub pty_kill_grace: Duration,
+    /// Optional injectable Coding Agent ACP transport factory (used by offline tests).
+    pub agent_transport_factory: Option<Arc<dyn AgentTransportFactory>>,
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("bind_addr", &self.bind_addr)
+            .field("allow_non_loopback", &self.allow_non_loopback)
+            .field("static_dir", &self.static_dir)
+            .field(
+                "bootstrap_secret",
+                &self.bootstrap_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("session_ttl", &self.session_ttl)
+            .field("shutdown_grace", &self.shutdown_grace)
+            .field("db_path", &self.db_path)
+            .field("worktree_root", &self.worktree_root)
+            .field("trusted_origins", &self.trusted_origins)
+            .field("lei_bin", &self.lei_bin)
+            .field("b4_bin", &self.b4_bin)
+            .field("gh_bin", &self.gh_bin)
+            .field("git_bin", &self.git_bin)
+            .field("cli_timeout", &self.cli_timeout)
+            .field("github_logins", &self.github_logins)
+            .field("mail_addresses", &self.mail_addresses)
+            .field("pty_root", &self.pty_root)
+            .field("pty_shell", &self.pty_shell)
+            .field("pty_max_sessions", &self.pty_max_sessions)
+            .field("pty_kill_grace", &self.pty_kill_grace)
+            .field(
+                "has_agent_transport_factory",
+                &self.agent_transport_factory.is_some(),
+            )
+            .finish()
+    }
 }
 
 /// Resolves the default worktree root (`~/.coranto/wt`) used to confine human PTY sessions.
@@ -97,6 +136,7 @@ impl Default for DaemonConfig {
             pty_shell: None,
             pty_max_sessions: coranto_pty::DEFAULT_MAX_SESSIONS,
             pty_kill_grace: coranto_pty::DEFAULT_KILL_GRACE,
+            agent_transport_factory: None,
         }
     }
 }

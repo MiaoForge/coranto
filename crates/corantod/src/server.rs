@@ -18,6 +18,7 @@ use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
 use coranto_db::{default_db_path, Database};
+use coranto_mcp::{AgentSessionCoordinator, McpServer};
 use coranto_outbound_github::{GithubReviewSubmitConfig, GithubReviewSubmitter};
 use coranto_pty::{PtyConfig, PtyManager};
 use coranto_worktree::{
@@ -42,6 +43,10 @@ use crate::handlers::{
     mutate_triage_handler, require_mutation_auth, require_session, sync_repo_handler,
     sync_subscription_handler, update_item_role_handler, update_repo_handler,
     update_subscription_handler,
+};
+use crate::handlers_agent::{
+    build_mcp_components, list_agent_suggestions_handler, mcp_rpc_handler, start_agent_run_handler,
+    stop_agent_run_handler, translate_draft_handler, update_agent_suggestion_decision_handler,
 };
 use crate::handlers_build::{
     build_registry, cancel_build_handler, create_recipe_handler, delete_recipe_handler,
@@ -92,6 +97,8 @@ pub struct AppState {
     pub builds: ActiveBuildRegistry,
     pub build_tasks: BuildTaskTracker,
     pub github_review_submitter: GithubReviewSubmitter,
+    pub mcp_server: Arc<McpServer>,
+    pub agent_coordinator: Arc<AgentSessionCoordinator>,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
@@ -106,6 +113,7 @@ pub struct DaemonHandle {
     db: Database,
     worktrees: WorktreeManager,
     build_tasks: BuildTaskTracker,
+    agent_coordinator: Arc<AgentSessionCoordinator>,
     server_task: JoinHandle<Result<(), std::io::Error>>,
 }
 
@@ -144,6 +152,10 @@ impl DaemonHandle {
         &self.pty_manager
     }
 
+    pub fn agent_coordinator(&self) -> &Arc<AgentSessionCoordinator> {
+        &self.agent_coordinator
+    }
+
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.child_token()
     }
@@ -153,16 +165,20 @@ impl DaemonHandle {
     /// Stalled HTTP connections (such as incomplete request bodies) are aborted
     /// once `shutdown_grace` elapses.
     pub async fn shutdown(self) -> Result<(), DaemonError> {
+        self.agent_coordinator.begin_shutdown();
         self.shutdown.cancel();
         self.pty_manager.shutdown().await;
-        self.cli_runner.shutdown().await;
-        self.build_tasks.wait_all().await;
         let server_res = match self.server_task.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(DaemonError::Io(err)),
             Err(join_err) => Err(DaemonError::ServerJoin(join_err)),
         };
-        // Close database pool only after HTTP/WS handlers have drained.
+        // Await active agent runs strictly after HTTP handlers have drained so no
+        // new run can slip in during teardown.
+        self.agent_coordinator.shutdown().await;
+        self.cli_runner.shutdown().await;
+        self.build_tasks.wait_all().await;
+        // Close database pool only after HTTP/WS handlers and agent tasks have drained.
         self.db.close().await;
         server_res
     }
@@ -256,6 +272,8 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let builds = build_registry();
     let build_tasks = BuildTaskTracker::new();
+    let (mcp_server, agent_coordinator) =
+        build_mcp_components(db.clone(), events.clone(), config.agent_transport_factory);
 
     let state = AppState {
         bind_addr: local_addr,
@@ -279,6 +297,8 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         builds,
         build_tasks: build_tasks.clone(),
         github_review_submitter,
+        mcp_server,
+        agent_coordinator: Arc::clone(&agent_coordinator),
     };
 
     let router = build_router(state);
@@ -299,6 +319,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         db,
         worktrees,
         build_tasks,
+        agent_coordinator,
         server_task,
     })
 }
@@ -427,6 +448,21 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/builds/:run_id", get(get_build_run_handler))
         .route("/builds/:run_id/cancel", post(cancel_build_handler))
+        .route("/items/:item_id/agent/runs", post(start_agent_run_handler))
+        .route(
+            "/items/:item_id/agent/suggestions",
+            get(list_agent_suggestions_handler),
+        )
+        .route(
+            "/items/:item_id/agent/translate",
+            post(translate_draft_handler),
+        )
+        .route("/agent/runs/:run_id/stop", post(stop_agent_run_handler))
+        .route(
+            "/agent/suggestions/:suggestion_id/decision",
+            post(update_agent_suggestion_decision_handler),
+        )
+        .route("/mcp/rpc", post(mcp_rpc_handler))
         .route("/worktrees", get(list_worktrees_handler))
         .route("/worktrees/:worktree_id", delete(delete_worktree_handler))
         .route("/outbound/dry-run", post(outbound_dry_run_handler))

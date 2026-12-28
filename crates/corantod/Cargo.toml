@@ -23,6 +23,7 @@ coranto-core = { path = "../coranto-core" }
 coranto-db = { path = "../coranto-db" }
 coranto-github = { path = "../coranto-github" }
 coranto-mail = { path = "../coranto-mail" }
+coranto-mcp = { path = "../coranto-mcp" }
 coranto-outbound-github = { path = "../coranto-outbound-github" }
 coranto-pty = { path = "../coranto-pty" }
 coranto-worktree = { path = "../coranto-worktree" }
@@ -47,6 +48,7 @@ tracing-subscriber.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+coranto-acp = { path = "../coranto-acp" }
 futures-util.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

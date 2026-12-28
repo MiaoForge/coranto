@@ -631,7 +631,7 @@ describe("Discussion tab (M1.5b)", () => {
     expect(chronoTexts[3]).toContain("Old v1 patch 1 mentioned missing.rs:5.");
 
     await user.click(screen.getByRole("button", { name: "折叠全部" }));
-    expect(screen.getAllByRole("button", { expanded: false })).toHaveLength(4);
+    expect(within(list).getAllByRole("button", { expanded: false })).toHaveLength(4);
   });
 
   it("resolves unnumbered ML reply jumps against real diff files, rejects historical missing files, and clears stale state", async () => {

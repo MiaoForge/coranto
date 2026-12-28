@@ -28,6 +28,10 @@ export const queryKeys = {
     toRevision: string,
     overridesKey = "",
   ) => ["range-diff", itemId, fromRevision, toRevision, overridesKey] as const,
+  agentSuggestions: (itemId: string, revision?: string | null) =>
+    revision
+      ? (["agent-suggestions", itemId, revision] as const)
+      : (["agent-suggestions", itemId] as const),
 };
 
 export const MAX_LIVE_LOG_CHARS = 512 * 1024;
@@ -251,6 +255,22 @@ export function invalidateQueriesForWsEvent(
           });
         }
       }
+      break;
+    case "agent_run_progress":
+    case "agent_run_completed":
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSuggestions(event.payload.item_id),
+      });
+      break;
+    case "agent_review_comment_emitted":
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSuggestions(event.payload.comment.item_id),
+      });
+      break;
+    case "agent_build_note_reported":
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSuggestions(event.payload.note.item_id),
+      });
       break;
     case "error":
       if (event.payload.code === "events_lagged") {

@@ -1,0 +1,352 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { apiClient } from "../api/client";
+import { AgentBar } from "../components/AgentBar";
+import type {
+  AgentReviewCommentDto,
+  AgentSuggestionDecision,
+  AgentSuggestionsResponse,
+} from "../generated";
+import { useUiStore } from "../store/uiStore";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function extractDecision(body: BodyInit | null | undefined): AgentSuggestionDecision {
+  if (typeof body !== "string") {
+    return "adopt";
+  }
+  const parsed: unknown = JSON.parse(body);
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    "decision" in parsed &&
+    (parsed.decision === "adopt" ||
+      parsed.decision === "dismiss" ||
+      parsed.decision === "restore")
+  ) {
+    return parsed.decision;
+  }
+  throw new Error("unexpected decision payload");
+}
+
+const SAMPLE_COMMENT: AgentReviewCommentDto = {
+  suggestion_id: "sess-1-rev-1",
+  session_id: "sess-1",
+  item_id: "item-1",
+  revision: "v3",
+  file_path: "arch/riscv/mm/tlbflush.c",
+  line_start: 42,
+  line_end: 44,
+  side: "new",
+  severity: "high",
+  category: "locking",
+  title: "Switch to irqsave lock",
+  body: "Interrupts can fire while holding this lock.",
+  suggested_comment: "Could we use raw_spin_lock_irqsave() here?",
+  provider: "codex",
+  evidence_snippet: "raw_spin_lock(&ctx->lock);",
+  status: "open",
+  created_at: 1000,
+};
+
+function renderAgentBar() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <AgentBar itemId="item-1" revision="v3" protocol="mailing_list" />
+    </QueryClientProvider>,
+  );
+}
+
+describe("AgentBar", () => {
+  beforeEach(() => {
+    apiClient.setCsrfToken("csrf-test");
+    useUiStore.setState({
+      authenticated: true,
+      agentLiveProgress: {},
+      toastMessage: null,
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("mounts context chips, switches provider, starts run, and stops cleanly", async () => {
+    const startCalls: unknown[] = [];
+    const stopCalls: string[] = [];
+
+    const initialData: AgentSuggestionsResponse = {
+      item_id: "item-1",
+      revision: "v3",
+      comments: [],
+      build_notes: [],
+      active_runs: [],
+    };
+
+    const runningRun = {
+      run_id: "run-42",
+      session_id: "sess-42",
+      item_id: "item-1",
+      revision: "v3",
+      provider: "ensemble" as const,
+      contexts: ["current_diff", "worktree_logs"],
+      prompt: "Check locking",
+      status: "running" as const,
+      stage: "analyzing",
+      progress_message: "Scanning hunks…",
+      started_at: 1000,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse(initialData);
+      }
+      if (url.endsWith("/agent/runs") && method === "POST") {
+        startCalls.push(
+          typeof init?.body === "string" ? JSON.parse(init.body) : null,
+        );
+        return jsonResponse(runningRun, 202);
+      }
+      if (url.endsWith("/agent/runs/run-42/stop") && method === "POST") {
+        stopCalls.push(url);
+        return jsonResponse({ ...runningRun, status: "cancelled" });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderAgentBar();
+
+    await user.click(screen.getByRole("button", { name: "附加上下文" }));
+    await user.click(screen.getByRole("button", { name: /\+ Worktree logs/ }));
+    expect(
+      screen.getByRole("button", { name: /✓ Worktree logs/ }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "选择 Coding Agent Provider" }),
+      "ensemble",
+    );
+
+    await user.type(
+      screen.getByRole("textbox", { name: "Coding Agent 指令输入" }),
+      "Check locking",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "发送给 Coding Agent" }),
+    );
+
+    await waitFor(() => {
+      expect(startCalls).toHaveLength(1);
+    });
+    expect(startCalls[0]).toEqual({
+      prompt: "Check locking",
+      provider: "ensemble",
+      contexts: ["current_diff", "worktree_logs"],
+      revision: "v3",
+    });
+
+    expect(await screen.findByText("Scanning hunks…")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "停止" }));
+
+    await waitFor(() => {
+      expect(stopCalls).toHaveLength(1);
+    });
+  });
+
+  it("displays suggestions and untrusted build notes with reversible adopt/restore", async () => {
+    let currentStatus: "open" | "adopted" | "dismissed" = "open";
+    const decisions: AgentSuggestionDecision[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "v3",
+          comments: [{ ...SAMPLE_COMMENT, status: currentStatus }],
+          build_notes: [
+            {
+              note_id: "sess-1-bld-1",
+              session_id: "sess-1",
+              item_id: "item-1",
+              revision: "v3",
+              summary: "QEMU smoke run",
+              command: "make ARCH=riscv",
+              exit_code: 0,
+              notes: "Agent observation only",
+              provider: "codex",
+              source: "agent_mcp_note",
+              tested_by_eligible: false,
+              created_at: 1001,
+            },
+          ],
+          active_runs: [],
+        });
+      }
+      if (url.endsWith("/decision") && method === "POST") {
+        const decision = extractDecision(init?.body);
+        decisions.push(decision);
+        currentStatus =
+          decision === "adopt"
+            ? "adopted"
+            : decision === "dismiss"
+              ? "dismissed"
+              : "open";
+        return jsonResponse({
+          suggestion_id: SAMPLE_COMMENT.suggestion_id,
+          item_id: "item-1",
+          revision: "v3",
+          decision,
+          status: currentStatus,
+          audit_id: 7,
+          updated_at: 1002,
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderAgentBar();
+
+    await user.click(await screen.findByRole("button", { name: "展开 Agent 建议" }));
+    expect(await screen.findByText("Switch to irqsave lock")).toBeInTheDocument();
+    expect(
+      screen.getByText(/agent_mcp_note · 未获 Tested-by 资格/),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "采纳到草稿" }));
+    await waitFor(() => {
+      expect(decisions).toEqual(["adopt"]);
+    });
+    expect(await screen.findByRole("button", { name: "退回" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "退回" }));
+    await waitFor(() => {
+      expect(decisions).toEqual(["adopt", "restore"]);
+    });
+  });
+
+  it("offers non-destructive translation suggestion preserving manual editing", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "v3",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url.endsWith("/agent/translate") && method === "POST") {
+        return jsonResponse({
+          item_id: "item-1",
+          target: "mailing_list72_col",
+          provider: "codex",
+          suggested_text: "Could we use raw_spin_lock_irqsave() here?",
+          used_fallback: false,
+          stripped_forbidden_trailers: false,
+          warnings: [],
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderAgentBar();
+
+    await user.click(screen.getByRole("button", { name: "打开翻译辅助" }));
+
+    const textarea = screen.getByRole("textbox", { name: "待翻译草稿" });
+    await user.type(textarea, "请这里改用 irqsave");
+    await user.click(screen.getByRole("button", { name: "生成译文建议" }));
+
+    expect(
+      await screen.findByText("Could we use raw_spin_lock_irqsave() here?"),
+    ).toBeInTheDocument();
+    expect(textarea).toHaveValue("请这里改用 irqsave");
+    expect(textarea).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "应用到编辑框" }));
+    expect(textarea).toHaveValue("Could we use raw_spin_lock_irqsave() here?");
+    expect(textarea).toBeEnabled();
+  });
+
+  it("scopes live progress by revision and ignores out-of-order completion for another runId", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "v3",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    // Progress belonging to v2 must NOT appear while viewing v3.
+    useUiStore.setState({
+      agentLiveProgress: {
+        "item-1": {
+          runId: "run-v2",
+          revision: "v2",
+          stage: "analyzing",
+          message: "Old v2 progress",
+        },
+      },
+    });
+    const { rerender } = renderAgentBar();
+    expect(screen.queryByText("Old v2 progress")).not.toBeInTheDocument();
+
+    // Progress belonging to v3 appears, and clearing with a stale runId does NOT clear it.
+    act(() => {
+      useUiStore.getState().setAgentLiveProgress("item-1", {
+        runId: "run-v3-active",
+        revision: "v3",
+        stage: "running",
+        message: "Active v3 progress",
+      });
+    });
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    rerender(
+      <QueryClientProvider client={client}>
+        <AgentBar itemId="item-1" revision="v3" protocol="mailing_list" />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("Active v3 progress")).toBeInTheDocument();
+
+    act(() => {
+      useUiStore.getState().clearAgentLiveProgress("item-1", "run-other-stale");
+    });
+    expect(
+      useUiStore.getState().agentLiveProgress["item-1"]?.runId,
+    ).toBe("run-v3-active");
+
+    act(() => {
+      useUiStore.getState().clearAgentLiveProgress("item-1", "run-v3-active");
+    });
+    expect(useUiStore.getState().agentLiveProgress["item-1"]).toBeUndefined();
+  });
+});

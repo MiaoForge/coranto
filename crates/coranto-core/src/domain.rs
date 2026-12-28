@@ -158,6 +158,9 @@ pub enum AuditEventKind {
     GithubReviewSubmitted,
     GithubReviewFailed,
     GithubReviewRejected,
+    AiSuggestion,
+    AiBuildNote,
+    HumanEdit,
 }
 
 impl AuditEventKind {
@@ -181,6 +184,9 @@ impl AuditEventKind {
             Self::GithubReviewSubmitted => "github_review_submitted",
             Self::GithubReviewFailed => "github_review_failed",
             Self::GithubReviewRejected => "github_review_rejected",
+            Self::AiSuggestion => "ai_suggestion",
+            Self::AiBuildNote => "ai_build_note",
+            Self::HumanEdit => "human_edit",
         }
     }
 }
@@ -214,6 +220,9 @@ impl FromStr for AuditEventKind {
             "github_review_submitted" => Ok(Self::GithubReviewSubmitted),
             "github_review_failed" => Ok(Self::GithubReviewFailed),
             "github_review_rejected" => Ok(Self::GithubReviewRejected),
+            "ai_suggestion" => Ok(Self::AiSuggestion),
+            "ai_build_note" => Ok(Self::AiBuildNote),
+            "human_edit" => Ok(Self::HumanEdit),
             other => Err(format!("unknown audit event kind `{other}`")),
         }
     }

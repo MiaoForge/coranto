@@ -23,6 +23,7 @@ import {
   type ReplyTarget,
   useUiStore,
 } from "../store/uiStore";
+import { AgentBar } from "./AgentBar";
 import { BuildTab } from "./BuildTab";
 import { DiffTab } from "./DiffTab";
 import { DiscussionTab } from "./DiscussionTab";
@@ -227,7 +228,7 @@ export function MainCanvas({
       </header>
 
       <div className="flex-1 overflow-y-auto">
-        <div className="w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-16">
+        <div className="w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-28">
           {syncMessage && (
             <div
               role={syncIsError ? "alert" : "status"}
@@ -510,6 +511,15 @@ export function MainCanvas({
           )}
         </div>
       </div>
+
+      {selectedItem && (
+        <AgentBar
+          key={`${selectedItem.id}:${activeRevision ?? selectedItem.latest_revision}`}
+          itemId={selectedItem.id}
+          revision={activeRevision ?? selectedItem.latest_revision}
+          protocol={selectedItem.protocol}
+        />
+      )}
     </main>
   );
 }
