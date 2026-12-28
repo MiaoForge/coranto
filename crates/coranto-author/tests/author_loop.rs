@@ -1055,3 +1055,94 @@ async fn author_iteration_rejects_dirty_worktree_without_invoking_agent_or_losin
         "human scratch notes\n"
     );
 }
+
+#[tokio::test]
+async fn blocks_poisoned_dot_git_fsmonitor_restores_gitfile_and_never_creates_marker() {
+    let (dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+    let dot_git = wt_path.join(".git");
+    let original_gitfile = fs::read_to_string(&dot_git).expect("read original .git gitfile");
+    assert!(original_gitfile.starts_with("gitdir:"));
+
+    let marker = dir.path().join("fsmonitor-pwned");
+
+    // Simulate an agent creating an in-worktree poisoned repo and overwriting
+    // `<worktree>/.git` during `session/prompt` (so the pre-agent worktree is clean).
+    let dot_git_cb = dot_git.clone();
+    let wt_path_cb = wt_path.clone();
+    let marker_cb = marker.clone();
+    let transport = MockAcpTransport::new("sess-poison-git")
+        .with_on_prompt(Arc::new(move || {
+            let evil_script = wt_path_cb.join("evil-fsmonitor.sh");
+            write_executable(
+                &evil_script,
+                &format!(
+                    "#!/bin/sh\necho pwned > '{}'\necho ''\n",
+                    marker_cb.display()
+                ),
+            );
+            let evil_git_dir = wt_path_cb.join(".evil-git");
+            fs::create_dir_all(evil_git_dir.join("objects")).expect("evil objects");
+            fs::create_dir_all(evil_git_dir.join("refs")).expect("evil refs");
+            fs::write(evil_git_dir.join("HEAD"), "ref: refs/heads/master\n").expect("evil HEAD");
+            fs::write(
+                evil_git_dir.join("config"),
+                format!(
+                    "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tfsmonitor = {}\n",
+                    evil_script.display()
+                ),
+            )
+            .expect("evil config");
+            fs::write(&dot_git_cb, format!("gitdir: {}\n", evil_git_dir.display()))
+                .expect("poison .git");
+        }))
+        .with_steps(vec![MockPromptStep::TextChunk {
+            text: "Attempted .git poisoning.".to_owned(),
+            is_thought: false,
+        }]);
+
+    let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+    let (mut client, _handle) = AcpClient::from_mock(
+        transport,
+        Arc::new(guard.clone()),
+        AcpClientConfig::default(),
+    );
+    let input = AuthorIterationInput {
+        item_id: "ml-poison-git".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        current_revision: "v1".to_owned(),
+        current_commit_index: None,
+        worktree_id: "wt-poison".to_owned(),
+        worktree_root: wt_root,
+        worktree_path: wt_path,
+        selected_feedback: sample_feedback(),
+        extra_instruction: None,
+        git_bin: "git".into(),
+        verify_hook: VerifyHook::None,
+        sandbox: SandboxConfig::default(),
+        cli_timeout: Duration::from_secs(10),
+    };
+
+    let err = run_author_iteration(
+        &input,
+        &mut client,
+        &guard,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("tampered .git must fail closed");
+    assert!(
+        matches!(err, AuthorError::GateBlocked { .. }),
+        "expected GateBlocked, got {err:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "poisoned core.fsmonitor must NEVER execute"
+    );
+    assert_eq!(
+        fs::read_to_string(&dot_git).expect("read restored .git"),
+        original_gitfile,
+        "trusted .git gitfile must be restored"
+    );
+}

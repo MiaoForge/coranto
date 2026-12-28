@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coranto_acp::{AcpClient, SessionNewParams, SessionPromptParams, WorktreeIsolation};
-use coranto_cli::{CliError, CliRunner};
+use coranto_cli::{CliError, CliRunner, CliSpec};
 use coranto_core::{
     AcpPermissionDecision, AcpSessionEvent, AuthorFeedbackSelectionDto,
     AuthorVerificationOutcomeDto, AuthorVersionBumpDto, ProtocolKind, TrailerProvenance,
@@ -23,6 +23,243 @@ use crate::version::{compute_version_bump, generate_changelog};
 
 /// Well-known git empty tree SHA used when scanning an initial commit (`pre_head == None`).
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Hardened git `-c` overrides passed to every host-side git invocation so
+/// attacker-controlled repository configs can never trigger `fsmonitor`, hooks,
+/// external diff tools, SSH/askpass wrappers, or credential helpers.
+const HARDENED_GIT_CONFIG_FLAGS: &[&str] = &[
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.untrackedCache=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.sshCommand=/bin/false",
+    "-c",
+    "core.askPass=/bin/false",
+    "-c",
+    "core.editor=/bin/false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "diff.external=",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "protocol.ext.allow=never",
+];
+
+/// Trusted pre-agent Git metadata snapshot captured before the author agent runs.
+#[derive(Debug, Clone)]
+struct TrustedGitMetadata {
+    gitdir: PathBuf,
+    commondir: Option<PathBuf>,
+    kind: TrustedGitKind,
+}
+
+#[derive(Debug, Clone)]
+enum TrustedGitKind {
+    /// Linked detached worktree `.git` file (`gitdir: <path>`).
+    GitFile { raw_bytes: Vec<u8> },
+    /// Regular repository `.git` directory (used mainly in unit fixtures).
+    GitDir,
+}
+
+impl TrustedGitMetadata {
+    fn ro_binds(&self) -> Vec<PathBuf> {
+        let mut out = vec![self.gitdir.clone()];
+        if let Some(ref common) = self.commondir {
+            if common != &self.gitdir {
+                out.push(common.clone());
+            }
+        }
+        out
+    }
+}
+
+/// Captures and validates `<worktree>/.git` before invoking the author agent.
+fn capture_trusted_git_metadata(worktree_path: &Path) -> Result<TrustedGitMetadata, AuthorError> {
+    let dot_git = worktree_path.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).map_err(|err| AuthorError::InvalidWorktree {
+        path: worktree_path.to_path_buf(),
+        reason: format!("failed to inspect `.git` metadata: {err}"),
+    })?;
+
+    if meta.file_type().is_symlink() {
+        return Err(AuthorError::InvalidWorktree {
+            path: worktree_path.to_path_buf(),
+            reason: "worktree `.git` must not be a symlink".to_owned(),
+        });
+    }
+
+    if meta.is_file() {
+        let raw_bytes = std::fs::read(&dot_git).map_err(|err| AuthorError::InvalidWorktree {
+            path: worktree_path.to_path_buf(),
+            reason: format!("failed to read `.git` gitfile: {err}"),
+        })?;
+        let text = std::str::from_utf8(&raw_bytes).map_err(|_| AuthorError::InvalidWorktree {
+            path: worktree_path.to_path_buf(),
+            reason: "worktree `.git` gitfile must be valid UTF-8".to_owned(),
+        })?;
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        let raw_target = trimmed
+            .strip_prefix("gitdir:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AuthorError::InvalidWorktree {
+                path: worktree_path.to_path_buf(),
+                reason: "worktree `.git` gitfile missing `gitdir:` target".to_owned(),
+            })?;
+        let candidate = if Path::new(raw_target).is_absolute() {
+            PathBuf::from(raw_target)
+        } else {
+            worktree_path.join(raw_target)
+        };
+        let target_meta =
+            std::fs::symlink_metadata(&candidate).map_err(|err| AuthorError::InvalidWorktree {
+                path: candidate.clone(),
+                reason: format!("gitdir target is inaccessible: {err}"),
+            })?;
+        if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+            return Err(AuthorError::InvalidWorktree {
+                path: candidate,
+                reason: "gitdir target must be a real non-symlink directory".to_owned(),
+            });
+        }
+        let canon_gitdir =
+            std::fs::canonicalize(&candidate).map_err(|err| AuthorError::InvalidWorktree {
+                path: candidate,
+                reason: format!("failed to canonicalize gitdir: {err}"),
+            })?;
+        if canon_gitdir.starts_with(worktree_path) {
+            return Err(AuthorError::InvalidWorktree {
+                path: canon_gitdir,
+                reason: "detached worktree gitdir must reside strictly outside the worktree"
+                    .to_owned(),
+            });
+        }
+        let commondir = resolve_commondir(&canon_gitdir, worktree_path)?;
+        return Ok(TrustedGitMetadata {
+            gitdir: canon_gitdir,
+            commondir,
+            kind: TrustedGitKind::GitFile { raw_bytes },
+        });
+    }
+
+    if meta.is_dir() {
+        let canon_gitdir =
+            std::fs::canonicalize(&dot_git).map_err(|err| AuthorError::InvalidWorktree {
+                path: dot_git,
+                reason: format!("failed to canonicalize `.git` directory: {err}"),
+            })?;
+        return Ok(TrustedGitMetadata {
+            gitdir: canon_gitdir,
+            commondir: None,
+            kind: TrustedGitKind::GitDir,
+        });
+    }
+
+    Err(AuthorError::InvalidWorktree {
+        path: dot_git,
+        reason: "worktree `.git` must be a regular gitfile or directory".to_owned(),
+    })
+}
+
+fn resolve_commondir(
+    canon_gitdir: &Path,
+    worktree_path: &Path,
+) -> Result<Option<PathBuf>, AuthorError> {
+    let commondir_file = canon_gitdir.join("commondir");
+    if !commondir_file.is_file() {
+        return Ok(None);
+    }
+    let raw =
+        std::fs::read_to_string(&commondir_file).map_err(|err| AuthorError::InvalidWorktree {
+            path: commondir_file.clone(),
+            reason: format!("failed to read gitdir commondir file: {err}"),
+        })?;
+    let rel = raw.trim();
+    if rel.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        canon_gitdir.join(rel)
+    };
+    let canon = std::fs::canonicalize(&candidate).map_err(|err| AuthorError::InvalidWorktree {
+        path: candidate,
+        reason: format!("failed to canonicalize git commondir: {err}"),
+    })?;
+    if !canon.is_dir() || canon.starts_with(worktree_path) {
+        return Err(AuthorError::InvalidWorktree {
+            path: canon,
+            reason: "git commondir must be a real directory outside the worktree".to_owned(),
+        });
+    }
+    Ok(Some(canon))
+}
+
+/// Checks `<worktree>/.git` against the trusted pre-agent snapshot. If tampered
+/// with (symlink, deletion, directory replacement, or altered gitfile bytes),
+/// safely removes the tampered entry without following symlinks, restores the
+/// trusted gitfile bytes, and returns a security violation message.
+fn verify_or_restore_git_metadata(
+    worktree_path: &Path,
+    trusted: &TrustedGitMetadata,
+) -> Result<Option<String>, AuthorError> {
+    let dot_git = worktree_path.join(".git");
+    match &trusted.kind {
+        TrustedGitKind::GitFile { raw_bytes } => {
+            let meta = match std::fs::symlink_metadata(&dot_git) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::write(&dot_git, raw_bytes)?;
+                    return Ok(Some(
+                        "worktree `.git` gitfile was deleted by agent; restored".to_owned(),
+                    ));
+                }
+                Err(err) => return Err(AuthorError::Io(err)),
+            };
+            if meta.file_type().is_symlink() {
+                std::fs::remove_file(&dot_git)?;
+                std::fs::write(&dot_git, raw_bytes)?;
+                return Ok(Some(
+                    "worktree `.git` was replaced with a symlink; restored".to_owned(),
+                ));
+            }
+            if meta.is_dir() {
+                std::fs::remove_dir_all(&dot_git)?;
+                std::fs::write(&dot_git, raw_bytes)?;
+                return Ok(Some(
+                    "worktree `.git` was replaced with a directory; restored".to_owned(),
+                ));
+            }
+            let current_bytes = std::fs::read(&dot_git)?;
+            if current_bytes != *raw_bytes {
+                std::fs::write(&dot_git, raw_bytes)?;
+                return Ok(Some(
+                    "worktree `.git` gitfile was tampered with by agent; restored".to_owned(),
+                ));
+            }
+            Ok(None)
+        }
+        TrustedGitKind::GitDir => {
+            let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+                return Ok(Some("worktree `.git` directory was deleted".to_owned()));
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Ok(Some("worktree `.git` directory was replaced".to_owned()));
+            }
+            let canon = std::fs::canonicalize(&dot_git)?;
+            if canon != trusted.gitdir {
+                return Ok(Some("worktree `.git` directory path changed".to_owned()));
+            }
+            Ok(None)
+        }
+    }
+}
 
 /// Daemon-configured local verification hook executed strictly inside the isolated worktree.
 #[derive(Debug, Clone, Default)]
@@ -119,14 +356,16 @@ pub fn build_author_prompt(
 }
 
 /// Runs the complete local author iteration loop strictly inside the detached worktree:
-/// 1. Validates worktree containment and acquires a `WorktreeLease` held for the full run.
+/// 1. Validates worktree containment, acquires `WorktreeLease`, pins trusted pre-agent
+///    git metadata, and rejects dirty worktrees before invoking the agent.
 /// 2. Drives `client` (`AcpClient`) with `guard` enforcing Gate 1 & Gate 2 permissions.
-/// 3. Fails closed if any forbidden action or agent-written `Signed-off-by:`/`Tested-by:`
-///    is detected, rolling back any agent-created commit so it cannot be laundered later.
-/// 4. Executes the configured local `VerifyHook` and records a SHA-256 digest with
-///    `LocalDaemonVerified` provenance.
-/// 5. Computes the version bump (`vN -> v(N+1)` or `Commit #N -> #(N+1)`) and changelog.
-/// 6. Never pushes or sends anything.
+/// 3. Immediately verifies/restores `<worktree>/.git` and runs ALL post-agent read-only
+///    git inspection commands sandboxed with pinned `--git-dir`/`--work-tree` and hardened
+///    `-c` overrides (never reading attacker-controlled `.git`).
+/// 4. Fails closed if `.git` was tampered with, any forbidden action was attempted, or any
+///    agent-written `Signed-off-by:`/`Tested-by:` is detected, rolling back agent commits.
+/// 5. Executes the configured `VerifyHook` inside `coranto-sandbox`.
+/// 6. Computes the version bump and changelog without ever pushing or sending.
 pub async fn run_author_iteration(
     input: &AuthorIterationInput,
     client: &mut AcpClient,
@@ -148,24 +387,20 @@ pub async fn run_author_iteration(
         });
     }
 
-    // Hold WorktreeLease across cleanliness check, agent edits, diff scanning,
-    // rollback, verification, and commit inspection.
+    // Hold WorktreeLease across cleanliness check, metadata pinning, agent edits,
+    // sandboxed diff scanning, rollback, verification, and commit inspection.
     let _lease = leases.acquire(&input.worktree_id, &canon_wt)?;
+
+    // Capture and pin trusted `.git` metadata BEFORE invoking the agent.
+    let trusted_git = capture_trusted_git_metadata(&canon_wt)?;
 
     // Reject dirty worktrees BEFORE invoking the agent so rollback (`git reset --hard`)
     // can never discard pre-existing human edits.
-    let pre_status = run_git_checked(
+    let pre_status = run_git_pinned_checked(
         &input.git_bin,
         &canon_wt,
-        &[
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "status",
-            "--porcelain",
-            "--untracked-files=all",
-        ],
+        &trusted_git,
+        &["status", "--porcelain", "--untracked-files=all"],
         input.cli_timeout,
         runner,
         cancel.clone(),
@@ -177,9 +412,11 @@ pub async fn run_author_iteration(
     }
 
     // Fail closed if `git rev-parse` errors for any reason other than an unborn initial branch.
-    let pre_head = git_head_sha_checked(
+    let pre_head = git_head_sha_pinned(
         &input.git_bin,
         &canon_wt,
+        &trusted_git,
+        None,
         input.cli_timeout,
         runner,
         cancel.clone(),
@@ -249,6 +486,7 @@ pub async fn run_author_iteration(
             if let Some(t) = event_task {
                 let _ = t.await;
             }
+            let _ = verify_or_restore_git_metadata(&canon_wt, &trusted_git);
             return Err(AuthorError::Cancelled);
         }
     };
@@ -259,26 +497,43 @@ pub async fn run_author_iteration(
         None => (String::new(), Vec::new()),
     };
 
-    let post_head = git_head_sha_checked(
-        &input.git_bin,
-        &canon_wt,
-        input.cli_timeout,
-        runner,
-        cancel.clone(),
-    )
-    .await?;
+    // Layer 1: Immediately verify/restore `<worktree>/.git` BEFORE any post-agent git command!
+    let tamper_reason = verify_or_restore_git_metadata(&canon_wt, &trusted_git)?;
 
-    // Always inspect Gate 1/2 rejections before returning; roll back any bad commit.
     let mut rejected_actions = guard.rejected_actions();
     for d in event_denials {
         if !rejected_actions.contains(&d) {
             rejected_actions.push(d);
         }
     }
+    if let Some(reason) = tamper_reason {
+        rejected_actions.push(reason);
+    }
+
+    // Layer 2: Run ALL post-agent read-only git inspection sandboxed with pinned trusted gitdir.
+    let sandbox_ctx = SandboxedGitContext {
+        sandbox_config: &input.sandbox,
+        worktree_root: &input.worktree_root,
+        worktree_path: &canon_wt,
+        trusted: &trusted_git,
+    };
+
+    let post_head = git_head_sha_pinned(
+        &input.git_bin,
+        &canon_wt,
+        &trusted_git,
+        Some(&sandbox_ctx),
+        input.cli_timeout,
+        runner,
+        cancel.clone(),
+    )
+    .await?;
+
     if !rejected_actions.is_empty() {
         rollback_agent_commits_if_changed(
             &input.git_bin,
             &canon_wt,
+            &trusted_git,
             pre_head.as_deref(),
             post_head.as_deref(),
             input.cli_timeout,
@@ -298,7 +553,7 @@ pub async fn run_author_iteration(
         scan_text_for_forbidden_trailers(&agent_summary, "agent summary")?;
         scan_worktree_for_forbidden_trailers(
             &input.git_bin,
-            &canon_wt,
+            &sandbox_ctx,
             pre_head.as_deref(),
             post_head.as_deref(),
             input.cli_timeout,
@@ -314,6 +569,7 @@ pub async fn run_author_iteration(
         rollback_agent_commits_if_changed(
             &input.git_bin,
             &canon_wt,
+            &trusted_git,
             pre_head.as_deref(),
             post_head.as_deref(),
             input.cli_timeout,
@@ -335,7 +591,7 @@ pub async fn run_author_iteration(
 
     let modified_files = collect_modified_files(
         &input.git_bin,
-        &canon_wt,
+        &sandbox_ctx,
         pre_head.as_deref(),
         post_head.as_deref(),
         input.cli_timeout,
@@ -385,21 +641,156 @@ pub async fn run_author_iteration(
     })
 }
 
+struct SandboxedGitContext<'a> {
+    sandbox_config: &'a SandboxConfig,
+    worktree_root: &'a Path,
+    worktree_path: &'a Path,
+    trusted: &'a TrustedGitMetadata,
+}
+
+fn build_pinned_git_spec(
+    git_bin: &Path,
+    worktree_path: &Path,
+    trusted: &TrustedGitMetadata,
+    args: &[&str],
+    timeout: Duration,
+) -> CliSpec {
+    let mut spec = build_sanitized_cli_spec(git_bin, worktree_path, timeout);
+    spec = spec
+        .arg(format!("--git-dir={}", trusted.gitdir.display()))
+        .arg(format!("--work-tree={}", worktree_path.display()))
+        .args(HARDENED_GIT_CONFIG_FLAGS)
+        .args(args);
+    spec
+}
+
+fn allocate_private_temp_dir(prefix: &str) -> Result<tempfile::TempDir, AuthorError> {
+    let temp_dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .map_err(|err| AuthorError::SandboxUnavailable {
+            reason: format!("failed to create isolated temp directory: {err}"),
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
+            |err| AuthorError::SandboxUnavailable {
+                reason: format!("failed to set 0700 permissions on temp directory: {err}"),
+            },
+        )?;
+    }
+    Ok(temp_dir)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_git_pinned_checked(
+    git_bin: &Path,
+    worktree_path: &Path,
+    trusted: &TrustedGitMetadata,
+    args: &[&str],
+    timeout: Duration,
+    runner: &CliRunner,
+    cancel: CancellationToken,
+    context: &str,
+) -> Result<coranto_cli::CliOutput, AuthorError> {
+    let spec = build_pinned_git_spec(git_bin, worktree_path, trusted, args, timeout);
+    let out = match runner.run_with_cancel(&spec, cancel).await {
+        Ok(out) => out,
+        Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
+        Err(err) => return Err(AuthorError::Cli(err)),
+    };
+    if !out.success() {
+        return Err(AuthorError::GitFailed(format!(
+            "{context} failed (exit {:?}): {}",
+            out.exit_code,
+            out.stderr_lossy().trim()
+        )));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_git_sandboxed(
+    git_bin: &Path,
+    ctx: &SandboxedGitContext<'_>,
+    args: &[&str],
+    timeout: Duration,
+    runner: &CliRunner,
+    cancel: CancellationToken,
+) -> Result<coranto_cli::CliOutput, AuthorError> {
+    let inner_spec = build_pinned_git_spec(git_bin, ctx.worktree_path, ctx.trusted, args, timeout);
+    let temp_dir = allocate_private_temp_dir("coranto-author-git-")?;
+    let mut builder = SandboxSpec::new(
+        ctx.sandbox_config.clone(),
+        ctx.worktree_root,
+        ctx.worktree_path,
+    )
+    .temp_dir(temp_dir.path())
+    .cwd(ctx.worktree_path);
+    for ro in ctx.trusted.ro_binds() {
+        builder = builder.ro_bind(ro);
+    }
+    let prepared =
+        builder
+            .wrap_cli_spec(&inner_spec)
+            .map_err(|err| AuthorError::SandboxUnavailable {
+                reason: err.to_string(),
+            })?;
+    let out = match runner.run_with_cancel(&prepared.cli_spec, cancel).await {
+        Ok(out) => out,
+        Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
+        Err(err) => return Err(AuthorError::Cli(err)),
+    };
+    drop(prepared);
+    drop(temp_dir);
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_git_sandboxed_checked(
+    git_bin: &Path,
+    ctx: &SandboxedGitContext<'_>,
+    args: &[&str],
+    timeout: Duration,
+    runner: &CliRunner,
+    cancel: CancellationToken,
+    context: &str,
+) -> Result<coranto_cli::CliOutput, AuthorError> {
+    let out = run_git_sandboxed(git_bin, ctx, args, timeout, runner, cancel).await?;
+    if !out.success() {
+        return Err(AuthorError::GitFailed(format!(
+            "{context} failed (exit {:?}): {}",
+            out.exit_code,
+            out.stderr_lossy().trim()
+        )));
+    }
+    Ok(out)
+}
+
 async fn rollback_agent_commits_if_changed(
     git_bin: &Path,
     worktree_path: &Path,
+    trusted: &TrustedGitMetadata,
     pre_head: Option<&str>,
     post_head: Option<&str>,
     timeout: Duration,
     runner: &CliRunner,
 ) {
+    // Always re-restore `.git` gitfile before running rollback git commands.
+    if let Err(err) = verify_or_restore_git_metadata(worktree_path, trusted) {
+        eprintln!("coranto-author: failed to restore `.git` before rollback: {err}");
+    }
     let fresh = CancellationToken::new();
     match (pre_head, post_head) {
         (Some(pre), Some(post)) if pre != post => {
-            let spec = build_sanitized_cli_spec(git_bin, worktree_path, timeout)
-                .args(["-C"])
-                .arg(worktree_path)
-                .args(["-c", "core.hooksPath=/dev/null", "reset", "--hard", pre]);
+            let spec = build_pinned_git_spec(
+                git_bin,
+                worktree_path,
+                trusted,
+                &["reset", "--hard", pre],
+                timeout,
+            );
             match runner.run_with_cancel(&spec, fresh).await {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -417,11 +808,13 @@ async fn rollback_agent_commits_if_changed(
             }
         }
         (None, Some(post)) => {
-            // Agent created an initial commit on an unborn HEAD; detach/delete HEAD ref.
-            let spec = build_sanitized_cli_spec(git_bin, worktree_path, timeout)
-                .args(["-C"])
-                .arg(worktree_path)
-                .args(["update-ref", "-d", "HEAD"]);
+            let spec = build_pinned_git_spec(
+                git_bin,
+                worktree_path,
+                trusted,
+                &["update-ref", "-d", "HEAD"],
+                timeout,
+            );
             match runner.run_with_cancel(&spec, fresh).await {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
@@ -461,25 +854,7 @@ async fn run_verify_hook(
     let mut inner_spec = build_sanitized_cli_spec(program, worktree_path, *timeout);
     inner_spec = inner_spec.args(args.iter().map(String::as_str));
 
-    // Allocate a private 0700 temp dir and wrap the hook in `coranto-sandbox`.
-    // Fail closed if OS write confinement (`bwrap` or Landlock) is unavailable —
-    // never execute a worktree-controlled build/check script unconfined.
-    let temp_dir = tempfile::Builder::new()
-        .prefix("coranto-author-verify-")
-        .tempdir()
-        .map_err(|err| AuthorError::SandboxUnavailable {
-            reason: format!("failed to create isolated temp directory: {err}"),
-        })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(temp_dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
-            |err| AuthorError::SandboxUnavailable {
-                reason: format!("failed to set 0700 permissions on temp directory: {err}"),
-            },
-        )?;
-    }
-
+    let temp_dir = allocate_private_temp_dir("coranto-author-verify-")?;
     let prepared = SandboxSpec::new(sandbox_config.clone(), worktree_root, worktree_path)
         .temp_dir(temp_dir.path())
         .cwd(worktree_path)
@@ -533,51 +908,28 @@ async fn run_verify_hook(
     }))
 }
 
-async fn run_git_checked(
-    git_bin: &Path,
-    worktree_path: &Path,
-    args: &[&str],
-    timeout: Duration,
-    runner: &CliRunner,
-    cancel: CancellationToken,
-    context: &str,
-) -> Result<coranto_cli::CliOutput, AuthorError> {
-    let spec = build_sanitized_cli_spec(git_bin, worktree_path, timeout)
-        .args(["-C"])
-        .arg(worktree_path)
-        .args(args);
-    let out = match runner.run_with_cancel(&spec, cancel).await {
-        Ok(out) => out,
-        Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
-        Err(err) => return Err(AuthorError::Cli(err)),
-    };
-    if !out.success() {
-        return Err(AuthorError::GitFailed(format!(
-            "{context} failed (exit {:?}): {}",
-            out.exit_code,
-            out.stderr_lossy().trim()
-        )));
-    }
-    Ok(out)
-}
-
 /// Resolves `HEAD^{commit}`, returning `Ok(None)` ONLY when the repository genuinely
 /// has no commits yet (unborn branch) and failing closed on any other git error.
-async fn git_head_sha_checked(
+async fn git_head_sha_pinned(
     git_bin: &Path,
     worktree_path: &Path,
+    trusted: &TrustedGitMetadata,
+    sandbox_ctx: Option<&SandboxedGitContext<'_>>,
     timeout: Duration,
     runner: &CliRunner,
     cancel: CancellationToken,
 ) -> Result<Option<String>, AuthorError> {
-    let spec = build_sanitized_cli_spec(git_bin, worktree_path, timeout)
-        .args(["-C"])
-        .arg(worktree_path)
-        .args(["rev-parse", "--verify", "HEAD^{commit}"]);
-    let out = match runner.run_with_cancel(&spec, cancel).await {
-        Ok(out) => out,
-        Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
-        Err(err) => return Err(AuthorError::Cli(err)),
+    let args = ["rev-parse", "--verify", "HEAD^{commit}"];
+    let out = match sandbox_ctx {
+        Some(ctx) => run_git_sandboxed(git_bin, ctx, &args, timeout, runner, cancel).await?,
+        None => {
+            let spec = build_pinned_git_spec(git_bin, worktree_path, trusted, &args, timeout);
+            match runner.run_with_cancel(&spec, cancel).await {
+                Ok(out) => out,
+                Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
+                Err(err) => return Err(AuthorError::Cli(err)),
+            }
+        }
     };
     if out.success() {
         let sha = out.stdout_lossy().trim().to_owned();
@@ -614,7 +966,6 @@ fn parse_porcelain_v1_z(bytes: &[u8]) -> Vec<(u8, u8, String)> {
         }
         let x = entry[0];
         let y = entry[1];
-        // Format is `XY path`. For renames/copies (`R` or `C`), git appends the source path next.
         let path_bytes = &entry[3..];
         let path = String::from_utf8_lossy(path_bytes).into_owned();
         if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
@@ -637,7 +988,6 @@ fn scan_file_streaming_for_forbidden_trailers(path: &Path, label: &str) -> Resul
         if n == 0 {
             break;
         }
-        // Decode lossily so NUL bytes or large files cannot bypass trailer scanning.
         let chunk = String::from_utf8_lossy(&buf);
         scan_text_for_forbidden_trailers(&chunk, label)?;
     }
@@ -646,18 +996,17 @@ fn scan_file_streaming_for_forbidden_trailers(path: &Path, label: &str) -> Resul
 
 async fn scan_worktree_for_forbidden_trailers(
     git_bin: &Path,
-    worktree_path: &Path,
+    ctx: &SandboxedGitContext<'_>,
     pre_head: Option<&str>,
     post_head: Option<&str>,
     timeout: Duration,
     runner: &CliRunner,
     cancel: CancellationToken,
 ) -> Result<(), AuthorError> {
-    // 1. Scan unstaged + staged diff with `--text` so binary NUL bytes cannot hide trailers.
     if post_head.is_some() {
-        let diff_out = run_git_checked(
+        let diff_out = run_git_sandboxed_checked(
             git_bin,
-            worktree_path,
+            ctx,
             &["diff", "--text", "--no-ext-diff", "--no-color", "HEAD"],
             timeout,
             runner,
@@ -667,10 +1016,9 @@ async fn scan_worktree_for_forbidden_trailers(
         .await?;
         scan_diff_for_forbidden_trailers(&diff_out.stdout_lossy())?;
     } else {
-        // Unborn HEAD: scan BOTH staged changes and unstaged edits to staged files.
-        let cached_out = run_git_checked(
+        let cached_out = run_git_sandboxed_checked(
             git_bin,
-            worktree_path,
+            ctx,
             &["diff", "--text", "--no-ext-diff", "--no-color", "--cached"],
             timeout,
             runner,
@@ -680,9 +1028,9 @@ async fn scan_worktree_for_forbidden_trailers(
         .await?;
         scan_diff_for_forbidden_trailers(&cached_out.stdout_lossy())?;
 
-        let unstaged_out = run_git_checked(
+        let unstaged_out = run_git_sandboxed_checked(
             git_bin,
-            worktree_path,
+            ctx,
             &["diff", "--text", "--no-ext-diff", "--no-color"],
             timeout,
             runner,
@@ -693,13 +1041,12 @@ async fn scan_worktree_for_forbidden_trailers(
         scan_diff_for_forbidden_trailers(&unstaged_out.stdout_lossy())?;
     }
 
-    // 2. Scan any newly created commits (including initial commit when pre_head == None).
     match (pre_head, post_head) {
         (Some(pre), Some(post)) if pre != post => {
             let range = format!("{pre}..{post}");
-            let log_out = run_git_checked(
+            let log_out = run_git_sandboxed_checked(
                 git_bin,
-                worktree_path,
+                ctx,
                 &["log", "--format=%B", &range],
                 timeout,
                 runner,
@@ -709,9 +1056,9 @@ async fn scan_worktree_for_forbidden_trailers(
             .await?;
             scan_text_for_forbidden_trailers(&log_out.stdout_lossy(), "new commit message")?;
 
-            let commit_diff_out = run_git_checked(
+            let commit_diff_out = run_git_sandboxed_checked(
                 git_bin,
-                worktree_path,
+                ctx,
                 &["diff", "--text", "--no-ext-diff", "--no-color", &range],
                 timeout,
                 runner,
@@ -722,9 +1069,9 @@ async fn scan_worktree_for_forbidden_trailers(
             scan_diff_for_forbidden_trailers(&commit_diff_out.stdout_lossy())?;
         }
         (None, Some(post)) => {
-            let log_out = run_git_checked(
+            let log_out = run_git_sandboxed_checked(
                 git_bin,
-                worktree_path,
+                ctx,
                 &["log", "--format=%B", post],
                 timeout,
                 runner,
@@ -734,9 +1081,9 @@ async fn scan_worktree_for_forbidden_trailers(
             .await?;
             scan_text_for_forbidden_trailers(&log_out.stdout_lossy(), "initial commit message")?;
 
-            let tree_diff_out = run_git_checked(
+            let tree_diff_out = run_git_sandboxed_checked(
                 git_bin,
-                worktree_path,
+                ctx,
                 &[
                     "diff",
                     "--text",
@@ -756,11 +1103,9 @@ async fn scan_worktree_for_forbidden_trailers(
         _ => {}
     }
 
-    // 3. Scan ALL untracked files (both pre-existing and newly created) using raw `-z` paths
-    //    and streaming reads so neither C-quoting, NUL bytes, nor >1 MiB size bypasses Gate 2.
-    let status_out = run_git_checked(
+    let status_out = run_git_sandboxed_checked(
         git_bin,
-        worktree_path,
+        ctx,
         &["status", "--porcelain=v1", "-z", "-uall"],
         timeout,
         runner,
@@ -772,10 +1117,9 @@ async fn scan_worktree_for_forbidden_trailers(
         if x != b'?' || y != b'?' {
             continue;
         }
-        let full = worktree_path.join(&rel);
+        let full = ctx.worktree_path.join(&rel);
         let meta = std::fs::symlink_metadata(&full)?;
         if meta.file_type().is_symlink() {
-            // Check symlink target string itself for unexpected escape? Leave file scanning for regular files.
             continue;
         }
         if meta.is_file() {
@@ -788,7 +1132,7 @@ async fn scan_worktree_for_forbidden_trailers(
 
 async fn collect_modified_files(
     git_bin: &Path,
-    worktree_path: &Path,
+    ctx: &SandboxedGitContext<'_>,
     pre_head: Option<&str>,
     post_head: Option<&str>,
     timeout: Duration,
@@ -800,9 +1144,9 @@ async fn collect_modified_files(
     match (pre_head, post_head) {
         (Some(pre), Some(post)) if pre != post => {
             let range = format!("{pre}..{post}");
-            let out = run_git_checked(
+            let out = run_git_sandboxed_checked(
                 git_bin,
-                worktree_path,
+                ctx,
                 &["diff", "--name-only", "-z", &range],
                 timeout,
                 runner,
@@ -817,9 +1161,9 @@ async fn collect_modified_files(
             }
         }
         (None, Some(post)) => {
-            let out = run_git_checked(
+            let out = run_git_sandboxed_checked(
                 git_bin,
-                worktree_path,
+                ctx,
                 &["diff", "--name-only", "-z", EMPTY_TREE_SHA, post],
                 timeout,
                 runner,
@@ -836,9 +1180,9 @@ async fn collect_modified_files(
         _ => {}
     }
 
-    let status_out = run_git_checked(
+    let status_out = run_git_sandboxed_checked(
         git_bin,
-        worktree_path,
+        ctx,
         &["status", "--porcelain=v1", "-z"],
         timeout,
         runner,

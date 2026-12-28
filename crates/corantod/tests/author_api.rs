@@ -159,7 +159,9 @@ fn setup_repo_and_worktree(
     tmp: &Path,
 ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let repo_dir = tmp.join("repo");
-    let wt_root = tmp.join("wt");
+    // Mirror production layout (`~/.coranto/coranto.db` + `~/.coranto/wt/...`
+    // with the user's git repository living outside `coranto_home`).
+    let wt_root = tmp.join(".coranto").join("wt");
     let wt_path = wt_root.join("linux").join("ml-authored-1");
     fs::create_dir_all(&repo_dir).expect("repo dir");
     fs::create_dir_all(wt_path.parent().expect("parent")).expect("wt parent");
@@ -306,7 +308,7 @@ echo "Tested-by: Community Lab <lab@linux.org>"
 
     let cfg = DaemonConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        db_path: Some(dir.path().join("coranto.db")),
+        db_path: Some(dir.path().join(".coranto").join("coranto.db")),
         worktree_root: Some(wt_root),
         b4_bin: mock_b4,
         author_verify_hook: VerifyHook::Command {
@@ -495,7 +497,7 @@ async fn author_iterate_blocks_non_authored_without_confirm_and_rejects_git_push
 
     let cfg = DaemonConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-        db_path: Some(dir.path().join("coranto.db")),
+        db_path: Some(dir.path().join(".coranto").join("coranto.db")),
         worktree_root: Some(wt_root),
         author_agent_factory: Some(factory),
         ..DaemonConfig::default()
