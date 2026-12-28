@@ -15,6 +15,7 @@ members = [
   "crates/coranto-approval",
   "crates/coranto-build",
   "crates/coranto-outbound-github",
+  "crates/coranto-series",
   "crates/corantod",
 ]
 

@@ -66,6 +66,10 @@ use crate::handlers_reply::{
     delete_reply_draft_handler, dry_run_reply_draft_handler, get_reply_draft_handler,
     put_reply_draft_handler,
 };
+use crate::handlers_series::{
+    get_series_prep_handler, reorder_series_handler, run_series_checkpatch_handler,
+    run_series_maintainers_handler, run_series_preflight_handler, save_cover_letter_handler,
+};
 use crate::handlers_worktree::{
     delete_worktree_handler, list_worktrees_handler, prepare_worktree_handler,
 };
@@ -91,6 +95,7 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
     pub git_bin: PathBuf,
+    pub b4_bin: PathBuf,
     pub cli_timeout: Duration,
     pub db: Database,
     pub approval_tokens: ApprovalTokenStore,
@@ -249,7 +254,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let events = EventBus::new();
     let sync = SyncManager::new(SyncCliPaths {
         lei_bin: config.lei_bin,
-        b4_bin: config.b4_bin,
+        b4_bin: config.b4_bin.clone(),
         gh_bin: config.gh_bin.clone(),
         timeout: config.cli_timeout,
         github_logins: config.github_logins,
@@ -292,6 +297,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         shutdown: shutdown.clone(),
         cli_runner: cli_runner.clone(),
         git_bin: config.git_bin,
+        b4_bin: config.b4_bin,
         cli_timeout: config.cli_timeout,
         db: db.clone(),
         approval_tokens: ApprovalTokenStore::new(db.clone()),
@@ -478,6 +484,27 @@ pub fn build_router(state: AppState) -> Router {
             post(update_agent_suggestion_decision_handler),
         )
         .route("/mcp/rpc", post(mcp_rpc_handler))
+        .route("/items/:item_id/series/prep", get(get_series_prep_handler))
+        .route(
+            "/items/:item_id/series/cover-letter",
+            put(save_cover_letter_handler),
+        )
+        .route(
+            "/items/:item_id/series/reorder",
+            post(reorder_series_handler),
+        )
+        .route(
+            "/items/:item_id/series/maintainers",
+            post(run_series_maintainers_handler),
+        )
+        .route(
+            "/items/:item_id/series/checkpatch",
+            post(run_series_checkpatch_handler),
+        )
+        .route(
+            "/items/:item_id/series/preflight",
+            post(run_series_preflight_handler),
+        )
         .route("/worktrees", get(list_worktrees_handler))
         .route("/worktrees/:worktree_id", delete(delete_worktree_handler))
         .route("/outbound/dry-run", post(outbound_dry_run_handler))

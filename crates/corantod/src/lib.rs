@@ -11,6 +11,7 @@ pub mod handlers_discussion;
 pub mod handlers_outbound;
 pub mod handlers_outbound_github;
 pub mod handlers_reply;
+pub mod handlers_series;
 pub mod handlers_worktree;
 pub mod pty_ws;
 pub mod secret_file;
