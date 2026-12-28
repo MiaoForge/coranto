@@ -260,12 +260,13 @@ impl AuditRecorder {
     }
 }
 
-/// Recursively scrubs sensitive JSON keys and inline credential patterns so
-/// secrets never enter the immutable `audit_log`.
+/// Recursively scrubs sensitive JSON keys, cross-element `argv` flag values,
+/// and inline credential patterns so secrets never enter the immutable `audit_log`.
 pub fn redact_json_secrets(value: &mut Value) {
     match value {
         Value::Object(map) => redact_map(map),
         Value::Array(items) => {
+            redact_argv_elements(items);
             for item in items {
                 redact_json_secrets(item);
             }
@@ -274,6 +275,92 @@ pub fn redact_json_secrets(value: &mut Value) {
             *text = redact_string_secrets(text);
         }
         _ => {}
+    }
+}
+
+/// Redacts sensitive values appearing in the element immediately following a
+/// flag or config option inside string arrays such as `request.argv`.
+fn redact_argv_elements(items: &mut [Value]) {
+    const SENSITIVE_VALUE_FLAGS: &[&str] = &[
+        "--smtp-pass",
+        "--smtp-password",
+        "--password",
+        "--passwd",
+        "--pass",
+        "--token",
+        "--access-token",
+        "--auth-token",
+        "--api-key",
+        "--apikey",
+        "--secret",
+        "--client-secret",
+        "--private-key",
+        "--passphrase",
+        "--gpg-passphrase",
+        "--authorization",
+        "--auth",
+        "--csrf",
+        "--cookie",
+    ];
+    let mut i = 0usize;
+    while i + 1 < items.len() {
+        let flag_lower = match &items[i] {
+            Value::String(s) => s.to_ascii_lowercase(),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if SENSITIVE_VALUE_FLAGS.contains(&flag_lower.as_str()) {
+            if matches!(items[i + 1], Value::String(_)) {
+                items[i + 1] = Value::String(REDACTED.to_owned());
+            }
+            i += 2;
+            continue;
+        }
+        if flag_lower == "-h" || flag_lower == "--header" {
+            if let Value::String(hdr) = &mut items[i + 1] {
+                if let Some((name, _)) = hdr.split_once(':') {
+                    let hname = name.trim().to_ascii_lowercase();
+                    if matches!(
+                        hname.as_str(),
+                        "authorization"
+                            | "proxy-authorization"
+                            | "cookie"
+                            | "set-cookie"
+                            | "x-api-key"
+                            | "x-auth-token"
+                            | "token"
+                    ) {
+                        *hdr = format!("{name}: {REDACTED}");
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if flag_lower == "-c" {
+            if let Value::String(kv) = &mut items[i + 1] {
+                if let Some((key, _)) = kv.split_once('=') {
+                    let klower = key.trim().to_ascii_lowercase();
+                    if klower.starts_with("credential.")
+                        || klower.starts_with("gpg.")
+                        || matches!(
+                            klower.as_str(),
+                            "sendemail.smtppass" | "sendemail.smtppassword" | "http.extraheader"
+                        )
+                        || klower.contains("pass")
+                        || klower.contains("token")
+                        || klower.contains("secret")
+                    {
+                        *kv = format!("{key}={REDACTED}");
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
 }
 

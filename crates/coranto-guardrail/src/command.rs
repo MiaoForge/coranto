@@ -2206,8 +2206,84 @@ fn inspect_find(
     depth: usize,
 ) -> Result<(), GuardrailViolation> {
     let mut i = 0usize;
+
+    // Parse leading find options before search roots.
     while i < args.len() {
         let arg = &args[i];
+        if arg == "-L" {
+            return Err(forbidden(
+                raw_display,
+                "find -L",
+                "following symlinks via `find -L` can traverse outside the worktree",
+            ));
+        }
+        if arg == "-D" {
+            i += 2;
+            continue;
+        }
+        if arg == "-H" || arg == "-P" || arg.starts_with("-O") {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    // Collect and validate every search root operand before the first expression.
+    while i < args.len() {
+        let arg = &args[i];
+        if arg.starts_with('-') || matches!(arg.as_str(), "(" | ")" | "!" | ",") {
+            break;
+        }
+        let _ = validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+        i += 1;
+    }
+
+    // Inspect find expression actions.
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-delete" {
+            return Err(forbidden(
+                raw_display,
+                "find -delete",
+                "`find -delete` is forbidden because it can remove worktree metadata such as `.git`",
+            ));
+        }
+        if arg == "-L" || arg == "-follow" {
+            return Err(forbidden(
+                raw_display,
+                "find -follow/-L",
+                "following symlinks in `find` can traverse outside the worktree",
+            ));
+        }
+        if matches!(arg.as_str(), "-fls" | "-fprint" | "-fprint0" | "-fprintf") {
+            let Some(out_path) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: format!("find {arg} requires an output file path"),
+                });
+            };
+            let _ = validate_write_path(out_path, canonical_worktree, resolved_cwd, raw_display)?;
+            i += if arg == "-fprintf" { 3 } else { 2 };
+            continue;
+        }
+        if arg == "-files0-from" {
+            let Some(in_path) = args.get(i + 1) else {
+                return Err(GuardrailViolation::InvalidCommand {
+                    command: raw_display.to_owned(),
+                    reason: "find -files0-from requires an input file path".to_owned(),
+                });
+            };
+            if in_path == "-" {
+                return Err(forbidden(
+                    raw_display,
+                    "find -files0-from -",
+                    "reading dynamic find search roots from stdin is forbidden",
+                ));
+            }
+            let _ = validate_read_path(in_path, canonical_worktree, resolved_cwd, raw_display)?;
+            i += 2;
+            continue;
+        }
         if matches!(arg.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
             let start = i + 1;
             let mut end = start;

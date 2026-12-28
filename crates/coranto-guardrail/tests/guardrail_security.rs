@@ -500,6 +500,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "cargo test --workspace",
         "make -j4",
         "rg foo src/",
+        "find src -type f",
         "git status >/dev/null 2>&1",
         "echo '$HOME'",
         "echo $HOME",
@@ -578,6 +579,48 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
                 }
             ),
             "expected ForbiddenCommand for direct argv {argv:?}"
+        );
+    }
+
+    let direct_argv_find_denied = [
+        vec!["find", ".git", "-delete"],
+        vec!["find", ".", "-delete"],
+        vec!["find", "-L", ".", "-type", "f"],
+    ];
+    for argv in direct_argv_find_denied {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::ForbiddenCommand { .. }
+                }
+            ),
+            "expected ForbiddenCommand for direct argv {argv:?}"
+        );
+    }
+
+    let direct_argv_find_escapes = [
+        vec!["find", "/etc", "-type", "f"],
+        vec!["find", ".", "-fprint", ".git"],
+        vec!["find", ".", "-fprint", "/tmp/out"],
+    ];
+    for argv in direct_argv_find_escapes {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for direct argv {argv:?}"
         );
     }
 
@@ -711,6 +754,10 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "function f { git push; }; f",
         "! git push",
         "time git push",
+        // Codex PR #50 P1 findings (round 4): find -delete / -L
+        "find .git -delete",
+        "find . -delete",
+        "find -L . -type f",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -764,6 +811,10 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "head /etc/passwd".to_owned(),
         "foo /etc/passwd".to_owned(),
         "foo .git".to_owned(),
+        // Codex PR #50 P1 findings (round 4): find search roots & file outputs
+        "find /etc -type f".to_owned(),
+        "find . -fprint .git".to_owned(),
+        format!("find . -fprint {}/out", outside.display()),
     ];
     for cmd in r2_path_escapes {
         let req =
@@ -1105,6 +1156,86 @@ async fn gate4_persists_immutable_redacted_audit_records_across_reload() {
     assert!(logs[6].payload_json.contains("deadbeef"));
 
     reopened.close().await;
+}
+
+#[tokio::test]
+async fn gate4_redacts_cross_element_argv_flag_secrets_in_audit_log() {
+    let (_db_dir, _db_path, db) = setup_test_db().await;
+    let (_wt_dir, wt, _outside) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
+    let recorder = AuditRecorder::new();
+
+    let send_email_req = PermissionRequest::Command(CommandInvocation::from_argv(
+        vec![
+            "git".to_owned(),
+            "send-email".to_owned(),
+            "--smtp-pass".to_owned(),
+            "plain_secret_123".to_owned(),
+        ],
+        wt.clone(),
+    ));
+    let decision = recorder
+        .check_permission_with_audit(
+            &db,
+            &engine,
+            &send_email_req,
+            &AuditActor::Agent {
+                provider: "codex".to_owned(),
+            },
+            Some("item-22"),
+            2001,
+        )
+        .await
+        .expect("check_permission_with_audit");
+    assert!(!decision.is_allowed());
+
+    let curl_req = PermissionRequest::Command(CommandInvocation::from_argv(
+        vec![
+            "curl".to_owned(),
+            "-H".to_owned(),
+            "Authorization: Bearer super_secret_tok".to_owned(),
+            "--token".to_owned(),
+            "tok_xyz_999".to_owned(),
+            "/etc/passwd".to_owned(),
+        ],
+        wt,
+    ));
+    let decision2 = recorder
+        .check_permission_with_audit(
+            &db,
+            &engine,
+            &curl_req,
+            &AuditActor::Agent {
+                provider: "codex".to_owned(),
+            },
+            Some("item-22"),
+            2002,
+        )
+        .await
+        .expect("check_permission_with_audit");
+    assert!(!decision2.is_allowed());
+
+    let logs = db.list_audit_logs().await.expect("list audit logs");
+    assert_eq!(logs.len(), 2);
+    for row in &logs {
+        assert!(
+            !row.payload_json.contains("plain_secret_123"),
+            "leaked --smtp-pass value in {}",
+            row.payload_json
+        );
+        assert!(
+            !row.payload_json.contains("super_secret_tok"),
+            "leaked Authorization header in {}",
+            row.payload_json
+        );
+        assert!(
+            !row.payload_json.contains("tok_xyz_999"),
+            "leaked --token value in {}",
+            row.payload_json
+        );
+    }
+
+    db.close().await;
 }
 
 #[test]
