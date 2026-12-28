@@ -18,10 +18,27 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 fn write_exec_script(path: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
-    std::fs::write(path, body).expect("write mock script");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    // Write and chmod the mock executable inside a short-lived child process so
+    // the parent test binary never holds an open writable fd to `path`. On
+    // Linux, concurrent `fork()` calls in sibling tests can inherit parent
+    // writable fds briefly before `execve()`, causing spurious `ETXTBSY`.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn mock script writer");
+    child
+        .stdin
+        .take()
+        .expect("writer stdin")
+        .write_all(body.as_bytes())
+        .expect("write mock script body");
+    let status = child.wait().expect("wait mock script writer");
+    assert!(status.success(), "mock script writer failed: {status}");
 }
 
 #[cfg(unix)]
@@ -886,7 +903,10 @@ async fn auth_and_rate_limit_errors_never_corrupt_cached_pr() {
         .fetch_pull_request(&slug, 42, CancellationToken::new())
         .await
         .expect_err("rate limit must fail");
-    assert!(matches!(err, GithubError::RateLimited(_)));
+    assert!(
+        matches!(err, GithubError::RateLimited(_)),
+        "expected RateLimited, got: {err:?}"
+    );
 
     // GraphQL 200 payload with RATE_LIMITED error.
     let gql_rate_gh = dir.path().join("gql-rate-gh");
@@ -908,7 +928,10 @@ echo '{"errors":[{"type":"RATE_LIMITED","message":"API rate limit already exceed
         .fetch_pull_request(&slug, 42, CancellationToken::new())
         .await
         .expect_err("gql rate limit must fail");
-    assert!(matches!(err, GithubError::RateLimited(_)));
+    assert!(
+        matches!(err, GithubError::RateLimited(_)),
+        "expected RateLimited from GraphQL error, got: {err:?}"
+    );
 
     // Cached data remains completely untouched.
     assert!(db.get_item(&summary.item_id).await.expect("get").is_some());
