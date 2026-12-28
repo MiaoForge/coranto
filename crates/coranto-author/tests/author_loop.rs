@@ -1271,3 +1271,106 @@ async fn blocks_forbidden_trailer_introduced_by_verify_hook_and_rolls_back() {
         "untracked file with forbidden trailer must be cleaned by rollback"
     );
 }
+
+#[tokio::test]
+async fn blocks_staged_index_forbidden_trailer_when_worktree_matches_head() {
+    let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+    let original_main = fs::read_to_string(wt_path.join("main.c")).expect("read main.c");
+
+    // Simulate an agent staging a forbidden `Signed-off-by:` trailer into the index
+    // and then restoring the working-tree file back to match `HEAD` so `git diff HEAD`
+    // is empty while `git diff --cached HEAD` still holds the trailer.
+    let wt_cb = wt_path.clone();
+    let original_cb = original_main.clone();
+    let transport = MockAcpTransport::new("sess-staged-trailer")
+        .with_on_prompt(Arc::new(move || {
+            let poisoned = format!("{original_cb}Signed-off-by: Agent <agent@example.com>\n");
+            fs::write(wt_cb.join("main.c"), poisoned).expect("write poisoned main.c");
+            run_git(&wt_cb, &["add", "main.c"]);
+            fs::write(wt_cb.join("main.c"), &original_cb).expect("restore working tree copy");
+
+            // Confirm the exact hiding condition: `git diff HEAD` is empty,
+            // while `git diff --cached HEAD` contains the staged trailer.
+            let diff_head = Command::new("git")
+                .current_dir(&wt_cb)
+                .args(["diff", "HEAD"])
+                .output()
+                .expect("git diff HEAD");
+            assert!(diff_head.stdout.is_empty());
+            let diff_cached = Command::new("git")
+                .current_dir(&wt_cb)
+                .args(["diff", "--cached", "HEAD"])
+                .output()
+                .expect("git diff --cached HEAD");
+            assert!(
+                String::from_utf8_lossy(&diff_cached.stdout).contains("Signed-off-by:"),
+                "fixture must leave forbidden trailer staged in index"
+            );
+        }))
+        .with_steps(vec![MockPromptStep::TextChunk {
+            text: "Done.".to_owned(),
+            is_thought: false,
+        }]);
+
+    let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+    let (mut client, _handle) = AcpClient::from_mock(
+        transport,
+        Arc::new(guard.clone()),
+        AcpClientConfig::default(),
+    );
+    let input = AuthorIterationInput {
+        item_id: "ml-staged-trailer".to_owned(),
+        protocol: ProtocolKind::MailingList,
+        current_revision: "v1".to_owned(),
+        current_commit_index: None,
+        worktree_id: "wt-staged-trailer".to_owned(),
+        worktree_root: wt_root,
+        worktree_path: wt_path.clone(),
+        selected_feedback: sample_feedback(),
+        extra_instruction: None,
+        git_bin: "git".into(),
+        verify_hook: VerifyHook::None,
+        sandbox: SandboxConfig::default(),
+        cli_timeout: Duration::from_secs(10),
+    };
+
+    let err = run_author_iteration(
+        &input,
+        &mut client,
+        &guard,
+        &ActiveWorktreeLeases::new(),
+        &CliRunner::new(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("staged forbidden trailer must fail closed even when worktree matches HEAD");
+    assert!(
+        matches!(err, AuthorError::ForbiddenTrailerDetected { .. }),
+        "expected ForbiddenTrailerDetected, got {err:?}"
+    );
+
+    // Confirm BOTH index and working tree were rolled back cleanly to pre_head.
+    let cached_after = Command::new("git")
+        .current_dir(&wt_path)
+        .args(["diff", "--cached", "HEAD"])
+        .output()
+        .expect("git diff --cached HEAD after rollback");
+    assert!(
+        cached_after.stdout.is_empty(),
+        "index must be rolled back cleanly; got: {}",
+        String::from_utf8_lossy(&cached_after.stdout)
+    );
+    let worktree_after = Command::new("git")
+        .current_dir(&wt_path)
+        .args(["diff", "HEAD"])
+        .output()
+        .expect("git diff HEAD after rollback");
+    assert!(
+        worktree_after.stdout.is_empty(),
+        "working tree must match pre_head after rollback"
+    );
+    assert_eq!(
+        fs::read_to_string(wt_path.join("main.c")).expect("read main.c"),
+        original_main
+    );
+}

@@ -565,8 +565,9 @@ pub async fn run_author_iteration(
     .await;
 
     if let Err(err) = scan_res {
-        // Prevent laundering: roll back any commit the agent created during this rejected run.
-        rollback_agent_commits_if_changed(
+        // Prevent laundering: roll back any commit, staged index entry, or worktree
+        // edit created during this rejected run.
+        rollback_worktree_to_pre_head(
             &input.git_bin,
             &canon_wt,
             &trusted_git,
@@ -1149,6 +1150,42 @@ async fn scan_worktree_for_forbidden_trailers(
     cancel: CancellationToken,
 ) -> Result<(), AuthorError> {
     if post_head.is_some() {
+        // Scan index vs HEAD independently so a staged forbidden trailer cannot
+        // hide behind a restored working-tree file (where `git diff HEAD` is empty).
+        let cached_head_out = run_git_sandboxed_checked(
+            git_bin,
+            ctx,
+            &[
+                "diff",
+                "--cached",
+                "--text",
+                "--no-ext-diff",
+                "--no-color",
+                "HEAD",
+            ],
+            timeout,
+            runner,
+            cancel.clone(),
+            "git diff --cached HEAD",
+        )
+        .await?;
+        scan_diff_for_forbidden_trailers(&cached_head_out.stdout_lossy())?;
+
+        // Scan working tree vs index so unstaged trailers cannot hide when the
+        // index differs from HEAD.
+        let unstaged_out = run_git_sandboxed_checked(
+            git_bin,
+            ctx,
+            &["diff", "--text", "--no-ext-diff", "--no-color"],
+            timeout,
+            runner,
+            cancel.clone(),
+            "git diff unstaged",
+        )
+        .await?;
+        scan_diff_for_forbidden_trailers(&unstaged_out.stdout_lossy())?;
+
+        // Belt-and-suspenders: scan working tree vs HEAD as well.
         let diff_out = run_git_sandboxed_checked(
             git_bin,
             ctx,
