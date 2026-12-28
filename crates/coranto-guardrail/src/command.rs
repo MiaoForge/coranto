@@ -778,8 +778,14 @@ fn inspect_argv(
                 raw_display,
             );
         }
-        "awk" | "gawk" | "mawk" | "nawk" => {
-            return inspect_awk_operands(rest, canonical_worktree, resolved_cwd, raw_display);
+        // Programs can choose files or load modules independently of argv.
+        // Checking explicit paths cannot confine these interpreters.
+        "awk" | "gawk" | "mawk" | "nawk" | "sed" | "jq" | "yq" => {
+            return Err(forbidden(
+                raw_display,
+                &cmd_name,
+                "dynamic filter programs are not permitted",
+            ));
         }
         name if is_python_binary(name) => {
             inspect_python(rest, raw_display)?;
@@ -895,25 +901,7 @@ fn inspect_file_command_or_fallback(
             "--no-fail-fast",
             "--check",
         ]),
-        "make" | "gmake" => Some(&[
-            "--jobs",
-            "--keep-going",
-            "--silent",
-            "--dry-run",
-            "--no-print-directory",
-            "--print-directory",
-            "--version",
-            "--help",
-            "--output-sync",
-        ]),
         "date" => Some(&["--file", "--reference", "--date", "--utc", "--iso-8601"]),
-        "sed" => Some(&[
-            "--sandbox",
-            "--quiet",
-            "--silent",
-            "--expression",
-            "--regexp-extended",
-        ]),
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => Some(&[
             "--color",
             "--ignore-case",
@@ -982,8 +970,6 @@ fn inspect_file_command_or_fallback(
         ),
 
         "dd" => inspect_dd_command(args, canonical_worktree, resolved_cwd, raw_display),
-
-        "sed" => inspect_sed_operands(args, canonical_worktree, resolved_cwd, raw_display),
 
         "sort" => inspect_sort_operands(args, canonical_worktree, resolved_cwd, raw_display),
 
@@ -1080,20 +1066,29 @@ fn inspect_file_command_or_fallback(
             raw_display,
         ),
 
-        // Only jq-style filters can replace an inline expression with a file.
         "tr" => Ok(()), // Both sets are literals. Input and output use shell redirections.
-        "jq" | "yq" => inspect_filter_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
 
         "test" | "[" => inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
 
         // Build tools still require the launch sandbox. Do not silently
         // assign their operand policy to an arbitrary executable.
-        "cargo" | "make" | "gmake" | "cmake" | "ninja" | "meson" | "pytest" | "go"
+        "make" | "gmake" => inspect_make_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
+        "cargo" => {
+            if !matches!(
+                args.first().map(String::as_str),
+                Some("build" | "check" | "test" | "clippy" | "fmt" | "doc" | "bench"
+                    | "metadata" | "tree" | "--version" | "--help" | "-V" | "-h")
+            ) {
+                return Err(forbidden(raw_display, cmd_name, "unsupported Cargo subcommand"));
+            }
+            inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display)
+        }
+        "cmake" | "ninja" | "meson" | "pytest" | "go"
         | "npm" | "pnpm" | "yarn" | "rustfmt" | "clippy-driver" | "clang-format"
         | "clang-tidy" | "rustdoc" | "c++" | "ccache" | "ctest" | "gradle" | "mvn"
-        | "qemu-system-riscv64" | "qemu-system-riscv32" | "qemu-system-x86_64"
-        | "qemu-system-aarch64" | "qemu-system-arm" | "qemu-riscv64" =>
-            inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
+        => inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
+        "qemu-system-riscv64" | "qemu-system-riscv32" | "qemu-system-x86_64"
+        | "qemu-system-aarch64" | "qemu-system-arm" => inspect_qemu_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
         name if is_response_file_tool(name) =>
             inspect_fallback_operands(name, args, canonical_worktree, resolved_cwd, raw_display),
         _ => {
@@ -1102,6 +1097,86 @@ fn inspect_file_command_or_fallback(
             Err(forbidden(raw_display, cmd_name, "no command policy for this executable"))
         }
     }
+}
+
+fn inspect_make_operands(
+    cmd_name: &str,
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    // Only plain targets and scheduling/display options. Assignments
+    // and makefile selection change the program being evaluated.
+    for arg in args {
+        let jobs = arg
+            .strip_prefix("-j")
+            .or_else(|| arg.strip_prefix("--jobs="));
+        if matches!(
+            arg.as_str(),
+            "-j" | "-k"
+                | "-s"
+                | "-n"
+                | "--jobs"
+                | "--keep-going"
+                | "--silent"
+                | "--dry-run"
+                | "--no-print-directory"
+                | "--print-directory"
+                | "--version"
+                | "--help"
+                | "--output-sync"
+        ) || jobs.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        if arg.starts_with('-')
+            || arg.is_empty()
+            || !arg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-/+".contains(&b))
+        {
+            return Err(forbidden(
+                raw_display,
+                cmd_name,
+                "expected a plain make target or supported option",
+            ));
+        }
+        validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
+    }
+    Ok(())
+}
+
+fn inspect_qemu_operands(
+    cmd_name: &str,
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let mut options = args.iter();
+    while let Some(arg) = options.next() {
+        match arg.as_str() {
+            "-nographic" | "-no-reboot" | "-no-shutdown" | "-version" => {}
+            "-kernel" | "-initrd" | "-dtb" => {
+                let path = options
+                    .next()
+                    .filter(|p| !p.is_empty() && !p.starts_with('-') && !p.contains([':', ',']))
+                    .ok_or_else(|| {
+                        forbidden(raw_display, cmd_name, "expected a local image path")
+                    })?;
+                validate_read_path(path, canonical_worktree, resolved_cwd, raw_display)?;
+            }
+            _ => {
+                return Err(forbidden(
+                    raw_display,
+                    cmd_name,
+                    "unsupported QEMU argument",
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 fn inspect_date_operands(
@@ -1678,358 +1753,6 @@ fn inspect_dd_command(
     Ok(())
 }
 
-fn inspect_sed_operands(
-    args: &[String],
-    canonical_worktree: &Path,
-    resolved_cwd: &Path,
-    raw_display: &str,
-) -> Result<(), GuardrailViolation> {
-    let mut in_place = false;
-    let mut sandbox = false;
-    let mut exprs: Vec<String> = Vec::new();
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut after_ddash = false;
-    let mut i = 0usize;
-
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_ddash && arg == "--" {
-            after_ddash = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash && arg == "--sandbox" {
-            sandbox = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash && arg.starts_with("--in-place") {
-            in_place = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash && (arg == "-f" || arg == "--file" || arg.starts_with("--file=")) {
-            return Err(forbidden(
-                raw_display,
-                "sed -f/--file",
-                "executing unchecked sed script files via -f/--file is forbidden for agents",
-            ));
-        }
-        if !after_ddash && (arg == "-e" || arg == "--expression") {
-            let Some(expr) = args.get(i + 1) else {
-                return Err(GuardrailViolation::InvalidCommand {
-                    command: raw_display.to_owned(),
-                    reason: format!("sed `{arg}` requires an expression argument"),
-                });
-            };
-            exprs.push(expr.clone());
-            i += 2;
-            continue;
-        }
-        if !after_ddash {
-            if let Some(expr) = arg.strip_prefix("--expression=") {
-                exprs.push(expr.to_owned());
-                i += 1;
-                continue;
-            }
-        }
-        if !after_ddash && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
-            for (pos, ch) in chars {
-                match ch {
-                    'i' => in_place = true,
-                    'f' => {
-                        return Err(forbidden(
-                            raw_display,
-                            "sed -f",
-                            "executing unchecked sed script files via -f is forbidden for agents",
-                        ));
-                    }
-                    'e' => {
-                        let inline = &arg[1 + pos + ch.len_utf8()..];
-                        if !inline.is_empty() {
-                            exprs.push(inline.to_owned());
-                        } else {
-                            let Some(expr) = args.get(i + 1) else {
-                                return Err(GuardrailViolation::InvalidCommand {
-                                    command: raw_display.to_owned(),
-                                    reason: "sed `-e` requires an expression argument".to_owned(),
-                                });
-                            };
-                            exprs.push(expr.clone());
-                            i += 1;
-                        }
-                        break;
-                    }
-                    'n' | 'E' | 'r' | 's' | 'u' | 'z' | 'b' => {}
-                    _ => return Err(forbidden(raw_display, "sed", "unsupported short option")),
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if !after_ddash && arg.starts_with("--") {
-            i += 1;
-            continue;
-        }
-        positionals.push(arg.as_str());
-        i += 1;
-    }
-
-    let has_expr = !exprs.is_empty();
-    let files = if has_expr {
-        &positionals[..]
-    } else if let Some((prog, rest_files)) = positionals.split_first() {
-        exprs.push((*prog).to_owned());
-        rest_files
-    } else {
-        &[]
-    };
-
-    if !sandbox {
-        for expr in &exprs {
-            validate_sed_program(expr, raw_display)?;
-        }
-    }
-
-    for file in files {
-        if in_place {
-            let _ = validate_write_path(file, canonical_worktree, resolved_cwd, raw_display)?;
-        } else {
-            let _ = validate_read_path(file, canonical_worktree, resolved_cwd, raw_display)?;
-        }
-    }
-    Ok(())
-}
-
-/// Strictly validates a `sed` program string, rejecting shell execution (`e`),
-/// file read/write commands (`r`, `R`, `w`, `W`), and substitution `e`/`w`/`W`
-/// flags (including after addresses, braces, semicolons, newlines, or `!`).
-fn validate_sed_program(program: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
-    let chars: Vec<char> = program.chars().collect();
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        // Skip whitespace, separators, and grouping braces.
-        while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\r' | '\n' | ';' | '{' | '}') {
-            i += 1;
-        }
-        if i >= chars.len() {
-            break;
-        }
-        // Comment runs until newline.
-        if chars[i] == '#' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Skip up to two optional addresses separated by `,`.
-        i = skip_sed_address(&chars, i, raw_display)?;
-        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
-            i += 1;
-        }
-        if i < chars.len() && chars[i] == ',' {
-            i += 1;
-            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
-                i += 1;
-            }
-            i = skip_sed_address(&chars, i, raw_display)?;
-            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
-                i += 1;
-            }
-        }
-        // Skip optional negation `!` and whitespace.
-        while i < chars.len() && matches!(chars[i], '!' | ' ' | '\t') {
-            i += 1;
-        }
-        if i >= chars.len() {
-            break;
-        }
-
-        let cmd = chars[i];
-        i += 1;
-        match cmd {
-            '{' | '}' | ';' | '\n' => continue,
-            'e' | 'r' | 'R' | 'w' | 'W' => {
-                return Err(forbidden(
-                    raw_display,
-                    &format!("sed `{cmd}`"),
-                    &format!(
-                        "sed command `{cmd}` (shell execution or file I/O) is forbidden for agents"
-                    ),
-                ));
-            }
-            's' => {
-                i = validate_sed_subst(&chars, i, raw_display)?;
-            }
-            'y' => {
-                i = validate_sed_translit(&chars, i, raw_display)?;
-            }
-            'a' | 'i' | 'c' => {
-                while i < chars.len() {
-                    if chars[i] == '\\' && chars.get(i + 1) == Some(&'\n') {
-                        i += 2;
-                        continue;
-                    }
-                    if chars[i] == '\n' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            ':' | 'b' | 't' | 'T' => {
-                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
-                    i += 1;
-                }
-            }
-            _ => {
-                while i < chars.len() && !matches!(chars[i], ';' | '\n' | '}') {
-                    i += 1;
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn skip_sed_address(
-    chars: &[char],
-    mut i: usize,
-    raw_display: &str,
-) -> Result<usize, GuardrailViolation> {
-    if i >= chars.len() {
-        return Ok(i);
-    }
-    match chars[i] {
-        '$' => {
-            i += 1;
-        }
-        '0'..='9' => {
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < chars.len() && matches!(chars[i], '~' | '+') {
-                i += 1;
-                while i < chars.len() && chars[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-        }
-        '/' => {
-            i = scan_sed_delimited(chars, i + 1, '/', true, raw_display)?;
-        }
-        '\\' if i + 1 < chars.len() => {
-            let delim = chars[i + 1];
-            i = scan_sed_delimited(chars, i + 2, delim, true, raw_display)?;
-        }
-        _ => {}
-    }
-    Ok(i)
-}
-
-fn validate_sed_subst(
-    chars: &[char],
-    i: usize,
-    raw_display: &str,
-) -> Result<usize, GuardrailViolation> {
-    let Some(&delim) = chars.get(i) else {
-        return Err(GuardrailViolation::InvalidCommand {
-            command: raw_display.to_owned(),
-            reason: "unterminated sed substitution command".to_owned(),
-        });
-    };
-    if matches!(delim, '\n' | '\\') {
-        return Err(GuardrailViolation::InvalidCommand {
-            command: raw_display.to_owned(),
-            reason: "unsupported delimiter in sed substitution command".to_owned(),
-        });
-    }
-    let after_pat = scan_sed_delimited(chars, i + 1, delim, true, raw_display)?;
-    let mut j = scan_sed_delimited(chars, after_pat, delim, false, raw_display)?;
-    while j < chars.len() && !matches!(chars[j], ';' | '\n' | '}') {
-        let f = chars[j];
-        if matches!(f, 'e' | 'w' | 'W') {
-            return Err(forbidden(
-                raw_display,
-                &format!("sed s///{f}"),
-                &format!(
-                    "sed substitution flag `{f}` (shell execution or file write) is forbidden for agents"
-                ),
-            ));
-        }
-        j += 1;
-    }
-    Ok(j)
-}
-
-fn validate_sed_translit(
-    chars: &[char],
-    i: usize,
-    raw_display: &str,
-) -> Result<usize, GuardrailViolation> {
-    let Some(&delim) = chars.get(i) else {
-        return Err(GuardrailViolation::InvalidCommand {
-            command: raw_display.to_owned(),
-            reason: "unterminated sed transliteration command".to_owned(),
-        });
-    };
-    if matches!(delim, '\n' | '\\') {
-        return Err(GuardrailViolation::InvalidCommand {
-            command: raw_display.to_owned(),
-            reason: "unsupported delimiter in sed transliteration command".to_owned(),
-        });
-    }
-    let after_src = scan_sed_delimited(chars, i + 1, delim, false, raw_display)?;
-    scan_sed_delimited(chars, after_src, delim, false, raw_display)
-}
-
-fn scan_sed_delimited(
-    chars: &[char],
-    mut i: usize,
-    delim: char,
-    track_brackets: bool,
-    raw_display: &str,
-) -> Result<usize, GuardrailViolation> {
-    let mut in_bracket = false;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if track_brackets {
-            if !in_bracket && ch == '[' {
-                in_bracket = true;
-                i += 1;
-                if chars.get(i) == Some(&'^') {
-                    i += 1;
-                }
-                if chars.get(i) == Some(&']') {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_bracket && ch == ']' {
-                in_bracket = false;
-                i += 1;
-                continue;
-            }
-        }
-        if !in_bracket && ch == delim {
-            return Ok(i + 1);
-        }
-        i += 1;
-    }
-    Err(GuardrailViolation::InvalidCommand {
-        command: raw_display.to_owned(),
-        reason: "unterminated delimited section in sed program".to_owned(),
-    })
-}
-
 fn inspect_sort_operands(
     args: &[String],
     canonical_worktree: &Path,
@@ -2573,123 +2296,6 @@ fn inspect_script_file_operands(
             let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
         } else {
             let _ = validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-fn inspect_awk_operands(
-    args: &[String],
-    canonical_worktree: &Path,
-    resolved_cwd: &Path,
-    raw_display: &str,
-) -> Result<(), GuardrailViolation> {
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut after_ddash = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_ddash && arg == "--" {
-            after_ddash = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash && matches!(arg.as_str(), "-F" | "-v" | "--field-separator" | "--assign") {
-            i += 2;
-            continue;
-        }
-        if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
-            if !arg.starts_with("-F") && !arg.starts_with("-v") {
-                return Err(forbidden(
-                    raw_display,
-                    "awk",
-                    "only field separators and variable assignments are supported",
-                ));
-            }
-            i += 1;
-            continue;
-        }
-        positionals.push(arg.as_str());
-        i += 1;
-    }
-    if let Some((prog, files)) = positionals.split_first() {
-        validate_awk_program(prog, raw_display)?;
-        for file in files {
-            let _ = validate_read_path(file, canonical_worktree, resolved_cwd, raw_display)?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_awk_program(program: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
-    let chars: Vec<char> = program.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '#' {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '"' {
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\\' {
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == '"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if ch == '@' {
-            let start = i + 1;
-            let mut end = start;
-            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
-                end += 1;
-            }
-            let directive: String = chars[start..end].iter().collect();
-            let lower = directive.to_ascii_lowercase();
-            if matches!(lower.as_str(), "load" | "include") {
-                return Err(forbidden(
-                    raw_display,
-                    &format!("awk @{lower}"),
-                    &format!("awk directive `@{lower}` is forbidden for agents"),
-                ));
-            }
-            i = end;
-            continue;
-        }
-        if ch == '|' || ch == '>' {
-            return Err(forbidden(
-                raw_display,
-                &format!("awk `{ch}`"),
-                "awk pipe and output file redirections are forbidden for agents",
-            ));
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            let start = i;
-            let mut end = start;
-            while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
-                end += 1;
-            }
-            let ident: String = chars[start..end].iter().collect();
-            let lower = ident.to_ascii_lowercase();
-            if matches!(lower.as_str(), "system" | "getline" | "close" | "fflush") {
-                return Err(forbidden(
-                    raw_display,
-                    &format!("awk {lower}"),
-                    &format!("awk I/O or execution primitive `{lower}` is forbidden for agents"),
-                ));
-            }
-            i = end;
-            continue;
         }
         i += 1;
     }
@@ -3339,6 +2945,13 @@ fn inspect_read_operands(
                         "following symlinks during directory/file traversal is forbidden for agents",
                     ));
                 }
+                if cmd_name == "diff"
+                    && !short_val_flags.contains(&ch)
+                    && ch != 'X'
+                    && !"abcdeiNpqrsutwByZ".contains(ch)
+                {
+                    return Err(forbidden(raw_display, cmd_name, "unsupported diff option"));
+                }
                 if cmd_name == "diff" && ch == 'r' && !diff_has_no_dereference {
                     return Err(forbidden(
                         raw_display,
@@ -3707,95 +3320,6 @@ fn inspect_newline_conv_operands(
         }
         let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
         i += 1;
-    }
-    Ok(())
-}
-
-fn inspect_filter_operands(
-    cmd: &str,
-    args: &[String],
-    canonical_worktree: &Path,
-    resolved_cwd: &Path,
-    raw_display: &str,
-) -> Result<(), GuardrailViolation> {
-    let invalid = || forbidden(raw_display, cmd, "unsupported or incomplete filter option");
-    let read = |path: &str| {
-        if path.is_empty() {
-            return Err(invalid());
-        }
-        validate_read_path(path, canonical_worktree, resolved_cwd, raw_display).map(|_| ())
-    };
-    // A file filter replaces the inline expression. Decide which positional
-    // arguments are files only after accounting for every option and its values.
-    let mut file_filter = false;
-    let mut positional = Vec::new();
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        match arg {
-            "--" => {
-                positional.extend(args);
-                break;
-            }
-            "-" => positional.push(arg),
-            "--from-file" | "--library-path" => {
-                file_filter |= arg == "--from-file";
-                read(args.next().ok_or_else(invalid)?)?;
-            }
-            "--argfile" | "--slurpfile" | "--rawfile" | "--arg" | "--argjson" if cmd == "jq" => {
-                args.next().ok_or_else(invalid)?;
-                let value = args.next().ok_or_else(invalid)?;
-                if arg.ends_with("file") {
-                    read(value)?;
-                }
-            }
-            "--indent" if cmd == "jq" => {
-                args.next().ok_or_else(invalid)?;
-            }
-            "--null-input"
-            | "--raw-input"
-            | "--slurp"
-            | "--compact-output"
-            | "--raw-output"
-            | "--raw-output0"
-            | "--join-output"
-            | "--ascii-output"
-            | "--sort-keys"
-            | "--color-output"
-            | "--monochrome-output"
-            | "--tab"
-            | "--unbuffered"
-            | "--stream"
-            | "--stream-errors"
-            | "--seq"
-            | "--exit-status"
-            | "--args"
-            | "--jsonargs"
-                if cmd == "jq" => {}
-            _ if arg.starts_with("--") => return Err(invalid()),
-            _ if arg.starts_with('-') => {
-                for (offset, flag) in arg[1..].char_indices() {
-                    match flag {
-                        'f' | 'L' => {
-                            file_filter |= flag == 'f';
-                            let tail = &arg[offset + 2..];
-                            let path = if tail.is_empty() {
-                                args.next().ok_or_else(invalid)?
-                            } else {
-                                tail
-                            };
-                            read(path)?;
-                            break;
-                        }
-                        'n' | 'R' | 's' | 'c' | 'r' | 'j' | 'a' | 'S' | 'C' | 'M' | 'e' => {}
-                        _ => return Err(invalid()),
-                    }
-                }
-            }
-            _ => positional.push(arg),
-        }
-    }
-    for path in positional.into_iter().skip(usize::from(!file_filter)) {
-        read(path)?;
     }
     Ok(())
 }

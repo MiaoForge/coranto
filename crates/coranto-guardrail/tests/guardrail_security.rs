@@ -501,11 +501,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "make -j4",
         "rg foo src/",
         "find src -type f",
-        "sed -n '1,10p' README.md",
-        "sed 's/foo/bar/g' README.md",
-        "sed -i 's/foo/bar/' tmp.txt",
-        "sed --sandbox -n '1,5p' README.md",
-        "awk '{print $1}' README.md",
         "tar -cf archive.tar README.md",
         "tar -tf payload.tar",
         "git diff --output=diff.patch HEAD",
@@ -533,7 +528,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "grep -r foo .",
         "rg foo .",
         "diff -r --no-dereference a b",
-        "awk '{ print $1 }' file.txt",
         "cd src && git status",
     ];
     for cmd in safe_cases {
@@ -602,6 +596,7 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
     }
 
     let direct_argv_sed_awk_denied = [
+        vec!["sed", "-i", "s/a/b/", ".git"],
         vec!["sed", "-e", "e git push", "README.md"],
         vec!["sed", "s/.*/git push/e", "README.md"],
         vec!["sed", "-n", "w .git", "README.md"],
@@ -767,7 +762,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["dd", "if=/etc/passwd", "of=out"],
         vec!["dd", "if=/dev/null", "of=.git"],
         vec!["tee", ".git"],
-        vec!["sed", "-i", "s/a/b/", ".git"],
         vec!["ls", "/etc"],
         vec!["grep", "root", "/etc/passwd"],
         vec!["head", "/etc/passwd"],
@@ -889,6 +883,12 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "find . -delete",
         "find -L . -type f",
         // Codex PR #50 P1 finding (round 5): sed program validation & awk hardening
+        "sed -n '1,10p' README.md",
+        "sed 's/foo/bar/g' README.md",
+        "sed -i 's/foo/bar/' tmp.txt",
+        "sed --sandbox -n '1,5p' README.md",
+        "awk '{print $1}' README.md",
+        "sed -i 's/a/b/' .git",
         "sed -e 'e git push' README.md",
         "sed 's/.*/git push/e' README.md",
         "sed -n 'w .git' README.md",
@@ -1028,7 +1028,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "dd if=/etc/passwd of=out".to_owned(),
         "dd if=/dev/null of=.git".to_owned(),
         "tee .git".to_owned(),
-        "sed -i 's/a/b/' .git".to_owned(),
         "ls /etc".to_owned(),
         "grep root /etc/passwd".to_owned(),
         "head /etc/passwd".to_owned(),
@@ -2276,11 +2275,11 @@ fn filter_options_preserve_file_roles_in_shell_and_argv() {
     let engine = PermissionPolicyEngine::new(&wt).expect("policy");
     for (cmd, allowed) in [
         ("jq -nf ../outside/secret.txt", false),
-        ("jq -rnf src/lib.rs input", true),
+        ("jq -rnf src/lib.rs input", false),
         ("jq -f../outside/secret.txt", false),
         ("jq -nf src/lib.rs ../outside/secret.txt", false),
         ("jq -L ../outside .", false),
-        ("jq -Lsrc . input", true),
+        ("jq -Lsrc . input", false),
         ("jq --library-path ../outside .", false),
         ("jq --from-file ../outside/secret.txt", false),
         ("jq --argfile data ../outside/secret.txt .", false),
@@ -2288,7 +2287,7 @@ fn filter_options_preserve_file_roles_in_shell_and_argv() {
         ("jq --rawfile data ../outside/secret.txt .", false),
         (
             "jq --rawfile data src/lib.rs --arg name value -cr . input",
-            true,
+            false,
         ),
         ("jq --unknown .", false),
         ("jq -nf", false),
@@ -2311,7 +2310,7 @@ fn filter_options_preserve_file_roles_in_shell_and_argv() {
         ("diff -iXsrc/lib.rs input output", true),
         ("grep -nf", false),
         ("grep --file=src/lib.rs input", true),
-        ("jq --library-path src --from-file src/lib.rs input", true),
+        ("jq --library-path src --from-file src/lib.rs input", false),
         ("tr -ds a b", true),
     ] {
         for invocation in [
@@ -2374,6 +2373,20 @@ fn gate1_requires_exact_git_and_build_options() {
         ("cargo test --workspace -- --nocapture", true),
         ("make --eval=x", false),
         ("make --jobs=2", true),
+        ("make -j4 all", true),
+        ("make -f local.mk", false),
+        ("gmake -Iinclude", false),
+        ("make --include-dir=src", false),
+        ("make -C src", false),
+        ("make SHELL=sh", false),
+        ("cargo build --config=local.toml", false),
+        ("cargo build --manifest-path=Cargo.toml", false),
+        ("cargo build --target-dir=out", false),
+        ("cargo unknown", false),
+        ("qemu-system-riscv64 -kernel ../outside/secret", false),
+        ("qemu-system-arm -unknown", false),
+        ("diff -u a b", true),
+        ("diff -z a b", false),
         ("rg --unk needle", false),
         ("fd --unk needle", false),
     ] {
@@ -2388,6 +2401,43 @@ fn gate1_requires_exact_git_and_build_options() {
         ] {
             let decision = engine.evaluate(&PermissionRequest::Command(invocation));
             assert_eq!(decision.is_allowed(), allowed, "{command}: {decision:?}");
+        }
+    }
+}
+
+#[test]
+fn gate1_rejects_dynamic_filters_in_shell_and_argv() {
+    let (_tmp, wt, _) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    for (tool, program) in [
+        (
+            "awk",
+            r#"BEGIN { ARGV[1]="../outside/secret"; ARGC=2 } { print }"#,
+        ),
+        ("awk", "{ print $1 }"),
+        ("gawk", "{ print }"),
+        ("mawk", "{ print }"),
+        ("nawk", "{ print }"),
+        ("sed", "1,10p"),
+        ("sed", "s/foo/bar/g"),
+        ("jq", r#"include "helpers"; ."#),
+        ("jq", r#"import "helpers" as h; ."#),
+        ("yq", "."),
+    ] {
+        for invocation in [
+            CommandInvocation::from_shell(format!("{tool} '{program}'"), wt.clone()),
+            CommandInvocation::from_argv(vec![tool.to_owned(), program.to_owned()], wt.clone()),
+        ] {
+            let decision = engine.evaluate(&PermissionRequest::Command(invocation));
+            assert!(
+                matches!(
+                    decision,
+                    PermissionDecision::Deny {
+                        violation: GuardrailViolation::ForbiddenCommand { .. }
+                    }
+                ),
+                "{tool}: {decision:?}"
+            );
         }
     }
 }
