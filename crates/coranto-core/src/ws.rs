@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::build::{BuildLogStream, VerificationRunStatus, VerificationStepStatus};
 use crate::domain::{ItemRole, TriageState};
 use crate::inbox::SyncStatus;
 
@@ -84,6 +85,32 @@ pub enum WsServerEvent {
         error: Option<String>,
         #[ts(type = "number")]
         synced_at: i64,
+    },
+    BuildRunUpdated {
+        run_id: String,
+        item_id: String,
+        repo_id: String,
+        recipe_name: String,
+        status: VerificationRunStatus,
+        summary_text: String,
+        tested_by_eligible: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        invalidation_reason: Option<String>,
+        #[ts(type = "number")]
+        updated_at: i64,
+    },
+    BuildStepLog {
+        run_id: String,
+        item_id: String,
+        #[ts(type = "number")]
+        step_index: u32,
+        step_id: String,
+        status: VerificationStepStatus,
+        stream: BuildLogStream,
+        chunk: String,
+        #[ts(type = "number")]
+        timestamp: i64,
     },
     Error {
         code: String,

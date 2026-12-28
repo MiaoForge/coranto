@@ -4,6 +4,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::build::{BuildRecipeKind, BuildRecipeStepDto};
 use crate::domain::{FileLineRef, ItemRole, ProtocolKind, TriageState};
 
 /// Inbox view filter matching the left icon rail (`全部信箱 / 待我评审 / 我提交的`).
@@ -643,13 +644,16 @@ pub struct ExportRoleOverrideDto {
     pub updated_at: i64,
 }
 
-/// Extensible build recipe slot reserved for M2.1b in JSON exports.
+/// Build recipe entry included in JSON exports with sensitive env values redacted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ExportBuildRecipeDto {
     pub id: String,
     pub repo_id: String,
     pub name: String,
+    pub kind: BuildRecipeKind,
     pub command: String,
+    pub steps: Vec<BuildRecipeStepDto>,
+    pub enabled: bool,
 }
 
 /// Deterministic local state JSON backup returned by `GET /api/v1/export`.

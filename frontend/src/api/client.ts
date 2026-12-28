@@ -1,5 +1,8 @@
 import type {
+  BuildRecipeDto,
+  BuildRunListResponse,
   ContextExpandDirection,
+  CreateBuildRecipeRequest,
   CreateRepositoryRequest,
   CreateSessionRequest,
   CreateSubscriptionRequest,
@@ -14,20 +17,29 @@ import type {
   ItemDiffResponse,
   ItemDiscussionResponse,
   PinnedRepoTilesResponse,
+  PrepareWorktreeRequest,
   RangeDiffResponse,
   RepositoryDto,
   SessionInfo,
   SetFileViewedRequest,
   SetFileViewedResponse,
+  StartBuildRequest,
   StateExportDto,
   SubscriptionDto,
   SyncRunResultDto,
   TriageActionRequest,
   TriageMutationResponse,
+  UpdateBuildRecipeRequest,
   UpdateRepositoryRequest,
   UpdateSubscriptionRequest,
+  VerificationRunDto,
+  WorktreeDto,
+  WorktreeListResponse,
 } from "../generated";
 import {
+  decodeBuildRecipe,
+  decodeBuildRecipeList,
+  decodeBuildRunListResponse,
   decodeDaemonHealth,
   decodeDaemonInfo,
   decodeDiffContextResponse,
@@ -46,6 +58,9 @@ import {
   decodeSubscriptionList,
   decodeSyncRunResult,
   decodeTriageMutationResponse,
+  decodeVerificationRun,
+  decodeWorktree,
+  decodeWorktreeListResponse,
   isApiErrorBody,
 } from "./decoders";
 
@@ -513,6 +528,94 @@ export class CorantoApiClient {
 
   exportState(): Promise<StateExportDto> {
     return this.requestJson("GET", "/export", decodeStateExport);
+  }
+
+  listRecipes(repoId: string): Promise<BuildRecipeDto[]> {
+    return this.requestJson(
+      "GET",
+      `/repos/${encodeURIComponent(repoId)}/recipes`,
+      decodeBuildRecipeList,
+    );
+  }
+
+  createRecipe(
+    repoId: string,
+    payload: CreateBuildRecipeRequest,
+  ): Promise<BuildRecipeDto> {
+    return this.requestJson(
+      "POST",
+      `/repos/${encodeURIComponent(repoId)}/recipes`,
+      decodeBuildRecipe,
+      payload,
+    );
+  }
+
+  updateRecipe(
+    recipeId: string,
+    payload: UpdateBuildRecipeRequest,
+  ): Promise<BuildRecipeDto> {
+    return this.requestJson(
+      "PATCH",
+      `/recipes/${encodeURIComponent(recipeId)}`,
+      decodeBuildRecipe,
+      payload,
+    );
+  }
+
+  deleteRecipe(recipeId: string): Promise<void> {
+    return this.requestVoid("DELETE", `/recipes/${encodeURIComponent(recipeId)}`);
+  }
+
+  listItemBuilds(itemId: string): Promise<BuildRunListResponse> {
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/builds`,
+      decodeBuildRunListResponse,
+    );
+  }
+
+  startBuild(
+    itemId: string,
+    payload: StartBuildRequest,
+  ): Promise<VerificationRunDto> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/builds`,
+      decodeVerificationRun,
+      payload,
+    );
+  }
+
+  getBuildRun(runId: string): Promise<VerificationRunDto> {
+    return this.requestJson(
+      "GET",
+      `/builds/${encodeURIComponent(runId)}`,
+      decodeVerificationRun,
+    );
+  }
+
+  cancelBuild(runId: string): Promise<VerificationRunDto> {
+    return this.requestJson(
+      "POST",
+      `/builds/${encodeURIComponent(runId)}/cancel`,
+      decodeVerificationRun,
+    );
+  }
+
+  listWorktrees(): Promise<WorktreeListResponse> {
+    return this.requestJson("GET", "/worktrees", decodeWorktreeListResponse);
+  }
+
+  prepareWorktree(
+    itemId: string,
+    payload: PrepareWorktreeRequest = {},
+  ): Promise<WorktreeDto> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/worktree`,
+      decodeWorktree,
+      payload,
+    );
   }
 }
 

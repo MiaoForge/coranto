@@ -4,15 +4,18 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::Json;
 use coranto_core::{
-    AuditEventKind, AuthorChecklistEntryDto, AuthorFeedbackChecklistDto, AuthorFeedbackKind,
-    CreateRepositoryRequest, CreateSubscriptionRequest, ExportDraftDto, ExportRepositoryDto,
-    ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto, ExportViewedFileDto,
-    FileLineRef, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView,
-    ItemDetailResponse, ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse,
-    ProtocolKind, RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind,
-    SyncRunResultDto, TriageAction, TriageActionRequest, TriageMutationResponse, TriageState,
-    UpdateItemRoleRequest, UpdateRepositoryRequest, UpdateSubscriptionRequest, WsServerEvent,
+    format_recipe_command_summary, is_sensitive_cli_flag, redact_cli_arg_secrets,
+    redact_recipe_env, AuditEventKind, AuthorChecklistEntryDto, AuthorFeedbackChecklistDto,
+    AuthorFeedbackKind, BuildRecipeStepDto, CreateRepositoryRequest, CreateSubscriptionRequest,
+    ExportBuildRecipeDto, ExportDraftDto, ExportRepositoryDto, ExportRoleOverrideDto,
+    ExportSubscriptionDto, ExportTriageOverrideDto, ExportViewedFileDto, FileLineRef,
+    InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView, ItemDetailResponse,
+    ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse, ProtocolKind,
+    RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto,
+    TriageAction, TriageActionRequest, TriageMutationResponse, TriageState, UpdateItemRoleRequest,
+    UpdateRepositoryRequest, UpdateSubscriptionRequest, WsServerEvent, REDACTED_VALUE,
 };
+use coranto_db::build::list_all_build_recipes_tx;
 use coranto_db::inbox::{
     delete_repository_tx, delete_subscription_tx, get_inbox_item_summary_tx, get_subscription_tx,
     insert_repository_tx, insert_subscription_tx, list_all_drafts_tx, list_all_subscriptions_tx,
@@ -1180,6 +1183,12 @@ pub async fn delete_repo_handler(
             format!("repository `{repo_id}` not found"),
         ));
     }
+    if state.builds.has_active_for_repo(&repo_id) {
+        return Err(HttpError::conflict(
+            "repo_has_active_build",
+            format!("refusing to delete repository `{repo_id}` while a build is running"),
+        ));
+    }
     if repo_has_local_user_state_tx(&mut tx, &repo_id)
         .await
         .map_err(map_db_error)?
@@ -1187,7 +1196,7 @@ pub async fn delete_repo_handler(
         return Err(HttpError::conflict(
             "repo_has_local_state",
             format!(
-                "refusing to delete repository `{repo_id}` because items have drafts, viewed states, or triage overrides"
+                "refusing to delete repository `{repo_id}` because it has drafts, viewed states, triage overrides, build recipes, or verification runs"
             ),
         ));
     }
@@ -1595,6 +1604,58 @@ pub async fn export_state_handler(
         })
         .collect();
 
+    let raw_recipes = list_all_build_recipes_tx(&mut tx)
+        .await
+        .map_err(map_db_error)?;
+    let mut build_recipes = Vec::with_capacity(raw_recipes.len());
+    for recipe in raw_recipes {
+        let parsed_steps: Vec<BuildRecipeStepDto> = serde_json::from_str(&recipe.steps_json)
+            .map_err(|err| {
+                HttpError::internal(
+                    "invalid_recipe_steps",
+                    format!("corrupt recipe steps_json: {err}"),
+                )
+            })?;
+        let redacted_steps: Vec<BuildRecipeStepDto> = parsed_steps
+            .into_iter()
+            .map(|step| {
+                let mut redacted_args = Vec::with_capacity(step.args.len());
+                let mut redact_next = false;
+                for arg in step.args {
+                    if redact_next {
+                        redacted_args.push(REDACTED_VALUE.to_owned());
+                        redact_next = false;
+                        continue;
+                    }
+                    let cleaned = redact_cli_arg_secrets(&redact_sensitive_url_parts(&arg));
+                    if arg.starts_with('-') && !arg.contains('=') && is_sensitive_cli_flag(&arg) {
+                        redact_next = true;
+                    }
+                    redacted_args.push(cleaned);
+                }
+                BuildRecipeStepDto {
+                    id: step.id,
+                    name: step.name,
+                    program: redact_sensitive_url_parts(&step.program),
+                    args: redacted_args,
+                    env: redact_recipe_env(&step.env),
+                    timeout_secs: step.timeout_secs,
+                    continue_on_error: step.continue_on_error,
+                }
+            })
+            .collect();
+        let command = format_recipe_command_summary(&redacted_steps);
+        build_recipes.push(ExportBuildRecipeDto {
+            id: recipe.id,
+            repo_id: recipe.repo_id,
+            name: recipe.name,
+            kind: recipe.kind,
+            command,
+            steps: redacted_steps,
+            enabled: recipe.enabled,
+        });
+    }
+
     tx.commit()
         .await
         .map_err(|e| map_db_error(DbError::from(e)))?;
@@ -1607,6 +1668,6 @@ pub async fn export_state_handler(
         viewed_files,
         triage_overrides,
         role_overrides,
-        build_recipes: Vec::new(),
+        build_recipes,
     }))
 }

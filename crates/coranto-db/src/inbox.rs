@@ -199,8 +199,9 @@ pub async fn update_repository_tx(
     Ok(res.rows_affected())
 }
 
-/// Returns `true` if any item in `repo_id` carries local user state (`drafts`,
-/// `file_viewed_states`, non-default triage overrides, or human role overrides).
+/// Returns `true` if `repo_id` carries local user state (`drafts`,
+/// `file_viewed_states`, non-default triage overrides, human role overrides,
+/// `build_recipes`, or `verification_runs`).
 pub async fn repo_has_local_user_state_tx(
     tx: &mut Transaction<'_, Sqlite>,
     repo_id: &str,
@@ -222,6 +223,10 @@ pub async fn repo_has_local_user_state_tx(
                 AND a.event_type = 'role_changed'
             )
           )
+        UNION ALL
+        SELECT 1 FROM build_recipes br WHERE br.repo_id = ?1
+        UNION ALL
+        SELECT 1 FROM verification_runs vr WHERE vr.repo_id = ?1
         LIMIT 1
         "#,
     )

@@ -5,6 +5,7 @@ use std::time::Duration;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 
+pub mod build;
 pub mod error;
 pub mod inbox;
 pub mod models;
@@ -15,9 +16,10 @@ pub mod worktree;
 pub use error::DbError;
 pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow};
 pub use models::{
-    AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
-    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
-    RepositoryRecord, SearchHit, SubscriptionRecord, WorktreeRecord,
+    AuditLogRecord, BuildRecipeRecord, DraftRecord, FileViewedStateRecord, ItemRecord,
+    MailMessageRecord, NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord,
+    PrDiffRecord, PrRecord, RepositoryRecord, SearchHit, SubscriptionRecord, VerificationRunRecord,
+    VerificationRunStepRecord, WorktreeRecord,
 };
 pub use search::sanitize_fts_query;
 pub use store::{sha256_bytes_hex, sha256_hex};
@@ -280,6 +282,41 @@ impl Database {
         item_id: &str,
     ) -> Result<Option<WorktreeRecord>, DbError> {
         worktree::get_worktree_by_item(&self.pool, item_id).await
+    }
+
+    pub async fn get_build_recipe(
+        &self,
+        recipe_id: &str,
+    ) -> Result<Option<BuildRecipeRecord>, DbError> {
+        build::get_build_recipe(&self.pool, recipe_id).await
+    }
+
+    pub async fn list_build_recipes_for_repo(
+        &self,
+        repo_id: &str,
+    ) -> Result<Vec<BuildRecipeRecord>, DbError> {
+        build::list_build_recipes_for_repo(&self.pool, repo_id).await
+    }
+
+    pub async fn get_verification_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<VerificationRunRecord>, DbError> {
+        build::get_verification_run(&self.pool, run_id).await
+    }
+
+    pub async fn list_verification_runs_for_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<VerificationRunRecord>, DbError> {
+        build::list_verification_runs_for_item(&self.pool, item_id).await
+    }
+
+    pub async fn list_verification_run_steps(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<VerificationRunStepRecord>, DbError> {
+        build::list_verification_run_steps(&self.pool, run_id).await
     }
 
     pub async fn save_draft_with_audit(

@@ -3,6 +3,11 @@ import type {
   AuthorChecklistEntryDto,
   AuthorFeedbackChecklistDto,
   AuthorFeedbackKind,
+  BuildLogStream,
+  BuildRecipeDto,
+  BuildRecipeKind,
+  BuildRecipeStepDto,
+  BuildRunListResponse,
   DaemonHealth,
   DaemonInfo,
   DiffContextLineDto,
@@ -47,6 +52,15 @@ import type {
   TriageMutationResponse,
   TriageState,
   UnavailableReason,
+  VerificationRunDto,
+  VerificationRunStatus,
+  VerificationRunStepDto,
+  VerificationSource,
+  VerificationStepStatus,
+  WorktreeDiskSummaryDto,
+  WorktreeDto,
+  WorktreeListResponse,
+  WorktreeStatus,
   WsServerEvent,
 } from "../generated";
 
@@ -800,13 +814,262 @@ function decodeExportRoleOverride(value: unknown, label: string): ExportRoleOver
   };
 }
 
+function decodeBuildRecipeKind(value: unknown, label: string): BuildRecipeKind {
+  if (
+    value === "build" ||
+    value === "test" ||
+    value === "qemu" ||
+    value === "lit" ||
+    value === "twister" ||
+    value === "custom"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid BuildRecipeKind at ${label}`);
+}
+
+function decodeVerificationRunStatus(
+  value: unknown,
+  label: string,
+): VerificationRunStatus {
+  if (
+    value === "running" ||
+    value === "passed" ||
+    value === "failed" ||
+    value === "cancelled" ||
+    value === "error"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid VerificationRunStatus at ${label}`);
+}
+
+function decodeVerificationStepStatus(
+  value: unknown,
+  label: string,
+): VerificationStepStatus {
+  if (
+    value === "pending" ||
+    value === "running" ||
+    value === "passed" ||
+    value === "failed" ||
+    value === "cancelled" ||
+    value === "skipped" ||
+    value === "error"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid VerificationStepStatus at ${label}`);
+}
+
+function decodeVerificationSource(
+  value: unknown,
+  label: string,
+): VerificationSource {
+  if (value === "daemon_recipe_runner" || value === "agent_mcp_note") {
+    return value;
+  }
+  throw new Error(`Invalid VerificationSource at ${label}`);
+}
+
+function decodeBuildLogStream(value: unknown, label: string): BuildLogStream {
+  if (value === "stdout" || value === "stderr") {
+    return value;
+  }
+  throw new Error(`Invalid BuildLogStream at ${label}`);
+}
+
+function decodeWorktreeStatus(value: unknown, label: string): WorktreeStatus {
+  if (
+    value === "preparing" ||
+    value === "ready" ||
+    value === "error" ||
+    value === "removing"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid WorktreeStatus at ${label}`);
+}
+
+function decodeStringRecord(
+  value: unknown,
+  label: string,
+): Record<string, string> {
+  const obj = asRecord(value, label);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (typeof v !== "string") {
+      throw new Error(`Expected string at ${label}.${k}`);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+function decodeBuildRecipeStep(
+  value: unknown,
+  label: string,
+): BuildRecipeStepDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    name: reqString(obj, "name", label),
+    program: reqString(obj, "program", label),
+    args: reqArray(obj.args, `${label}.args`, (item, itemLabel) => {
+      if (typeof item !== "string") {
+        throw new Error(`Expected string at ${itemLabel}`);
+      }
+      return item;
+    }),
+    env: decodeStringRecord(obj.env ?? {}, `${label}.env`),
+    timeout_secs: reqNumber(obj, "timeout_secs", label),
+    continue_on_error: reqBoolean(obj, "continue_on_error", label),
+  };
+}
+
+export function decodeBuildRecipe(
+  value: unknown,
+  label = "BuildRecipeDto",
+): BuildRecipeDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    name: reqString(obj, "name", label),
+    kind: decodeBuildRecipeKind(obj.kind, `${label}.kind`),
+    steps: reqArray(obj.steps, `${label}.steps`, decodeBuildRecipeStep),
+    enabled: reqBoolean(obj, "enabled", label),
+    created_at: reqNumber(obj, "created_at", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+export function decodeBuildRecipeList(value: unknown): BuildRecipeDto[] {
+  return reqArray(value, "BuildRecipeDto[]", decodeBuildRecipe);
+}
+
+function decodeVerificationRunStep(
+  value: unknown,
+  label: string,
+): VerificationRunStepDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    run_id: reqString(obj, "run_id", label),
+    step_index: reqNumber(obj, "step_index", label),
+    step_id: reqString(obj, "step_id", label),
+    name: reqString(obj, "name", label),
+    program: reqString(obj, "program", label),
+    args: reqArray(obj.args, `${label}.args`, (item, itemLabel) => {
+      if (typeof item !== "string") {
+        throw new Error(`Expected string at ${itemLabel}`);
+      }
+      return item;
+    }),
+    status: decodeVerificationStepStatus(obj.status, `${label}.status`),
+    exit_code: optNumber(obj, "exit_code", label),
+    duration_ms: reqNumber(obj, "duration_ms", label),
+    stdout: reqString(obj, "stdout", label),
+    stderr: reqString(obj, "stderr", label),
+    started_at: optNumber(obj, "started_at", label),
+    completed_at: optNumber(obj, "completed_at", label),
+  };
+}
+
+export function decodeVerificationRun(
+  value: unknown,
+  label = "VerificationRunDto",
+): VerificationRunDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    item_id: reqString(obj, "item_id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    recipe_id: optString(obj, "recipe_id", label),
+    recipe_name: reqString(obj, "recipe_name", label),
+    worktree_id: optString(obj, "worktree_id", label),
+    worktree_path: reqString(obj, "worktree_path", label),
+    revision: reqString(obj, "revision", label),
+    git_head_sha: reqString(obj, "git_head_sha", label),
+    worktree_tree_digest: reqString(obj, "worktree_tree_digest", label),
+    post_tree_digest: optString(obj, "post_tree_digest", label),
+    worktree_mutated_during_run:
+      obj.worktree_mutated_during_run === undefined
+        ? false
+        : reqBoolean(obj, "worktree_mutated_during_run", label),
+    current_tree_digest: optString(obj, "current_tree_digest", label),
+    status: decodeVerificationRunStatus(obj.status, `${label}.status`),
+    source: decodeVerificationSource(obj.source, `${label}.source`),
+    started_at: reqNumber(obj, "started_at", label),
+    completed_at: optNumber(obj, "completed_at", label),
+    summary_text: reqString(obj, "summary_text", label),
+    failure_attribution: optString(obj, "failure_attribution", label),
+    tested_by_eligible: reqBoolean(obj, "tested_by_eligible", label),
+    invalidation_reason: optString(obj, "invalidation_reason", label),
+    steps: reqArray(obj.steps, `${label}.steps`, decodeVerificationRunStep),
+  };
+}
+
+export function decodeBuildRunListResponse(value: unknown): BuildRunListResponse {
+  const obj = asRecord(value, "BuildRunListResponse");
+  return {
+    runs: reqArray(obj.runs, "BuildRunListResponse.runs", decodeVerificationRun),
+  };
+}
+
+export function decodeWorktree(
+  value: unknown,
+  label = "WorktreeDto",
+): WorktreeDto {
+  const obj = asRecord(value, label);
+  return {
+    id: reqString(obj, "id", label),
+    item_id: reqString(obj, "item_id", label),
+    repo_id: reqString(obj, "repo_id", label),
+    path: reqString(obj, "path", label),
+    base_commit: reqString(obj, "base_commit", label),
+    applied_revision: reqString(obj, "applied_revision", label),
+    status: decodeWorktreeStatus(obj.status, `${label}.status`),
+    disk_bytes: reqNumber(obj, "disk_bytes", label),
+    active_leases: reqNumber(obj, "active_leases", label),
+    last_used_at: reqNumber(obj, "last_used_at", label),
+    created_at: reqNumber(obj, "created_at", label),
+    updated_at: reqNumber(obj, "updated_at", label),
+  };
+}
+
+function decodeWorktreeDiskSummary(
+  value: unknown,
+  label: string,
+): WorktreeDiskSummaryDto {
+  const obj = asRecord(value, label);
+  return {
+    worktree_count: reqNumber(obj, "worktree_count", label),
+    total_disk_bytes: reqNumber(obj, "total_disk_bytes", label),
+  };
+}
+
+export function decodeWorktreeListResponse(value: unknown): WorktreeListResponse {
+  const obj = asRecord(value, "WorktreeListResponse");
+  return {
+    worktrees: reqArray(obj.worktrees, "WorktreeListResponse.worktrees", decodeWorktree),
+    disk_summary: decodeWorktreeDiskSummary(
+      obj.disk_summary,
+      "WorktreeListResponse.disk_summary",
+    ),
+  };
+}
+
 function decodeExportBuildRecipe(value: unknown, label: string): ExportBuildRecipeDto {
   const obj = asRecord(value, label);
   return {
     id: reqString(obj, "id", label),
     repo_id: reqString(obj, "repo_id", label),
     name: reqString(obj, "name", label),
+    kind: decodeBuildRecipeKind(obj.kind, `${label}.kind`),
     command: reqString(obj, "command", label),
+    steps: reqArray(obj.steps, `${label}.steps`, decodeBuildRecipeStep),
+    enabled: reqBoolean(obj, "enabled", label),
   };
 }
 
@@ -968,6 +1231,64 @@ export function decodeWsServerEvent(value: unknown): WsServerEvent | null {
             ),
             error: optString(payload, "error", "sync_completed.payload"),
             synced_at: reqNumber(payload, "synced_at", "sync_completed.payload"),
+          },
+        };
+      case "build_run_updated":
+        return {
+          type,
+          payload: {
+            run_id: reqString(payload, "run_id", "build_run_updated.payload"),
+            item_id: reqString(payload, "item_id", "build_run_updated.payload"),
+            repo_id: reqString(payload, "repo_id", "build_run_updated.payload"),
+            recipe_name: reqString(
+              payload,
+              "recipe_name",
+              "build_run_updated.payload",
+            ),
+            status: decodeVerificationRunStatus(
+              payload.status,
+              "build_run_updated.payload.status",
+            ),
+            summary_text: reqString(
+              payload,
+              "summary_text",
+              "build_run_updated.payload",
+            ),
+            tested_by_eligible: reqBoolean(
+              payload,
+              "tested_by_eligible",
+              "build_run_updated.payload",
+            ),
+            invalidation_reason: optString(
+              payload,
+              "invalidation_reason",
+              "build_run_updated.payload",
+            ),
+            updated_at: reqNumber(
+              payload,
+              "updated_at",
+              "build_run_updated.payload",
+            ),
+          },
+        };
+      case "build_step_log":
+        return {
+          type,
+          payload: {
+            run_id: reqString(payload, "run_id", "build_step_log.payload"),
+            item_id: reqString(payload, "item_id", "build_step_log.payload"),
+            step_index: reqNumber(payload, "step_index", "build_step_log.payload"),
+            step_id: reqString(payload, "step_id", "build_step_log.payload"),
+            status: decodeVerificationStepStatus(
+              payload.status,
+              "build_step_log.payload.status",
+            ),
+            stream: decodeBuildLogStream(
+              payload.stream,
+              "build_step_log.payload.stream",
+            ),
+            chunk: reqString(payload, "chunk", "build_step_log.payload"),
+            timestamp: reqNumber(payload, "timestamp", "build_step_log.payload"),
           },
         };
       case "error":

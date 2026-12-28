@@ -12,6 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use coranto_approval::ApprovalTokenStore;
+use coranto_build::ActiveBuildRegistry;
 use coranto_cli::CliRunner;
 use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
@@ -40,6 +41,11 @@ use crate::handlers::{
     mutate_triage_handler, require_mutation_auth, require_session, sync_repo_handler,
     sync_subscription_handler, update_item_role_handler, update_repo_handler,
     update_subscription_handler,
+};
+use crate::handlers_build::{
+    build_registry, cancel_build_handler, create_recipe_handler, delete_recipe_handler,
+    get_build_run_handler, list_item_builds_handler, list_recipes_handler, start_build_handler,
+    update_recipe_handler, BuildTaskTracker,
 };
 use crate::handlers_diff::{
     get_diff_context_handler, get_item_diff_handler, get_range_diff_handler,
@@ -79,6 +85,8 @@ pub struct AppState {
     pub sync: SyncManager,
     pub worktrees: WorktreeManager,
     pub pty_manager: PtyManager,
+    pub builds: ActiveBuildRegistry,
+    pub build_tasks: BuildTaskTracker,
 }
 
 /// Handle to a running `corantod` HTTP/WS server instance.
@@ -92,6 +100,7 @@ pub struct DaemonHandle {
     pty_manager: PtyManager,
     db: Database,
     worktrees: WorktreeManager,
+    build_tasks: BuildTaskTracker,
     server_task: JoinHandle<Result<(), std::io::Error>>,
 }
 
@@ -142,6 +151,7 @@ impl DaemonHandle {
         self.shutdown.cancel();
         self.pty_manager.shutdown().await;
         self.cli_runner.shutdown().await;
+        self.build_tasks.wait_all().await;
         let server_res = match self.server_task.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => Err(DaemonError::Io(err)),
@@ -231,6 +241,9 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         ActiveWorktreeLeases::new(),
     );
 
+    let builds = build_registry();
+    let build_tasks = BuildTaskTracker::new();
+
     let state = AppState {
         bind_addr: local_addr,
         allowed_bind_ip,
@@ -250,6 +263,8 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sync,
         worktrees: worktrees.clone(),
         pty_manager: pty_manager.clone(),
+        builds,
+        build_tasks: build_tasks.clone(),
     };
 
     let router = build_router(state);
@@ -269,6 +284,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         pty_manager,
         db,
         worktrees,
+        build_tasks,
         server_task,
     })
 }
@@ -354,6 +370,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/repos/:repo_id/sync", post(sync_repo_handler))
         .route(
+            "/repos/:repo_id/recipes",
+            get(list_recipes_handler).post(create_recipe_handler),
+        )
+        .route(
+            "/recipes/:recipe_id",
+            patch(update_recipe_handler).delete(delete_recipe_handler),
+        )
+        .route(
             "/subscriptions",
             get(list_subscriptions_handler).post(create_subscription_handler),
         )
@@ -383,6 +407,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/items/:item_id/range-diff", get(get_range_diff_handler))
         .route("/items/:item_id/viewed", put(set_file_viewed_handler))
         .route("/items/:item_id/worktree", post(prepare_worktree_handler))
+        .route(
+            "/items/:item_id/builds",
+            get(list_item_builds_handler).post(start_build_handler),
+        )
+        .route("/builds/:run_id", get(get_build_run_handler))
+        .route("/builds/:run_id/cancel", post(cancel_build_handler))
         .route("/worktrees", get(list_worktrees_handler))
         .route("/worktrees/:worktree_id", delete(delete_worktree_handler))
         .route("/outbound/dry-run", post(outbound_dry_run_handler))

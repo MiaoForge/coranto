@@ -1,4 +1,7 @@
-use coranto_core::{AuditEventKind, ItemRole, ProtocolKind, TriageState, WorktreeStatus};
+use coranto_core::{
+    AuditEventKind, BuildRecipeKind, ItemRole, ProtocolKind, TriageState, VerificationRunStatus,
+    VerificationSource, VerificationStepStatus, WorktreeStatus,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryRecord {
@@ -205,4 +208,56 @@ pub struct WorktreeRecord {
     pub last_used_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildRecipeRecord {
+    pub id: String,
+    pub repo_id: String,
+    pub name: String,
+    pub kind: BuildRecipeKind,
+    pub steps_json: String,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationRunRecord {
+    pub id: String,
+    pub item_id: String,
+    pub repo_id: String,
+    pub recipe_id: Option<String>,
+    pub recipe_name: String,
+    pub worktree_id: Option<String>,
+    pub worktree_path: String,
+    pub revision: String,
+    pub git_head_sha: String,
+    pub worktree_tree_digest: String,
+    pub post_tree_digest: Option<String>,
+    pub worktree_mutated_during_run: bool,
+    pub status: VerificationRunStatus,
+    pub source: VerificationSource,
+    pub started_at: i64,
+    pub completed_at: Option<i64>,
+    pub summary_text: String,
+    pub failure_attribution: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationRunStepRecord {
+    pub id: String,
+    pub run_id: String,
+    pub step_index: i64,
+    pub step_id: String,
+    pub name: String,
+    pub program: String,
+    pub args_json: String,
+    pub status: VerificationStepStatus,
+    pub exit_code: Option<i32>,
+    pub duration_ms: i64,
+    pub stdout_log: String,
+    pub stderr_log: String,
+    pub started_at: Option<i64>,
+    pub completed_at: Option<i64>,
 }

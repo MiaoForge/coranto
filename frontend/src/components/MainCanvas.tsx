@@ -4,15 +4,18 @@ import {
   PanelLeft,
   RefreshCw,
   Reply,
-  Terminal,
   X,
 } from "lucide-react";
 import type {
+  BuildRecipeDto,
+  CreateBuildRecipeRequest,
   InboxItemSummaryDto,
   ItemDetailResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
   NavigationTargetDto,
+  VerificationRunDto,
+  WorktreeDto,
 } from "../generated";
 import {
   WORKSPACE_TABS,
@@ -20,9 +23,11 @@ import {
   type ReplyTarget,
   useUiStore,
 } from "../store/uiStore";
+import { BuildTab } from "./BuildTab";
 import { DiffTab } from "./DiffTab";
 import { DiscussionTab } from "./DiscussionTab";
 import { EmbeddedTerminal } from "./EmbeddedTerminal";
+import { VerificationStrip } from "./VerificationStrip";
 
 interface MainCanvasProps {
   selectedItem: InboxItemSummaryDto | null;
@@ -30,17 +35,31 @@ interface MainCanvasProps {
   discussion: ItemDiscussionResponse | null;
   diff: ItemDiffResponse | null;
   navigationTargets: ReadonlyArray<NavigationTargetDto>;
+  recipes: ReadonlyArray<BuildRecipeDto>;
+  buildRuns: ReadonlyArray<VerificationRunDto>;
+  worktree: WorktreeDto | null;
   isDetailLoading: boolean;
   isDiscussionLoading: boolean;
   isDiffLoading: boolean;
+  isBuildsLoading: boolean;
+  isStartingBuild: boolean;
+  isCancellingBuild: boolean;
+  isPreparingWorktree: boolean;
   discussionError: string | null;
   diffError: string | null;
+  buildError: string | null;
   isSyncing: boolean;
   syncIsError: boolean;
   onRefresh: () => void;
   onJumpToCode: (anchor: CodeAnchor) => void;
   onReplyToFloor: (target: ReplyTarget) => void;
   onToggleViewed: (revision: string, filePath: string, viewed: boolean) => void;
+  onPrepareWorktree: () => void;
+  onStartBuild: (recipeId: string) => void;
+  onCancelBuild: (runId: string) => void;
+  onCreateRecipe: (payload: CreateBuildRecipeRequest) => Promise<void>;
+  onDeleteRecipe: (recipeId: string) => Promise<void>;
+  onAttachBuildToReply: (text: string, label: string) => void;
 }
 
 function roleLabel(role: InboxItemSummaryDto["role"]): string {
@@ -83,30 +102,53 @@ export function MainCanvas({
   discussion,
   diff,
   navigationTargets,
+  recipes,
+  buildRuns,
+  worktree,
   isDetailLoading,
   isDiscussionLoading,
   isDiffLoading,
+  isBuildsLoading,
+  isStartingBuild,
+  isCancellingBuild,
+  isPreparingWorktree,
   discussionError,
   diffError,
+  buildError,
   isSyncing,
   syncIsError,
   onRefresh,
   onJumpToCode,
   onReplyToFloor,
   onToggleViewed,
+  onPrepareWorktree,
+  onStartBuild,
+  onCancelBuild,
+  onCreateRecipe,
+  onDeleteRecipe,
+  onAttachBuildToReply,
 }: MainCanvasProps) {
   const activeTab = useUiStore((s) => s.activeTab);
   const pendingCodeJump = useUiStore((s) => s.pendingCodeJump);
   const codeJumpNotice = useUiStore((s) => s.codeJumpNotice);
+  const pendingBuildStepJump = useUiStore((s) => s.pendingBuildStepJump);
+  const replyDraftAttachments = useUiStore((s) => s.replyDraftAttachments);
   const replyTarget = useUiStore((s) => s.replyTarget);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const clearPendingCodeJump = useUiStore((s) => s.clearPendingCodeJump);
   const setCodeJumpNotice = useUiStore((s) => s.setCodeJumpNotice);
+  const jumpToBuildStep = useUiStore((s) => s.jumpToBuildStep);
+  const clearPendingBuildStepJump = useUiStore((s) => s.clearPendingBuildStepJump);
+  const clearReplyDraftAttachments = useUiStore((s) => s.clearReplyDraftAttachments);
   const clearReplyTarget = useUiStore((s) => s.clearReplyTarget);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const syncMessage = useUiStore((s) => s.syncMessage);
 
+  const latestBuildRun = buildRuns[0] ?? null;
+  const currentReplyAttachments = selectedItem
+    ? replyDraftAttachments[selectedItem.id] ?? []
+    : [];
   const activeJump =
     selectedItem && pendingCodeJump?.anchor.itemId === selectedItem.id
       ? pendingCodeJump
@@ -274,6 +316,14 @@ export function MainCanvas({
                     </>
                   )}
                 </div>
+
+                {activeTab !== "build" && (
+                  <VerificationStrip
+                    latestRun={latestBuildRun}
+                    onJumpToStep={jumpToBuildStep}
+                    onOpenBuildTab={() => setActiveTab("build")}
+                  />
+                )}
               </div>
 
               {activeTab === "thread" && (
@@ -393,6 +443,36 @@ export function MainCanvas({
                     </dl>
                   )}
 
+                  {currentReplyAttachments.length > 0 && (
+                    <div
+                      data-testid="reply-draft-attachments"
+                      className="rounded-[8px] bg-white border border-black/[0.08] p-4 space-y-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[12px]">
+                        <span className="font-semibold text-[#1D1D1F]">
+                          已附加的验证记录草稿（未自动发送）
+                        </span>
+                        <button
+                          type="button"
+                          className="text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
+                          onClick={() =>
+                            clearReplyDraftAttachments(selectedItem.id)
+                          }
+                        >
+                          清除附件
+                        </button>
+                      </div>
+                      {currentReplyAttachments.map((block, idx) => (
+                        <pre
+                          key={idx}
+                          className="rounded-[6px] bg-[#F7F7F9] border border-black/[0.05] px-3 py-2 font-mono-code text-[11.5px] text-[#1D1D1F] whitespace-pre-wrap break-words"
+                        >
+                          {block}
+                        </pre>
+                      ))}
+                    </div>
+                  )}
+
                   <p className="text-[13px] text-[#6E6E73] leading-[1.6]">
                     {selectedItem.protocol === "mailing_list"
                       ? "Mailing List 72 列纯文本原位引述邮件编辑器与 Dry-run 校验将在 M1.7 接入。"
@@ -403,15 +483,26 @@ export function MainCanvas({
 
               {activeTab === "build" && (
                 <div className="space-y-4">
-                  <section className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] p-6">
-                    <div className="flex items-center gap-2 text-[14px] font-semibold text-[#1D1D1F]">
-                      <Terminal className="w-4 h-4 text-[#6E6E73]" />
-                      <span>构建与隔离 Worktree（M2.1b 占位）</span>
-                    </div>
-                    <p className="mt-2 text-[13px] text-[#6E6E73] leading-[1.6]">
-                      隔离 Worktree 生命周期与编译 / QEMU 验证流水线将在 M2.1b 阶段接入；下方可一键展开内嵌人类调试终端。
-                    </p>
-                  </section>
+                  <BuildTab
+                    itemId={selectedItem.id}
+                    repoId={selectedItem.repo_id}
+                    recipes={recipes}
+                    runs={buildRuns}
+                    worktree={worktree}
+                    pendingJump={pendingBuildStepJump}
+                    isLoading={isBuildsLoading}
+                    isStarting={isStartingBuild}
+                    isCancelling={isCancellingBuild}
+                    isPreparingWorktree={isPreparingWorktree}
+                    errorMessage={buildError}
+                    onClearPendingJump={clearPendingBuildStepJump}
+                    onPrepareWorktree={onPrepareWorktree}
+                    onStartBuild={onStartBuild}
+                    onCancelBuild={onCancelBuild}
+                    onCreateRecipe={onCreateRecipe}
+                    onDeleteRecipe={onDeleteRecipe}
+                    onAttachToReplyDraft={onAttachBuildToReply}
+                  />
                   <EmbeddedTerminal />
                 </div>
               )}

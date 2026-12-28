@@ -53,6 +53,12 @@ export interface PendingExplicitNav {
   nonce: number;
 }
 
+export interface PendingBuildStepJump {
+  runId: string;
+  stepIndex: number;
+  nonce: number;
+}
+
 /**
  * Returns items in the exact visual order rendered by `QueueDrawer` so `j`/`k`
  * keyboard navigation always matches what the user sees on screen.
@@ -94,6 +100,8 @@ export interface UiState {
   fileTreeCollapsed: boolean;
   pendingCodeJump: PendingCodeJump | null;
   codeJumpNotice: string | null;
+  pendingBuildStepJump: PendingBuildStepJump | null;
+  replyDraftAttachments: Record<string, string[]>;
   replyTarget: ReplyTarget | null;
   drawerCollapsed: boolean;
   commandPaletteOpen: boolean;
@@ -126,6 +134,10 @@ export interface UiState {
   jumpToCodeAnchor: (anchor: CodeAnchor) => void;
   clearPendingCodeJump: () => void;
   setCodeJumpNotice: (notice: string | null) => void;
+  jumpToBuildStep: (runId: string, stepIndex: number) => void;
+  clearPendingBuildStepJump: () => void;
+  appendReplyDraftAttachment: (itemId: string, text: string) => void;
+  clearReplyDraftAttachments: (itemId: string) => void;
   setReplyTarget: (target: ReplyTarget | null) => void;
   clearReplyTarget: () => void;
   setDrawerCollapsed: (collapsed: boolean) => void;
@@ -158,6 +170,8 @@ export const useUiStore = create<UiState>((set) => ({
   fileTreeCollapsed: false,
   pendingCodeJump: null,
   codeJumpNotice: null,
+  pendingBuildStepJump: null,
+  replyDraftAttachments: {},
   replyTarget: null,
   drawerCollapsed: false,
   commandPaletteOpen: false,
@@ -197,6 +211,7 @@ export const useUiStore = create<UiState>((set) => ({
             pendingExplicitNav: null,
             pendingCodeJump: null,
             codeJumpNotice: null,
+            pendingBuildStepJump: null,
             replyTarget: null,
           },
     ),
@@ -233,6 +248,7 @@ export const useUiStore = create<UiState>((set) => ({
       pendingExplicitNav: null,
       pendingCodeJump: null,
       codeJumpNotice: null,
+      pendingBuildStepJump: null,
       replyTarget: null,
     }),
   setActiveTab: (tab) => set({ activeTab: tab }),
@@ -260,6 +276,33 @@ export const useUiStore = create<UiState>((set) => ({
   },
   clearPendingCodeJump: () => set({ pendingCodeJump: null }),
   setCodeJumpNotice: (notice) => set({ codeJumpNotice: notice }),
+  jumpToBuildStep: (runId, stepIndex) => {
+    const nonce = nextJumpNonce++;
+    set({
+      pendingBuildStepJump: { runId, stepIndex, nonce },
+      activeTab: "build",
+    });
+  },
+  clearPendingBuildStepJump: () => set({ pendingBuildStepJump: null }),
+  appendReplyDraftAttachment: (itemId, text) =>
+    set((state) => {
+      const existing = state.replyDraftAttachments[itemId] ?? [];
+      if (existing.includes(text)) {
+        return state;
+      }
+      return {
+        replyDraftAttachments: {
+          ...state.replyDraftAttachments,
+          [itemId]: [...existing, text],
+        },
+      };
+    }),
+  clearReplyDraftAttachments: (itemId) =>
+    set((state) => {
+      const next = { ...state.replyDraftAttachments };
+      delete next[itemId];
+      return { replyDraftAttachments: next };
+    }),
   setReplyTarget: (target) => set({ replyTarget: target }),
   clearReplyTarget: () => set({ replyTarget: null }),
   setDrawerCollapsed: (collapsed) => set({ drawerCollapsed: collapsed }),
