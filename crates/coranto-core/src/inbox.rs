@@ -392,6 +392,25 @@ pub struct AuthorFeedbackChecklistDto {
     pub feedback_comment_count: u32,
 }
 
+/// Ordered patch or diff-file target used by `[` / `]` keyboard navigation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct NavigationTargetDto {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub patch_index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub file_path: Option<String>,
+}
+
 /// Unified item detail returned by `GET /api/v1/items/:item_id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ItemDetailResponse {
@@ -423,6 +442,8 @@ pub struct ItemDetailResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub author_checklist: Option<AuthorFeedbackChecklistDto>,
+    #[serde(default)]
+    pub navigation_targets: Vec<NavigationTargetDto>,
 }
 
 /// Request payload for `POST /api/v1/items/:item_id/triage`.

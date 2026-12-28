@@ -484,6 +484,12 @@ async fn auth_flow_session_cookie_and_csrf_guards() {
 
     // Protected endpoints reject unauthenticated callers.
     assert_eq!(
+        send_http(addr, "GET", "/api/v1/auth/session", &[], None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
         send_http(addr, "GET", "/api/v1/info", &[], None)
             .await
             .status,
@@ -531,6 +537,35 @@ async fn auth_flow_session_cookie_and_csrf_guards() {
 
     // Valid bootstrap exchange.
     let (cookie, session) = create_session(addr, &host, &origin).await;
+
+    // Session hydration endpoint returns the paired CSRF token for a valid cookie.
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/auth/session",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let hydrated: SessionInfo = serde_json::from_str(&res.body).expect("SessionInfo json");
+    assert_eq!(hydrated.csrf_token, session.csrf_token);
+    assert_eq!(hydrated.expires_at_unix_secs, session.expires_at_unix_secs);
+
+    // Mismatched Origin on GET /api/v1/auth/session is still rejected by host_origin_guard.
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/auth/session",
+        &[
+            ("Host", &host),
+            ("Origin", "http://localhost:9999"),
+            ("Cookie", &cookie),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, 403);
 
     // Authenticated info endpoint succeeds.
     let res = send_http(addr, "GET", "/api/v1/info", &[("Cookie", &cookie)], None).await;

@@ -1,0 +1,570 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { apiClient } from "../api/client";
+import type {
+  InboxItemSummaryDto,
+  PinnedRepoTileDto,
+  RepositoryDto,
+} from "../generated";
+import { useUiStore } from "../store/uiStore";
+
+const SAMPLE_REPOS: RepositoryDto[] = [
+  {
+    id: "repo-linux",
+    slug: "linux-riscv",
+    display_name: "Linux",
+    protocol: "mailing_list",
+    pinned_slot: 0,
+    created_at: 100,
+    updated_at: 100,
+  },
+  {
+    id: "repo-llvm",
+    slug: "llvm/llvm-project",
+    display_name: "LLVM",
+    protocol: "github_pr",
+    pinned_slot: 1,
+    created_at: 100,
+    updated_at: 100,
+  },
+];
+
+const SAMPLE_TILES: PinnedRepoTileDto[] = [
+  {
+    slot: 0,
+    repo_id: "repo-linux",
+    slug: "linux-riscv",
+    display_name: "Linux",
+    protocol: "mailing_list",
+    to_review_count: 1,
+    authored_count: 0,
+    active_count: 2,
+    snoozed_count: 0,
+    archived_count: 0,
+    muted_count: 0,
+    failing_checks_count: 0,
+    sync_status: "idle",
+  },
+  {
+    slot: 1,
+    repo_id: "repo-llvm",
+    slug: "llvm/llvm-project",
+    display_name: "LLVM",
+    protocol: "github_pr",
+    to_review_count: 1,
+    authored_count: 0,
+    active_count: 1,
+    snoozed_count: 0,
+    archived_count: 0,
+    muted_count: 0,
+    failing_checks_count: 0,
+    sync_status: "idle",
+  },
+];
+
+const SAMPLE_ITEMS: InboxItemSummaryDto[] = [
+  {
+    id: "item-watch",
+    repo_id: "repo-linux",
+    repo_slug: "linux-riscv",
+    repo_display_name: "Linux",
+    protocol: "mailing_list",
+    external_id: "series:watch",
+    role: "watching",
+    title: "riscv: watched cleanup patch",
+    author_name: "Linus",
+    latest_revision: "v1",
+    status: "open",
+    triage_state: "snoozed",
+    snooze_until: 1, // Expired snooze: must NOT render "稍后" badge!
+    message_or_comment_count: 1,
+    created_at: 100,
+    updated_at: 1100,
+  },
+  {
+    id: "item-1",
+    repo_id: "repo-linux",
+    repo_slug: "linux-riscv",
+    repo_display_name: "Linux",
+    protocol: "mailing_list",
+    external_id: "series:tlbflush",
+    role: "to_review",
+    title: "riscv: simplify tlbflush range handling",
+    author_name: "Ada",
+    author_email: "ada@example.org",
+    latest_revision: "v3",
+    status: "open",
+    triage_state: "inbox",
+    message_or_comment_count: 3,
+    created_at: 100,
+    updated_at: 1000,
+  },
+  {
+    id: "item-2",
+    repo_id: "repo-llvm",
+    repo_slug: "llvm/llvm-project",
+    repo_display_name: "LLVM",
+    protocol: "github_pr",
+    external_id: "pr:42",
+    role: "to_review",
+    title: "RISCV: tighten vector tail masking",
+    author_name: "Grace",
+    latest_revision: "abcdef123456",
+    status: "open",
+    triage_state: "inbox",
+    ci_summary: "passing",
+    message_or_comment_count: 2,
+    created_at: 100,
+    updated_at: 900,
+  },
+];
+
+class MockWebSocket {
+  static readonly OPEN = 1;
+  readyState = MockWebSocket.OPEN;
+  addEventListener() {}
+  send() {}
+  close() {}
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function installFetchMock(options?: {
+  startUnauthenticated?: boolean;
+  sessionStatus?: number;
+  hasMoreFirstPage?: boolean;
+  syncFailed?: boolean;
+}) {
+  let authed = !(options?.startUnauthenticated ?? false);
+  let activeCsrf = "hydrated-csrf";
+  const inboxCalls: string[] = [];
+  const triageCalls: Array<{ url: string; csrf: string | null; body: unknown }> = [];
+  const syncCalls: string[] = [];
+
+  const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    const method = init?.method ?? "GET";
+
+    if (url === "/api/v1/auth/session" && method === "GET") {
+      if (options?.sessionStatus && options.sessionStatus >= 500) {
+        return jsonResponse({ code: "internal", message: "daemon error" }, options.sessionStatus);
+      }
+      if (!authed) {
+        return jsonResponse({ code: "unauthorized", message: "login required" }, 401);
+      }
+      return jsonResponse({
+        csrf_token: activeCsrf,
+        expires_at_unix_secs: 9999999999,
+      });
+    }
+
+    if (url === "/api/v1/auth/session" && method === "POST") {
+      authed = true;
+      activeCsrf = "test-csrf";
+      return jsonResponse({
+        csrf_token: activeCsrf,
+        expires_at_unix_secs: 9999999999,
+      });
+    }
+
+    if (!authed) {
+      return jsonResponse({ code: "unauthorized", message: "login required" }, 401);
+    }
+
+    if (url === "/api/v1/repos/pinned") {
+      return jsonResponse({ tiles: SAMPLE_TILES });
+    }
+
+    if (url === "/api/v1/repos" && method === "GET") {
+      return jsonResponse(SAMPLE_REPOS);
+    }
+
+    if (url.startsWith("/api/v1/subscriptions") && method === "GET") {
+      return jsonResponse([]);
+    }
+
+    if (url.startsWith("/api/v1/inbox")) {
+      inboxCalls.push(url);
+      const parsed = new URL(url, "http://localhost");
+      const repoId = parsed.searchParams.get("repo_id");
+      const triage = parsed.searchParams.get("triage");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+
+      if (triage === "snoozed" || triage === "muted" || triage === "archived") {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          limit: 50,
+          offset,
+          has_more: false,
+        });
+      }
+
+      if (options?.hasMoreFirstPage) {
+        if (offset === 0) {
+          return jsonResponse({
+            items: [SAMPLE_ITEMS[1]!],
+            total: 2,
+            limit: 50,
+            offset: 0,
+            has_more: true,
+          });
+        }
+        return jsonResponse({
+          items: [SAMPLE_ITEMS[2]!],
+          total: 2,
+          limit: 50,
+          offset: 1,
+          has_more: false,
+        });
+      }
+
+      const filtered = repoId
+        ? SAMPLE_ITEMS.filter((i) => i.repo_id === repoId)
+        : SAMPLE_ITEMS;
+      return jsonResponse({
+        items: filtered,
+        total: filtered.length,
+        limit: 50,
+        offset,
+        has_more: false,
+      });
+    }
+
+    if (url.startsWith("/api/v1/items/") && url.endsWith("/triage") && method === "POST") {
+      const headers = new Headers(init?.headers);
+      triageCalls.push({
+        url,
+        csrf: headers.get("X-Coranto-Csrf"),
+        body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+      });
+      return jsonResponse({
+        item: { ...SAMPLE_ITEMS[1]!, triage_state: "archived" },
+      });
+    }
+
+    if (url.startsWith("/api/v1/items/")) {
+      const itemId = url.split("/").pop() ?? "item-1";
+      const item = SAMPLE_ITEMS.find((i) => i.id === itemId) ?? SAMPLE_ITEMS[1]!;
+      const navigation_targets =
+        item.id === "item-1"
+          ? [
+              {
+                id: "v2-1@e",
+                label: "[PATCH v2 1/2] first",
+                subtitle: "Patch 1",
+                patch_index: 1,
+                message_id: "v2-1@e",
+              },
+              {
+                id: "v2-2@e",
+                label: "[PATCH v2 2/2] second",
+                subtitle: "Patch 2",
+                patch_index: 2,
+                message_id: "v2-2@e",
+              },
+            ]
+          : item.id === "item-2"
+            ? [
+                {
+                  id: "src/a.rs",
+                  label: "src/a.rs",
+                  subtitle: "+1 -1",
+                  file_path: "src/a.rs",
+                },
+                {
+                  id: "src/b.rs",
+                  label: "src/b.rs",
+                  subtitle: "+2 -0",
+                  file_path: "src/b.rs",
+                },
+              ]
+            : [];
+      return jsonResponse({
+        item,
+        mail_message_count: item.id === "item-1" ? 5 : item.message_or_comment_count,
+        pr_comment_count: 0,
+        pr_check_count: 0,
+        navigation_targets,
+      });
+    }
+
+    if (url.endsWith("/sync") && method === "POST") {
+      syncCalls.push(url);
+      if (options?.syncFailed) {
+        return jsonResponse({
+          repo_id: "repo-linux",
+          status: "failed",
+          items_touched: 0,
+          records_processed: 0,
+          error: "gh rate limit exceeded",
+          synced_at: 2000,
+        });
+      }
+      return jsonResponse({
+        repo_id: "repo-linux",
+        status: "succeeded",
+        items_touched: 1,
+        records_processed: 4,
+        synced_at: 2000,
+      });
+    }
+
+    return jsonResponse({ code: "not_found", message: url }, 404);
+  });
+
+  return { mock, inboxCalls, triageCalls, syncCalls };
+}
+
+function renderApp() {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+    },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <App />
+    </QueryClientProvider>,
+  );
+}
+
+describe("Coranto frontend shell (M1.5a)", () => {
+  beforeEach(() => {
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    apiClient.setCsrfToken(null);
+    useUiStore.setState({
+      selectedView: "all",
+      triageFilter: "active",
+      showArchived: false,
+      selectedRepoId: null,
+      selectedItemId: null,
+      activePatchIndex: 0,
+      activeTab: "diff",
+      drawerCollapsed: false,
+      commandPaletteOpen: false,
+      shortcutsOpen: false,
+      settingsOpen: false,
+      publishPlaceholderOpen: false,
+      searchQuery: "",
+      toastMessage: null,
+      syncMessage: null,
+      wsConnected: false,
+      authenticated: false,
+      authPromptOpen: false,
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("hydrates CSRF on reload via GET /api/v1/auth/session and succeeds on triage mutations", async () => {
+    const user = userEvent.setup();
+    const { inboxCalls, triageCalls } = installFetchMock();
+    renderApp();
+
+    // First selected item follows visual order (`actionItems` before `watchingItems`).
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+    expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
+    expect(apiClient.getCsrfToken()).toBe("hydrated-csrf");
+
+    // Four tabs in exact order.
+    const tabNav = screen.getByRole("navigation", { name: "主工作区标签" });
+    const tabLabels = within(tabNav)
+      .getAllByRole("button")
+      .map((btn) => btn.textContent);
+    expect(tabLabels).toEqual(["讨论", "改动", "回信", "构建"]);
+
+    // Expired snooze item MUST NOT render the "稍后" badge.
+    const queue = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
+    const watchedOption = within(queue)
+      .getAllByRole("option")
+      .find((el) => el.textContent?.includes(SAMPLE_ITEMS[0]!.title));
+    expect(watchedOption).toBeDefined();
+    expect(within(watchedOption!).queryByTitle("已稍后处理")).not.toBeInTheDocument();
+
+    // Click triage tabs (稍后 / 静音 / 归档 / 活跃).
+    const filterTabs = screen.getByRole("tablist", { name: "队列状态筛选" });
+    await user.click(within(filterTabs).getByRole("tab", { name: "静音" }));
+    await waitFor(() => {
+      expect(inboxCalls.some((u) => u.includes("triage=muted"))).toBe(true);
+    });
+    await user.click(within(filterTabs).getByRole("tab", { name: "活跃" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+
+    // Hover Archive sends hydrated CSRF token without re-login!
+    const refreshedQueue = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
+    const firstOption = within(refreshedQueue).getAllByRole("option")[0]!;
+    await user.click(within(firstOption).getByRole("button", { name: "归档" }));
+    await waitFor(() => {
+      expect(triageCalls).toHaveLength(1);
+    });
+    expect(triageCalls[0]?.csrf).toBe("hydrated-csrf");
+    expect(triageCalls[0]?.body).toEqual({
+      action: "archive",
+      snooze_until: undefined,
+    });
+  });
+
+  it("handles unauthenticated 401 by prompting for bootstrap secret and signing in", async () => {
+    const user = userEvent.setup();
+    installFetchMock({ startUnauthenticated: true });
+    renderApp();
+
+    const secretInput = await screen.findByLabelText("Bootstrap Secret");
+    await user.type(secretInput, "my-secret-123");
+    await user.click(screen.getByRole("button", { name: "登录工作台" }));
+
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+    expect(apiClient.getCsrfToken()).toBe("test-csrf");
+  });
+
+  it("shows connection error with retry button on initial 5xx instead of AuthGate", async () => {
+    installFetchMock({ sessionStatus: 500 });
+    renderApp();
+
+    expect(
+      await screen.findByRole("alertdialog", { name: "连接守护进程失败" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "重试连接" })).toBeInTheDocument();
+  });
+
+  it("supports PRD FR-1 keyboard shortcuts, pagination, sync failures, and modal/input guards", async () => {
+    const user = userEvent.setup();
+    const { syncCalls } = installFetchMock({ syncFailed: true });
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+
+    // j / k follow exact visual order: item-1 -> item-2 -> item-watch -> item-1.
+    fireEvent.keyDown(window, { key: "j" });
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[2]!.title })).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: "j" });
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: "j" });
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+
+    // [ / ] step real navigation_targets (5 mail messages, ONLY 2 actual v2 patches!).
+    await waitFor(() => {
+      expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("[PATCH v2 1/2] first");
+      expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("1 / 2");
+    });
+    fireEvent.keyDown(window, { key: "]" });
+    expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("[PATCH v2 2/2] second");
+    expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("2 / 2");
+    // Wraps cleanly back to 1 / 2 — never steps to nonexistent patches 3..5.
+    fireEvent.keyDown(window, { key: "]" });
+    expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("1 / 2");
+    fireEvent.keyDown(window, { key: "[" });
+    expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("2 / 2");
+
+    // Multi-file GitHub PR: [ / ] steps through actual diff files.
+    fireEvent.keyDown(window, { key: "j" });
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[2]!.title })).toBeInTheDocument();
+      expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("src/a.rs");
+    });
+    fireEvent.keyDown(window, { key: "]" });
+    expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("src/b.rs");
+    expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("2 / 2");
+
+    // Move back to item-1 for remaining assertions.
+    fireEvent.keyDown(window, { key: "k" });
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+
+    // `r` switches to 回信 tab (does NOT trigger sync!).
+    fireEvent.keyDown(window, { key: "r" });
+    expect(await screen.findByText(/回信草稿/)).toBeInTheDocument();
+    expect(syncCalls).toHaveLength(0);
+
+    // `b` collapses and expands queue drawer.
+    fireEvent.keyDown(window, { key: "b" });
+    expect(screen.queryByLabelText("队列抽屉")).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "b" });
+    expect(screen.getByLabelText("队列抽屉")).toBeInTheDocument();
+
+    // Clicking Refresh handles SyncRunResultDto.status === "failed" cleanly.
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("gh rate limit exceeded");
+
+    // Background shortcuts (including Ctrl+K) are blocked while a modal is open.
+    fireEvent.keyDown(window, { key: "?" });
+    expect(screen.getByRole("dialog", { name: "键盘快捷键" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    expect(screen.queryByRole("dialog", { name: "命令面板" })).not.toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "j" });
+    expect(useUiStore.getState().selectedItemId).toBe("item-1");
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "键盘快捷键" })).not.toBeInTheDocument();
+
+    // Strict input guard: single-key shortcuts must NOT fire inside editable elements.
+    const searchInput = screen.getByLabelText("检索收件箱");
+    const textarea = document.createElement("textarea");
+    const select = document.createElement("select");
+    const editable = document.createElement("div");
+    editable.setAttribute("contenteditable", "true");
+    document.body.append(textarea, select, editable);
+
+    for (const target of [searchInput, textarea, select, editable]) {
+      for (const key of ["j", "k", "[", "]", "1", "2", "3", "4", "r", "b", "/", "?"]) {
+        fireEvent.keyDown(target, { key, bubbles: true });
+      }
+      fireEvent.keyDown(target, { key: "k", ctrlKey: true, bubbles: true });
+      fireEvent.keyDown(target, { key: "k", metaKey: true, bubbles: true });
+    }
+
+    expect(useUiStore.getState().selectedItemId).toBe("item-1");
+    expect(useUiStore.getState().activeTab).toBe("reply");
+    expect(useUiStore.getState().drawerCollapsed).toBe(false);
+    expect(useUiStore.getState().commandPaletteOpen).toBe(false);
+    expect(useUiStore.getState().shortcutsOpen).toBe(false);
+
+    textarea.remove();
+    select.remove();
+    editable.remove();
+  });
+
+  it("loads next inbox page when has_more is true", async () => {
+    const user = userEvent.setup();
+    installFetchMock({ hasMoreFirstPage: true });
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+    const loadMoreBtn = screen.getByRole("button", { name: "加载更多" });
+    await user.click(loadMoreBtn);
+    await waitFor(() => {
+      expect(screen.getByText(SAMPLE_ITEMS[2]!.title)).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: "加载更多" })).not.toBeInTheDocument();
+  });
+});

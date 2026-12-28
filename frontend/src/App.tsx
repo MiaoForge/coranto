@@ -1,0 +1,590 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { X } from "lucide-react";
+import type {
+  CreateRepositoryRequest,
+  CreateSubscriptionRequest,
+  SubscriptionDto,
+  TriageAction,
+} from "./generated";
+import { apiClient, CorantoApiError } from "./api/client";
+import {
+  CorantoWsClient,
+  invalidateQueriesForWsEvent,
+  queryKeys,
+} from "./api/ws";
+import { AuthGate } from "./components/AuthGate";
+import { CommandPalette } from "./components/CommandPalette";
+import { IconRail } from "./components/IconRail";
+import { MainCanvas } from "./components/MainCanvas";
+import { QueueDrawer } from "./components/QueueDrawer";
+import { SettingsModal } from "./components/SettingsModal";
+import { ShortcutsModal } from "./components/ShortcutsModal";
+import { Toast } from "./components/Toast";
+import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
+import { orderQueueItems, useUiStore } from "./store/uiStore";
+
+const INBOX_PAGE_SIZE = 50;
+
+function PublishPlaceholderModal() {
+  const open = useUiStore((s) => s.publishPlaceholderOpen);
+  const setOpen = useUiStore((s) => s.setPublishPlaceholderOpen);
+
+  if (!open) {
+    return null;
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/[0.16] flex items-center justify-center p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          setOpen(false);
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="发包与 Cover Letter 编排"
+        className="raycast-glass animate-pop w-full max-w-[440px] rounded-[14px] overflow-hidden"
+      >
+        <div className="px-5 py-3.5 hairline-b flex items-center justify-between">
+          <h2 className="text-[14px] font-semibold text-[#1D1D1F]">
+            发包与 Cover Letter 编排
+          </h2>
+          <button
+            type="button"
+            aria-label="关闭发包弹窗"
+            className="text-[#86868B] hover:text-[#1D1D1F] p-1 rounded-[6px] hover:bg-black/[0.04] cursor-pointer"
+            onClick={() => setOpen(false)}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-5 text-[13px] text-[#6E6E73] leading-[1.6]">
+          Patch 系列调序、`b4 trailers -u` 收集、Cover Letter 编写与 `checkpatch.pl --strict` 预检将在 M3 阶段接入。
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+
+  const selectedView = useUiStore((s) => s.selectedView);
+  const triageFilter = useUiStore((s) => s.triageFilter);
+  const selectedRepoId = useUiStore((s) => s.selectedRepoId);
+  const selectedItemId = useUiStore((s) => s.selectedItemId);
+  const searchQuery = useUiStore((s) => s.searchQuery);
+  const authenticated = useUiStore((s) => s.authenticated);
+  const authPromptOpen = useUiStore((s) => s.authPromptOpen);
+
+  const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
+  const setAuthenticated = useUiStore((s) => s.setAuthenticated);
+  const setAuthPromptOpen = useUiStore((s) => s.setAuthPromptOpen);
+  const setWsConnected = useUiStore((s) => s.setWsConnected);
+  const setToastMessage = useUiStore((s) => s.setToastMessage);
+  const setSyncMessage = useUiStore((s) => s.setSyncMessage);
+
+  const [syncIsError, setSyncIsError] = useState(false);
+
+  const wsRef = useRef<CorantoWsClient | null>(null);
+  const selectedItemIdRef = useRef<string | null>(selectedItemId);
+  useEffect(() => {
+    selectedItemIdRef.current = selectedItemId;
+  }, [selectedItemId]);
+
+  useEffect(() => {
+    const unsubscribe = apiClient.onUnauthorized(() => {
+      setAuthenticated(false);
+    });
+    return unsubscribe;
+  }, [setAuthenticated]);
+
+  // Hydrate in-memory CSRF token from active HttpOnly cookie on reload, or
+  // open AuthGate on 401. Network/5xx errors stay distinct with a Retry UI.
+  const sessionQuery = useQuery({
+    queryKey: queryKeys.session,
+    queryFn: () => apiClient.getSession({ skipUnauthorizedEvent: true }),
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (sessionQuery.isSuccess) {
+      setAuthenticated(true);
+    } else if (
+      sessionQuery.error instanceof CorantoApiError &&
+      sessionQuery.error.status === 401
+    ) {
+      setAuthenticated(false);
+    }
+  }, [sessionQuery.isSuccess, sessionQuery.error, setAuthenticated]);
+
+  const initialConnectionError =
+    sessionQuery.isError &&
+    !(
+      sessionQuery.error instanceof CorantoApiError &&
+      sessionQuery.error.status === 401
+    )
+      ? sessionQuery.error instanceof Error
+        ? sessionQuery.error.message
+        : "无法连接本地 corantod 守护进程"
+      : null;
+
+  useEffect(() => {
+    if (!authenticated) {
+      wsRef.current?.dispose();
+      wsRef.current = null;
+      setWsConnected(false);
+      return;
+    }
+
+    const client = new CorantoWsClient({
+      onStatusChange: (connected) => setWsConnected(connected),
+      onAuthExpired: () => {
+        apiClient.setCsrfToken(null);
+        setAuthenticated(false);
+      },
+      onEvent: (event, meta) => {
+        invalidateQueriesForWsEvent(queryClient, event, {
+          isReconnectReady: meta.isReconnectReady,
+          activeItemId: selectedItemIdRef.current,
+        });
+        if (event.type === "sync_progress") {
+          setSyncIsError(false);
+          setSyncMessage(event.payload.message);
+        } else if (event.type === "sync_completed") {
+          if (event.payload.status === "failed") {
+            setSyncIsError(true);
+            setSyncMessage(
+              `同步失败：${event.payload.error ?? "未知错误"}`,
+            );
+          } else {
+            setSyncIsError(false);
+            setSyncMessage(
+              `同步完成：更新 ${event.payload.items_touched} 条记录`,
+            );
+          }
+        }
+      },
+    });
+    wsRef.current = client;
+    client.connect();
+
+    return () => {
+      client.dispose();
+      if (wsRef.current === client) {
+        wsRef.current = null;
+      }
+    };
+  }, [authenticated, queryClient, setAuthenticated, setSyncMessage, setWsConnected]);
+
+  const pinnedQuery = useQuery({
+    queryKey: queryKeys.pinnedRepos,
+    queryFn: () => apiClient.listPinnedRepos(),
+    enabled: authenticated,
+  });
+
+  const reposQuery = useQuery({
+    queryKey: queryKeys.repos,
+    queryFn: () => apiClient.listRepos(),
+    enabled: authenticated,
+  });
+
+  const subscriptionsQuery = useQuery({
+    queryKey: queryKeys.subscriptions,
+    queryFn: () => apiClient.listSubscriptions(),
+    enabled: authenticated,
+  });
+
+  const inboxQuery = useInfiniteQuery({
+    queryKey: [
+      ...queryKeys.inbox,
+      {
+        view: selectedView,
+        repoId: selectedRepoId,
+        triage: triageFilter,
+        q: searchQuery.trim(),
+      },
+    ],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
+      apiClient.listInbox({
+        view: selectedView,
+        repoId: selectedRepoId,
+        triage: triageFilter,
+        q: searchQuery,
+        limit: INBOX_PAGE_SIZE,
+        offset: pageParam,
+      }),
+    getNextPageParam: (lastPage) =>
+      lastPage.has_more ? lastPage.offset + lastPage.items.length : undefined,
+    enabled: authenticated,
+  });
+
+  const rawItems = useMemo(() => {
+    const pages = inboxQuery.data?.pages ?? [];
+    const seen = new Set<string>();
+    const combined = [];
+    for (const page of pages) {
+      for (const item of page.items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          combined.push(item);
+        }
+      }
+    }
+    return combined;
+  }, [inboxQuery.data?.pages]);
+
+  const orderedItems = useMemo(
+    () => orderQueueItems(rawItems, triageFilter),
+    [rawItems, triageFilter],
+  );
+  const itemIds = useMemo(() => orderedItems.map((i) => i.id), [orderedItems]);
+  const totalCount = inboxQuery.data?.pages[0]?.total ?? 0;
+
+  const tiles = useMemo(
+    () => pinnedQuery.data?.tiles ?? [],
+    [pinnedQuery.data?.tiles],
+  );
+  const repos = useMemo(() => reposQuery.data ?? [], [reposQuery.data]);
+  const subscriptions = useMemo(
+    () => subscriptionsQuery.data ?? [],
+    [subscriptionsQuery.data],
+  );
+
+  useEffect(() => {
+    if (orderedItems.length === 0) {
+      if (selectedItemId !== null) {
+        setSelectedItemId(null);
+      }
+      return;
+    }
+    if (!selectedItemId || !orderedItems.some((i) => i.id === selectedItemId)) {
+      const first = orderedItems[0];
+      if (first) {
+        setSelectedItemId(first.id);
+      }
+    }
+  }, [orderedItems, selectedItemId, setSelectedItemId]);
+
+  const selectedItem = useMemo(
+    () => orderedItems.find((i) => i.id === selectedItemId) ?? null,
+    [orderedItems, selectedItemId],
+  );
+
+  const detailQuery = useQuery({
+    queryKey: queryKeys.itemDetail(selectedItemId ?? ""),
+    queryFn: () => apiClient.getItemDetail(selectedItemId ?? ""),
+    enabled: authenticated && selectedItemId !== null,
+  });
+
+  const activePatchIndex = useUiStore((s) => s.activePatchIndex);
+  const setActivePatchIndex = useUiStore((s) => s.setActivePatchIndex);
+
+  const navigationTargets = useMemo(
+    () => detailQuery.data?.navigation_targets ?? [],
+    [detailQuery.data?.navigation_targets],
+  );
+  const detailRevision = detailQuery.data?.item.latest_revision ?? null;
+
+  const prevNavScopeRef = useRef<{
+    itemId: string | null;
+    revision: string | null;
+  }>({ itemId: selectedItemId, revision: detailRevision });
+
+  // Reset patch/file index when switching items or revisions (taking priority over
+  // target-count clamping), otherwise clamp if target count shrinks after a refresh.
+  useEffect(() => {
+    const prev = prevNavScopeRef.current;
+    const scopeChanged =
+      prev.itemId !== selectedItemId || prev.revision !== detailRevision;
+    prevNavScopeRef.current = {
+      itemId: selectedItemId,
+      revision: detailRevision,
+    };
+    if (scopeChanged) {
+      if (activePatchIndex !== 0) {
+        setActivePatchIndex(0);
+      }
+      return;
+    }
+    if (navigationTargets.length === 0 && activePatchIndex !== 0) {
+      setActivePatchIndex(0);
+    } else if (
+      navigationTargets.length > 0 &&
+      activePatchIndex >= navigationTargets.length
+    ) {
+      setActivePatchIndex(navigationTargets.length - 1);
+    }
+  }, [
+    selectedItemId,
+    detailRevision,
+    activePatchIndex,
+    navigationTargets.length,
+    setActivePatchIndex,
+  ]);
+
+  useKeyboardShortcuts({
+    itemIds,
+    patchCount: navigationTargets.length,
+  });
+
+  const triageMutation = useMutation({
+    mutationFn: ({
+      itemId,
+      action,
+      snoozeUntil,
+    }: {
+      itemId: string;
+      action: TriageAction;
+      snoozeUntil?: number;
+    }) =>
+      apiClient.mutateTriage(itemId, {
+        action,
+        snooze_until: snoozeUntil,
+      }),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemDetail(vars.itemId),
+      });
+      const label =
+        vars.action === "archive"
+          ? "已归档该条目"
+          : vars.action === "snooze"
+            ? "已标记为稍后处理"
+            : vars.action === "mute"
+              ? "已静音该线程"
+              : "已恢复到活跃信箱";
+      setToastMessage(label);
+    },
+    onError: (err) => {
+      setToastMessage(err instanceof Error ? err.message : "操作失败");
+    },
+  });
+
+  const syncMutation = useMutation({
+    mutationFn: async (repoId: string | null) => {
+      if (repoId) {
+        return apiClient.syncRepo(repoId);
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.inbox }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.repos }),
+      ]);
+      return null;
+    },
+    onSuccess: (result) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+      if (selectedItemIdRef.current) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.itemDetail(selectedItemIdRef.current),
+        });
+      }
+      if (result && result.status === "failed") {
+        const msg = `同步失败：${result.error ?? "未知错误"}`;
+        setSyncIsError(true);
+        setSyncMessage(msg);
+        setToastMessage(msg);
+      } else {
+        setSyncIsError(false);
+        setToastMessage(result ? `同步完成（更新 ${result.items_touched} 条）` : "已刷新队列");
+      }
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : "刷新失败";
+      setSyncIsError(true);
+      setSyncMessage(msg);
+      setToastMessage(msg);
+    },
+  });
+
+  const handleRefresh = useCallback(() => {
+    if (!authenticated) {
+      return;
+    }
+    const targetRepoId = selectedRepoId ?? selectedItem?.repo_id ?? null;
+    syncMutation.mutate(targetRepoId);
+  }, [authenticated, selectedItem?.repo_id, selectedRepoId, syncMutation]);
+
+  const handleSignIn = async (secret: string) => {
+    await apiClient.createSession(secret);
+    setAuthenticated(true);
+    setAuthPromptOpen(false);
+    await queryClient.invalidateQueries();
+    setToastMessage("已连接本地 corantod");
+  };
+
+  const handleTriage = (
+    itemId: string,
+    action: TriageAction,
+    snoozeUntil?: number,
+  ) => {
+    triageMutation.mutate({ itemId, action, snoozeUntil });
+  };
+
+  const handleCreateRepo = async (payload: CreateRepositoryRequest) => {
+    await apiClient.createRepo(payload);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+    setToastMessage("已添加仓库");
+  };
+
+  const handleDeleteRepo = async (repoId: string) => {
+    await apiClient.deleteRepo(repoId);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+    setToastMessage("已删除仓库");
+  };
+
+  const handleSyncRepo = async (repoId: string) => {
+    const result = await apiClient.syncRepo(repoId);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+    if (selectedItemIdRef.current) {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.itemDetail(selectedItemIdRef.current),
+      });
+    }
+    if (result.status === "failed") {
+      const msg = `同步失败：${result.error ?? "未知错误"}`;
+      setSyncIsError(true);
+      setSyncMessage(msg);
+      throw new Error(msg);
+    }
+    setSyncIsError(false);
+    setSyncMessage(`同步完成：更新 ${result.items_touched} 条记录`);
+    setToastMessage("已完成只读同步");
+  };
+
+  const handleCreateSubscription = async (
+    payload: CreateSubscriptionRequest,
+  ) => {
+    await apiClient.createSubscription(payload);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
+    setToastMessage("已添加订阅");
+  };
+
+  const handleToggleSubscription = async (sub: SubscriptionDto) => {
+    await apiClient.updateSubscription(sub.id, { enabled: !sub.enabled });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
+  };
+
+  const handleDeleteSubscription = async (subId: string) => {
+    await apiClient.deleteSubscription(subId);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
+    setToastMessage("已删除订阅");
+  };
+
+  const handleExportJson = async () => {
+    const data = await apiClient.exportState();
+    const blob = new Blob([JSON.stringify(data, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "coranto-backup.json";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    setToastMessage("已导出 JSON 备份");
+  };
+
+  const hasSyncFailure = tiles.some(
+    (tile) => tile.sync_status === "failed" || tile.failing_checks_count > 0,
+  );
+  const isSyncing =
+    syncMutation.isPending || tiles.some((tile) => tile.sync_status === "running");
+
+  return (
+    <div className="ambient-wash flex h-full w-full overflow-hidden p-2 gap-2">
+      <IconRail hasSyncFailure={hasSyncFailure} isSyncing={isSyncing} />
+
+      <QueueDrawer
+        tiles={tiles}
+        items={orderedItems}
+        total={totalCount}
+        hasMore={Boolean(inboxQuery.hasNextPage)}
+        isLoading={authenticated && inboxQuery.isLoading}
+        isLoadingMore={inboxQuery.isFetchingNextPage}
+        errorMessage={
+          inboxQuery.error instanceof Error ? inboxQuery.error.message : null
+        }
+        onLoadMore={() => {
+          void inboxQuery.fetchNextPage();
+        }}
+        onTriage={handleTriage}
+      />
+
+      <MainCanvas
+        selectedItem={selectedItem}
+        detail={detailQuery.data ?? null}
+        navigationTargets={navigationTargets}
+        isDetailLoading={detailQuery.isLoading}
+        isSyncing={isSyncing}
+        syncIsError={syncIsError}
+        onRefresh={handleRefresh}
+      />
+
+      <CommandPalette items={orderedItems} repos={repos} onRefresh={handleRefresh} />
+      <ShortcutsModal />
+      <PublishPlaceholderModal />
+      <SettingsModal
+        repos={repos}
+        subscriptions={subscriptions}
+        onCreateRepo={handleCreateRepo}
+        onDeleteRepo={handleDeleteRepo}
+        onSyncRepo={handleSyncRepo}
+        onCreateSubscription={handleCreateSubscription}
+        onToggleSubscription={handleToggleSubscription}
+        onDeleteSubscription={handleDeleteSubscription}
+        onExportJson={handleExportJson}
+      />
+      {initialConnectionError && (
+        <div className="fixed inset-0 z-50 bg-black/[0.16] backdrop-blur-sm flex items-center justify-center p-4">
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-label="连接守护进程失败"
+            className="raycast-glass animate-pop w-full max-w-[400px] rounded-[14px] p-6"
+          >
+            <h2 className="text-[15px] font-semibold text-[#1D1D1F]">
+              无法连接本地 corantod
+            </h2>
+            <p className="mt-2 text-[12.5px] text-[#6E6E73] leading-[1.55]">
+              {initialConnectionError}
+            </p>
+            <button
+              type="button"
+              className="mt-5 w-full h-[36px] rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[13px] font-medium cursor-pointer"
+              onClick={() => void sessionQuery.refetch()}
+            >
+              重试连接
+            </button>
+          </div>
+        </div>
+      )}
+      {authPromptOpen && !initialConnectionError && (
+        <AuthGate onSignIn={handleSignIn} />
+      )}
+      <Toast />
+    </div>
+  );
+}
+
+export default App;

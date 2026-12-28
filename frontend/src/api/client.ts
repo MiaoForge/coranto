@@ -1,0 +1,415 @@
+import type {
+  CreateRepositoryRequest,
+  CreateSessionRequest,
+  CreateSubscriptionRequest,
+  DaemonHealth,
+  DaemonInfo,
+  InboxListResponse,
+  InboxTriageFilter,
+  InboxView,
+  ItemDetailResponse,
+  PinnedRepoTilesResponse,
+  RepositoryDto,
+  SessionInfo,
+  StateExportDto,
+  SubscriptionDto,
+  SyncRunResultDto,
+  TriageActionRequest,
+  TriageMutationResponse,
+  UpdateRepositoryRequest,
+  UpdateSubscriptionRequest,
+} from "../generated";
+import {
+  decodeDaemonHealth,
+  decodeDaemonInfo,
+  decodeInboxListResponse,
+  decodeItemDetailResponse,
+  decodePinnedRepoTilesResponse,
+  decodeRepository,
+  decodeRepositoryList,
+  decodeSessionInfo,
+  decodeStateExport,
+  decodeSubscription,
+  decodeSubscriptionList,
+  decodeSyncRunResult,
+  decodeTriageMutationResponse,
+  isApiErrorBody,
+} from "./decoders";
+
+const API_BASE = "/api/v1";
+const CSRF_HEADER = "X-Coranto-Csrf";
+
+export class CorantoApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "CorantoApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface InboxParams {
+  view?: InboxView;
+  repoId?: string | null;
+  triage?: InboxTriageFilter;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+type HttpMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+type Decoder<T> = (value: unknown) => T;
+
+function isMutationMethod(method: HttpMethod): boolean {
+  return method !== "GET";
+}
+
+function isCsrfError(status: number, code: string): boolean {
+  return status === 403 && (code === "csrf_required" || code === "invalid_csrf");
+}
+
+function buildQuery(
+  entries: ReadonlyArray<readonly [string, string | number | undefined | null]>,
+): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of entries) {
+    if (value !== undefined && value !== null && value !== "") {
+      params.set(key, String(value));
+    }
+  }
+  const encoded = params.toString();
+  return encoded.length > 0 ? `?${encoded}` : "";
+}
+
+/**
+ * Strictly typed HTTP client for `corantod` with runtime response validation.
+ *
+ * Always sends requests to relative `/api/v1/...` paths with
+ * `credentials: "same-origin"` so both Vite's dev proxy and `corantod`
+ * production static hosting work identically over localhost and SSH port
+ * forwarding. The CSRF token is held strictly in memory (never localStorage)
+ * and hydrated via `GET /api/v1/auth/session`.
+ */
+export class CorantoApiClient {
+  private csrfToken: string | null = null;
+  private unauthorizedListeners = new Set<() => void>();
+
+  setCsrfToken(token: string | null): void {
+    this.csrfToken = token;
+  }
+
+  getCsrfToken(): string | null {
+    return this.csrfToken;
+  }
+
+  onUnauthorized(listener: () => void): () => void {
+    this.unauthorizedListeners.add(listener);
+    return () => {
+      this.unauthorizedListeners.delete(listener);
+    };
+  }
+
+  private notifyUnauthorized(): void {
+    this.csrfToken = null;
+    for (const listener of this.unauthorizedListeners) {
+      listener();
+    }
+  }
+
+  private async readError(response: Response): Promise<{ code: string; message: string }> {
+    let code = `http_${response.status}`;
+    let message = response.statusText || "Request failed";
+    try {
+      const errBody: unknown = await response.json();
+      if (isApiErrorBody(errBody)) {
+        code = errBody.code;
+        message = errBody.message;
+      }
+    } catch {
+      // Response body may be empty or non-JSON; keep fallback status message.
+    }
+    return { code, message };
+  }
+
+  private async recoverCsrfToken(): Promise<boolean> {
+    this.csrfToken = null;
+    try {
+      await this.getSession({ skipUnauthorizedEvent: true });
+      return this.csrfToken !== null;
+    } catch {
+      return false;
+    }
+  }
+
+  private async requestJson<T>(
+    method: HttpMethod,
+    path: string,
+    decode: Decoder<T>,
+    body?: unknown,
+    options?: { skipUnauthorizedEvent?: boolean; csrfRetried?: boolean },
+  ): Promise<T> {
+    const headers = new Headers({
+      Accept: "application/json",
+    });
+    if (body !== undefined) {
+      headers.set("Content-Type", "application/json");
+    }
+    if (isMutationMethod(method) && this.csrfToken !== null) {
+      headers.set(CSRF_HEADER, this.csrfToken);
+    }
+
+    const response = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+
+    if (response.ok) {
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw new CorantoApiError(
+          response.status,
+          "invalid_response",
+          `Invalid JSON returned from ${path}`,
+        );
+      }
+      try {
+        return decode(payload);
+      } catch (err) {
+        throw new CorantoApiError(
+          response.status,
+          "invalid_response",
+          err instanceof Error
+            ? `Unexpected response schema for ${path}: ${err.message}`
+            : `Unexpected response schema for ${path}`,
+        );
+      }
+    }
+
+    const { code, message } = await this.readError(response);
+
+    if (
+      isMutationMethod(method) &&
+      path !== "/auth/session" &&
+      isCsrfError(response.status, code)
+    ) {
+      if (!options?.csrfRetried) {
+        const recovered = await this.recoverCsrfToken();
+        if (recovered) {
+          return this.requestJson(method, path, decode, body, {
+            ...options,
+            csrfRetried: true,
+          });
+        }
+      }
+      this.csrfToken = null;
+      if (!options?.skipUnauthorizedEvent) {
+        this.notifyUnauthorized();
+      }
+    } else if (response.status === 401 && !options?.skipUnauthorizedEvent) {
+      this.notifyUnauthorized();
+    }
+
+    throw new CorantoApiError(response.status, code, message);
+  }
+
+  private async requestVoid(
+    method: HttpMethod,
+    path: string,
+    options?: { csrfRetried?: boolean },
+  ): Promise<void> {
+    const headers = new Headers({
+      Accept: "application/json",
+    });
+    if (isMutationMethod(method) && this.csrfToken !== null) {
+      headers.set(CSRF_HEADER, this.csrfToken);
+    }
+    const response = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      credentials: "same-origin",
+    });
+    if (response.ok) {
+      return;
+    }
+
+    const { code, message } = await this.readError(response);
+
+    if (isMutationMethod(method) && isCsrfError(response.status, code)) {
+      if (!options?.csrfRetried) {
+        const recovered = await this.recoverCsrfToken();
+        if (recovered) {
+          return this.requestVoid(method, path, { csrfRetried: true });
+        }
+      }
+      this.csrfToken = null;
+      this.notifyUnauthorized();
+    } else if (response.status === 401) {
+      this.notifyUnauthorized();
+    }
+
+    throw new CorantoApiError(response.status, code, message);
+  }
+
+  getHealth(): Promise<DaemonHealth> {
+    return this.requestJson("GET", "/health", decodeDaemonHealth, undefined, {
+      skipUnauthorizedEvent: true,
+    });
+  }
+
+  async getSession(options?: { skipUnauthorizedEvent?: boolean }): Promise<SessionInfo> {
+    const info = await this.requestJson(
+      "GET",
+      "/auth/session",
+      decodeSessionInfo,
+      undefined,
+      { skipUnauthorizedEvent: options?.skipUnauthorizedEvent ?? true },
+    );
+    this.csrfToken = info.csrf_token;
+    return info;
+  }
+
+  async createSession(bootstrapSecret: string): Promise<SessionInfo> {
+    const req: CreateSessionRequest = { bootstrap_secret: bootstrapSecret };
+    const info = await this.requestJson(
+      "POST",
+      "/auth/session",
+      decodeSessionInfo,
+      req,
+      { skipUnauthorizedEvent: true },
+    );
+    this.csrfToken = info.csrf_token;
+    return info;
+  }
+
+  getInfo(): Promise<DaemonInfo> {
+    return this.requestJson("GET", "/info", decodeDaemonInfo);
+  }
+
+  listInbox(params: InboxParams = {}): Promise<InboxListResponse> {
+    const query = buildQuery([
+      ["view", params.view],
+      ["repo_id", params.repoId ?? undefined],
+      ["triage", params.triage],
+      ["q", params.q?.trim() || undefined],
+      ["limit", params.limit],
+      ["offset", params.offset],
+    ]);
+    return this.requestJson("GET", `/inbox${query}`, decodeInboxListResponse);
+  }
+
+  listPinnedRepos(): Promise<PinnedRepoTilesResponse> {
+    return this.requestJson("GET", "/repos/pinned", decodePinnedRepoTilesResponse);
+  }
+
+  getItemDetail(itemId: string): Promise<ItemDetailResponse> {
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}`,
+      decodeItemDetailResponse,
+    );
+  }
+
+  mutateTriage(
+    itemId: string,
+    payload: TriageActionRequest,
+  ): Promise<TriageMutationResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/triage`,
+      decodeTriageMutationResponse,
+      payload,
+    );
+  }
+
+  listRepos(): Promise<RepositoryDto[]> {
+    return this.requestJson("GET", "/repos", decodeRepositoryList);
+  }
+
+  createRepo(payload: CreateRepositoryRequest): Promise<RepositoryDto> {
+    return this.requestJson("POST", "/repos", decodeRepository, payload);
+  }
+
+  updateRepo(
+    repoId: string,
+    payload: UpdateRepositoryRequest,
+  ): Promise<RepositoryDto> {
+    return this.requestJson(
+      "PATCH",
+      `/repos/${encodeURIComponent(repoId)}`,
+      decodeRepository,
+      payload,
+    );
+  }
+
+  deleteRepo(repoId: string): Promise<void> {
+    return this.requestVoid("DELETE", `/repos/${encodeURIComponent(repoId)}`);
+  }
+
+  syncRepo(repoId: string): Promise<SyncRunResultDto> {
+    return this.requestJson(
+      "POST",
+      `/repos/${encodeURIComponent(repoId)}/sync`,
+      decodeSyncRunResult,
+    );
+  }
+
+  listSubscriptions(repoId?: string): Promise<SubscriptionDto[]> {
+    const query = buildQuery([["repo_id", repoId]]);
+    return this.requestJson(
+      "GET",
+      `/subscriptions${query}`,
+      decodeSubscriptionList,
+    );
+  }
+
+  createSubscription(
+    payload: CreateSubscriptionRequest,
+  ): Promise<SubscriptionDto> {
+    return this.requestJson(
+      "POST",
+      "/subscriptions",
+      decodeSubscription,
+      payload,
+    );
+  }
+
+  updateSubscription(
+    subscriptionId: string,
+    payload: UpdateSubscriptionRequest,
+  ): Promise<SubscriptionDto> {
+    return this.requestJson(
+      "PATCH",
+      `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+      decodeSubscription,
+      payload,
+    );
+  }
+
+  deleteSubscription(subscriptionId: string): Promise<void> {
+    return this.requestVoid(
+      "DELETE",
+      `/subscriptions/${encodeURIComponent(subscriptionId)}`,
+    );
+  }
+
+  syncSubscription(subscriptionId: string): Promise<SyncRunResultDto> {
+    return this.requestJson(
+      "POST",
+      `/subscriptions/${encodeURIComponent(subscriptionId)}/sync`,
+      decodeSyncRunResult,
+    );
+  }
+
+  exportState(): Promise<StateExportDto> {
+    return this.requestJson("GET", "/export", decodeStateExport);
+  }
+}
+
+export const apiClient = new CorantoApiClient();

@@ -35,6 +35,7 @@ export type { ItemDetailResponse } from "./ItemDetailResponse";
 export type { ItemDiffResponse } from "./ItemDiffResponse";
 export type { ItemRole } from "./ItemRole";
 export type { MailTrailer } from "./MailTrailer";
+export type { NavigationTargetDto } from "./NavigationTargetDto";
 export type { PinnedRepoTileDto } from "./PinnedRepoTileDto";
 export type { PinnedRepoTilesResponse } from "./PinnedRepoTilesResponse";
 export type { ProtocolKind } from "./ProtocolKind";

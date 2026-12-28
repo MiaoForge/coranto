@@ -1,0 +1,364 @@
+import { QueryClient } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { CorantoApiClient, CorantoApiError } from "../api/client";
+import {
+  buildWebSocketUrl,
+  CorantoWsClient,
+  invalidateQueriesForWsEvent,
+  parseWsServerEvent,
+  queryKeys,
+} from "../api/ws";
+import type { InboxItemSummaryDto } from "../generated";
+
+const SAMPLE_ITEM: InboxItemSummaryDto = {
+  id: "item-1",
+  repo_id: "repo-1",
+  repo_slug: "linux-riscv",
+  repo_display_name: "Linux",
+  protocol: "mailing_list",
+  external_id: "series:1",
+  role: "to_review",
+  title: "riscv: cleanup",
+  author_name: "Ada",
+  latest_revision: "v2",
+  status: "open",
+  triage_state: "archived",
+  message_or_comment_count: 2,
+  created_at: 100,
+  updated_at: 200,
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("CorantoApiClient", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("uses relative /api/v1 URLs, same-origin credentials, and attaches CSRF header on mutations", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({
+          csrf_token: "csrf-secret-1",
+          expires_at_unix_secs: 9999999999,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ item: SAMPLE_ITEM }))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          items: [],
+          total: 0,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      );
+
+    const client = new CorantoApiClient();
+    const session = await client.createSession("boot-token");
+    expect(session.csrf_token).toBe("csrf-secret-1");
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/auth/session",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "same-origin",
+      }),
+    );
+
+    const mutated = await client.mutateTriage("item-1", { action: "archive" });
+    expect(mutated.item.id).toBe("item-1");
+    const mutationCall = fetchSpy.mock.calls[1];
+    expect(mutationCall?.[0]).toBe("/api/v1/items/item-1/triage");
+    const mutationHeaders = new Headers(mutationCall?.[1]?.headers);
+    expect(mutationHeaders.get("X-Coranto-Csrf")).toBe("csrf-secret-1");
+    expect(mutationCall?.[1]?.credentials).toBe("same-origin");
+
+    await client.listInbox({ view: "to_review", q: "tlbflush", triage: "active" });
+    const getCall = fetchSpy.mock.calls[2];
+    expect(getCall?.[0]).toBe(
+      "/api/v1/inbox?view=to_review&triage=active&q=tlbflush",
+    );
+    expect(new Headers(getCall?.[1]?.headers).get("X-Coranto-Csrf")).toBeNull();
+  });
+
+  it("recovers CSRF token once via GET /api/v1/auth/session on 403 invalid_csrf", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({ code: "invalid_csrf", message: "token mismatch" }, 403),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          csrf_token: "fresh-csrf-token",
+          expires_at_unix_secs: 9999999999,
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ item: SAMPLE_ITEM }));
+
+    const client = new CorantoApiClient();
+    client.setCsrfToken("stale-token");
+    const onUnauthorized = vi.fn();
+    client.onUnauthorized(onUnauthorized);
+
+    const res = await client.mutateTriage("item-1", { action: "archive" });
+    expect(res.item.id).toBe("item-1");
+    expect(client.getCsrfToken()).toBe("fresh-csrf-token");
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      "/api/v1/auth/session",
+      expect.objectContaining({ method: "GET", credentials: "same-origin" }),
+    );
+    const retryHeaders = new Headers(fetchSpy.mock.calls[2]?.[1]?.headers);
+    expect(retryHeaders.get("X-Coranto-Csrf")).toBe("fresh-csrf-token");
+  });
+
+  it("notifies unauthorized when CSRF recovery fails with 401", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({ code: "csrf_required", message: "missing csrf" }, 403),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ code: "unauthorized", message: "expired" }, 401),
+      );
+
+    const client = new CorantoApiClient();
+    const onUnauthorized = vi.fn();
+    client.onUnauthorized(onUnauthorized);
+
+    await expect(
+      client.mutateTriage("item-1", { action: "archive" }),
+    ).rejects.toBeInstanceOf(CorantoApiError);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(client.getCsrfToken()).toBeNull();
+  });
+
+  it("clears CSRF and notifies unauthorized on double-403 DELETE retry exhaustion", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        jsonResponse({ code: "invalid_csrf", message: "stale" }, 403),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          csrf_token: "rotated-csrf",
+          expires_at_unix_secs: 9999999999,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ code: "invalid_csrf", message: "rotated again" }, 403),
+      );
+
+    const client = new CorantoApiClient();
+    client.setCsrfToken("initial-csrf");
+    const onUnauthorized = vi.fn();
+    client.onUnauthorized(onUnauthorized);
+
+    await expect(client.deleteRepo("repo-1")).rejects.toBeInstanceOf(
+      CorantoApiError,
+    );
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(client.getCsrfToken()).toBeNull();
+  });
+
+  it("rejects malformed HTTP JSON payloads with invalid_response error", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ csrf_token: 12345 }),
+    );
+
+    const client = new CorantoApiClient();
+    await expect(client.getSession()).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it("clears CSRF token and notifies unauthorized listener on HTTP 401", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({ code: "unauthorized", message: "expired session" }, 401),
+    );
+
+    const client = new CorantoApiClient();
+    client.setCsrfToken("old-token");
+    const onUnauthorized = vi.fn();
+    client.onUnauthorized(onUnauthorized);
+
+    await expect(client.getInfo()).rejects.toBeInstanceOf(CorantoApiError);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(client.getCsrfToken()).toBeNull();
+  });
+});
+
+describe("WebSocket helpers", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("derives ws:// and wss:// URLs from window.location", () => {
+    expect(
+      buildWebSocketUrl({ protocol: "http:", host: "127.0.0.1:13737" }),
+    ).toBe("ws://127.0.0.1:13737/api/v1/ws");
+    expect(
+      buildWebSocketUrl({ protocol: "https:", host: "coranto.example.test" }),
+    ).toBe("wss://coranto.example.test/api/v1/ws");
+  });
+
+  it("validates server events strictly and drops malformed payloads", () => {
+    expect(parseWsServerEvent("not-json")).toBeNull();
+    expect(parseWsServerEvent(JSON.stringify({ type: "unknown", payload: {} }))).toBeNull();
+    expect(
+      parseWsServerEvent(
+        JSON.stringify({
+          type: "sync_progress",
+          payload: { repo_id: "r1", stage: "fetch", message: { bad: true } },
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseWsServerEvent(
+        JSON.stringify({
+          type: "sync_completed",
+          payload: { repo_id: "r1", status: "bogus", items_touched: 1, synced_at: 2 },
+        }),
+      ),
+    ).toBeNull();
+
+    const parsed = parseWsServerEvent(
+      JSON.stringify({
+        type: "triage_updated",
+        payload: {
+          item_id: "i1",
+          repo_id: "r1",
+          triage_state: "archived",
+          updated_at: 42,
+        },
+      }),
+    );
+    expect(parsed?.type).toBe("triage_updated");
+
+    const viewedEvent = parseWsServerEvent(
+      JSON.stringify({
+        type: "file_viewed_updated",
+        payload: {
+          item_id: "i1",
+          repo_id: "r1",
+          revision: "v2",
+          file_path: "src/a.rs",
+          viewed: true,
+          updated_at: 99,
+        },
+      }),
+    );
+    expect(viewedEvent?.type).toBe("file_viewed_updated");
+    expect(
+      parseWsServerEvent(
+        JSON.stringify({
+          type: "file_viewed_updated",
+          payload: { item_id: "i1", viewed: "not-a-bool" },
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it("invalidates expected query keys on typed daemon events, reconnect ready, and lag", () => {
+    const queryClient = new QueryClient();
+    const spy = vi.spyOn(queryClient, "invalidateQueries");
+
+    invalidateQueriesForWsEvent(
+      queryClient,
+      {
+        type: "sync_completed",
+        payload: {
+          repo_id: "repo-1",
+          status: "succeeded",
+          items_touched: 3,
+          synced_at: 200,
+        },
+      },
+      { activeItemId: "item-9" },
+    );
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.inbox });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.pinnedRepos });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.subscriptions });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.itemDetail("item-9") });
+
+    spy.mockClear();
+    invalidateQueriesForWsEvent(
+      queryClient,
+      { type: "ready", payload: { version: "0.1.0", api_version: "v1" } },
+      { isReconnectReady: true, activeItemId: "item-9" },
+    );
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.inbox });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.itemDetail("item-9") });
+
+    spy.mockClear();
+    invalidateQueriesForWsEvent(
+      queryClient,
+      { type: "error", payload: { code: "events_lagged", message: "dropped" } },
+      { activeItemId: "item-9" },
+    );
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.pinnedRepos });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.itemDetail("item-9") });
+
+    spy.mockClear();
+    invalidateQueriesForWsEvent(queryClient, {
+      type: "file_viewed_updated",
+      payload: {
+        item_id: "item-9",
+        repo_id: "repo-1",
+        revision: "v2",
+        file_path: "src/a.rs",
+        viewed: true,
+        updated_at: 300,
+      },
+    });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.itemDetail("item-9") });
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.itemDiff("item-9") });
+  });
+
+  it("stops reconnecting and fires onAuthExpired on close code 1008", () => {
+    const closeListeners: Array<(ev: CloseEvent) => void> = [];
+    const ctorSpy = vi.fn();
+    class FakeWs {
+      static readonly OPEN = 1;
+      readyState = FakeWs.OPEN;
+      constructor() {
+        ctorSpy();
+      }
+      addEventListener(name: string, fn: (ev: CloseEvent) => void) {
+        if (name === "close") {
+          closeListeners.push(fn);
+        }
+      }
+      send() {}
+      close() {}
+    }
+    vi.stubGlobal("WebSocket", FakeWs);
+
+    const onAuthExpired = vi.fn();
+    const client = new CorantoWsClient({
+      url: "ws://localhost/api/v1/ws",
+      onEvent: vi.fn(),
+      onAuthExpired,
+    });
+    client.connect();
+    expect(ctorSpy).toHaveBeenCalledTimes(1);
+
+    for (const listener of closeListeners) {
+      listener(new CloseEvent("close", { code: 1008 }));
+    }
+    expect(onAuthExpired).toHaveBeenCalledTimes(1);
+    expect(ctorSpy).toHaveBeenCalledTimes(1);
+  });
+});

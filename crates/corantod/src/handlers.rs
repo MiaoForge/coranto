@@ -8,10 +8,10 @@ use coranto_core::{
     CreateRepositoryRequest, CreateSubscriptionRequest, ExportDraftDto, ExportRepositoryDto,
     ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto, ExportViewedFileDto,
     FileLineRef, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView,
-    ItemDetailResponse, ItemRole, PinnedRepoTileDto, PinnedRepoTilesResponse, ProtocolKind,
-    RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto,
-    TriageAction, TriageActionRequest, TriageMutationResponse, TriageState, UpdateItemRoleRequest,
-    UpdateRepositoryRequest, UpdateSubscriptionRequest, WsServerEvent,
+    ItemDetailResponse, ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse,
+    ProtocolKind, RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind,
+    SyncRunResultDto, TriageAction, TriageActionRequest, TriageMutationResponse, TriageState,
+    UpdateItemRoleRequest, UpdateRepositoryRequest, UpdateSubscriptionRequest, WsServerEvent,
 };
 use coranto_db::inbox::{
     delete_repository_tx, delete_subscription_tx, get_inbox_item_summary_tx, get_subscription_tx,
@@ -26,6 +26,7 @@ use coranto_db::store::{
 use coranto_db::{DbError, NewAuditLogEntry, RepositoryRecord, SubscriptionRecord};
 use serde::Deserialize;
 
+use crate::diff_parser::parse_unified_diff;
 use crate::error::HttpError;
 use crate::security::{extract_session_cookie, extract_single_header, validate_required_origin};
 use crate::server::AppState;
@@ -716,7 +717,9 @@ pub async fn get_item_detail_handler(
             HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
         })?;
 
-    let (pr_rec, mail_count, pr_comment_count, pr_check_count) = match item.protocol {
+    let (pr_rec, mail_count, pr_comment_count, pr_check_count, navigation_targets) = match item
+        .protocol
+    {
         ProtocolKind::GithubPr => {
             let pr = state
                 .db
@@ -733,11 +736,44 @@ pub async fn get_item_detail_handler(
                 .list_pr_checks(&item.id)
                 .await
                 .map_err(map_db_error)?;
+            let metas = state
+                .db
+                .list_pr_diff_metas(&item.id)
+                .await
+                .map_err(map_db_error)?;
+            let target_sha = if metas.iter().any(|m| m.head_sha == item.latest_revision) {
+                Some(item.latest_revision.clone())
+            } else {
+                metas.last().map(|m| m.head_sha.clone())
+            };
+            let targets = match target_sha {
+                Some(sha) => state
+                    .db
+                    .get_pr_diff(&item.id, &sha)
+                    .await
+                    .map_err(map_db_error)?
+                    .map(|diff| {
+                        parse_unified_diff(&diff.raw_diff)
+                            .into_iter()
+                            .map(|file| NavigationTargetDto {
+                                id: file.display_path.clone(),
+                                label: file.display_path.clone(),
+                                subtitle: Some(format!("+{} -{}", file.additions, file.deletions)),
+                                patch_index: None,
+                                message_id: None,
+                                file_path: Some(file.display_path),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
             (
                 pr,
                 0u32,
                 u32::try_from(comments.len()).unwrap_or(u32::MAX),
                 u32::try_from(checks.len()).unwrap_or(u32::MAX),
+                targets,
             )
         }
         ProtocolKind::MailingList => {
@@ -746,11 +782,56 @@ pub async fn get_item_detail_handler(
                 .list_mail_messages(&item.id)
                 .await
                 .map_err(map_db_error)?;
+            let target_ver = item
+                .latest_revision
+                .strip_prefix('v')
+                .and_then(|d| d.parse::<i64>().ok())
+                .or_else(|| msgs.iter().filter_map(|m| m.series_version).max());
+
+            let mut patch_msgs: Vec<_> = msgs
+                .iter()
+                .filter(|m| {
+                    let meta: StoredMailMetaPartial =
+                        serde_json::from_str(&m.raw_headers_json).unwrap_or_default();
+                    if meta.is_reply {
+                        return false;
+                    }
+                    if target_ver.is_some() && m.series_version != target_ver {
+                        return false;
+                    }
+                    match m.patch_index {
+                        // Exclude cover letters (`0/N`).
+                        Some(0) => false,
+                        Some(_) => true,
+                        // Include single non-reply patches only if they actually contain a diff.
+                        None => !parse_unified_diff(&m.body_text).is_empty(),
+                    }
+                })
+                .collect();
+            patch_msgs.sort_by(|a, b| {
+                a.patch_index
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.patch_index.unwrap_or(i64::MAX))
+                    .then_with(|| a.sent_at.cmp(&b.sent_at))
+                    .then_with(|| a.message_id.cmp(&b.message_id))
+            });
+            let targets = patch_msgs
+                .into_iter()
+                .map(|msg| NavigationTargetDto {
+                    id: msg.message_id.clone(),
+                    label: msg.subject.clone(),
+                    subtitle: msg.patch_index.map(|idx| format!("Patch {idx}")),
+                    patch_index: msg.patch_index,
+                    message_id: Some(msg.message_id.clone()),
+                    file_path: None,
+                })
+                .collect();
             (
                 None,
                 u32::try_from(msgs.len()).unwrap_or(u32::MAX),
                 0u32,
                 0u32,
+                targets,
             )
         }
     };
@@ -773,6 +854,7 @@ pub async fn get_item_detail_handler(
         pr_comment_count,
         pr_check_count,
         author_checklist,
+        navigation_targets,
     }))
 }
 

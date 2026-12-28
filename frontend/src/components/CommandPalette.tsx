@@ -1,0 +1,162 @@
+import { Command } from "cmdk";
+import type { InboxItemSummaryDto, RepositoryDto } from "../generated";
+import { WORKSPACE_TABS, useUiStore } from "../store/uiStore";
+
+interface CommandPaletteProps {
+  items: ReadonlyArray<InboxItemSummaryDto>;
+  repos: ReadonlyArray<RepositoryDto>;
+  onRefresh: () => void;
+}
+
+export function CommandPalette({
+  items,
+  repos,
+  onRefresh,
+}: CommandPaletteProps) {
+  const open = useUiStore((s) => s.commandPaletteOpen);
+  const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
+  const setSelectedView = useUiStore((s) => s.setSelectedView);
+  const setTriageFilter = useUiStore((s) => s.setTriageFilter);
+  const toggleRepoFilter = useUiStore((s) => s.toggleRepoFilter);
+  const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
+  const setActiveTab = useUiStore((s) => s.setActiveTab);
+  const toggleDrawer = useUiStore((s) => s.toggleDrawer);
+  const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
+
+  if (!open) {
+    return null;
+  }
+
+  const runAndClose = (action: () => void) => {
+    action();
+    setCommandPaletteOpen(false);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/[0.16] flex items-start justify-center pt-[14vh] p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) {
+          setCommandPaletteOpen(false);
+        }
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
+        className="raycast-glass animate-pop w-full max-w-[540px] rounded-[14px] overflow-hidden"
+      >
+        <Command label="命令面板">
+          <div className="hairline-b px-4 py-3">
+            <Command.Input
+              autoFocus
+              placeholder="输入命令、视图或补丁标题…"
+              className="w-full bg-transparent text-[14px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none"
+            />
+          </div>
+
+          <Command.List className="max-h-[340px] overflow-y-auto p-2">
+            <Command.Empty className="py-8 text-center text-[12.5px] text-[#86868B]">
+              无匹配命令或条目
+            </Command.Empty>
+
+            <Command.Group heading="视图">
+              <Command.Item onSelect={() => runAndClose(() => setSelectedView("all"))}>
+                <span>全部信箱</span>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(() => setSelectedView("to_review"))}>
+                <span>待我评审</span>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(() => setSelectedView("authored"))}>
+                <span>我提交的</span>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(() => setTriageFilter("snoozed"))}>
+                <span>稍后处理</span>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(() => setTriageFilter("muted"))}>
+                <span>已静音线程</span>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(() => setTriageFilter("archived"))}>
+                <span>已归档条目</span>
+              </Command.Item>
+            </Command.Group>
+
+            <Command.Group heading="标签页">
+              {WORKSPACE_TABS.map((tab) => (
+                <Command.Item
+                  key={tab.id}
+                  onSelect={() => runAndClose(() => setActiveTab(tab.id))}
+                >
+                  <span>切换到「{tab.label}」</span>
+                  <kbd className="kbd-hint">
+                    {tab.id === "reply" ? `${tab.keyHint} / r` : tab.keyHint}
+                  </kbd>
+                </Command.Item>
+              ))}
+            </Command.Group>
+
+            <Command.Group heading="工作台操作">
+              <Command.Item onSelect={() => runAndClose(onRefresh)}>
+                <span>手动同步当前仓库或队列</span>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(toggleDrawer)}>
+                <span>收起 / 展开队列抽屉</span>
+                <kbd className="kbd-hint">b</kbd>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(() => setSettingsOpen(true))}>
+                <span>打开仓库、订阅与导出设置</span>
+              </Command.Item>
+              <Command.Item onSelect={() => runAndClose(() => setShortcutsOpen(true))}>
+                <span>查看键盘快捷键</span>
+                <kbd className="kbd-hint">?</kbd>
+              </Command.Item>
+            </Command.Group>
+
+            {repos.length > 0 && (
+              <Command.Group heading="仓库过滤">
+                {repos.map((repo) => (
+                  <Command.Item
+                    key={repo.id}
+                    value={`${repo.display_name} ${repo.slug}`}
+                    onSelect={() => runAndClose(() => toggleRepoFilter(repo.id))}
+                  >
+                    <span>{repo.display_name}</span>
+                    <span className="font-mono-code text-[11px] text-[#86868B]">
+                      {repo.slug}
+                    </span>
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+
+            {items.length > 0 && (
+              <Command.Group heading="跳转条目">
+                {items.slice(0, 20).map((item) => (
+                  <Command.Item
+                    key={item.id}
+                    value={`${item.title} ${item.repo_display_name} ${item.external_id}`}
+                    onSelect={() => runAndClose(() => setSelectedItemId(item.id))}
+                  >
+                    <span className="truncate">{item.title}</span>
+                    <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
+                      {item.repo_display_name}
+                    </span>
+                  </Command.Item>
+                ))}
+              </Command.Group>
+            )}
+          </Command.List>
+
+          <div className="px-4 py-2 hairline-t bg-black/[0.02] flex items-center justify-between text-[11px] text-[#86868B]">
+            <span>Coranto · 只读收件箱</span>
+            <span>
+              <kbd className="kbd-hint">Esc</kbd> 关闭
+            </span>
+          </div>
+        </Command>
+      </div>
+    </div>
+  );
+}

@@ -23,10 +23,10 @@ pub use inbox::{
     CreateRepositoryRequest, CreateSubscriptionRequest, ExportBuildRecipeDto, ExportDraftDto,
     ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto,
     ExportViewedFileDto, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView,
-    ItemDetailResponse, PinnedRepoTileDto, PinnedRepoTilesResponse, RepositoryDto, StateExportDto,
-    SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
-    TriageActionRequest, TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
-    UpdateSubscriptionRequest,
+    ItemDetailResponse, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse,
+    RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus,
+    TriageAction, TriageActionRequest, TriageMutationResponse, UpdateItemRoleRequest,
+    UpdateRepositoryRequest, UpdateSubscriptionRequest,
 };
 pub use ws::{WsClientMessage, WsServerEvent};
 
