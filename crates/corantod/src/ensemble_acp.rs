@@ -172,8 +172,10 @@ fn is_forbidden_review_command(cmd: &str) -> bool {
                 if lower.starts_with('-') {
                     continue;
                 }
-                // First positional argument is the git subcommand.
-                return matches!(
+                // First positional argument is the git subcommand. Never
+                // short-circuit to `false` here so subsequent shell segments
+                // after `;`, `&&`, `||`, or `|` are still inspected.
+                if matches!(
                     lower.as_str(),
                     "push"
                         | "send-email"
@@ -192,7 +194,10 @@ fn is_forbidden_review_command(cmd: &str) -> bool {
                         | "remote"
                         | "fetch"
                         | "pull"
-                );
+                ) {
+                    return true;
+                }
+                break;
             }
         }
     }
@@ -446,6 +451,63 @@ impl AcpEnsembleProvider {
             )));
         }
 
+        let wt_isolation =
+            WorktreeIsolation::new(&self.worktree_root, &wt_record.path).map_err(|err| {
+                EnsembleProviderError::Unavailable(format!("worktree isolation failed: {err}"))
+            })?;
+        // Hold a shared worktree lease for the full live ACP review so concurrent
+        // worktree deletion or re-prepare cannot swap or remove the tree underneath.
+        let wt_lease = self
+            .worktree_leases
+            .acquire(&wt_record.id, wt_isolation.worktree_path())
+            .map_err(|err| {
+                EnsembleProviderError::Unavailable(format!("worktree is busy: {err}"))
+            })?;
+
+        // Re-fetch and validate worktree status and applied revision under the held
+        // lease to eliminate TOCTOU mismatches across both ML revisions and PR SHAs.
+        let refreshed_wt = self
+            .db
+            .get_worktree_by_item(&request.item_id)
+            .await
+            .map_err(|err| {
+                EnsembleProviderError::ExecutionFailed(format!(
+                    "failed to re-query worktree for item `{}`: {err}",
+                    request.item_id
+                ))
+            })?
+            .ok_or_else(|| {
+                EnsembleProviderError::Unavailable(format!(
+                    "item `{}` has no ready isolated worktree; prepare a worktree before running ensemble review",
+                    request.item_id
+                ))
+            })?;
+        if refreshed_wt.id != wt_record.id || refreshed_wt.path != wt_record.path {
+            return Err(EnsembleProviderError::Unavailable(format!(
+                "worktree for item `{}` changed while acquiring review lease; retry",
+                request.item_id
+            )));
+        }
+        if refreshed_wt.status != WorktreeStatus::Ready {
+            return Err(EnsembleProviderError::Unavailable(format!(
+                "worktree for item `{}` is `{}` (expected `ready`)",
+                request.item_id, refreshed_wt.status
+            )));
+        }
+        let applied_rev = refreshed_wt.applied_revision.trim();
+        let requested_rev = request.revision.trim();
+        if applied_rev.is_empty() || applied_rev != requested_rev {
+            let applied_display = if applied_rev.is_empty() {
+                "<unset>"
+            } else {
+                applied_rev
+            };
+            return Err(EnsembleProviderError::Unavailable(format!(
+                "worktree for item `{}` has applied_revision `{applied_display}` (expected `{requested_rev}`); re-prepare worktree for the target revision",
+                request.item_id
+            )));
+        }
+
         let path_env = std::env::var_os("PATH").unwrap_or_default();
         let resolved_bin = find_executable_in_path(self.driver.executable(), &path_env)
             .ok_or_else(|| {
@@ -453,19 +515,6 @@ impl AcpEnsembleProvider {
                     "provider executable `{}` is not installed on PATH",
                     self.driver.executable()
                 ))
-            })?;
-
-        let wt_isolation =
-            WorktreeIsolation::new(&self.worktree_root, &wt_record.path).map_err(|err| {
-                EnsembleProviderError::Unavailable(format!("worktree isolation failed: {err}"))
-            })?;
-        // Hold a shared worktree lease for the full live ACP review so concurrent
-        // worktree deletion cannot tear down the directory out from under the agent.
-        let wt_lease = self
-            .worktree_leases
-            .acquire(&wt_record.id, wt_isolation.worktree_path())
-            .map_err(|err| {
-                EnsembleProviderError::Unavailable(format!("worktree is busy: {err}"))
             })?;
         let sandbox_wrapper = Arc::new(CorantoSandboxWrapper::try_new(
             self.sandbox_config.clone(),
@@ -829,6 +878,9 @@ mod tests {
 
         for cmd in [
             "git push origin main",
+            "git status; git push origin main",
+            "git status && rm tracked.c",
+            "git diff | tee out.txt",
             "git -C /tmp push",
             "git -c core.sshCommand=evil fetch",
             "sh -c 'echo hi'",
@@ -891,7 +943,7 @@ mod tests {
             tool_call_id: "tc-3".to_owned(),
             title: Some("read".to_owned()),
             kind: Some("read".to_owned()),
-            command: Some("git diff HEAD~1".to_owned()),
+            command: Some("git status && git diff --stat".to_owned()),
             paths: vec!["mm/tlb.c".to_owned()],
             raw_input: None,
             options: Vec::new(),
@@ -936,5 +988,179 @@ mod tests {
             .extra_env_set
             .iter()
             .any(|(k, v)| k == OsStr::new("GIT_CONFIG_NOSYSTEM") && v == OsStr::new("1")));
+    }
+
+    #[tokio::test]
+    async fn run_live_fails_closed_when_worktree_applied_revision_mismatches() {
+        use coranto_acp::CodexDriver;
+        use coranto_core::{ItemRole, ProtocolKind, TriageState};
+        use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
+        use coranto_db::worktree::upsert_worktree_tx;
+        use coranto_db::{ItemRecord, RepositoryRecord, WorktreeRecord};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("coranto.db"))
+            .await
+            .expect("open db");
+        let wt_root = dir.path().join("wt");
+        let ml_wt = wt_root.join("linux-mm").join("item-ml");
+        let pr_wt = wt_root.join("llvm").join("item-pr");
+        std::fs::create_dir_all(&ml_wt).expect("create ml wt");
+        std::fs::create_dir_all(&pr_wt).expect("create pr wt");
+
+        let mut tx = db.begin().await.expect("begin");
+        upsert_repository_tx(
+            &mut tx,
+            &RepositoryRecord {
+                id: "repo-ml".to_owned(),
+                slug: "linux-mm".to_owned(),
+                display_name: "Linux MM".to_owned(),
+                protocol: ProtocolKind::MailingList,
+                local_git_path: None,
+                pinned_slot: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("repo ml");
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: "item-ml".to_owned(),
+                repo_id: "repo-ml".to_owned(),
+                protocol: ProtocolKind::MailingList,
+                external_id: "ml:1".to_owned(),
+                role: ItemRole::ToReview,
+                title: "mm: patch".to_owned(),
+                author_name: "Alice".to_owned(),
+                author_email: None,
+                latest_revision: "v2".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("item ml");
+        upsert_worktree_tx(
+            &mut tx,
+            &WorktreeRecord {
+                id: "wt-ml".to_owned(),
+                item_id: "item-ml".to_owned(),
+                repo_id: "repo-ml".to_owned(),
+                path: ml_wt.display().to_string(),
+                base_commit: "base1".to_owned(),
+                applied_revision: "v1".to_owned(),
+                status: WorktreeStatus::Ready,
+                disk_bytes: 0,
+                last_used_at: 100,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("wt ml");
+        upsert_repository_tx(
+            &mut tx,
+            &RepositoryRecord {
+                id: "repo-pr".to_owned(),
+                slug: "llvm".to_owned(),
+                display_name: "LLVM".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                local_git_path: None,
+                pinned_slot: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("repo pr");
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: "item-pr".to_owned(),
+                repo_id: "repo-pr".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                external_id: "pr:7".to_owned(),
+                role: ItemRole::ToReview,
+                title: "clang: fix".to_owned(),
+                author_name: "Bob".to_owned(),
+                author_email: None,
+                latest_revision: "deadbeef2222".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("item pr");
+        upsert_worktree_tx(
+            &mut tx,
+            &WorktreeRecord {
+                id: "wt-pr".to_owned(),
+                item_id: "item-pr".to_owned(),
+                repo_id: "repo-pr".to_owned(),
+                path: pr_wt.display().to_string(),
+                base_commit: "base2".to_owned(),
+                applied_revision: "aaaa1111aaaa".to_owned(),
+                status: WorktreeStatus::Ready,
+                disk_bytes: 0,
+                last_used_at: 100,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("wt pr");
+        tx.commit().await.expect("commit");
+
+        let provider = AcpEnsembleProvider::new(
+            Arc::new(CodexDriver::new()),
+            db.clone(),
+            wt_root,
+            ActiveWorktreeLeases::new(),
+            SandboxConfig::default(),
+        );
+
+        let ml_err = provider
+            .run_live(&EnsembleReviewRequest {
+                run_id: "ens-ml".to_owned(),
+                item_id: "item-ml".to_owned(),
+                revision: "v2".to_owned(),
+                diff_text: String::new(),
+            })
+            .await
+            .expect_err("mismatched ML revision must fail closed");
+        let ml_msg = ml_err.to_string();
+        assert!(
+            matches!(ml_err, EnsembleProviderError::Unavailable(_))
+                && ml_msg.contains("v1")
+                && ml_msg.contains("v2"),
+            "unexpected ML error: {ml_msg}"
+        );
+
+        let pr_err = provider
+            .run_live(&EnsembleReviewRequest {
+                run_id: "ens-pr".to_owned(),
+                item_id: "item-pr".to_owned(),
+                revision: "deadbeef2222".to_owned(),
+                diff_text: String::new(),
+            })
+            .await
+            .expect_err("mismatched PR SHA must fail closed");
+        let pr_msg = pr_err.to_string();
+        assert!(
+            matches!(pr_err, EnsembleProviderError::Unavailable(_))
+                && pr_msg.contains("aaaa1111aaaa")
+                && pr_msg.contains("deadbeef2222"),
+            "unexpected PR error: {pr_msg}"
+        );
+
+        db.close().await;
     }
 }
