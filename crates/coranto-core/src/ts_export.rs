@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use ts_rs::{Config, TS};
 
 use crate::{
-    ApiErrorBody, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo,
-    SessionInfo, WsClientMessage, WsServerEvent,
+    ApiErrorBody, AuditEventKind, ConfirmCheckResponse, CreateSessionRequest, DaemonHealth,
+    DaemonInfo, ItemRole, ProtocolKind, SessionInfo, TriageState, WsClientMessage, WsServerEvent,
 };
 
 fn export_dir() -> PathBuf {
@@ -32,11 +32,15 @@ fn export_ts_bindings() {
     type ExportFn = fn(&Config) -> Result<(), ts_rs::ExportError>;
     let exports: Vec<(&str, ExportFn)> = vec![
         ("ApiErrorBody", ApiErrorBody::export_all),
+        ("AuditEventKind", AuditEventKind::export_all),
         ("ConfirmCheckResponse", ConfirmCheckResponse::export_all),
         ("CreateSessionRequest", CreateSessionRequest::export_all),
         ("DaemonHealth", DaemonHealth::export_all),
         ("DaemonInfo", DaemonInfo::export_all),
+        ("ItemRole", ItemRole::export_all),
+        ("ProtocolKind", ProtocolKind::export_all),
         ("SessionInfo", SessionInfo::export_all),
+        ("TriageState", TriageState::export_all),
         ("WsClientMessage", WsClientMessage::export_all),
         ("WsServerEvent", WsServerEvent::export_all),
     ];

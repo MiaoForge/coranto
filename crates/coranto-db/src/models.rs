@@ -1,0 +1,169 @@
+use coranto_core::{AuditEventKind, ItemRole, ProtocolKind, TriageState};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositoryRecord {
+    pub id: String,
+    pub slug: String,
+    pub display_name: String,
+    pub protocol: ProtocolKind,
+    pub local_git_path: Option<String>,
+    pub pinned_slot: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubscriptionRecord {
+    pub id: String,
+    pub repo_id: String,
+    pub kind: String,
+    pub query: String,
+    pub enabled: bool,
+    pub last_synced_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemRecord {
+    pub id: String,
+    pub repo_id: String,
+    pub protocol: ProtocolKind,
+    pub external_id: String,
+    pub role: ItemRole,
+    pub title: String,
+    pub author_name: String,
+    pub author_email: Option<String>,
+    pub latest_revision: String,
+    pub status: String,
+    pub triage_state: TriageState,
+    pub snooze_until: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailMessageRecord {
+    pub id: String,
+    pub item_id: String,
+    pub message_id: String,
+    pub in_reply_to: Option<String>,
+    pub references_json: String,
+    pub series_version: Option<i64>,
+    pub patch_index: Option<i64>,
+    pub patch_total: Option<i64>,
+    pub from_name: String,
+    pub from_addr: String,
+    pub to_json: String,
+    pub cc_json: String,
+    pub subject: String,
+    pub body_text: String,
+    pub raw_headers_json: String,
+    pub sent_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrRecord {
+    pub item_id: String,
+    pub pr_number: i64,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub mergeable_state: Option<String>,
+    pub ci_summary: Option<String>,
+    pub body_markdown: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCommentRecord {
+    pub id: String,
+    pub item_id: String,
+    pub external_comment_id: String,
+    pub thread_id: Option<String>,
+    pub in_reply_to_id: Option<String>,
+    pub author_login: String,
+    pub file_path: Option<String>,
+    pub diff_side: Option<String>,
+    pub start_line: Option<i64>,
+    pub end_line: Option<i64>,
+    pub body_markdown: String,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCheckRecord {
+    pub id: String,
+    pub item_id: String,
+    pub external_check_id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub details_url: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRecord {
+    pub id: String,
+    pub item_id: String,
+    pub protocol: ProtocolKind,
+    pub target_revision: Option<String>,
+    pub target_message_id: Option<String>,
+    pub reply_to_addr: Option<String>,
+    pub subject: Option<String>,
+    pub to_json: String,
+    pub cc_json: String,
+    pub review_decision: Option<String>,
+    pub body_text: String,
+    pub inline_comments_json: String,
+    pub trim_context: bool,
+    pub trailers_json: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileViewedStateRecord {
+    pub item_id: String,
+    pub revision: String,
+    pub file_path: String,
+    pub viewed: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAuditLogEntry {
+    pub created_at: i64,
+    pub actor: String,
+    pub event_type: AuditEventKind,
+    pub item_id: Option<String>,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditLogRecord {
+    pub id: i64,
+    pub created_at: i64,
+    pub actor: String,
+    pub event_type: String,
+    pub item_id: Option<String>,
+    pub payload_sha256: String,
+    pub payload_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub source_kind: String,
+    pub source_id: String,
+    pub item_id: String,
+    pub protocol: ProtocolKind,
+    pub title: String,
+    pub author: String,
+    pub snippet: String,
+    /// SQLite FTS5 `bm25()` score (lower / more negative means more relevant).
+    pub score: f64,
+}

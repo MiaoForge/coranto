@@ -18,6 +18,7 @@ axum.workspace = true
 clap.workspace = true
 coranto-cli = { path = "../coranto-cli" }
 coranto-core = { path = "../coranto-core" }
+coranto-db = { path = "../coranto-db" }
 getrandom.workspace = true
 hex.workspace = true
 http.workspace = true

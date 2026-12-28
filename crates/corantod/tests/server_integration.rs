@@ -103,7 +103,26 @@ async fn send_http(
     }
 }
 
-async fn start_test_daemon(static_dir: PathBuf) -> DaemonHandle {
+struct TestDaemon {
+    handle: DaemonHandle,
+    _db_dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for TestDaemon {
+    type Target = DaemonHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.handle
+    }
+}
+
+impl TestDaemon {
+    async fn shutdown(self) -> Result<(), DaemonError> {
+        self.handle.shutdown().await
+    }
+}
+
+async fn start_test_daemon(static_dir: PathBuf) -> TestDaemon {
     start_test_daemon_with(static_dir, Vec::new(), Duration::from_secs(300)).await
 }
 
@@ -111,17 +130,24 @@ async fn start_test_daemon_with(
     static_dir: PathBuf,
     trusted_origins: Vec<String>,
     session_ttl: Duration,
-) -> DaemonHandle {
+) -> TestDaemon {
+    let db_dir = tempfile::tempdir().expect("db tempdir");
+    let db_path = db_dir.path().join("coranto-test.db");
     let config = DaemonConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         allow_non_loopback: false,
         static_dir,
         bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
         session_ttl,
+        db_path: Some(db_path),
         trusted_origins,
         ..DaemonConfig::default()
     };
-    start_server(config).await.expect("start test daemon")
+    let handle = start_server(config).await.expect("start test daemon");
+    TestDaemon {
+        handle,
+        _db_dir: db_dir,
+    }
 }
 
 async fn create_session(addr: SocketAddr, host: &str, origin: &str) -> (String, SessionInfo) {
@@ -644,11 +670,12 @@ async fn websocket_typed_ping_pong_and_graceful_shutdown() {
         .expect("shutdown ok");
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn websocket_closes_when_session_ttl_expires() {
     let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
-    // Clock is paused; the session stays valid through handshake and ping until advanced.
-    let ttl = Duration::from_secs(60);
+    // Open SQLite and complete handshake under normal time with a large TTL, then pause
+    // and advance Tokio's clock past the TTL deterministically.
+    let ttl = Duration::from_secs(600);
     let handle = start_test_daemon_with(missing_dir, Vec::new(), ttl).await;
     let addr = handle.addr();
     let host = addr.to_string();
@@ -673,7 +700,7 @@ async fn websocket_closes_when_session_ttl_expires() {
     let ready = ws.next().await.expect("ready msg").expect("ws ok");
     assert!(matches!(ready, WsMessage::Text(_)));
 
-    // Confirm WS works before expiry under the paused clock.
+    // Confirm WS works before expiry.
     let ping = serde_json::to_string(&WsClientMessage::Ping {
         nonce: Some("pre-expiry".to_owned()),
     })
@@ -693,8 +720,10 @@ async fn websocket_closes_when_session_ttl_expires() {
         }
     );
 
-    // Deterministically advance the paused clock past the session TTL.
+    // Deterministically advance past the session TTL after handshake and ping-pong succeed.
+    tokio::time::pause();
     tokio::time::advance(ttl + Duration::from_secs(1)).await;
+    tokio::time::resume();
 
     let closed = tokio::time::timeout(Duration::from_secs(3), ws.next())
         .await
@@ -857,14 +886,15 @@ fn write_secret_file_replaces_0644_with_0600_and_rejects_symlink() {
 
 #[tokio::test]
 async fn shutdown_returns_despite_incomplete_http_request_body() {
-    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let temp = tempfile::tempdir().expect("tempdir");
     let config = DaemonConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
         allow_non_loopback: false,
-        static_dir: missing_dir,
+        static_dir: temp.path().join("missing"),
         bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
         session_ttl: Duration::from_secs(300),
         shutdown_grace: Duration::from_secs(10),
+        db_path: Some(temp.path().join("coranto-test.db")),
         trusted_origins: Vec::new(),
     };
     let handle = start_server(config).await.expect("start daemon");
@@ -925,12 +955,13 @@ async fn shutdown_returns_despite_incomplete_http_request_body() {
 #[tokio::test]
 #[cfg(target_os = "linux")]
 async fn allows_configured_alternate_loopback_bind_ip() {
-    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let temp = tempfile::tempdir().expect("tempdir");
     let config = DaemonConfig {
         bind_addr: SocketAddr::from(([127, 0, 0, 2], 0)),
         allow_non_loopback: false,
-        static_dir: missing_dir,
+        static_dir: temp.path().join("missing"),
         bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
+        db_path: Some(temp.path().join("coranto-test.db")),
         ..DaemonConfig::default()
     };
     let handle = start_server(config)
@@ -975,4 +1006,61 @@ async fn allows_configured_alternate_loopback_bind_ip() {
     assert_eq!(rejected.status, 403);
 
     handle.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn daemon_initializes_sqlite_wal_store_and_closes_cleanly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db_path = temp.path().join("state").join("coranto.db");
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        allow_non_loopback: false,
+        static_dir: temp.path().join("missing-dist"),
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
+        session_ttl: Duration::from_secs(60),
+        db_path: Some(db_path.clone()),
+        trusted_origins: Vec::new(),
+        ..DaemonConfig::default()
+    };
+
+    let handle = start_server(config).await.expect("start server with db");
+    assert_eq!(handle.db_path(), db_path.as_path());
+    assert!(db_path.is_file(), "SQLite database file should exist");
+    assert_eq!(
+        handle.db().journal_mode().await.expect("journal_mode"),
+        "wal"
+    );
+    assert!(handle
+        .db()
+        .foreign_keys_enabled()
+        .await
+        .expect("foreign_keys"));
+    assert!(handle
+        .db()
+        .recursive_triggers_enabled()
+        .await
+        .expect("recursive_triggers"));
+
+    let pool = handle.db().pool().clone();
+    handle
+        .shutdown()
+        .await
+        .expect("clean shutdown with db close");
+    assert!(
+        pool.is_closed(),
+        "SQLite pool must be closed after shutdown"
+    );
+    assert!(
+        handle_db_closed_check(&db_path).await,
+        "database should remain readable after daemon shutdown"
+    );
+}
+
+async fn handle_db_closed_check(db_path: &std::path::Path) -> bool {
+    let Ok(db) = coranto_db::Database::open(db_path).await else {
+        return false;
+    };
+    let ok = db.list_repositories().await.is_ok();
+    db.close().await;
+    ok
 }

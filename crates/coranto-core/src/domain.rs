@@ -1,0 +1,160 @@
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Supported upstream review protocols unified in Coranto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolKind {
+    MailingList,
+    GithubPr,
+}
+
+impl ProtocolKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MailingList => "mailing_list",
+            Self::GithubPr => "github_pr",
+        }
+    }
+}
+
+impl fmt::Display for ProtocolKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ProtocolKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "mailing_list" => Ok(Self::MailingList),
+            "github_pr" => Ok(Self::GithubPr),
+            other => Err(format!("unknown protocol kind `{other}`")),
+        }
+    }
+}
+
+/// User relationship to an inbox item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemRole {
+    ToReview,
+    Authored,
+    Watching,
+}
+
+impl ItemRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ToReview => "to_review",
+            Self::Authored => "authored",
+            Self::Watching => "watching",
+        }
+    }
+}
+
+impl fmt::Display for ItemRole {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ItemRole {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "to_review" => Ok(Self::ToReview),
+            "authored" => Ok(Self::Authored),
+            "watching" => Ok(Self::Watching),
+            other => Err(format!("unknown item role `{other}`")),
+        }
+    }
+}
+
+/// Inbox triage lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TriageState {
+    Inbox,
+    Snoozed,
+    Muted,
+    Archived,
+}
+
+impl TriageState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Snoozed => "snoozed",
+            Self::Muted => "muted",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+impl fmt::Display for TriageState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TriageState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "inbox" => Ok(Self::Inbox),
+            "snoozed" => Ok(Self::Snoozed),
+            "muted" => Ok(Self::Muted),
+            "archived" => Ok(Self::Archived),
+            other => Err(format!("unknown triage state `{other}`")),
+        }
+    }
+}
+
+/// Event kinds recorded in the append-only `audit_log` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditEventKind {
+    HumanDraftEdit,
+    DryRunSnapshot,
+    ItemIngested,
+    TriageChanged,
+}
+
+impl AuditEventKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HumanDraftEdit => "human_draft_edit",
+            Self::DryRunSnapshot => "dry_run_snapshot",
+            Self::ItemIngested => "item_ingested",
+            Self::TriageChanged => "triage_changed",
+        }
+    }
+}
+
+impl fmt::Display for AuditEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuditEventKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "human_draft_edit" => Ok(Self::HumanDraftEdit),
+            "dry_run_snapshot" => Ok(Self::DryRunSnapshot),
+            "item_ingested" => Ok(Self::ItemIngested),
+            "triage_changed" => Ok(Self::TriageChanged),
+            other => Err(format!("unknown audit event kind `{other}`")),
+        }
+    }
+}

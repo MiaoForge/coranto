@@ -24,6 +24,8 @@ pub enum DaemonError {
     Rng(String),
     #[error("server task failed: {0}")]
     ServerJoin(tokio::task::JoinError),
+    #[error("database error: {0}")]
+    Db(#[from] coranto_db::DbError),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
