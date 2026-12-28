@@ -261,7 +261,10 @@ def reconcile(repo, number, sha):
         return status, description
     for page in pages(THREADS, repo, number):
         for item in page["reviewThreads"]["nodes"]:
-            if item["isResolved"] or not item["viewerCanResolve"]:
+            if item["isResolved"]:
+                continue
+            if not item["viewerCanResolve"]:
+                print("Skipping unresolvable Codex review thread", item["id"])
                 continue
             # Re-read replies and the head immediately before each mutation.
             args = ("-f", "id=" + item["id"])
