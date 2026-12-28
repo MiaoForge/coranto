@@ -96,7 +96,7 @@ fn inspect_shell_string(
 
         // Fail closed on unresolved expansions in executable or security-sensitive
         // command positions (e.g. `$CMD push`, `git $(printf push)`, `git $action`).
-        validate_segment_expansions(seg, raw_display)?;
+        validate_segment_expansions(seg, raw_display, canonical_worktree)?;
 
         // Propagate `export KEY=VALUE` assignments across chained segments.
         if let Some(first) = seg.words.first() {
@@ -773,16 +773,29 @@ fn inspect_file_command_or_fallback(
         }
 
         // Read-only search commands where first positional is a pattern unless `-e`/`-f` is given.
-        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => {
-            inspect_grep_operands(args, canonical_worktree, resolved_cwd, raw_display)
-        }
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => inspect_grep_operands(
+            cmd_name,
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+        ),
 
-        // Read-only file inspection commands with optional value-taking non-path flags.
+        // `fd` file finder: reject `-x`/`-X` exec flags and validate search roots.
+        "fd" => inspect_fd_operands(args, canonical_worktree, resolved_cwd, raw_display),
+
+        // Read-only file inspection commands with strict per-executable option arity.
         "cat" | "head" | "tail" | "less" | "more" | "nl" | "tac" | "rev" | "wc" | "ls" | "dir"
         | "stat" | "file" | "strings" | "hexdump" | "xxd" | "od" | "base64" | "sha256sum"
         | "sha1sum" | "md5sum" | "cksum" | "sum" | "readlink" | "realpath" | "diff" | "cmp"
         | "comm" | "cut" | "paste" | "join" | "uniq" | "fold" | "fmt" | "column" | "tree"
-        | "du" => inspect_read_operands(args, canonical_worktree, resolved_cwd, raw_display),
+        | "du" => inspect_read_operands(
+            cmd_name,
+            args,
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+        ),
 
         // Filter/expression tools where the first positional is an expression unless `-f` is used.
         "tr" | "jq" | "yq" => {
@@ -1927,12 +1940,120 @@ fn validate_awk_program(program: &str, raw_display: &str) -> Result<(), Guardrai
     Ok(())
 }
 
-fn inspect_grep_operands(
+fn inspect_fd_operands(
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
+    let mut has_pattern = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = &args[i];
+        if !after_ddash && arg == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash
+            && (matches!(arg.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")
+                || arg.starts_with("--exec=")
+                || arg.starts_with("--exec-batch="))
+        {
+            return Err(forbidden(
+                raw_display,
+                &format!("fd {arg}"),
+                "executing commands via `fd -x/-X` is forbidden for agents",
+            ));
+        }
+        if !after_ddash && arg == "--search-path" {
+            if let Some(p) = args.get(i + 1) {
+                let _ = validate_read_path(p, canonical_worktree, resolved_cwd, raw_display)?;
+                has_pattern = true;
+                i += 2;
+                continue;
+            }
+        }
+        if !after_ddash {
+            if let Some(p) = arg.strip_prefix("--search-path=") {
+                let _ = validate_read_path(p, canonical_worktree, resolved_cwd, raw_display)?;
+                has_pattern = true;
+                i += 1;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "-e" | "-E"
+                    | "-t"
+                    | "-d"
+                    | "-S"
+                    | "-c"
+                    | "-j"
+                    | "--extension"
+                    | "--exclude"
+                    | "--type"
+                    | "--max-depth"
+                    | "--size"
+                    | "--color"
+                    | "--threads"
+                    | "--changed-within"
+                    | "--changed-before"
+                    | "--owner"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg == "--ignore-file" {
+                if let Some(f) = args.get(i + 1) {
+                    let _ = validate_read_path(f, canonical_worktree, resolved_cwd, raw_display)?;
+                    i += 2;
+                    continue;
+                }
+            }
+            if let Some(f) = arg.strip_prefix("--ignore-file=") {
+                let _ = validate_read_path(f, canonical_worktree, resolved_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                if !arg.starts_with("--") && (arg[1..].contains('x') || arg[1..].contains('X')) {
+                    return Err(forbidden(
+                        raw_display,
+                        "fd -x/-X",
+                        "executing commands via `fd -x/-X` is forbidden for agents",
+                    ));
+                }
+                i += 1;
+                continue;
+            }
+        }
+        positionals.push(arg.as_str());
+        i += 1;
+    }
+
+    let roots = if has_pattern {
+        &positionals[..]
+    } else if !positionals.is_empty() {
+        &positionals[1..]
+    } else {
+        &[]
+    };
+    for root in roots {
+        let _ = validate_read_path(root, canonical_worktree, resolved_cwd, raw_display)?;
+    }
+    Ok(())
+}
+
+fn inspect_grep_operands(
+    cmd_name: &str,
+    args: &[String],
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let is_rg = cmd_name == "rg";
     let mut has_explicit_pattern = false;
     let mut positionals: Vec<&str> = Vec::new();
     let mut after_ddash = false;
@@ -1943,6 +2064,18 @@ fn inspect_grep_operands(
             after_ddash = true;
             i += 1;
             continue;
+        }
+        if !after_ddash
+            && is_rg
+            && (matches!(arg.as_str(), "--pre" | "--pre-glob")
+                || arg.starts_with("--pre=")
+                || arg.starts_with("--pre-glob="))
+        {
+            return Err(forbidden(
+                raw_display,
+                &format!("rg {arg}"),
+                "external preprocessor execution via `rg --pre` is forbidden for agents",
+            ));
         }
         if !after_ddash && matches!(arg.as_str(), "-e" | "--regexp") {
             has_explicit_pattern = true;
@@ -1957,26 +2090,82 @@ fn inspect_grep_operands(
             i += 2;
             continue;
         }
-        if !after_ddash
-            && matches!(
+        if !after_ddash && (arg == "--exclude-from" || (is_rg && arg == "--ignore-file")) {
+            if let Some(pfile) = args.get(i + 1) {
+                let _ = validate_read_path(pfile, canonical_worktree, resolved_cwd, raw_display)?;
+            }
+            i += 2;
+            continue;
+        }
+        if !after_ddash {
+            if let Some(pfile) = arg.strip_prefix("--exclude-from=").or_else(|| {
+                if is_rg {
+                    arg.strip_prefix("--ignore-file=")
+                } else {
+                    None
+                }
+            }) {
+                let _ = validate_read_path(pfile, canonical_worktree, resolved_cwd, raw_display)?;
+                i += 1;
+                continue;
+            }
+        }
+
+        let takes_sep_value = if is_rg {
+            matches!(
+                arg.as_str(),
+                "-g" | "-t"
+                    | "-T"
+                    | "-m"
+                    | "-A"
+                    | "-B"
+                    | "-C"
+                    | "-j"
+                    | "-M"
+                    | "-r"
+                    | "-d"
+                    | "--glob"
+                    | "--iglob"
+                    | "--type"
+                    | "--type-not"
+                    | "--type-add"
+                    | "--type-clear"
+                    | "--max-count"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--context"
+                    | "--threads"
+                    | "--max-columns"
+                    | "--replace"
+                    | "--max-depth"
+                    | "--max-filesize"
+                    | "--encoding"
+                    | "--color"
+                    | "--colors"
+            )
+        } else {
+            // grep / egrep / fgrep / ag / ack: `--color`/`--colour` take optional `=` only.
+            matches!(
                 arg.as_str(),
                 "-m" | "-A"
                     | "-B"
                     | "-C"
-                    | "-g"
-                    | "-t"
-                    | "-T"
+                    | "-d"
+                    | "-D"
                     | "--max-count"
-                    | "--context"
                     | "--after-context"
                     | "--before-context"
-                    | "--glob"
-                    | "--type"
+                    | "--context"
+                    | "--directories"
+                    | "--devices"
                     | "--include"
                     | "--exclude"
                     | "--exclude-dir"
+                    | "--label"
+                    | "--binary-files"
             )
-        {
+        };
+        if !after_ddash && takes_sep_value {
             i += 2;
             continue;
         }
@@ -1986,6 +2175,54 @@ fn inspect_grep_operands(
             } else if let Some(pfile) = arg.strip_prefix("--file=") {
                 has_explicit_pattern = true;
                 let _ = validate_read_path(pfile, canonical_worktree, resolved_cwd, raw_display)?;
+            } else if !arg.starts_with("--") {
+                // Handle combined short flags ending in value-taking `-e` or `-f`.
+                let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
+                for (pos, ch) in chars {
+                    if ch == 'e' {
+                        has_explicit_pattern = true;
+                        if 1 + pos + ch.len_utf8() == arg.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    if ch == 'f' {
+                        // In grep/rg `-f` takes a pattern file (never mistake `-F` fixed-strings).
+                        has_explicit_pattern = true;
+                        let inline = &arg[1 + pos + ch.len_utf8()..];
+                        if !inline.is_empty() {
+                            let _ = validate_read_path(
+                                inline,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                        } else if let Some(pfile) = args.get(i + 1) {
+                            let _ = validate_read_path(
+                                pfile,
+                                canonical_worktree,
+                                resolved_cwd,
+                                raw_display,
+                            )?;
+                            i += 1;
+                        }
+                        break;
+                    }
+                    let val_short = if is_rg {
+                        matches!(
+                            ch,
+                            'g' | 't' | 'T' | 'm' | 'A' | 'B' | 'C' | 'j' | 'M' | 'r' | 'd'
+                        )
+                    } else {
+                        matches!(ch, 'm' | 'A' | 'B' | 'C' | 'd' | 'D')
+                    };
+                    if val_short {
+                        if 1 + pos + ch.len_utf8() == arg.len() {
+                            i += 1;
+                        }
+                        break;
+                    }
+                }
             }
             i += 1;
             continue;
@@ -2006,12 +2243,158 @@ fn inspect_grep_operands(
     Ok(())
 }
 
+/// Returns per-executable `(short_value_flags, long_value_flags, read_path_value_flags, write_path_value_flags)`
+/// so unrelated tools never share value-taking options (e.g., `cat -s` is valueless).
+fn read_cmd_option_spec(
+    cmd_name: &str,
+) -> (
+    &'static [char],
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+) {
+    match cmd_name {
+        // `cat` has NO standard value-taking flags: -A -b -e -E -n -s -t -T -u -v are all valueless.
+        "cat" | "rev" | "sha256sum" | "sha1sum" | "md5sum" | "cksum" | "sum" | "comm" | "dir" => {
+            (&[], &[], &[], &[])
+        }
+        "readlink" => (&[], &[], &[], &[]),
+        "realpath" => (&[], &[], &["--relative-to", "--relative-base"], &[]),
+        "tac" => (&['s'], &["--separator"], &[], &[]),
+        "base64" => (&['w'], &["--wrap"], &[], &[]),
+        "strings" => (
+            &['n', 't', 'e', 's'],
+            &["--bytes", "--radix", "--encoding", "--output-separator"],
+            &[],
+            &[],
+        ),
+        "paste" => (&['d'], &["--delimiters"], &[], &[]),
+        "head" => (&['n', 'c'], &["--lines", "--bytes"], &[], &[]),
+        "tail" => (
+            &['n', 'c', 's'],
+            &[
+                "--lines",
+                "--bytes",
+                "--sleep-interval",
+                "--pid",
+                "--max-unchanged-stats",
+            ],
+            &[],
+            &[],
+        ),
+        "nl" => (
+            &['b', 'd', 'f', 'h', 'i', 'l', 'n', 's', 'v', 'w'],
+            &[
+                "--body-numbering",
+                "--section-delimiter",
+                "--footer-numbering",
+                "--header-numbering",
+                "--line-increment",
+                "--join-blank-lines",
+                "--number-format",
+                "--number-separator",
+                "--starting-line-number",
+                "--number-width",
+            ],
+            &[],
+            &[],
+        ),
+        "wc" => (&[], &[], &["--files0-from"], &[]),
+        "ls" => (
+            &['I', 'T', 'w'],
+            &[
+                "--hide",
+                "--ignore",
+                "--tabsize",
+                "--width",
+                "--sort",
+                "--time",
+                "--time-style",
+                "--format",
+            ],
+            &[],
+            &[],
+        ),
+        "stat" => (&['c'], &["--format", "--printf"], &[], &[]),
+        "file" => (
+            &['m', 'F'],
+            &["--magic-file", "--separator"],
+            &["-f", "--files-from"],
+            &[],
+        ),
+        "cut" => (
+            &['b', 'c', 'd', 'f'],
+            &[
+                "--bytes",
+                "--characters",
+                "--delimiter",
+                "--fields",
+                "--output-delimiter",
+            ],
+            &[],
+            &[],
+        ),
+        "join" => (&['1', '2', 'a', 'e', 'j', 'o', 't', 'v'], &[], &[], &[]),
+        "uniq" => (
+            &['f', 's', 'w'],
+            &["--skip-fields", "--skip-chars", "--check-chars"],
+            &[],
+            &[],
+        ),
+        "fold" | "fmt" => (&['w', 'p'], &["--width", "--prefix"], &[], &[]),
+        "column" => (
+            &['s', 'o', 'c', 'R', 'H', 'N'],
+            &["--separator", "--output-separator", "--output-width"],
+            &[],
+            &[],
+        ),
+        "diff" => (
+            &['U', 'C', 'L', 'I', 'x', 'D'],
+            &[
+                "--unified",
+                "--context",
+                "--label",
+                "--ignore-matching-lines",
+                "--exclude",
+            ],
+            &["-X", "--exclude-from"],
+            &[],
+        ),
+        "cmp" => (&['i', 'n'], &["--ignore-initial", "--bytes"], &[], &[]),
+        "od" | "hexdump" => (
+            &['t', 'A', 'N', 'j', 'w', 'S', 'e'],
+            &[
+                "--format",
+                "--address-radix",
+                "--read-bytes",
+                "--skip-bytes",
+                "--width",
+            ],
+            &["-f"],
+            &[],
+        ),
+        "xxd" => (&['c', 'g', 'l', 's', 'o'], &[], &[], &[]),
+        "tree" => (&['L', 'P', 'I'], &["--sort", "--timefmt"], &[], &["-o"]),
+        "du" => (
+            &['d', 'B', 't'],
+            &["--max-depth", "--block-size", "--threshold", "--exclude"],
+            &["-X", "--exclude-from"],
+            &[],
+        ),
+        "less" | "more" => (&['p', 'P', 'j', 'x', 'z'], &[], &[], &["-o", "-O"]),
+        _ => (&[], &[], &[], &[]),
+    }
+}
+
 fn inspect_read_operands(
+    cmd_name: &str,
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
+    let (short_val_flags, long_val_flags, read_path_flags, write_path_flags) =
+        read_cmd_option_spec(cmd_name);
     let mut after_ddash = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -2021,29 +2404,46 @@ fn inspect_read_operands(
             i += 1;
             continue;
         }
-        if !after_ddash
-            && matches!(
-                arg.as_str(),
-                "-n" | "-c"
-                    | "-d"
-                    | "-f"
-                    | "-b"
-                    | "-w"
-                    | "-s"
-                    | "-t"
-                    | "-L"
-                    | "--lines"
-                    | "--bytes"
-                    | "--delimiter"
-                    | "--fields"
-                    | "--width"
-                    | "--format"
-            )
-        {
+        if !after_ddash && read_path_flags.contains(&arg.as_str()) {
+            if let Some(p) = args.get(i + 1) {
+                let _ = validate_read_path(p, canonical_worktree, resolved_cwd, raw_display)?;
+            }
             i += 2;
             continue;
         }
+        if !after_ddash && write_path_flags.contains(&arg.as_str()) {
+            if let Some(p) = args.get(i + 1) {
+                let _ = validate_write_path(p, canonical_worktree, resolved_cwd, raw_display)?;
+            }
+            i += 2;
+            continue;
+        }
+        if !after_ddash && long_val_flags.contains(&arg.as_str()) {
+            i += 2;
+            continue;
+        }
+        if !after_ddash && arg.starts_with("--") {
+            if let Some((flag, val)) = arg.split_once('=') {
+                if read_path_flags.contains(&flag) {
+                    let _ = validate_read_path(val, canonical_worktree, resolved_cwd, raw_display)?;
+                } else if write_path_flags.contains(&flag) {
+                    let _ =
+                        validate_write_path(val, canonical_worktree, resolved_cwd, raw_display)?;
+                }
+            }
+            i += 1;
+            continue;
+        }
         if !after_ddash && arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<(usize, char)> = arg[1..].char_indices().collect();
+            for (pos, ch) in chars {
+                if short_val_flags.contains(&ch) {
+                    if 1 + pos + ch.len_utf8() == arg.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
             i += 1;
             continue;
         }
@@ -2515,13 +2915,16 @@ fn inspect_env_split_string(
             effective_cwd,
         )?;
         if !seg.words.is_empty() {
-            validate_segment_expansions(seg, raw_display)?;
+            validate_segment_expansions(seg, raw_display, canonical_worktree)?;
         }
-        if seg.word_has_expansion.iter().any(|&flag| flag) {
+        if seg.word_has_expansion.iter().any(|&flag| flag)
+            || seg.word_has_glob.iter().any(|&flag| flag)
+            || seg.word_has_unquoted_tilde.iter().any(|&flag| flag)
+        {
             return Err(forbidden(
                 raw_display,
                 "unresolved shell expansion",
-                "unresolved shell expansion inside `env -S` cannot be verified safely",
+                "unresolved shell expansion, glob, or tilde inside `env -S` cannot be verified safely",
             ));
         }
         combined_env.extend(seg.env_vars.iter().cloned());
@@ -4212,6 +4615,8 @@ struct ShellRedirection {
     kind: RedirKind,
     target: String,
     has_expansion: bool,
+    has_glob: bool,
+    has_unquoted_tilde: bool,
 }
 
 #[derive(Debug, Default)]
@@ -4219,6 +4624,8 @@ struct ParsedSegment {
     env_vars: Vec<(String, String)>,
     words: Vec<String>,
     word_has_expansion: Vec<bool>,
+    word_has_glob: Vec<bool>,
+    word_has_unquoted_tilde: Vec<bool>,
     redirections: Vec<ShellRedirection>,
     piped_in: bool,
     has_stdin_redir: bool,
@@ -4279,9 +4686,33 @@ fn is_sensitive_command_for_expansion(cmd_name: &str) -> bool {
     ) || is_python_binary(cmd_name)
 }
 
+fn is_pure_text_builtin(cmd_name: &str) -> bool {
+    matches!(
+        cmd_name,
+        "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | "pwd"
+            | "sleep"
+            | "exit"
+            | "return"
+            | "basename"
+            | "dirname"
+            | "uname"
+            | "date"
+            | "seq"
+            | "expr"
+            | "yes"
+            | "whoami"
+            | "id"
+    )
+}
+
 fn validate_segment_expansions(
     seg: &ParsedSegment,
     raw_display: &str,
+    canonical_worktree: &Path,
 ) -> Result<(), GuardrailViolation> {
     let mut cmd_idx = 0usize;
     while cmd_idx < seg.words.len() && split_env_assignment(&seg.words[cmd_idx]).is_some() {
@@ -4295,11 +4726,17 @@ fn validate_segment_expansions(
         .get(cmd_idx)
         .copied()
         .unwrap_or(false)
+        || seg.word_has_glob.get(cmd_idx).copied().unwrap_or(false)
+        || seg
+            .word_has_unquoted_tilde
+            .get(cmd_idx)
+            .copied()
+            .unwrap_or(false)
     {
         return Err(forbidden(
             raw_display,
             "unresolved shell expansion",
-            "unresolved command or parameter expansion in executable position is forbidden",
+            "unresolved command, glob, tilde, or parameter expansion in executable position is forbidden",
         ));
     }
     let cmd_name = executable_basename(cmd_raw);
@@ -4314,6 +4751,38 @@ fn validate_segment_expansions(
                         "unresolved expansion `{tok}` in `{cmd_name}` argument cannot be verified safely"
                     ),
                 ));
+            }
+        }
+    }
+    // Fail closed on unquoted shell pathname globs or unquoted tilde expansions
+    // on non-text commands (e.g. `cat secret*`, `tee .g*`, `cat ~/.ssh/id_rsa`).
+    if !is_pure_text_builtin(&cmd_name) {
+        for idx in (cmd_idx + 1)..seg.words.len() {
+            if seg.word_has_glob.get(idx).copied().unwrap_or(false) {
+                let tok = &seg.words[idx];
+                return Err(forbidden(
+                    raw_display,
+                    "unquoted shell glob",
+                    &format!(
+                        "unquoted pathname glob `{tok}` in `{cmd_name}` cannot be confined before expansion"
+                    ),
+                ));
+            }
+            if seg
+                .word_has_unquoted_tilde
+                .get(idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                let tok = &seg.words[idx];
+                return Err(GuardrailViolation::PathEscape {
+                    requested: tok.clone(),
+                    resolved: tok.clone(),
+                    worktree: canonical_worktree.display().to_string(),
+                    reason: format!(
+                        "unquoted tilde expansion `{tok}` in `{cmd_name}` escapes the active worktree"
+                    ),
+                });
             }
         }
     }
@@ -4332,6 +4801,8 @@ fn validate_redirections(
             RedirKind::FdDup => {
                 // Standard fd duplication (`>&1`, `2>&1`, `>&-`, `<&-`) has no file target.
                 if !redir.has_expansion
+                    && !redir.has_glob
+                    && !redir.has_unquoted_tilde
                     && (redir.target == "-" || redir.target.chars().all(|c| c.is_ascii_digit()))
                 {
                     continue;
@@ -4340,13 +4811,13 @@ fn validate_redirections(
             RedirKind::Read | RedirKind::ReadWrite | RedirKind::Write => {}
         }
 
-        if redir.has_expansion {
+        if redir.has_expansion || redir.has_glob || redir.has_unquoted_tilde {
             return Err(GuardrailViolation::PathEscape {
                 requested: redir.target.clone(),
                 resolved: redir.target.clone(),
                 worktree: canonical_worktree.display().to_string(),
                 reason: format!(
-                    "redirection `{} {}` uses an unresolved expansion in `{raw_display}`",
+                    "redirection `{} {}` uses an unresolved expansion, glob, or tilde in `{raw_display}`",
                     redir.op, redir.target
                 ),
             });
@@ -4402,49 +4873,84 @@ fn is_shell_expansion_start(next: Option<char>) -> bool {
     )
 }
 
+#[derive(Debug, Default)]
+struct TokenWord {
+    text: String,
+    has_exp: bool,
+    has_glob: bool,
+    has_unquoted_tilde: bool,
+}
+
+fn has_unquoted_brace_expansion(chars: &[char], start: usize) -> bool {
+    let mut depth = 0usize;
+    let mut has_comma_or_range = false;
+    let mut i = start;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if matches!(ch, ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | ')') && depth == 1 {
+            return false;
+        }
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth -= 1;
+            if depth == 0 {
+                return has_comma_or_range;
+            }
+        } else if depth == 1 && (ch == ',' || (ch == '.' && chars.get(i + 1) == Some(&'.'))) {
+            has_comma_or_range = true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Tokenizes a POSIX-like shell command string into chained command segments
 /// while decoding ANSI-C `$'...'` quotes, extracting `$(...)` and backtick
 /// command substitutions, preserving redirection targets (including `&>`, `&>>`,
-/// and `>|`), tracking unresolved shell expansions, and tracking piped /
-/// stdin-redirected segments.
+/// and `>|`), tracking unresolved shell expansions / unquoted globs / tildes,
+/// and tracking piped / stdin-redirected segments.
 fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0usize;
     let mut out = TokenizedShell::default();
-    let mut current_words: Vec<(String, bool)> = Vec::new();
+    let mut current_words: Vec<TokenWord> = Vec::new();
     let mut current_redirs: Vec<ShellRedirection> = Vec::new();
-    let mut current_word = String::new();
-    let mut current_word_has_exp = false;
+    let mut cur = TokenWord::default();
     let mut in_word = false;
     let mut pending_redir: Option<(String, RedirKind)> = None;
     let mut cur_seg_piped_in = false;
     let mut cur_seg_stdin_redir = false;
 
-    let flush_word = |words: &mut Vec<(String, bool)>,
+    let flush_word = |words: &mut Vec<TokenWord>,
                       redirs: &mut Vec<ShellRedirection>,
-                      word: &mut String,
-                      has_exp: &mut bool,
+                      cur_word: &mut TokenWord,
                       in_word_flag: &mut bool,
                       pending: &mut Option<(String, RedirKind)>| {
         if *in_word_flag {
+            let taken = std::mem::take(cur_word);
             if let Some((op, kind)) = pending.take() {
                 redirs.push(ShellRedirection {
                     op,
                     kind,
-                    target: std::mem::take(word),
-                    has_expansion: *has_exp,
+                    target: taken.text,
+                    has_expansion: taken.has_exp,
+                    has_glob: taken.has_glob,
+                    has_unquoted_tilde: taken.has_unquoted_tilde,
                 });
             } else {
-                words.push((std::mem::take(word), *has_exp));
+                words.push(taken);
             }
-            word.clear();
-            *has_exp = false;
             *in_word_flag = false;
         }
     };
 
     let flush_segment = |out: &mut TokenizedShell,
-                         words: &mut Vec<(String, bool)>,
+                         words: &mut Vec<TokenWord>,
                          redirs: &mut Vec<ShellRedirection>,
                          pending: &mut Option<(String, RedirKind)>,
                          piped_in: &mut bool,
@@ -4463,15 +4969,21 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             };
             let drained = std::mem::take(words);
             let mut started_cmd = false;
-            for (w, has_exp) in drained {
-                if !started_cmd && !has_exp && split_env_assignment(&w).is_some() {
-                    if let Some((k, v)) = split_env_assignment(&w) {
+            for w in drained {
+                if !started_cmd
+                    && !w.has_exp
+                    && !w.has_glob
+                    && split_env_assignment(&w.text).is_some()
+                {
+                    if let Some((k, v)) = split_env_assignment(&w.text) {
                         seg.env_vars.push((k.to_owned(), v.to_owned()));
                     }
                 } else {
                     started_cmd = true;
-                    seg.words.push(w);
-                    seg.word_has_expansion.push(has_exp);
+                    seg.words.push(w.text);
+                    seg.word_has_expansion.push(w.has_exp);
+                    seg.word_has_glob.push(w.has_glob);
+                    seg.word_has_unquoted_tilde.push(w.has_unquoted_tilde);
                 }
             }
             out.segments.push(seg);
@@ -4488,8 +5000,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 flush_word(
                     &mut current_words,
                     &mut current_redirs,
-                    &mut current_word,
-                    &mut current_word_has_exp,
+                    &mut cur,
                     &mut in_word,
                     &mut pending_redir,
                 );
@@ -4504,8 +5015,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 flush_word(
                     &mut current_words,
                     &mut current_redirs,
-                    &mut current_word,
-                    &mut current_word_has_exp,
+                    &mut cur,
                     &mut in_word,
                     &mut pending_redir,
                 );
@@ -4532,8 +5042,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 flush_word(
                     &mut current_words,
                     &mut current_redirs,
-                    &mut current_word,
-                    &mut current_word_has_exp,
+                    &mut cur,
                     &mut in_word,
                     &mut pending_redir,
                 );
@@ -4573,8 +5082,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     flush_word(
                         &mut current_words,
                         &mut current_redirs,
-                        &mut current_word,
-                        &mut current_word_has_exp,
+                        &mut cur,
                         &mut in_word,
                         &mut pending_redir,
                     );
@@ -4592,8 +5100,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     flush_word(
                         &mut current_words,
                         &mut current_redirs,
-                        &mut current_word,
-                        &mut current_word_has_exp,
+                        &mut cur,
                         &mut in_word,
                         &mut pending_redir,
                     );
@@ -4617,8 +5124,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 flush_word(
                     &mut current_words,
                     &mut current_redirs,
-                    &mut current_word,
-                    &mut current_word_has_exp,
+                    &mut cur,
                     &mut in_word,
                     &mut pending_redir,
                 );
@@ -4640,18 +5146,18 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             }
             '>' | '<' => {
                 if in_word
-                    && !current_word.is_empty()
-                    && !current_word_has_exp
-                    && current_word.chars().all(|c| c.is_ascii_digit())
+                    && !cur.text.is_empty()
+                    && !cur.has_exp
+                    && !cur.has_glob
+                    && cur.text.chars().all(|c| c.is_ascii_digit())
                 {
-                    current_word.clear();
+                    cur = TokenWord::default();
                     in_word = false;
                 } else {
                     flush_word(
                         &mut current_words,
                         &mut current_redirs,
-                        &mut current_word,
-                        &mut current_word_has_exp,
+                        &mut cur,
                         &mut in_word,
                         &mut pending_redir,
                     );
@@ -4695,7 +5201,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             '$' if chars.get(i + 1) == Some(&'\'') => {
                 in_word = true;
                 let (decoded, next_idx) = decode_ansi_c_quote(&chars, i)?;
-                current_word.push_str(&decoded);
+                cur.text.push_str(&decoded);
                 i = next_idx;
             }
             '\'' => {
@@ -4708,7 +5214,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                         i += 1;
                         break;
                     }
-                    current_word.push(chars[i]);
+                    cur.text.push(chars[i]);
                     i += 1;
                 }
                 if !closed {
@@ -4733,35 +5239,35 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                             if next == '\n' {
                                 i += 2;
                             } else if matches!(next, '"' | '\\' | '$' | '`') {
-                                current_word.push(next);
+                                cur.text.push(next);
                                 i += 2;
                             } else {
-                                current_word.push('\\');
-                                current_word.push(next);
+                                cur.text.push('\\');
+                                cur.text.push(next);
                                 i += 2;
                             }
                         }
                         '$' if chars.get(i + 1) == Some(&'(') => {
                             let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
                             out.substitutions.push(sub);
-                            current_word.push_str("$(...)");
-                            current_word_has_exp = true;
+                            cur.text.push_str("$(...)");
+                            cur.has_exp = true;
                             i = next_idx;
                         }
                         '$' if is_shell_expansion_start(chars.get(i + 1).copied()) => {
-                            current_word.push('$');
-                            current_word_has_exp = true;
+                            cur.text.push('$');
+                            cur.has_exp = true;
                             i += 1;
                         }
                         '`' => {
                             let (sub, next_idx) = extract_backtick(&chars, i)?;
                             out.substitutions.push(sub);
-                            current_word.push_str("`...`");
-                            current_word_has_exp = true;
+                            cur.text.push_str("`...`");
+                            cur.has_exp = true;
                             i = next_idx;
                         }
                         other => {
-                            current_word.push(other);
+                            cur.text.push(other);
                             i += 1;
                         }
                     }
@@ -4778,7 +5284,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     i += 2;
                 } else {
                     in_word = true;
-                    current_word.push(next);
+                    cur.text.push(next);
                     i += 2;
                 }
             }
@@ -4786,27 +5292,49 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                 in_word = true;
                 let (sub, next_idx) = extract_dollar_paren(&chars, i)?;
                 out.substitutions.push(sub);
-                current_word.push_str("$(...)");
-                current_word_has_exp = true;
+                cur.text.push_str("$(...)");
+                cur.has_exp = true;
                 i = next_idx;
             }
             '$' if is_shell_expansion_start(chars.get(i + 1).copied()) => {
                 in_word = true;
-                current_word.push('$');
-                current_word_has_exp = true;
+                cur.text.push('$');
+                cur.has_exp = true;
                 i += 1;
             }
             '`' => {
                 in_word = true;
                 let (sub, next_idx) = extract_backtick(&chars, i)?;
                 out.substitutions.push(sub);
-                current_word.push_str("`...`");
-                current_word_has_exp = true;
+                cur.text.push_str("`...`");
+                cur.has_exp = true;
                 i = next_idx;
+            }
+            '*' | '?' | '[' => {
+                in_word = true;
+                cur.has_glob = true;
+                cur.text.push(ch);
+                i += 1;
+            }
+            '{' => {
+                if has_unquoted_brace_expansion(&chars, i) {
+                    cur.has_glob = true;
+                }
+                in_word = true;
+                cur.text.push(ch);
+                i += 1;
+            }
+            '~' => {
+                if !in_word || cur.text.ends_with('=') || cur.text.ends_with(':') {
+                    cur.has_unquoted_tilde = true;
+                }
+                in_word = true;
+                cur.text.push(ch);
+                i += 1;
             }
             other => {
                 in_word = true;
-                current_word.push(other);
+                cur.text.push(other);
                 i += 1;
             }
         }
@@ -4815,8 +5343,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
     flush_word(
         &mut current_words,
         &mut current_redirs,
-        &mut current_word,
-        &mut current_word_has_exp,
+        &mut cur,
         &mut in_word,
         &mut pending_redir,
     );

@@ -508,6 +508,9 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "awk '{print $1}' README.md",
         "tar -cf archive.tar README.md",
         "sort README.md",
+        "grep 'foo*' src/lib.rs",
+        "rg \"bar[0-9]\" src/",
+        "find . -name '*.rs'",
         "git status >/dev/null 2>&1",
         "echo '$HOME'",
         "echo $HOME",
@@ -643,6 +646,9 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["sort", "--compress-program=git push", "README.md"],
         vec!["split", "--filter=git push", "README.md"],
         vec!["zip", "-T", "-TT", "git push", "archive.zip", "README.md"],
+        vec!["rg", "--pre", "sh", "foo", "src/"],
+        vec!["rg", "--pre=sh", "foo", "src/"],
+        vec!["fd", "-x", "sh", "foo"],
     ];
     for argv in direct_argv_sed_awk_denied {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
@@ -685,6 +691,11 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         vec!["find", "/etc", "-type", "f"],
         vec!["find", ".", "-fprint", ".git"],
         vec!["find", ".", "-fprint", "/tmp/out"],
+        vec!["cat", "-s", "/etc/passwd"],
+        vec!["cat", "-n", "/etc/passwd"],
+        vec!["cat", "-b", "/etc/passwd"],
+        vec!["cat", "-sn", "/etc/passwd"],
+        vec!["grep", "--color", "root", "/etc/passwd"],
     ];
     for argv in direct_argv_find_escapes {
         let req = PermissionRequest::Command(CommandInvocation::from_argv(
@@ -866,6 +877,19 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "split --filter='git push' README.md",
         "zip -T -TT 'git push' archive.zip README.md",
         "LESSOPEN='|git push' less README.md",
+        // Codex PR #50 P1 findings (round 7): unquoted globs, tildes, rg --pre, fd -x
+        "cat secret*",
+        "tee .g*",
+        "head /etc/pass*",
+        "rm .g*",
+        "cp secret* out",
+        "sed -i 's/a/b/' .g*",
+        "tar -cf archive.tar *",
+        "git add .g*",
+        "ls {a,b}",
+        "rg --pre sh foo src/",
+        "rg --pre=sh foo src/",
+        "fd -x sh -- echo",
     ];
     for cmd in r2_forbidden {
         let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
@@ -923,6 +947,16 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
         "find /etc -type f".to_owned(),
         "find . -fprint .git".to_owned(),
         format!("find . -fprint {}/out", outside.display()),
+        // Codex PR #50 P1 findings (round 7): glob/tilde redirections & cat valueless flags
+        "cat < secret*".to_owned(),
+        "echo x > .g*".to_owned(),
+        "cat ~/.ssh/id_rsa".to_owned(),
+        "cat ~root/.bashrc".to_owned(),
+        "cat -s /etc/passwd".to_owned(),
+        "cat -n /etc/passwd".to_owned(),
+        "cat -b /etc/passwd".to_owned(),
+        "cat -sn /etc/passwd".to_owned(),
+        "grep --color root /etc/passwd".to_owned(),
     ];
     for cmd in r2_path_escapes {
         let req =
