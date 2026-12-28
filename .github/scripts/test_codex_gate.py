@@ -109,22 +109,14 @@ class ResolveTest(unittest.TestCase):
             self.assertFalse(eligible(dict(self.thread, **change), "head"))
 
     @patch("codex_gate.api")
-    @patch("codex_gate.review_status", return_value=("failure", "findings", False))
+    @patch("codex_gate.review_status", return_value=("failure", "findings", None))
     def test_unclean_review_never_touches_threads(self, status, api):
         self.assertEqual(gate.reconcile("org/repo", 1, "head")[0], "failure")
         api.assert_not_called()
 
     @patch("codex_gate.pages")
     @patch("codex_gate.api")
-    @patch("codex_gate.review_status", return_value=("success", "ignored", False))
-    def test_filtered_pass_never_auto_resolves_threads(self, status, api, pages):
-        self.assertEqual(gate.reconcile("org/repo", 1, "head")[0], "success")
-        pages.assert_not_called()
-        api.assert_not_called()
-
-    @patch("codex_gate.pages")
-    @patch("codex_gate.api")
-    @patch("codex_gate.review_status", return_value=("success", "clean", True))
+    @patch("codex_gate.review_status", return_value=("success", "clean", "clean"))
     def test_mutation_decides_permission_for_prior_codex_threads(self, status, api, pages):
         pr = dict(headRefOid="head", state="OPEN", baseRefName="main")
         thread = dict(self.thread, id="thread", viewerCanResolve=False, pullRequest=pr)
@@ -148,7 +140,7 @@ class ResolveTest(unittest.TestCase):
 
     @patch("codex_gate.pages")
     @patch("codex_gate.api")
-    @patch("codex_gate.review_status", return_value=("success", "clean", True))
+    @patch("codex_gate.review_status", return_value=("success", "clean", "clean"))
     def test_recheck_head_before_resolving(self, status, api, pages):
         pages.return_value = [dict(reviewThreads=dict(nodes=[dict(self.thread, id="thread")]))]
         pr = dict(headRefOid="new", state="OPEN", baseRefName="main")
@@ -175,6 +167,48 @@ class SeverityFilterTest(unittest.TestCase):
         return dict(author=bot, editor=bot, lastEditedAt="2026-12-27T00:00:00Z",
                     body="<!-- codex-pull-request-review-summary -->\n"
                          f"<!-- codex-review-state:v1 {state} -->\n<details>")
+
+    def reconcile_threads(self, threads):
+        pr = dict(headRefOid="head", state="OPEN", baseRefName="main")
+        resolved = []
+        for key, thread in threads.items():
+            thread.update(id=key, pullRequest=pr)
+            thread["comments"]["totalCount"] = len(thread["comments"]["nodes"])
+
+        def pages(query, repo, number):
+            if query == gate.QUERY:
+                return [dict(pr, comments=dict(nodes=[self.summary()]))]
+            return [dict(pr, reviewThreads=dict(nodes=list(threads.values())))]
+
+        def api(command, flag, query, field, identifier, resolve=False):
+            key = identifier.removeprefix("id=")
+            if not resolve:
+                return dict(data=dict(node=threads[key]))
+            self.assertEqual(query, "query=" + gate.RESOLVE)
+            resolved.append(key)
+            threads[key]["isResolved"] = True
+            return dict(data=dict(resolveReviewThread=dict(thread=dict(isResolved=True))))
+
+        with patch("codex_gate.pages", pages), patch("codex_gate.api", api):
+            status, _ = gate.reconcile("org/repo", 36, "head")
+        return status, resolved
+
+    def test_two_current_p2_threads_and_unchanged_summary(self):
+        threads = dict(first=finding_thread(), second=finding_thread())
+        self.assertEqual(self.reconcile_threads(threads), ("success", ["first", "second"]))
+        self.assertEqual(self.reconcile_threads(threads), ("success", []))
+
+    def test_mixed_review_keeps_blockers_and_human_replies(self):
+        discussion = finding_thread()
+        discussion["comments"]["nodes"].append(dict(author=None))
+        threads = dict(critical=finding_thread("P0", "red"),
+                       prior=finding_thread("P1", "orange", orig="old"),
+                       discussion=discussion, minor=finding_thread("P3", "blue"))
+        self.assertEqual(self.reconcile_threads(threads), ("failure", ["minor"]))
+
+    def test_resolved_old_p2_cannot_explain_missing_current_findings(self):
+        old = finding_thread(resolved=True, orig="old")
+        self.assertEqual(self.reconcile_threads(dict(old=old)), ("failure", []))
 
     def test_parse_severity_badge(self):
         self.assertEqual(finding_severity(finding_thread("P0", "red")["comments"]["nodes"][0]["body"]), 0)

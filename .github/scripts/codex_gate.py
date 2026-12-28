@@ -105,9 +105,8 @@ def evaluate(comments, sha):
 def evaluate_findings(threads, sha, unresolved_reported):
     blocking = 0
     ignored = 0
+    resolved_minor = False
     for thread in threads:
-        if thread.get("isResolved"):
-            continue
         nodes = thread["comments"]["nodes"]
         if not nodes:
             continue
@@ -115,6 +114,15 @@ def evaluate_findings(threads, sha, unresolved_reported):
         if (root["author"] or {}).get("databaseId") != BOT_ID:
             continue
         original = (root.get("originalCommit") or {}).get("oid")
+        if thread.get("isResolved"):
+            # Resolving a thread does not necessarily refresh the bot summary.
+            # Only a trusted minor finding on this head can explain that lag.
+            if original == sha and (not root.get("lastEditedAt") or
+                                    (root.get("editor") or {}).get("databaseId") == BOT_ID):
+                severity = finding_severity(root.get("body"))
+                if severity is not None and severity > MAX_BLOCKING_SEVERITY:
+                    resolved_minor = True
+            continue
         commit = (root.get("commit") or {}).get("oid")
         if thread.get("isOutdated") and original != sha and commit != sha:
             continue
@@ -134,7 +142,7 @@ def evaluate_findings(threads, sha, unresolved_reported):
         return "failure", f"{blocking} blocking Codex code review finding(s) (P0-P1)"
     if ignored:
         return "success", f"Codex code review passed ({ignored} below-P1 finding(s) ignored)"
-    if unresolved_reported:
+    if unresolved_reported and not resolved_minor:
         return "failure", "Code review reported findings without matching Codex threads"
     return "success", "Codex code review passed without unresolved P0-P1 findings"
 
@@ -212,7 +220,7 @@ mutation($id: ID!) {
 """
 
 
-def eligible(thread, sha):
+def eligible(thread, sha, *, clean_review=True):
     if thread["isResolved"]:
         return False
     comments = thread["comments"]["nodes"]
@@ -226,7 +234,10 @@ def eligible(thread, sha):
             return False
     root = comments[0]
     original = (root["originalCommit"] or {}).get("oid")
-    return bool(original and original != sha and "<!-- codex-code-review-finding:v1 -->" in root["body"])
+    if clean_review:
+        return bool(original and original != sha and FINDING_MARKER in root["body"])
+    severity = finding_severity(root["body"])
+    return severity is not None and severity > MAX_BLOCKING_SEVERITY
 
 
 def current(pr, sha):
@@ -243,27 +254,27 @@ def pages(query, repo, number):
 def review_status(repo, number, sha):
     snapshots = pages(QUERY, repo, number)
     if not all(current(pr, sha) for pr in snapshots):
-        return "pending", "Pull request changed during review", False
+        return "pending", "Pull request changed during review", None
     status, description, mode = summary_state(
         [c for pr in snapshots for c in pr["comments"]["nodes"]], sha
     )
     if mode == "clean":
-        return status, description, True
+        return status, description, "clean"
     if mode == "stop":
-        return status, description, False
+        return status, description, None
     finding_snapshots = pages(FINDINGS, repo, number)
     if not all(current(pr, sha) for pr in finding_snapshots):
-        return "pending", "Pull request changed during review", False
+        return "pending", "Pull request changed during review", None
     threads = [t for pr in finding_snapshots for t in pr["reviewThreads"]["nodes"]]
     status, description = evaluate_findings(
         threads, sha, unresolved_reported=(mode == "check_unresolved")
     )
-    return status, description, False
+    return status, description, "minor"
 
 
 def reconcile(repo, number, sha):
-    status, description, auto_resolve = review_status(repo, number, sha)
-    if status != "success" or not auto_resolve:
+    status, description, policy = review_status(repo, number, sha)
+    if policy is None:
         return status, description
     for page in pages(THREADS, repo, number):
         for item in page["reviewThreads"]["nodes"]:
@@ -274,7 +285,7 @@ def reconcile(repo, number, sha):
             thread = api("graphql", "-f", "query=" + THREAD, *args)["data"]["node"]
             if not current(thread["pullRequest"], sha):
                 return "pending", "Pull request changed during review"
-            if not eligible(thread, sha):
+            if not eligible(thread, sha, clean_review=policy == "clean"):
                 continue
             # The viewer hint can be false for Actions. Let GitHub authorize
             # the mutation after checking the full thread and current head.
@@ -285,9 +296,9 @@ def reconcile(repo, number, sha):
                 return "failure", "Could not resolve Codex review thread (see gate logs)"
             if not result["data"]["resolveReviewThread"]["thread"]["isResolved"]:
                 return "failure", "Could not resolve Codex review thread"
-            print("Resolved prior Codex finding", item["id"])
-            status, description, auto_resolve = review_status(repo, number, sha)
-            if status != "success" or not auto_resolve:
+            print("Resolved Codex finding", item["id"])
+            status, description, policy = review_status(repo, number, sha)
+            if policy is None:
                 return status, description
     return status, description
 
