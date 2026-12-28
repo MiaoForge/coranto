@@ -6,6 +6,7 @@ use crate::path::{ensure_confined_path, is_worktree_git_entry};
 use crate::trailer::{restricted_trailer_key, TrailerActor, TrailerGuard};
 
 const MAX_WRAP_DEPTH: usize = 16;
+const MAX_REACHABLE_CWDS: usize = 16;
 
 /// Validates a direct `argv` invocation (if provided) and/or a shell command
 /// string (if provided) against Gate 1 forbidden-command rules and worktree
@@ -67,28 +68,27 @@ fn inspect_shell_string(
     })?;
 
     let mut shell_env = inherited_env.to_vec();
-    let mut current_cwd = resolved_cwd.to_path_buf();
+    let mut reachable_cwds: Vec<PathBuf> = vec![resolved_cwd.to_path_buf()];
 
     for sub in &parsed.substitutions {
-        inspect_shell_string(
-            sub,
-            &shell_env,
-            raw_display,
-            canonical_worktree,
-            &current_cwd,
-            depth + 1,
-        )?;
+        for cwd in &reachable_cwds {
+            inspect_shell_string(
+                sub,
+                &shell_env,
+                raw_display,
+                canonical_worktree,
+                cwd,
+                depth + 1,
+            )?;
+        }
     }
 
     for seg in &parsed.segments {
-        // Validate every file redirection target (confinement, .git write protection,
-        // and unresolved expansions) before executing or discarding the redirection.
-        validate_redirections(
-            &seg.redirections,
-            raw_display,
-            canonical_worktree,
-            &current_cwd,
-        )?;
+        // Validate every file redirection target under EVERY reachable cwd
+        // (confinement, .git write protection, and unresolved expansions).
+        for cwd in &reachable_cwds {
+            validate_redirections(&seg.redirections, raw_display, canonical_worktree, cwd)?;
+        }
 
         if seg.words.is_empty() && seg.env_vars.is_empty() {
             continue;
@@ -112,19 +112,40 @@ fn inspect_shell_string(
                         combined.push((k.to_owned(), v.to_owned()));
                     }
                 }
-                check_dangerous_env(&combined, raw_display, canonical_worktree, &current_cwd)?;
+                for cwd in &reachable_cwds {
+                    check_dangerous_env(&combined, raw_display, canonical_worktree, cwd)?;
+                }
                 continue;
             }
             if first == "cd" {
                 let mut combined = shell_env.clone();
                 combined.extend(seg.env_vars.iter().cloned());
-                check_dangerous_env(&combined, raw_display, canonical_worktree, &current_cwd)?;
-                current_cwd = inspect_cd(
-                    &seg.words[1..],
-                    raw_display,
-                    canonical_worktree,
-                    &current_cwd,
-                )?;
+                let mut next_targets: Vec<PathBuf> = Vec::new();
+                for cwd in &reachable_cwds {
+                    check_dangerous_env(&combined, raw_display, canonical_worktree, cwd)?;
+                    let target = inspect_cd(&seg.words[1..], raw_display, canonical_worktree, cwd)?;
+                    if !next_targets.contains(&target) {
+                        next_targets.push(target);
+                    }
+                }
+                if seg.preceded_by_conditional {
+                    // Conditional `cd` (after `&&`, `||`, `|`, or `&`) may or may not
+                    // execute, so union its destinations with all previously reachable cwds.
+                    for target in next_targets {
+                        if !reachable_cwds.contains(&target) {
+                            reachable_cwds.push(target);
+                        }
+                    }
+                } else {
+                    reachable_cwds = next_targets;
+                }
+                if reachable_cwds.len() > MAX_REACHABLE_CWDS {
+                    return Err(GuardrailViolation::InvalidCommand {
+                        command: raw_display.to_owned(),
+                        reason: "shell command exceeded maximum reachable working-directory states"
+                            .to_owned(),
+                    });
+                }
                 continue;
             }
         }
@@ -132,16 +153,18 @@ fn inspect_shell_string(
         let mut seg_env = shell_env.clone();
         seg_env.extend(seg.env_vars.iter().cloned());
 
-        inspect_argv(
-            &seg.words,
-            &seg_env,
-            seg.piped_in,
-            seg.has_stdin_redir,
-            raw_display,
-            canonical_worktree,
-            &current_cwd,
-            depth + 1,
-        )?;
+        for cwd in &reachable_cwds {
+            inspect_argv(
+                &seg.words,
+                &seg_env,
+                seg.piped_in,
+                seg.has_stdin_redir,
+                raw_display,
+                canonical_worktree,
+                cwd,
+                depth + 1,
+            )?;
+        }
     }
 
     Ok(())
@@ -233,7 +256,8 @@ fn inspect_argv(
         // in command position so statements like `if true; then git push; fi` or
         // `for x in 1; do git push; done` cannot bypass command inspection.
         "if" | "then" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do" | "done"
-        | "case" | "esac" | "select" | "function" | "coproc" | "{" | "}" | "[[" | "]]" => {
+        | "case" | "esac" | "select" | "function" | "coproc" | "{" | "}" | "[[" | "]]"
+        | "pushd" | "popd" => {
             return Err(forbidden(
                 raw_display,
                 &format!("shell keyword `{cmd_name}`"),
@@ -949,6 +973,7 @@ fn inspect_copy_move_command(
 ) -> Result<(), GuardrailViolation> {
     let mut positionals: Vec<&str> = Vec::new();
     let mut target_dir: Option<&str> = None;
+    let mut is_recursive = cmd_name == "mv";
     let mut after_ddash = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -976,6 +1001,11 @@ fn inspect_copy_move_command(
                     continue;
                 }
             }
+            if matches!(arg.as_str(), "--recursive" | "--archive") {
+                is_recursive = true;
+                i += 1;
+                continue;
+            }
             if cmd_name == "rsync"
                 && (matches!(arg.as_str(), "-e" | "--rsh" | "--rsync-path")
                     || arg.starts_with("--rsh=")
@@ -996,6 +1026,11 @@ fn inspect_copy_move_command(
                 continue;
             }
             if arg.starts_with('-') && arg.len() > 1 {
+                if !arg.starts_with("--")
+                    && arg[1..].chars().any(|ch| matches!(ch, 'r' | 'R' | 'a'))
+                {
+                    is_recursive = true;
+                }
                 i += 1;
                 continue;
             }
@@ -1012,24 +1047,130 @@ fn inspect_copy_move_command(
     }
 
     if let Some(dir) = target_dir {
-        let _ = validate_write_path(dir, canonical_worktree, resolved_cwd, raw_display)?;
-        for src in positionals {
+        let dest_resolved =
+            validate_write_path(dir, canonical_worktree, resolved_cwd, raw_display)?;
+        for src in &positionals {
             if cmd_name == "mv" {
                 let _ = validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
             } else {
                 let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
             }
+            validate_effective_dest_entry(
+                src,
+                &dest_resolved,
+                is_recursive,
+                canonical_worktree,
+                resolved_cwd,
+                raw_display,
+            )?;
         }
         return Ok(());
     }
 
-    let len = positionals.len();
-    for (idx, pos) in positionals.into_iter().enumerate() {
-        let is_dest = idx + 1 == len;
-        if is_dest || cmd_name == "mv" {
-            let _ = validate_write_path(pos, canonical_worktree, resolved_cwd, raw_display)?;
+    if positionals.is_empty() {
+        return Ok(());
+    }
+    if positionals.len() == 1 {
+        let _ = validate_write_path(
+            positionals[0],
+            canonical_worktree,
+            resolved_cwd,
+            raw_display,
+        )?;
+        return Ok(());
+    }
+
+    let (dest_raw, sources) = (
+        positionals[positionals.len() - 1],
+        &positionals[..positionals.len() - 1],
+    );
+    let dest_resolved =
+        validate_write_path(dest_raw, canonical_worktree, resolved_cwd, raw_display)?;
+    let dest_is_dir = sources.len() > 1
+        || dest_raw.ends_with('/')
+        || dest_raw == "."
+        || dest_raw == ".."
+        || dest_resolved.is_dir();
+
+    for src in sources {
+        if cmd_name == "mv" {
+            let _ = validate_write_path(src, canonical_worktree, resolved_cwd, raw_display)?;
         } else {
-            let _ = validate_read_path(pos, canonical_worktree, resolved_cwd, raw_display)?;
+            let _ = validate_read_path(src, canonical_worktree, resolved_cwd, raw_display)?;
+        }
+        if dest_is_dir {
+            validate_effective_dest_entry(
+                src,
+                &dest_resolved,
+                is_recursive,
+                canonical_worktree,
+                resolved_cwd,
+                raw_display,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies the effective destination path produced when copying, moving, or
+/// linking `src_raw` into `dest_dir_resolved`, blocking entries that would land
+/// on `<worktree>/.git` (including `cp fixtures/.git .` and `cp -r fixtures/. .`).
+fn validate_effective_dest_entry(
+    src_raw: &str,
+    dest_dir_resolved: &Path,
+    is_recursive: bool,
+    canonical_worktree: &Path,
+    resolved_cwd: &Path,
+    raw_display: &str,
+) -> Result<(), GuardrailViolation> {
+    let trimmed = src_raw.trim_end_matches('/');
+    let copies_dir_contents = trimmed == "." || trimmed.ends_with("/.");
+    if copies_dir_contents {
+        let src_dir = validate_read_path(src_raw, canonical_worktree, resolved_cwd, raw_display)?;
+        let candidate_git = dest_dir_resolved.join(".git");
+        if is_worktree_git_entry(canonical_worktree, &candidate_git)
+            && std::fs::symlink_metadata(src_dir.join(".git")).is_ok()
+        {
+            return Err(GuardrailViolation::PathEscape {
+                requested: src_raw.to_owned(),
+                resolved: candidate_git.display().to_string(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "copying directory contents containing `.git` into `{}` via `{raw_display}` would overwrite `.git`",
+                    dest_dir_resolved.display()
+                ),
+            });
+        }
+        return Ok(());
+    }
+
+    if let Some(src_name) = Path::new(trimmed).file_name() {
+        let effective = dest_dir_resolved.join(src_name);
+        let resolved_eff = ensure_confined_path(canonical_worktree, resolved_cwd, &effective)?;
+        if is_worktree_git_entry(canonical_worktree, &resolved_eff) {
+            return Err(GuardrailViolation::PathEscape {
+                requested: src_raw.to_owned(),
+                resolved: resolved_eff.display().to_string(),
+                worktree: canonical_worktree.display().to_string(),
+                reason: format!(
+                    "effective destination `{}` in `{raw_display}` targets worktree `.git`",
+                    resolved_eff.display()
+                ),
+            });
+        }
+        if is_recursive && resolved_eff == canonical_worktree {
+            let src_dir =
+                validate_read_path(src_raw, canonical_worktree, resolved_cwd, raw_display)?;
+            if std::fs::symlink_metadata(src_dir.join(".git")).is_ok() {
+                return Err(GuardrailViolation::PathEscape {
+                    requested: src_raw.to_owned(),
+                    resolved: canonical_worktree.join(".git").display().to_string(),
+                    worktree: canonical_worktree.display().to_string(),
+                    reason: format!(
+                        "recursive copy from `{src_raw}` containing `.git` into worktree root via `{raw_display}` is forbidden"
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -4629,6 +4770,7 @@ struct ParsedSegment {
     redirections: Vec<ShellRedirection>,
     piped_in: bool,
     has_stdin_redir: bool,
+    preceded_by_conditional: bool,
 }
 
 #[derive(Debug, Default)]
@@ -4925,6 +5067,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
     let mut pending_redir: Option<(String, RedirKind)> = None;
     let mut cur_seg_piped_in = false;
     let mut cur_seg_stdin_redir = false;
+    let mut cur_seg_conditional = false;
 
     let flush_word = |words: &mut Vec<TokenWord>,
                       redirs: &mut Vec<ShellRedirection>,
@@ -4955,7 +5098,9 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                          pending: &mut Option<(String, RedirKind)>,
                          piped_in: &mut bool,
                          stdin_redir: &mut bool,
-                         upcoming_piped: bool|
+                         preceded_cond: &mut bool,
+                         upcoming_piped: bool,
+                         upcoming_cond: bool|
      -> Result<(), String> {
         if let Some((op, _)) = pending.take() {
             return Err(format!("redirection `{op}` is missing a target operand"));
@@ -4964,6 +5109,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
             let mut seg = ParsedSegment {
                 piped_in: *piped_in,
                 has_stdin_redir: *stdin_redir,
+                preceded_by_conditional: *preceded_cond,
                 redirections: std::mem::take(redirs),
                 ..ParsedSegment::default()
             };
@@ -4990,6 +5136,7 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
         }
         *piped_in = upcoming_piped;
         *stdin_redir = false;
+        *preceded_cond = upcoming_cond;
         Ok(())
     };
 
@@ -5026,6 +5173,8 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
+                    &mut cur_seg_conditional,
+                    false,
                     false,
                 )?;
                 if ch == ';' && chars.get(i + 1) == Some(&';') {
@@ -5053,6 +5202,8 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
+                    &mut cur_seg_conditional,
+                    false,
                     false,
                 )?;
                 i += 1;
@@ -5072,6 +5223,8 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
+                    &mut cur_seg_conditional,
+                    false,
                     false,
                 )?;
                 i += 1;
@@ -5111,7 +5264,9 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                         &mut pending_redir,
                         &mut cur_seg_piped_in,
                         &mut cur_seg_stdin_redir,
+                        &mut cur_seg_conditional,
                         false,
+                        true,
                     )?;
                     if chars.get(i + 1) == Some(&'&') {
                         i += 2;
@@ -5136,7 +5291,9 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
                     &mut pending_redir,
                     &mut cur_seg_piped_in,
                     &mut cur_seg_stdin_redir,
+                    &mut cur_seg_conditional,
                     is_pipe,
+                    true,
                 )?;
                 if matches!(chars.get(i + 1), Some('|' | '&')) {
                     i += 2;
@@ -5354,6 +5511,8 @@ fn tokenize_shell(input: &str) -> Result<TokenizedShell, String> {
         &mut pending_redir,
         &mut cur_seg_piped_in,
         &mut cur_seg_stdin_redir,
+        &mut cur_seg_conditional,
+        false,
         false,
     )?;
     Ok(out)

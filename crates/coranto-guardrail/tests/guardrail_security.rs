@@ -975,6 +975,79 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
 }
 
 #[test]
+fn gate1_tracks_conditional_cd_sets_and_effective_copy_destinations() {
+    let (_tmp, wt, _outside) = setup_worktree();
+    let sub = wt.join("sub");
+    let fixtures = wt.join("fixtures");
+    fs::create_dir_all(&sub).expect("create sub");
+    fs::create_dir_all(&fixtures).expect("create fixtures");
+    fs::write(sub.join("inside.txt"), "ok\n").expect("write inside.txt");
+    fs::write(fixtures.join(".git"), "gitdir: /evil\n").expect("write fixtures/.git");
+
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
+
+    // Conditional `cd` must not mask escapes evaluated under the pre-`cd` cwd.
+    let conditional_escapes = [
+        "false && cd sub; cat ../outside/secret.txt",
+        "false && cd sub; printf broken > .git",
+        "true || cd sub; cat ../outside/secret.txt",
+        "false && cd sub && cat ../outside/secret.txt",
+        "cp fixtures/.git .",
+        "cp -t . fixtures/.git",
+        "mv fixtures/.git .",
+        "ln fixtures/.git .",
+        "cp -r fixtures/. .",
+    ];
+    for cmd in conditional_escapes {
+        let req = PermissionRequest::Command(CommandInvocation::from_shell(cmd, wt.clone()));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for `{cmd}`, got {:?}",
+            engine.evaluate(&req)
+        );
+    }
+
+    // Direct argv equivalents for effective destination checks.
+    let direct_argv_escapes = [
+        vec!["cp", "fixtures/.git", "."],
+        vec!["cp", "-t", ".", "fixtures/.git"],
+        vec!["mv", "fixtures/.git", "."],
+        vec!["ln", "fixtures/.git", "."],
+        vec!["cp", "-r", "fixtures/.", "."],
+    ];
+    for argv in direct_argv_escapes {
+        let req = PermissionRequest::Command(CommandInvocation::from_argv(
+            argv.iter().map(|s| (*s).to_owned()).collect(),
+            wt.clone(),
+        ));
+        assert!(
+            matches!(
+                engine.evaluate(&req),
+                PermissionDecision::Deny {
+                    violation: GuardrailViolation::PathEscape { .. }
+                }
+            ),
+            "expected PathEscape for direct argv {argv:?}"
+        );
+    }
+
+    // Unconditional `cd sub` still updates the active cwd cleanly.
+    let allowed = PermissionRequest::Command(CommandInvocation::from_shell(
+        "cd sub && cat inside.txt",
+        wt,
+    ));
+    assert!(
+        engine.evaluate(&allowed).is_allowed(),
+        "expected `cd sub && cat inside.txt` to be allowed"
+    );
+}
+
+#[test]
 fn gate2_blocks_agent_signed_off_by_and_allows_human() {
     let guard = TrailerGuard::new();
     let agent = TrailerActor::Agent {
