@@ -1162,3 +1162,46 @@ async fn format_patches_disables_format_attach_multipart_output() {
         assert!(content.contains("diff --git "));
     }
 }
+
+#[tokio::test]
+async fn format_patch_preflight_uses_utf8_for_non_ascii_commits() {
+    let (tmp, wt, _) = init_series_repo();
+    let base = run_git(&wt, &["rev-parse", "HEAD"]);
+    fs::write(wt.join("notes"), "plain\n").expect("write notes");
+    run_git(&wt, &["add", "notes"]);
+    run_git(
+        &wt,
+        &[
+            "commit",
+            "--author=Chloé <author@example.org>",
+            "-m",
+            "café",
+            "-m",
+            "résumé",
+        ],
+    );
+    run_git(&wt, &["config", "i18n.commitEncoding", "ISO-8859-1"]);
+    run_git(
+        &wt,
+        &["config", "format.from", "Sender <sender@example.org>"],
+    );
+    run_git(&wt, &["config", "format.attach", "true"]);
+    let config = test_config(
+        tmp.path(),
+        write_mock_b4(tmp.path(), &tmp.path().join("b4.log"), false),
+    );
+    for encoded in ["true", "false"] {
+        run_git(&wt, &["config", "format.encodeEmailHeaders", encoded]);
+        let (_dir, files) = format_patches_to_dir(&CliRunner::new(), &config, &wt, &base, 1)
+            .await
+            .expect("format");
+        let patches = read_trusted_patches(&files).expect("read UTF-8 patch");
+        assert_eq!(patches.len(), 1);
+        let body = &patches[0].content;
+        assert!(
+            body.contains("résumé") && body.contains("From: Chloé <author@example.org>"),
+            "{body}"
+        );
+        assert!(!body.contains("multipart/") && !body.contains("ISO-8859-1"));
+    }
+}

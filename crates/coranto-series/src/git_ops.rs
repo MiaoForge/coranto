@@ -658,6 +658,9 @@ pub async fn format_patches_to_dir(
         "format-patch",
         "--numbered",
         "--zero-commit",
+        // TrustedPatch stores UTF-8 text. Convert the commit message before
+        // capture, independently of the repository's preferred log encoding.
+        "--encoding=UTF-8",
         "--no-attach",
         "--no-signature",
         "--no-cover-letter",
