@@ -617,8 +617,41 @@ async fn b4_send_binds_generated_series_handles_input_prompt_and_fails_closed_on
         matches!(subset_err, OutboundMailError::B4SeriesMismatch(ref m) if m.contains("git_send_email"))
     );
 
+    // 3c. Trailing whitespace difference in a patch diff hunk MUST fail
+    //     approval comparison with B4SeriesMismatch (significant patch bytes).
+    write_b4_series_fixture(&wt_dir, &series);
+    let mut ws_drifted: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(wt_dir.join("b4_series.json")).unwrap()).unwrap();
+    let orig_body = ws_drifted[1]["body"].as_str().unwrap().to_owned();
+    ws_drifted[1]["body"] = serde_json::json!(orig_body.replace("+int x;", "+int x;  "));
+    fs::write(
+        wt_dir.join("b4_series.json"),
+        serde_json::to_string(&ws_drifted).unwrap(),
+    )
+    .unwrap();
+    let ws_err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_series,
+            transport: OutboundMailTransport::B4Send,
+            payload: &series,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: Some(&wt_dir),
+            actor: "human",
+            now_unix_secs: 3000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("trailing whitespace drift must fail closed");
+    assert!(matches!(ws_err, OutboundMailError::B4SeriesMismatch(_)));
+    assert!(
+        !log_dir.join("args.txt").exists(),
+        "live b4 send must not run on trailing whitespace drift"
+    );
+
     // 4. Matching worktree succeeds with original unconsumed `tok_series` and
     //    confirms Python's `input()` prompt via stdin `\n`!
+    write_b4_series_fixture(&wt_dir, &series);
     let outcome = sender
         .send_with_approval(SendOutboundMailInput {
             raw_token: &tok_series,
@@ -682,8 +715,23 @@ async fn b4_send_binds_generated_series_handles_input_prompt_and_fails_closed_on
         .expect("b4 multi-message failure returns outcome");
     assert_eq!(
         fail_outcome.delivery.status,
-        OutboundMailDeliveryStatus::PartialFailure
+        OutboundMailDeliveryStatus::Indeterminate
     );
+    assert!(
+        fail_outcome
+            .messages
+            .iter()
+            .all(|m| m.status == OutboundMailMessageStatus::Indeterminate),
+        "every message in a failed multi-message b4 batch must be marked Indeterminate"
+    );
+    assert!(matches!(
+        resume_unsent_payload(&series_fail, &fail_outcome.messages),
+        Err(OutboundMailError::ResumeMismatch(_))
+    ));
+    let logs = db.list_audit_logs().await.expect("audit logs");
+    assert!(logs
+        .iter()
+        .any(|l| l.event_type == AuditEventKind::OutboundDeliveryIndeterminate.as_str()));
     let tok_fail_retry = issue_token(&store, &series_fail, 3003, 300).await;
     assert!(matches!(
         fail_sender

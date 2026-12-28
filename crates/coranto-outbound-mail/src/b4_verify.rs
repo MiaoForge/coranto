@@ -309,10 +309,7 @@ fn extract_normalized_body(raw: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(raw).ok()?;
     let normalized = text.replace("\r\n", "\n");
     let (_, body) = normalized.split_once("\n\n")?;
-    let trimmed = body
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
-    Some(trimmed.trim_end_matches('\n').to_owned())
+    // Normalize only transport line endings and at most one trailing EOF
+    // newline; preserve all spaces and tabs on every line verbatim.
+    Some(body.strip_suffix('\n').unwrap_or(body).to_owned())
 }

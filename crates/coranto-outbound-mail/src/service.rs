@@ -501,37 +501,56 @@ impl OutboundMailSender {
                                     output.exit_code, output.signal
                                 )
                             };
-                            self.record_failure_and_skip_rest(
-                                &delivery_id,
-                                &mut message_records,
-                                0,
-                                OutboundMailMessageStatus::Failed,
-                                out_opt,
-                                err_msg,
-                                &mut failed_count,
-                                &mut error_summary,
-                            )
-                            .await;
+                            if total_messages > 1 {
+                                has_indeterminate = true;
+                                self.record_all_indeterminate(
+                                    &mut message_records,
+                                    out_opt,
+                                    err_msg,
+                                    &mut error_summary,
+                                )
+                                .await;
+                            } else {
+                                self.record_failure_and_skip_rest(
+                                    &delivery_id,
+                                    &mut message_records,
+                                    0,
+                                    OutboundMailMessageStatus::Failed,
+                                    out_opt,
+                                    err_msg,
+                                    &mut failed_count,
+                                    &mut error_summary,
+                                )
+                                .await;
+                            }
                         }
                         Err(cli_err) => {
                             let (out_opt, err_msg, is_indeterminate) = classify_cli_error(&cli_err);
-                            let msg_status = if is_indeterminate {
+                            if is_indeterminate
+                                || (total_messages > 1
+                                    && !matches!(cli_err, coranto_cli::CliError::Spawn { .. }))
+                            {
                                 has_indeterminate = true;
-                                OutboundMailMessageStatus::Indeterminate
+                                self.record_all_indeterminate(
+                                    &mut message_records,
+                                    out_opt,
+                                    err_msg,
+                                    &mut error_summary,
+                                )
+                                .await;
                             } else {
-                                OutboundMailMessageStatus::Failed
-                            };
-                            self.record_failure_and_skip_rest(
-                                &delivery_id,
-                                &mut message_records,
-                                0,
-                                msg_status,
-                                out_opt,
-                                err_msg,
-                                &mut failed_count,
-                                &mut error_summary,
-                            )
-                            .await;
+                                self.record_failure_and_skip_rest(
+                                    &delivery_id,
+                                    &mut message_records,
+                                    0,
+                                    OutboundMailMessageStatus::Failed,
+                                    out_opt,
+                                    err_msg,
+                                    &mut failed_count,
+                                    &mut error_summary,
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
@@ -790,6 +809,37 @@ impl OutboundMailSender {
             approval_audit_id: consumed.audit_id,
             outcome_audit_id,
         })
+    }
+
+    async fn record_all_indeterminate(
+        &self,
+        message_records: &mut [OutboundMailDeliveryMessageRecord],
+        out_opt: Option<String>,
+        err_msg: String,
+        error_summary: &mut Option<String>,
+    ) {
+        let mut summary = format!("b4 send outcome indeterminate for all messages: {err_msg}");
+        for rec in message_records.iter_mut() {
+            rec.status = OutboundMailMessageStatus::Indeterminate;
+            rec.transport_output = out_opt.clone();
+            rec.error_message = Some(err_msg.clone());
+            if let Err(db_err) = update_delivery_message_outcome(
+                self.db.pool(),
+                &rec.id,
+                OutboundMailMessageStatus::Indeterminate,
+                out_opt.as_deref(),
+                Some(&err_msg),
+                None,
+            )
+            .await
+            {
+                summary.push_str(&format!(
+                    " (ledger update error for {}: {db_err})",
+                    rec.label
+                ));
+            }
+        }
+        *error_summary = Some(summary);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1052,6 +1102,23 @@ pub fn resume_unsent_payload(
         }
     }
 
+    if !previous_messages
+        .iter()
+        .any(|m| m.status == OutboundMailMessageStatus::Sent)
+    {
+        return Err(OutboundMailError::ResumeMismatch(
+            "no messages were previously sent; retry with the original payload instead".to_owned(),
+        ));
+    }
+
+    let next_total_patches = if remaining_cover.as_deref() == cover_letter.as_deref()
+        && remaining_patches.len() == patches.len()
+    {
+        *total_patches
+    } else {
+        Some(orig_total)
+    };
+
     Ok(OutboundPayloadDto::MailingListSeries {
         item_id: item_id.clone(),
         cover_letter: remaining_cover,
@@ -1060,7 +1127,7 @@ pub fn resume_unsent_payload(
         cc: cc.clone(),
         trailers: trailers.clone(),
         target_revision: target_revision.clone(),
-        total_patches: Some(orig_total),
+        total_patches: next_total_patches,
         in_reply_to: next_in_reply_to,
         references: next_references,
     })
