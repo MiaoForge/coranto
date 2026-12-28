@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from contextlib import chdir
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import cleanup_branches as cleanup
@@ -20,7 +21,39 @@ def branch(name="feat/topic", protected=False, sha="abc"):
     return dict(name=name, protected=protected, commit=dict(sha=sha))
 
 
+@patch.dict(cleanup.os.environ, GITHUB_STEP_SUMMARY="")
 class CleanupTest(unittest.TestCase):
+    @patch("cleanup_branches.cleanup")
+    @patch("cleanup_branches.recent_merges", return_value=[pull()])
+    def test_event_routes_and_manual_preview_default(self, recent, clean):
+        event = dict(repository=REPO, pull_request=pull(), inputs={})
+        for trigger in ("schedule", "workflow_run", "workflow_dispatch"):
+            cleanup.main(trigger, event)
+            clean.assert_called_with(REPO, recent.return_value, dry_run=trigger == "workflow_dispatch")
+        event["inputs"]["dry_run"] = "false"
+        cleanup.main("workflow_dispatch", event)
+        clean.assert_called_with(REPO, recent.return_value, dry_run=False)
+        recent.reset_mock()
+        cleanup.main("pull_request", event)
+        recent.assert_not_called()
+        clean.assert_called_with(REPO, [event["pull_request"]], dry_run=False)
+
+    @patch("cleanup_branches.subprocess.run")
+    @patch("cleanup_branches.api")
+    def test_dry_run_reports_decisions_without_pushing(self, api, run):
+        api.side_effect = [[branch(), branch("active"), branch("advanced", sha="new")],
+                           [], [pull("active")]]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary"
+            with patch.dict(cleanup.os.environ, GITHUB_STEP_SUMMARY=str(path)):
+                cleanup.cleanup(REPO, [pull(), pull("active"), pull("advanced"), pull("gone")],
+                                dry_run=True)
+            report = path.read_text()
+        run.assert_not_called()
+        for line in ("Would delete feat/topic", "Skip active (open PR)",
+                     "Skip advanced (head changed)", "Skip gone (already deleted)"):
+            self.assertIn(line, report)
+
     @patch("cleanup_branches.subprocess.run")
     @patch("cleanup_branches.api")
     def test_only_unchanged_unprotected_merged_heads(self, api, run):

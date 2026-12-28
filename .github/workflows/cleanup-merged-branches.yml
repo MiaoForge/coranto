@@ -5,8 +5,21 @@ on:
     branches: [main]
     types: [closed]
   # Merges made with GITHUB_TOKEN may not generate a closed workflow run.
+  workflow_run:
+    workflows: [CI, Codex review]
+    types: [completed]
   schedule:
-    - cron: '23 * * * *'
+    - cron: '8,23,38,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview eligible branches without deleting them
+        type: boolean
+        default: true
+
+concurrency:
+  group: cleanup-merged-branches
+  cancel-in-progress: false
 
 permissions: {}
 
@@ -14,6 +27,8 @@ jobs:
   cleanup:
     if: >-
       github.event_name == 'schedule' ||
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.pull_request.merged &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
