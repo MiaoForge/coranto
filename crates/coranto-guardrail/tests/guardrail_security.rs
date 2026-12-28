@@ -225,6 +225,9 @@ fn gate1_blocks_direct_and_obfuscated_forbidden_commands() {
     let engine = PermissionPolicyEngine::new(&wt).expect("policy engine");
 
     let forbidden_shell = [
+        "perl -i.bak script.pl",
+        "node script.js -e ok",
+        "node script.js",
         "bash --rcfile /dev/null -c \"cargo test\"",
         "foo /etc/passwd",
         "foo .git",
@@ -492,9 +495,6 @@ fn gate1_blocks_all_adversarial_review_reproducers() {
     // Safe invocations that must stay allowed.
     let safe_cases = [
         "python3 -m pytest",
-        "node script.js",
-        "node script.js -e ok",
-        "perl -i.bak script.pl",
         "cargo test > out.log 2>&1",
         "cat < Cargo.toml",
         "cat README.md",
@@ -2535,4 +2535,102 @@ fn gate1_requires_an_inspected_inline_shell_command() {
         CommandInvocation::from_shell("sh < payload.sh", wt.clone()),
         false,
     );
+}
+
+#[test]
+fn gate1_build_modes_in_shell_and_argv() {
+    let (_tmp, wt, _) = setup_worktree();
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    for (command, allowed) in [
+        ("cmake -E env git push", false),
+        ("cmake -P script.cmake", false),
+        ("cmake --open build", false),
+        ("cmake --workflow debug", false),
+        ("cmake --install build", false),
+        ("cmake --find-package", false),
+        ("cmake --system-information", false),
+        ("cmake -C init.cmake", false),
+        ("cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=x", false),
+        ("cmake -S . -B ../outside", false),
+        ("cmake --build build -- -t commands", false),
+        (
+            "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug",
+            true,
+        ),
+        ("cmake --build build --target all --parallel 4", true),
+        ("ctest --test-dir build --output-on-failure -j 2", true),
+        ("ctest --test-dir ../outside", false),
+        ("ctest -SP script", false),
+        ("ctest --build-and-test src build", false),
+        ("ctest --test-command cmd", false),
+        ("ctest --extra-submit result", false),
+        ("ninja -C build -j4 all", true),
+        ("ninja -C ../outside", false),
+        ("ninja -t commands", false),
+        ("meson setup build", true),
+        ("meson compile -C build", true),
+        ("meson test -C build", true),
+        ("meson setup build --wrap-mode=forcefallback", false),
+        ("meson devenv", false),
+        ("go test ./...", true),
+        ("go run main.go", false),
+        ("go generate ./...", false),
+        ("go test -exec=cmd", false),
+        ("go build -toolexec=cmd", false),
+        ("go test -overlay=x", false),
+        ("pnpm typecheck", true),
+        ("npm run build", true),
+        ("yarn test", true),
+        ("pnpm dlx cmd", false),
+        ("npm exec cmd", false),
+        ("yarn publish", false),
+        ("npm --prefix ../outside test", false),
+        ("pnpm test --script-shell=cmd", false),
+        ("pytest -q src", true),
+        ("python3 -m pytest -q", true),
+        ("python3 script.py", false),
+        ("node script.js", false),
+        ("node --check app.js", true),
+        ("gcc -Wall -c main.c -o main.o", true),
+        ("clang -I ../outside main.c", false),
+        ("cc @args", false),
+        ("rustc --edition=2021 src/lib.rs", true),
+        ("rustc -C linker=cmd src/lib.rs", false),
+        ("ccache cmd", false),
+        ("clang-format --dry-run main.c", true),
+        ("rustfmt --check src/lib.rs", true),
+        ("rustfmt --check ../outside/file.rs", false),
+        (
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            true,
+        ),
+        ("cargo fmt --all -- --check", true),
+        ("ctest -S script", false),
+        ("ctest --script script", false),
+        ("go env -w KEY=value", false),
+        ("go tool cmd", false),
+        ("npx cmd", false),
+        ("npm install", false),
+        ("yarn add pkg", false),
+        ("meson setup ../outside", false),
+        ("cmake --build ../outside", false),
+        ("cmake -S . -B build --unknown", false),
+        ("cmake -S . -B build -DUNKNOWN=value", false),
+        ("cmake -S . -B build -E help", false),
+        ("cmake --build build --target", false),
+        ("b4 --config x status", false),
+        ("cargo test --workspace -- --nocapture", true),
+        ("cargo build -- -unknown", false),
+    ] {
+        for invocation in [
+            CommandInvocation::from_shell(command, wt.clone()),
+            CommandInvocation::from_argv(
+                command.split_whitespace().map(str::to_owned).collect(),
+                wt.clone(),
+            ),
+        ] {
+            let decision = engine.evaluate(&PermissionRequest::Command(invocation));
+            assert_eq!(decision.is_allowed(), allowed, "{command}: {decision:?}");
+        }
+    }
 }

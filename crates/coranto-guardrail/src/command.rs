@@ -1,3 +1,5 @@
+mod build;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -736,38 +738,6 @@ fn inspect_argv(
         "gh" => {
             return inspect_gh(rest, raw_display);
         }
-        "perl" => {
-            inspect_perl(rest, raw_display)?;
-            return inspect_script_file_operands(
-                rest,
-                canonical_worktree,
-                resolved_cwd,
-                raw_display,
-                &["-I", "-M", "-m", "-F"],
-                'i',
-            );
-        }
-        "ruby" => {
-            inspect_ruby(rest, raw_display)?;
-            return inspect_script_file_operands(
-                rest,
-                canonical_worktree,
-                resolved_cwd,
-                raw_display,
-                &["-I", "-r", "-C", "-E", "-F"],
-                'i',
-            );
-        }
-        "node" | "nodejs" => {
-            inspect_node(rest, raw_display)?;
-            return inspect_fallback_operands(
-                &cmd_name,
-                rest,
-                canonical_worktree,
-                resolved_cwd,
-                raw_display,
-            );
-        }
         // Programs can choose files or load modules independently of argv.
         // Checking explicit paths cannot confine these interpreters.
         "awk" | "gawk" | "mawk" | "nawk" | "sed" | "jq" | "yq" => {
@@ -778,14 +748,21 @@ fn inspect_argv(
             ));
         }
         name if is_python_binary(name) => {
-            inspect_python(rest, raw_display)?;
-            return inspect_fallback_operands(
-                &cmd_name,
-                rest,
-                canonical_worktree,
-                resolved_cwd,
-                raw_display,
-            );
+            return match rest {
+                [m, module, args @ ..] if m == "-m" && module == "pytest" => build::inspect(
+                    "pytest",
+                    args,
+                    canonical_worktree,
+                    resolved_cwd,
+                    raw_display,
+                ),
+                [flag] if flag == "--version" => Ok(()),
+                _ => Err(forbidden(
+                    raw_display,
+                    name,
+                    "unsupported Python invocation",
+                )),
+            };
         }
         _ => {}
     }
@@ -856,41 +833,6 @@ fn inspect_file_command_or_fallback(
     // File utilities must opt into long options explicitly. The per-command
     // parsers below still validate values, paths and positional operands.
     let long_options: Option<&[&str]> = match cmd_name {
-        "cargo" => Some(&[
-            "--version",
-            "--help",
-            "--verbose",
-            "--quiet",
-            "--color",
-            "--workspace",
-            "--all",
-            "--package",
-            "--exclude",
-            "--all-targets",
-            "--lib",
-            "--bin",
-            "--bins",
-            "--test",
-            "--tests",
-            "--example",
-            "--examples",
-            "--benches",
-            "--doc",
-            "--release",
-            "--profile",
-            "--features",
-            "--all-features",
-            "--no-default-features",
-            "--locked",
-            "--offline",
-            "--frozen",
-            "--jobs",
-            "--target",
-            "--message-format",
-            "--no-run",
-            "--no-fail-fast",
-            "--check",
-        ]),
         "date" => Some(&["--file", "--reference", "--date", "--utc", "--iso-8601"]),
         "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" => Some(&[
             "--color",
@@ -1058,29 +1000,17 @@ fn inspect_file_command_or_fallback(
 
         "tr" => Ok(()), // Both sets are literals. Input and output use shell redirections.
 
-        "test" | "[" => inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
+        "test" | "[" => inspect_fallback_operands(args, canonical_worktree, resolved_cwd, raw_display),
 
         // Build tools still require the launch sandbox. Do not silently
         // assign their operand policy to an arbitrary executable.
         "make" | "gmake" => inspect_make_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
-        "cargo" => {
-            if !matches!(
-                args.first().map(String::as_str),
-                Some("build" | "check" | "test" | "clippy" | "fmt" | "doc" | "bench"
-                    | "metadata" | "tree" | "--version" | "--help" | "-V" | "-h")
-            ) {
-                return Err(forbidden(raw_display, cmd_name, "unsupported Cargo subcommand"));
-            }
-            inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display)
-        }
-        "cmake" | "ninja" | "meson" | "pytest" | "go"
-        | "npm" | "pnpm" | "yarn" | "rustfmt" | "clippy-driver" | "clang-format"
-        | "clang-tidy" | "rustdoc" | "c++" | "ccache" | "ctest" | "gradle" | "mvn"
-        => inspect_fallback_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
+        "cargo" | "cmake" | "ninja" | "meson" | "pytest" | "go" | "npm" | "pnpm" | "yarn"
+        | "rustfmt" | "clang-format" | "ctest" | "node" | "nodejs" | "gcc" | "g++"
+        | "cc" | "c++" | "clang" | "clang++" | "rustc" =>
+            build::inspect(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
         "qemu-system-riscv64" | "qemu-system-riscv32" | "qemu-system-x86_64"
         | "qemu-system-aarch64" | "qemu-system-arm" => inspect_qemu_operands(cmd_name, args, canonical_worktree, resolved_cwd, raw_display),
-        name if is_response_file_tool(name) =>
-            inspect_fallback_operands(name, args, canonical_worktree, resolved_cwd, raw_display),
         _ => {
             Err(forbidden(raw_display, cmd_name, "no command policy for this executable"))
         }
@@ -2247,49 +2177,6 @@ fn inspect_archive_command(
     Ok(())
 }
 
-fn inspect_script_file_operands(
-    args: &[String],
-    canonical_worktree: &Path,
-    resolved_cwd: &Path,
-    raw_display: &str,
-    value_flags: &[&str],
-    in_place_flag: char,
-) -> Result<(), GuardrailViolation> {
-    let mut in_place = false;
-    let mut after_ddash = false;
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_ddash && arg == "--" {
-            after_ddash = true;
-            i += 1;
-            continue;
-        }
-        if !after_ddash && value_flags.contains(&arg.as_str()) {
-            i += 2;
-            continue;
-        }
-        if !after_ddash && arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            if arg[1..].starts_with(in_place_flag) || arg[1..].contains(in_place_flag) {
-                in_place = true;
-            }
-            i += 1;
-            continue;
-        }
-        if !after_ddash && arg.starts_with("--") {
-            i += 1;
-            continue;
-        }
-        if in_place {
-            let _ = validate_write_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
-        } else {
-            let _ = validate_read_path(arg, canonical_worktree, resolved_cwd, raw_display)?;
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
 fn inspect_fd_operands(
     args: &[String],
     canonical_worktree: &Path,
@@ -3390,53 +3277,18 @@ fn inspect_compress_stdout_only(
     Ok(())
 }
 
-fn is_response_file_tool(cmd_name: &str) -> bool {
-    matches!(
-        cmd_name,
-        "nm" | "objdump"
-            | "readelf"
-            | "strings"
-            | "ar"
-            | "ld"
-            | "gcc"
-            | "g++"
-            | "cc"
-            | "clang"
-            | "clang++"
-            | "rustc"
-            | "as"
-            | "ranlib"
-            | "strip"
-            | "size"
-            | "addr2line"
-            | "c++filt"
-            | "objcopy"
-    )
-}
-
 fn inspect_fallback_operands(
-    cmd_name: &str,
     args: &[String],
     canonical_worktree: &Path,
     resolved_cwd: &Path,
     raw_display: &str,
 ) -> Result<(), GuardrailViolation> {
-    let checks_response_files = is_response_file_tool(cmd_name);
     let mut i = 0usize;
     while i < args.len() {
         let arg = &args[i];
         if arg == "--" || arg == "-" {
             i += 1;
             continue;
-        }
-        if checks_response_files && arg.starts_with('@') && arg.len() > 1 {
-            return Err(forbidden(
-                raw_display,
-                &format!("{cmd_name} @file"),
-                &format!(
-                    "response-file arguments (`@file`) in `{cmd_name}` are forbidden for agents"
-                ),
-            ));
         }
         if matches!(arg.as_str(), "-o" | "--output" | "--out-dir") {
             let Some(out) = args.get(i + 1) else {
@@ -4191,255 +4043,6 @@ fn is_python_binary(name: &str) -> bool {
         || name
             .strip_prefix("python3.")
             .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn inspect_python(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" || arg == "-" {
-            break;
-        }
-        if matches!(arg.as_str(), "-m" | "-W" | "-X" | "--check-hash-based-pycs") {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--check-hash-based-pycs=") {
-            i += 1;
-            continue;
-        }
-        if arg == "-c" {
-            return Err(forbidden(
-                raw_display,
-                "python -c",
-                "inline Python execution via -c is forbidden for agents",
-            ));
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            for (idx, &ch) in chars.iter().enumerate() {
-                if ch == 'c' {
-                    return Err(forbidden(
-                        raw_display,
-                        "python -c",
-                        "inline Python execution via -c is forbidden for agents",
-                    ));
-                }
-                if matches!(ch, 'm' | 'W' | 'X') {
-                    if idx + 1 == chars.len() {
-                        i += 1;
-                    }
-                    break;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Ok(())
-}
-
-fn inspect_perl(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            break;
-        }
-        // Note: `-i`, `-0`, and `-x` only accept optional *attached* values in perl
-        // (e.g. `-i.bak`, `-0777`), never a separate argv token.
-        if matches!(arg.as_str(), "-I" | "-M" | "-m" | "-F") {
-            i += 2;
-            continue;
-        }
-        if arg == "-e" || arg == "-E" {
-            return Err(forbidden(
-                raw_display,
-                "perl -e",
-                "inline Perl execution via -e/-E is forbidden for agents",
-            ));
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            for (idx, &ch) in chars.iter().enumerate() {
-                if ch == 'e' || ch == 'E' {
-                    return Err(forbidden(
-                        raw_display,
-                        "perl -e",
-                        "inline Perl execution via -e/-E is forbidden for agents",
-                    ));
-                }
-                if matches!(ch, 'I' | 'M' | 'm' | 'F') {
-                    if idx + 1 == chars.len() {
-                        i += 1;
-                    }
-                    break;
-                }
-                if matches!(ch, 'x' | 'i' | '0') {
-                    break;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Ok(())
-}
-
-fn inspect_ruby(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            break;
-        }
-        // Note: `-i`, `-0`, and `-x` only accept optional *attached* values in ruby.
-        if matches!(arg.as_str(), "-I" | "-r" | "-C" | "-E" | "-F") {
-            i += 2;
-            continue;
-        }
-        if arg == "-e" {
-            return Err(forbidden(
-                raw_display,
-                "ruby -e",
-                "inline Ruby execution via -e is forbidden for agents",
-            ));
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            for (idx, &ch) in chars.iter().enumerate() {
-                if ch == 'e' {
-                    return Err(forbidden(
-                        raw_display,
-                        "ruby -e",
-                        "inline Ruby execution via -e is forbidden for agents",
-                    ));
-                }
-                if matches!(ch, 'I' | 'r' | 'C' | 'E' | 'F') {
-                    if idx + 1 == chars.len() {
-                        i += 1;
-                    }
-                    break;
-                }
-                if matches!(ch, 'x' | 'i' | '0') {
-                    break;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Ok(())
-}
-
-fn inspect_node(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
-    const KNOWN_BOOL_LONG_OPTS: &[&str] = &[
-        "--check",
-        "--version",
-        "--help",
-        "--test",
-        "--watch",
-        "--no-warnings",
-        "--no-deprecation",
-        "--throw-deprecation",
-        "--trace-warnings",
-        "--trace-deprecation",
-        "--pending-deprecation",
-        "--preserve-symlinks",
-        "--preserve-symlinks-main",
-        "--expose-gc",
-        "--interactive",
-        "--zero-fill-buffers",
-        "--frozen-intrinsics",
-        "--disallow-code-generation-from-strings",
-        "--experimental-modules",
-        "--experimental-vm-modules",
-        "--experimental-wasm-modules",
-        "--experimental-strip-types",
-        "--enable-source-maps",
-        "--strict",
-        "--use-strict",
-    ];
-    let mut i = 0usize;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            break;
-        }
-        if matches!(arg.as_str(), "-e" | "--eval" | "-p" | "--print")
-            || arg.starts_with("--eval=")
-            || arg.starts_with("--print=")
-        {
-            return Err(forbidden(
-                raw_display,
-                "node -e/-p",
-                "inline Node.js execution via -e/--eval/-p/--print is forbidden for agents",
-            ));
-        }
-        if matches!(
-            arg.as_str(),
-            "-r" | "--require" | "--loader" | "--import" | "-C" | "--conditions"
-        ) {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--require=")
-            || arg.starts_with("--loader=")
-            || arg.starts_with("--import=")
-            || arg.starts_with("--conditions=")
-        {
-            i += 1;
-            continue;
-        }
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            let chars: Vec<char> = arg[1..].chars().collect();
-            for (idx, &ch) in chars.iter().enumerate() {
-                if ch == 'e' || ch == 'p' {
-                    return Err(forbidden(
-                        raw_display,
-                        "node -e/-p",
-                        "inline Node.js execution via -e/-p is forbidden for agents",
-                    ));
-                }
-                if matches!(ch, 'r' | 'C') {
-                    if idx + 1 == chars.len() {
-                        i += 1;
-                    }
-                    break;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            if !arg.contains('=')
-                && !KNOWN_BOOL_LONG_OPTS.contains(&arg.as_str())
-                && args.get(i + 1).is_some_and(|next| !next.starts_with('-'))
-            {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        break;
-    }
-    Ok(())
 }
 
 fn check_dangerous_env(
@@ -5680,10 +5283,6 @@ fn inspect_b4(
             i += 1;
             break;
         }
-        if arg == "-c" || arg == "--config" || arg == "--web-endpoint" {
-            i += 2;
-            continue;
-        }
         if arg == "-C" || arg == "--chdir" {
             let Some(dir) = args.get(i + 1) else {
                 return Err(GuardrailViolation::InvalidCommand {
@@ -5705,20 +5304,22 @@ fn inspect_b4(
                 continue;
             }
         }
-        if arg.starts_with('-') && arg.len() > 1 {
-            i += 1;
-            continue;
-        }
         break;
     }
-    if matches!(args.get(i).map(String::as_str), Some("send")) {
-        return Err(forbidden(
-            raw_display,
-            "b4 send",
-            "outbound mailing list submission via b4 send is forbidden for agents",
-        ));
+    match &args[i..] {
+        [cmd] if cmd == "status" => Ok(()),
+        [cmd, id]
+            if cmd == "am"
+                && id.contains('@')
+                && !id.starts_with('-')
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"@._+-".contains(&b)) =>
+        {
+            Ok(())
+        }
+        _ => Err(forbidden(raw_display, "b4", "unsupported b4 invocation")),
     }
-    Ok(())
 }
 
 fn inspect_gh(args: &[String], raw_display: &str) -> Result<(), GuardrailViolation> {
