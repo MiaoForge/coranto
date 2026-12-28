@@ -35,7 +35,9 @@ fixtures/raw/
 *.raw.mbox
 *.raw.eml
 
-# Test & coverage outputs
+# Test, Python bytecode & coverage outputs
+__pycache__/
+*.py[cod]
 coverage/
 playwright-report/
 test-results/
