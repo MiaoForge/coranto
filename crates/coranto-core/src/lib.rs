@@ -75,9 +75,11 @@ pub use outbound::{
     FakeSendRequest, FakeSendResponse, GithubDiffSide, GithubHeadFreshnessDto,
     GithubInlineCommentDto, GithubReviewDecision, GithubReviewSubmissionDto,
     GithubReviewSubmissionStatus, IssueApprovalTokenRequest, IssueApprovalTokenResponse,
-    MailingListPatchDto, OutboundActionKind, OutboundPayloadDto, PreSendCheckRequest,
-    PreSendCheckResponse, PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto,
-    SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse,
+    MailingListPatchDto, OutboundActionKind, OutboundMailDeliveryDto, OutboundMailDeliveryStatus,
+    OutboundMailMessageRecordDto, OutboundMailMessageStatus, OutboundMailTransport,
+    OutboundPayloadDto, PreSendCheckRequest, PreSendCheckResponse, PreSendIssueDto,
+    PreSendIssueSeverity, PreSendValidationOptionsDto, SendOutboundMailRequest,
+    SendOutboundMailResponse, SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse,
 };
 pub use reply::{
     DeleteReplyDraftResponse, DraftDryRunRequest, DraftDryRunResponse, DraftInlineCommentDto,

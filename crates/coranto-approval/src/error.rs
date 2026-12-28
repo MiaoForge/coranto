@@ -13,6 +13,10 @@ pub enum ApprovalError {
     AlreadyConsumed,
     #[error("approval token does not match the outbound payload SHA-256")]
     PayloadMismatch,
+    #[error("approval token belongs to a different item")]
+    ItemMismatch,
+    #[error("approval token is bound to a different outbound action kind")]
+    ActionMismatch,
     #[error("approval token TTL must be positive and within allowed bounds")]
     InvalidTtl,
     #[error("outbound payload failed pre-send validation")]

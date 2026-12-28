@@ -28,6 +28,7 @@ coranto-github = { path = "../coranto-github" }
 coranto-mail = { path = "../coranto-mail" }
 coranto-mcp = { path = "../coranto-mcp" }
 coranto-outbound-github = { path = "../coranto-outbound-github" }
+coranto-outbound-mail = { path = "../coranto-outbound-mail" }
 coranto-pty = { path = "../coranto-pty" }
 coranto-sandbox = { path = "../coranto-sandbox" }
 coranto-series = { path = "../coranto-series" }

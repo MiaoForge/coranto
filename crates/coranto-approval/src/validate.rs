@@ -136,8 +136,15 @@ pub fn validate_outbound_payload(
             cc,
             trailers,
             target_revision,
+            total_patches,
+            in_reply_to,
+            references,
             ..
         } => {
+            validate_opt_message_id(&mut errors, "in_reply_to", in_reply_to.as_deref());
+            for (idx, r) in references.iter().enumerate() {
+                validate_message_id(&mut errors, &format!("references[{idx}]"), r);
+            }
             validate_recipients(&mut errors, to, cc);
             validate_opt_header(&mut errors, "target_revision", target_revision.as_deref());
             if let Some(cover) = cover_letter {
@@ -150,7 +157,23 @@ pub fn validate_outbound_payload(
                     has_verified_build_evidence,
                 );
             }
-            if patches.is_empty() {
+            if let Some(total) = *total_patches {
+                if total == 0
+                    || usize::try_from(total)
+                        .ok()
+                        .is_some_and(|t| t < patches.len())
+                {
+                    push_error(
+                        &mut errors,
+                        "invalid_total_patches",
+                        "total_patches",
+                        "total_patches must be >= 1 and >= patches.len()",
+                    );
+                }
+            }
+            let allow_cover_only_resume =
+                cover_letter.is_some() && total_patches.is_some_and(|total| total >= 1);
+            if patches.is_empty() && !allow_cover_only_resume {
                 push_error(
                     &mut errors,
                     "empty_patches",
@@ -167,6 +190,15 @@ pub fn validate_outbound_payload(
                         &format!("{prefix}.index"),
                         "patch index must be >= 1",
                     );
+                } else if let Some(total) = *total_patches {
+                    if patch.index > total {
+                        push_error(
+                            &mut errors,
+                            "invalid_patch_index",
+                            &format!("{prefix}.index"),
+                            "patch index must be <= total_patches",
+                        );
+                    }
                 }
                 validate_header_non_empty(
                     &mut errors,

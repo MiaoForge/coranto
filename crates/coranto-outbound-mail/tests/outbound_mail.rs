@@ -1,0 +1,1066 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use coranto_approval::{ApprovalError, ApprovalTokenStore, IssueTokenInput};
+use coranto_cli::CliRunner;
+use coranto_core::{
+    AuditEventKind, GithubReviewDecision, ItemRole, MailTrailer, MailingListPatchDto,
+    OutboundMailDeliveryStatus, OutboundMailMessageStatus, OutboundMailTransport,
+    OutboundPayloadDto, PreSendValidationOptionsDto, ProtocolKind, TriageState,
+};
+use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
+use coranto_db::{Database, ItemRecord, RepositoryRecord};
+use coranto_outbound_mail::{
+    build_transport_spec, format_mailing_list_messages, resume_unsent_payload,
+    sanitize_transport_output, OutboundMailConfig, OutboundMailError, OutboundMailSender,
+    SendOutboundMailInput, DEFAULT_MESSAGE_ID_DOMAIN,
+};
+use tokio_util::sync::CancellationToken;
+
+#[cfg(unix)]
+fn write_mock_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).expect("write mock script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    path
+}
+
+async fn setup_db_and_item() -> (tempfile::TempDir, Database) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&dir.path().join("coranto.db"))
+        .await
+        .expect("open db");
+    let mut tx = db.begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-1".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux RISC-V".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: Some(0),
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    )
+    .await
+    .expect("upsert repo");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-gh".to_owned(),
+            slug: "org/repo".to_owned(),
+            display_name: "GH Repo".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: None,
+            pinned_slot: Some(1),
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    )
+    .await
+    .expect("upsert gh repo");
+    for (id, repo, proto, ext) in [
+        ("item-1", "repo-1", ProtocolKind::MailingList, "ml:1"),
+        ("item-2", "repo-1", ProtocolKind::MailingList, "ml:2"),
+        ("item-gh", "repo-gh", ProtocolKind::GithubPr, "pr:1"),
+    ] {
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: id.to_owned(),
+                repo_id: repo.to_owned(),
+                protocol: proto,
+                external_id: ext.to_owned(),
+                role: ItemRole::ToReview,
+                title: "riscv: tighten lock".to_owned(),
+                author_name: "Alice".to_owned(),
+                author_email: Some("alice@example.org".to_owned()),
+                latest_revision: "v2".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 1000,
+                updated_at: 1000,
+            },
+        )
+        .await
+        .expect("upsert item");
+    }
+    tx.commit().await.expect("commit");
+    (dir, db)
+}
+
+async fn issue_token(
+    store: &ApprovalTokenStore,
+    payload: &OutboundPayloadDto,
+    now: i64,
+    ttl_secs: u64,
+) -> String {
+    store
+        .issue_token(IssueTokenInput {
+            payload,
+            item_id_fk: Some(payload.item_id()),
+            session_id_hash: "sess-hash",
+            dry_run_audit_id: None,
+            now_unix_secs: now,
+            ttl_secs,
+        })
+        .await
+        .expect("issue token")
+        .raw_token
+}
+
+fn sample_reply(item_id: &str) -> OutboundPayloadDto {
+    OutboundPayloadDto::MailingListReply {
+        item_id: item_id.to_owned(),
+        subject: "Re: [PATCH v2] riscv: tighten lock".to_owned(),
+        in_reply_to: Some("<orig-msg@example.org>".to_owned()),
+        references: vec![],
+        to: vec!["Palmer Dabbelt <palmer@example.org>".to_owned()],
+        cc: vec!["linux-riscv@lists.example.org".to_owned()],
+        body_72col: "> old line\nLooks good to me after checking lock ordering.".to_owned(),
+        trailers: vec![MailTrailer {
+            key: "Reviewed-by".to_owned(),
+            value: "Bob <bob@example.org>".to_owned(),
+        }],
+        target_revision: Some("v2".to_owned()),
+    }
+}
+
+fn sample_series(item_id: &str) -> OutboundPayloadDto {
+    OutboundPayloadDto::MailingListSeries {
+        item_id: item_id.to_owned(),
+        cover_letter: Some(
+            "Subject: [PATCH v2 0/2] riscv: cleanup locks\n\nSummary of the two patches."
+                .to_owned(),
+        ),
+        patches: vec![
+            MailingListPatchDto {
+                index: 1,
+                subject: "[PATCH v2 1/2] riscv: add helper".to_owned(),
+                body: "Add helper for lock check.\n---\ndiff --git a/a.c b/a.c\n+int x;\n"
+                    .to_owned(),
+            },
+            MailingListPatchDto {
+                index: 2,
+                subject: "[PATCH v2 2/2] riscv: use helper".to_owned(),
+                body: "Use helper in trap path.\n---\ndiff --git a/b.c b/b.c\n+int y;\n".to_owned(),
+            },
+        ],
+        to: vec!["alice@example.org".to_owned()],
+        cc: vec!["list@example.org".to_owned()],
+        trailers: vec![MailTrailer {
+            key: "Acked-by".to_owned(),
+            value: "Carol <carol@example.org>".to_owned(),
+        }],
+        target_revision: Some("v2".to_owned()),
+        total_patches: None,
+        in_reply_to: None,
+        references: vec![],
+    }
+}
+
+#[test]
+fn transport_spec_emits_full_git_config_isolation_and_no_cc_when_empty() {
+    let mut payload = sample_reply("item-1");
+    if let OutboundPayloadDto::MailingListReply { cc, .. } = &mut payload {
+        cc.clear();
+    }
+    let msgs = format_mailing_list_messages(&payload, "dlv-iso").expect("format");
+    let config = OutboundMailConfig::default();
+    let spec = build_transport_spec(
+        &config,
+        OutboundMailTransport::GitSendEmail,
+        &msgs[0],
+        Path::new("/tmp/coranto-mail-test/0000.eml"),
+    )
+    .expect("build spec");
+
+    let args: Vec<String> = spec
+        .args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let send_email_pos = args
+        .iter()
+        .position(|a| a == "send-email")
+        .expect("send-email subcommand");
+
+    for required_override in [
+        "sendemail.to=",
+        "sendemail.cc=",
+        "sendemail.bcc=",
+        "sendemail.toCmd=",
+        "sendemail.ccCmd=",
+        "sendemail.headerCmd=",
+        "sendemail.suppresscc=all",
+        "sendemail.suppressfrom=true",
+        "sendemail.aliasfiletype=",
+        "sendemail.aliasesfile=",
+        "sendemail.signedoffbycc=false",
+        "sendemail.signedoffcc=false",
+        "sendemail.confirm=never",
+        "sendemail.chainreplyto=false",
+        "sendemail.annotate=false",
+    ] {
+        let pos = args
+            .iter()
+            .position(|a| a == required_override)
+            .unwrap_or_else(|| panic!("missing -c {required_override}"));
+        assert!(
+            pos < send_email_pos && args[pos - 1] == "-c",
+            "{required_override} must be passed via -c before send-email"
+        );
+    }
+
+    for required_flag in [
+        "--confirm=never",
+        "--suppress-cc=all",
+        "--suppress-from",
+        "--no-bcc",
+        "--no-cc",
+        "--no-header-cmd",
+        "--no-thread",
+        "--no-chain-reply-to",
+        "--no-annotate",
+        "--to-cmd=true",
+        "--cc-cmd=true",
+        "--to=Palmer Dabbelt <palmer@example.org>",
+    ] {
+        let pos = args
+            .iter()
+            .position(|a| a == required_flag)
+            .unwrap_or_else(|| panic!("missing flag {required_flag}"));
+        assert!(pos > send_email_pos);
+    }
+
+    assert!(!args.iter().any(|a| a == "--"));
+    assert_eq!(
+        args.last().map(String::as_str),
+        Some("/tmp/coranto-mail-test/0000.eml")
+    );
+    assert_eq!(
+        spec.cwd.as_deref(),
+        Some(Path::new("/tmp/coranto-mail-test"))
+    );
+
+    // Generated Message-ID must use RFC 2606/6761 domain, never `.local`.
+    assert!(msgs[0]
+        .message_id
+        .ends_with(&format!("@{DEFAULT_MESSAGE_ID_DOMAIN}>")));
+    assert!(!msgs[0].message_id.contains(".local"));
+    // Empty `references` auto-populates from `in_reply_to`.
+    assert_eq!(msgs[0].references, vec!["<orig-msg@example.org>"]);
+}
+
+#[test]
+fn sanitize_transport_output_redacts_broadened_secret_patterns() {
+    let raw = b"ok line\npass: secret1\nPASS secret2\ntoken: abc\nsecret: xyz\napi_key: k1\napi-key: k2\nglpat-123456\nghp_abcdef\ngithub_pat_xyz\nsmtp-auth failed\nfinal ok\n";
+    let clean = sanitize_transport_output(raw);
+    let lines: Vec<&str> = clean.lines().collect();
+    assert_eq!(lines[0], "ok line");
+    for line in &lines[1..lines.len() - 1] {
+        assert_eq!(*line, "[REDACTED]");
+    }
+    assert_eq!(lines[lines.len() - 1], "final ok");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sends_single_reply_with_exact_rfc2822_headers_and_cleans_up_temp_files() {
+    let (dir, db) = setup_db_and_item().await;
+    let log_dir = dir.path().join("captured");
+    fs::create_dir_all(&log_dir).expect("mkdir captured");
+
+    let mock_git = write_mock_script(
+        dir.path(),
+        "mock-git",
+        &format!(
+            r#"
+count_file="{0}/count"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+printf '%s\n' "$@" > "{0}/args-$n.txt"
+file_path=""
+for arg in "$@"; do
+  file_path="$arg"
+done
+dir_mode=$(stat -c '%a' "$(dirname "$file_path")")
+file_mode=$(stat -c '%a' "$file_path")
+echo "$dir_mode $file_mode $file_path" > "{0}/meta-$n.txt"
+cp "$file_path" "{0}/msg-$n.eml"
+echo "Message sent ok ($n)"
+"#,
+            log_dir.display()
+        ),
+    );
+
+    let sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: mock_git,
+            b4_bin: PathBuf::from("/nonexistent-b4"),
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let store = ApprovalTokenStore::new(db.clone());
+    let payload = sample_reply("item-1");
+    let token = issue_token(&store, &payload, 2000, 300).await;
+
+    let outcome = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &token,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &payload,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 2000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("send reply");
+
+    assert_eq!(outcome.delivery.status, OutboundMailDeliveryStatus::Sent);
+    assert_eq!(outcome.delivery.sent_count, 1);
+    assert_eq!(outcome.delivery.failed_count, 0);
+    assert_eq!(outcome.messages.len(), 1);
+    assert_eq!(outcome.messages[0].status, OutboundMailMessageStatus::Sent);
+
+    let args = fs::read_to_string(log_dir.join("args-1.txt")).expect("read args");
+    assert!(args.contains("sendemail.to=\n"));
+    assert!(args.contains("sendemail.bcc=\n"));
+    assert!(args.contains("sendemail.toCmd=\n"));
+    assert!(args.contains("sendemail.headerCmd=\n"));
+    assert!(args.contains("send-email\n"));
+    assert!(args.contains("--confirm=never\n"));
+    assert!(args.contains("--suppress-cc=all\n"));
+    assert!(args.contains("--no-bcc\n"));
+    assert!(args.contains("--no-header-cmd\n"));
+    assert!(args.contains("--to-cmd=true\n"));
+    assert!(args.contains("--cc-cmd=true\n"));
+    assert!(args.contains("--to=Palmer Dabbelt <palmer@example.org>\n"));
+    assert!(args.contains("--cc=linux-riscv@lists.example.org\n"));
+
+    let meta = fs::read_to_string(log_dir.join("meta-1.txt")).expect("read meta");
+    let mut parts = meta.split_whitespace();
+    assert_eq!(parts.next(), Some("700"), "temp dir must be 0700");
+    assert_eq!(parts.next(), Some("600"), "temp eml must be 0600");
+    let temp_eml_path = PathBuf::from(parts.next().expect("eml path"));
+    assert!(
+        !temp_eml_path.exists(),
+        "temp eml must be deleted after send"
+    );
+
+    let eml = fs::read_to_string(log_dir.join("msg-1.eml")).expect("read eml");
+    assert!(eml.contains(&format!("@{DEFAULT_MESSAGE_ID_DOMAIN}>\n")));
+    assert!(eml.contains("Subject: Re: [PATCH v2] riscv: tighten lock\n"));
+    assert!(eml.contains("In-Reply-To: <orig-msg@example.org>\n"));
+    assert!(eml.contains("References: <orig-msg@example.org>\n"));
+    assert!(eml.contains("To: Palmer Dabbelt <palmer@example.org>\n"));
+    assert!(eml.contains("Cc: linux-riscv@lists.example.org\n"));
+    assert!(eml.contains("MIME-Version: 1.0\n"));
+    assert!(eml.contains("Content-Type: text/plain; charset=UTF-8\n"));
+    assert!(eml.contains("> old line\nLooks good to me after checking lock ordering."));
+    assert!(eml.contains("\nReviewed-by: Bob <bob@example.org>\n"));
+
+    let logs = db.list_audit_logs().await.expect("audit logs");
+    let kinds: Vec<&str> = logs.iter().map(|l| l.event_type.as_str()).collect();
+    assert!(kinds.contains(&AuditEventKind::DryRunSnapshot.as_str()));
+    assert!(kinds.contains(&AuditEventKind::ApprovalTokenIssued.as_str()));
+    assert!(kinds.contains(&AuditEventKind::OutboundSendApproved.as_str()));
+    assert!(kinds.contains(&AuditEventKind::OutboundDeliveryCompleted.as_str()));
+
+    db.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b4_send_rejects_replies_and_missing_worktree_and_uses_real_flags_in_worktree() {
+    let (dir, db) = setup_db_and_item().await;
+    let log_dir = dir.path().join("b4-logs");
+    let wt_dir = dir.path().join("prep-wt");
+    fs::create_dir_all(&log_dir).expect("mkdir b4 logs");
+    fs::create_dir_all(&wt_dir).expect("mkdir wt");
+
+    // Strict mock b4 rejects git send-email flags and .eml positional args.
+    let mock_b4 = write_mock_script(
+        dir.path(),
+        "mock-b4",
+        &format!(
+            r#"
+if [ "$1" != "send" ]; then
+  echo "expected subcommand send" >&2
+  exit 64
+fi
+for arg in "$@"; do
+  case "$arg" in
+    --confirm=*|--suppress-cc=*|--to=*|--cc=*|*.eml|--)
+      echo "forbidden git send-email arg passed to b4 send: $arg" >&2
+      exit 65
+      ;;
+  esac
+done
+pwd > "{0}/cwd.txt"
+printf '%s\n' "$@" > "{0}/args.txt"
+echo "b4 series sent ok"
+"#,
+            log_dir.display()
+        ),
+    );
+
+    let sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: PathBuf::from("/nonexistent-git"),
+            b4_bin: mock_b4,
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let store = ApprovalTokenStore::new(db.clone());
+
+    // 1. Reply rejected on b4_send.
+    let reply = sample_reply("item-1");
+    let tok_reply = issue_token(&store, &reply, 3000, 300).await;
+    let err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_reply,
+            transport: OutboundMailTransport::B4Send,
+            payload: &reply,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: Some(&wt_dir),
+            actor: "human",
+            now_unix_secs: 3000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("b4_send must reject single reply");
+    assert!(matches!(
+        err,
+        OutboundMailError::UnsupportedTransportForAction
+    ));
+
+    // 2. Series rejected on b4_send without prepared worktree.
+    let series = sample_series("item-1");
+    let tok_series = issue_token(&store, &series, 3000, 300).await;
+    let err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_series,
+            transport: OutboundMailTransport::B4Send,
+            payload: &series,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 3000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("b4_send must reject missing worktree");
+    assert!(matches!(
+        err,
+        OutboundMailError::UnsupportedTransportForRawEml(_)
+    ));
+
+    // 3. Series succeeds on b4_send WITH prepared worktree using real flags.
+    let outcome = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_series,
+            transport: OutboundMailTransport::B4Send,
+            payload: &series,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: Some(&wt_dir),
+            actor: "human",
+            now_unix_secs: 3001,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("b4_send with prepared worktree succeeds");
+    assert_eq!(outcome.delivery.status, OutboundMailDeliveryStatus::Sent);
+    assert_eq!(outcome.delivery.sent_count, 3);
+    assert_eq!(
+        fs::read_to_string(log_dir.join("cwd.txt"))
+            .expect("cwd")
+            .trim(),
+        wt_dir.to_string_lossy()
+    );
+    assert_eq!(
+        fs::read_to_string(log_dir.join("args.txt")).expect("args"),
+        "send\n--no-sign\n--no-trailer-to-cc\n"
+    );
+
+    // 4. Multi-message b4 send failure finalizes as PartialFailure (blocking blind retry).
+    let fail_b4 = write_mock_script(
+        dir.path(),
+        "mock-b4-fail",
+        "echo 'partial SMTP failure' >&2\nexit 1",
+    );
+    let fail_sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: PathBuf::from("/nonexistent-git"),
+            b4_bin: fail_b4,
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let mut series_fail = sample_series("item-1");
+    if let OutboundPayloadDto::MailingListSeries {
+        target_revision, ..
+    } = &mut series_fail
+    {
+        *target_revision = Some("v3".to_owned());
+    }
+    let tok_fail = issue_token(&store, &series_fail, 3002, 300).await;
+    let fail_outcome = fail_sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &tok_fail,
+            transport: OutboundMailTransport::B4Send,
+            payload: &series_fail,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: Some(&wt_dir),
+            actor: "human",
+            now_unix_secs: 3002,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("b4 multi-message failure returns outcome");
+    assert_eq!(
+        fail_outcome.delivery.status,
+        OutboundMailDeliveryStatus::PartialFailure
+    );
+    let tok_fail_retry = issue_token(&store, &series_fail, 3003, 300).await;
+    assert!(matches!(
+        fail_sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: &tok_fail_retry,
+                transport: OutboundMailTransport::B4Send,
+                payload: &series_fail,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: Some(&wt_dir),
+                actor: "human",
+                now_unix_secs: 3003,
+                cancel: CancellationToken::new(),
+            })
+            .await,
+        Err(OutboundMailError::DuplicateOrPartialDelivery { .. })
+    ));
+
+    db.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mid_series_failure_stops_immediately_blocks_blind_retry_and_preserves_threading_on_resume()
+{
+    let (dir, db) = setup_db_and_item().await;
+    let log_dir = dir.path().join("partial");
+    fs::create_dir_all(&log_dir).expect("mkdir partial");
+
+    // Fails on the 3rd invocation (patch 2/2) and emits a fake SMTP password line to test redaction.
+    let mock_git = write_mock_script(
+        dir.path(),
+        "mock-git-fail-3",
+        &format!(
+            r#"
+count_file="{0}/count"
+n=0
+if [ -f "$count_file" ]; then n=$(cat "$count_file"); fi
+n=$((n + 1))
+echo "$n" > "$count_file"
+echo "call-$n" >> "{0}/calls.log"
+file_path=""
+for arg in "$@"; do
+  file_path="$arg"
+done
+cp "$file_path" "{0}/msg-$n.eml"
+if [ "$n" -eq 3 ]; then
+  echo "smtppass=super-secret-smtp-value" >&2
+  echo "SMTP 550 mailbox unavailable" >&2
+  exit 1
+fi
+echo "sent-$n"
+"#,
+            log_dir.display()
+        ),
+    );
+
+    let sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: mock_git,
+            b4_bin: PathBuf::from("/nonexistent-b4"),
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let store = ApprovalTokenStore::new(db.clone());
+    let payload = sample_series("item-1");
+    let token_1 = issue_token(&store, &payload, 4000, 300).await;
+
+    let outcome = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &token_1,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &payload,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 4000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("partial failure returns full report");
+
+    assert_eq!(
+        outcome.delivery.status,
+        OutboundMailDeliveryStatus::PartialFailure
+    );
+    assert_eq!(outcome.delivery.sent_count, 2);
+    assert_eq!(outcome.delivery.failed_count, 1);
+    assert_eq!(outcome.messages[0].status, OutboundMailMessageStatus::Sent);
+    assert_eq!(outcome.messages[1].status, OutboundMailMessageStatus::Sent);
+    assert_eq!(
+        outcome.messages[2].status,
+        OutboundMailMessageStatus::Failed
+    );
+
+    let cover_mid = outcome.messages[0]
+        .message_id
+        .clone()
+        .expect("sent cover message_id");
+
+    // Verify patch trailer sits BEFORE `---` separator.
+    let p1_eml = fs::read_to_string(log_dir.join("msg-2.eml")).expect("p1");
+    assert!(
+        p1_eml.find("Acked-by: Carol <carol@example.org>").unwrap()
+            < p1_eml.find("\n---\n").unwrap()
+    );
+
+    // Ensure SMTP password is redacted in persisted DB output AND audit_log.
+    let err_msg = outcome.messages[2].error_message.as_deref().unwrap_or("");
+    assert!(
+        !err_msg.contains("super-secret-smtp-value"),
+        "secret leaked into error_message: {err_msg}"
+    );
+    assert!(err_msg.contains("[REDACTED]"));
+
+    // Blind retry with a brand-new token for the EXACT same payload must be blocked!
+    let token_2 = issue_token(&store, &payload, 4005, 300).await;
+    let retry_err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &token_2,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &payload,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 4005,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("blind retry must be refused");
+
+    assert!(matches!(
+        retry_err,
+        OutboundMailError::DuplicateOrPartialDelivery { .. }
+    ));
+
+    // Mismatched previous_messages rejected by resume_unsent_payload.
+    let mut bad_msgs = outcome.messages.clone();
+    bad_msgs[2].subject = "WRONG SUBJECT".to_owned();
+    assert!(matches!(
+        resume_unsent_payload(&payload, &bad_msgs),
+        Err(OutboundMailError::ResumeMismatch(_))
+    ));
+
+    // Cover-letter-only unsent case handled cleanly.
+    let mut cover_only_msgs = outcome.messages.clone();
+    cover_only_msgs[0].status = OutboundMailMessageStatus::Failed;
+    cover_only_msgs[1].status = OutboundMailMessageStatus::Sent;
+    cover_only_msgs[2].status = OutboundMailMessageStatus::Sent;
+    let cover_only_payload =
+        resume_unsent_payload(&payload, &cover_only_msgs).expect("cover-only resume");
+    let cover_only_formatted =
+        format_mailing_list_messages(&cover_only_payload, "dlv-cover-only").expect("format");
+    assert_eq!(cover_only_formatted.len(), 1);
+    assert_eq!(cover_only_formatted[0].label, "[0/2]");
+
+    // Resuming with original `in_reply_to: Some(old_thread)` and empty `references`
+    // preserves `old_thread` ahead of `cover_mid` in `references`.
+    let mut threaded_payload = payload.clone();
+    if let OutboundPayloadDto::MailingListSeries {
+        in_reply_to,
+        references,
+        ..
+    } = &mut threaded_payload
+    {
+        *in_reply_to = Some("<old-thread@example.org>".to_owned());
+        references.clear();
+    }
+    let threaded_resume =
+        resume_unsent_payload(&threaded_payload, &outcome.messages).expect("threaded resume");
+    let threaded_formatted =
+        format_mailing_list_messages(&threaded_resume, "dlv-threaded").expect("format threaded");
+    assert_eq!(
+        threaded_formatted[0].references,
+        vec!["<old-thread@example.org>", cover_mid.as_str()]
+    );
+
+    // Safe resume builds ONLY unsent patch 2/2, preserving `[2/2]` and cover threading!
+    let resume_payload =
+        resume_unsent_payload(&payload, &outcome.messages).expect("build resume payload");
+    let resume_formatted =
+        format_mailing_list_messages(&resume_payload, "dlv-resume").expect("format resume");
+    assert_eq!(resume_formatted.len(), 1);
+    assert_eq!(resume_formatted[0].label, "[2/2]");
+    assert_eq!(
+        resume_formatted[0].in_reply_to.as_deref(),
+        Some(cover_mid.as_str())
+    );
+    assert_eq!(resume_formatted[0].references, vec![cover_mid.clone()]);
+
+    // Old token must NOT work for the resume payload.
+    let old_tok_err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &token_2,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &resume_payload,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 4006,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("original token cannot authorize reduced resume payload");
+    assert!(matches!(
+        old_tok_err,
+        OutboundMailError::Approval(ApprovalError::PayloadMismatch)
+    ));
+
+    // New token bound strictly to unsent patch 2/2 delivers exactly 1 message (call #4).
+    let resume_token = issue_token(&store, &resume_payload, 4010, 300).await;
+    let resume_outcome = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &resume_token,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &resume_payload,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 4010,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("resume delivery");
+    assert_eq!(
+        resume_outcome.delivery.status,
+        OutboundMailDeliveryStatus::Sent
+    );
+    assert_eq!(resume_outcome.delivery.total_messages, 1);
+    assert_eq!(resume_outcome.delivery.sent_count, 1);
+    assert_eq!(resume_outcome.messages[0].label, "[2/2]");
+
+    let resumed_eml = fs::read_to_string(log_dir.join("msg-4.eml")).expect("resumed eml");
+    assert!(resumed_eml.contains(&format!("In-Reply-To: {cover_mid}\n")));
+    assert!(resumed_eml.contains(&format!("References: {cover_mid}\n")));
+
+    let logs = db.list_audit_logs().await.expect("audit logs");
+    assert!(logs
+        .iter()
+        .any(|l| l.event_type == AuditEventKind::OutboundDeliveryPartialFailure.as_str()));
+    assert!(logs
+        .iter()
+        .any(|l| l.event_type == AuditEventKind::OutboundBlocked.as_str()));
+    for log in &logs {
+        assert!(
+            !log.payload_json.contains("super-secret-smtp-value"),
+            "secret leaked into audit_log"
+        );
+    }
+
+    db.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_failure_marks_remaining_messages_skipped_after_failure() {
+    let (dir, db) = setup_db_and_item().await;
+    let calls = dir.path().join("calls.log");
+    let mock_git = write_mock_script(
+        dir.path(),
+        "mock-git-fail-1",
+        &format!(
+            r#"
+echo "call" >> "{0}"
+echo "connection refused" >&2
+exit 2
+"#,
+            calls.display()
+        ),
+    );
+
+    let sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: mock_git,
+            b4_bin: PathBuf::from("/nonexistent-b4"),
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let store = ApprovalTokenStore::new(db.clone());
+    let payload = sample_series("item-1");
+    let token = issue_token(&store, &payload, 5000, 300).await;
+
+    let outcome = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: &token,
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &payload,
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 5000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect("returns failed report");
+
+    assert_eq!(outcome.delivery.status, OutboundMailDeliveryStatus::Failed);
+    assert_eq!(outcome.delivery.sent_count, 0);
+    assert_eq!(outcome.delivery.failed_count, 1);
+    assert_eq!(
+        outcome.messages[0].status,
+        OutboundMailMessageStatus::Failed
+    );
+    assert_eq!(
+        outcome.messages[1].status,
+        OutboundMailMessageStatus::SkippedAfterFailure
+    );
+    assert_eq!(
+        outcome.messages[2].status,
+        OutboundMailMessageStatus::SkippedAfterFailure
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).expect("calls").lines().count(),
+        1,
+        "must stop immediately after first failure"
+    );
+
+    db.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_mutations_replays_expiry_protocol_mismatch_and_header_injections() {
+    let (dir, db) = setup_db_and_item().await;
+    let calls = dir.path().join("calls.log");
+    let mock_git = write_mock_script(
+        dir.path(),
+        "mock-git-guard",
+        &format!("echo called >> '{}'", calls.display()),
+    );
+
+    let sender = OutboundMailSender::new(
+        db.clone(),
+        CliRunner::new(),
+        OutboundMailConfig {
+            git_bin: mock_git,
+            b4_bin: PathBuf::from("/nonexistent-b4"),
+            timeout: Duration::from_secs(10),
+        },
+    );
+    let store = ApprovalTokenStore::new(db.clone());
+    let base = sample_reply("item-1");
+
+    // 1. Library-level protocol check rejects github_pr items.
+    let err = sender
+        .send_with_approval(SendOutboundMailInput {
+            raw_token: "unused",
+            transport: OutboundMailTransport::GitSendEmail,
+            payload: &sample_reply("item-gh"),
+            options: PreSendValidationOptionsDto::default(),
+            verified_build_evidence: None,
+            b4_worktree_dir: None,
+            actor: "human",
+            now_unix_secs: 6000,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .expect_err("github_pr item must be rejected in library layer");
+    assert!(matches!(err, OutboundMailError::ProtocolMismatch { .. }));
+
+    // 2. Post-approval mutations.
+    let tok_mut = issue_token(&store, &base, 6000, 300).await;
+    let mut m = base.clone();
+    if let OutboundPayloadDto::MailingListReply { to, .. } = &mut m {
+        to.push("eve@example.org".to_owned());
+    }
+    assert!(matches!(
+        sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: &tok_mut,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: &m,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: None,
+                actor: "human",
+                now_unix_secs: 6000,
+                cancel: CancellationToken::new(),
+            })
+            .await,
+        Err(OutboundMailError::Approval(ApprovalError::PayloadMismatch))
+    ));
+
+    // 3. Expired, wrong-item, wrong-action tokens.
+    let tok_exp = issue_token(&store, &base, 6000, 10).await;
+    assert!(matches!(
+        sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: &tok_exp,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: &base,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: None,
+                actor: "human",
+                now_unix_secs: 6010,
+                cancel: CancellationToken::new(),
+            })
+            .await,
+        Err(OutboundMailError::Approval(ApprovalError::ExpiredToken))
+    ));
+
+    let tok_other_item = issue_token(&store, &sample_reply("item-2"), 6000, 300).await;
+    assert!(matches!(
+        sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: &tok_other_item,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: &base,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: None,
+                actor: "human",
+                now_unix_secs: 6000,
+                cancel: CancellationToken::new(),
+            })
+            .await,
+        Err(OutboundMailError::Approval(ApprovalError::ItemMismatch))
+    ));
+
+    let tok_series = issue_token(&store, &sample_series("item-1"), 6000, 300).await;
+    assert!(matches!(
+        sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: &tok_series,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: &base,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: None,
+                actor: "human",
+                now_unix_secs: 6000,
+                cancel: CancellationToken::new(),
+            })
+            .await,
+        Err(OutboundMailError::Approval(ApprovalError::ActionMismatch))
+    ));
+
+    // 4. Unicode line separator & RFC 5322 >998-byte combined header line rejected.
+    let mut bad_unicode_sep = base.clone();
+    if let OutboundPayloadDto::MailingListReply { subject, .. } = &mut bad_unicode_sep {
+        *subject = "Re: ok\u{2028}Bcc: evil@example.org".to_owned();
+    }
+    assert!(matches!(
+        format_mailing_list_messages(&bad_unicode_sep, "dlv-uni"),
+        Err(OutboundMailError::FlagInjection { .. })
+    ));
+
+    let mut huge_to = base.clone();
+    if let OutboundPayloadDto::MailingListReply { to, .. } = &mut huge_to {
+        *to = (0..60)
+            .map(|i| format!("reviewer-{i:02}@subdomain.example.org"))
+            .collect();
+    }
+    assert!(matches!(
+        format_mailing_list_messages(&huge_to, "dlv-len"),
+        Err(OutboundMailError::MessageFormatting(_))
+    ));
+
+    // 5. Flag injection & GithubPrReview rejected.
+    let mut bad_to = base.clone();
+    if let OutboundPayloadDto::MailingListReply { to, .. } = &mut bad_to {
+        *to = vec!["-evil@example.org".to_owned()];
+    }
+    assert!(matches!(
+        sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: "unused",
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: &bad_to,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: None,
+                actor: "human",
+                now_unix_secs: 6000,
+                cancel: CancellationToken::new(),
+            })
+            .await,
+        Err(OutboundMailError::FlagInjection { .. })
+    ));
+
+    let pr_payload = OutboundPayloadDto::GithubPrReview {
+        item_id: "item-1".to_owned(),
+        repo_slug: "org/repo".to_owned(),
+        pr_number: 1,
+        head_sha: "abcdef1".to_owned(),
+        decision: GithubReviewDecision::Comment,
+        summary: "LGTM".to_owned(),
+        inline_comments: vec![],
+    };
+    assert!(matches!(
+        sender
+            .send_with_approval(SendOutboundMailInput {
+                raw_token: "unused",
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: &pr_payload,
+                options: PreSendValidationOptionsDto::default(),
+                verified_build_evidence: None,
+                b4_worktree_dir: None,
+                actor: "human",
+                now_unix_secs: 6000,
+                cancel: CancellationToken::new(),
+            })
+            .await,
+        Err(OutboundMailError::UnsupportedActionKind(_))
+    ));
+
+    assert!(
+        !calls.exists(),
+        "mock binary must NEVER be invoked on any rejected send"
+    );
+
+    db.close().await;
+}

@@ -185,6 +185,14 @@ pub enum OutboundPayloadDto {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         target_revision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        total_patches: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        in_reply_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        references: Vec<String>,
     },
     GithubPrReview {
         item_id: String,
@@ -438,4 +446,192 @@ pub struct SubmitGithubPrReviewResponse {
     pub approval_audit_id: i64,
     #[ts(type = "number")]
     pub result_audit_id: i64,
+}
+
+/// System CLI transport used for Mailing List outbound delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundMailTransport {
+    GitSendEmail,
+    B4Send,
+}
+
+impl OutboundMailTransport {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GitSendEmail => "git_send_email",
+            Self::B4Send => "b4_send",
+        }
+    }
+}
+
+impl fmt::Display for OutboundMailTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OutboundMailTransport {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "git_send_email" => Ok(Self::GitSendEmail),
+            "b4_send" => Ok(Self::B4Send),
+            other => Err(format!("unknown outbound mail transport `{other}`")),
+        }
+    }
+}
+
+/// Aggregate lifecycle status of an outbound mailing list delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundMailDeliveryStatus {
+    InProgress,
+    Sent,
+    PartialFailure,
+    Failed,
+}
+
+impl OutboundMailDeliveryStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "in_progress",
+            Self::Sent => "sent",
+            Self::PartialFailure => "partial_failure",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl fmt::Display for OutboundMailDeliveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OutboundMailDeliveryStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "in_progress" => Ok(Self::InProgress),
+            "sent" => Ok(Self::Sent),
+            "partial_failure" => Ok(Self::PartialFailure),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown outbound mail delivery status `{other}`")),
+        }
+    }
+}
+
+/// Per-message delivery status inside an outbound mailing list delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundMailMessageStatus {
+    Pending,
+    Sent,
+    Failed,
+    SkippedAfterFailure,
+}
+
+impl OutboundMailMessageStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sent => "sent",
+            Self::Failed => "failed",
+            Self::SkippedAfterFailure => "skipped_after_failure",
+        }
+    }
+}
+
+impl fmt::Display for OutboundMailMessageStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OutboundMailMessageStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "sent" => Ok(Self::Sent),
+            "failed" => Ok(Self::Failed),
+            "skipped_after_failure" => Ok(Self::SkippedAfterFailure),
+            other => Err(format!("unknown outbound mail message status `{other}`")),
+        }
+    }
+}
+
+/// Per-message status record exposed in outbound mail delivery responses and history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct OutboundMailMessageRecordDto {
+    pub id: String,
+    pub delivery_id: String,
+    #[ts(type = "number")]
+    pub sequence_index: u32,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_id: Option<String>,
+    pub subject: String,
+    pub recipients: Vec<String>,
+    pub status: OutboundMailMessageStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub transport_output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub sent_at: Option<i64>,
+}
+
+/// Full delivery ledger record including ordered per-message statuses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct OutboundMailDeliveryDto {
+    pub id: String,
+    pub item_id: String,
+    pub action_kind: OutboundActionKind,
+    pub transport: OutboundMailTransport,
+    pub payload_sha256: String,
+    pub approval_token_id: String,
+    pub status: OutboundMailDeliveryStatus,
+    #[ts(type = "number")]
+    pub total_messages: u32,
+    #[ts(type = "number")]
+    pub sent_count: u32,
+    #[ts(type = "number")]
+    pub failed_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error_summary: Option<String>,
+    #[ts(type = "number")]
+    pub created_at: i64,
+    #[ts(type = "number")]
+    pub updated_at: i64,
+    pub messages: Vec<OutboundMailMessageRecordDto>,
+}
+
+/// Request body for `POST /api/v1/outbound/mail/send`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SendOutboundMailRequest {
+    pub approval_token: String,
+    pub transport: OutboundMailTransport,
+    pub payload: OutboundPayloadDto,
+    #[serde(default)]
+    pub options: PreSendValidationOptionsDto,
+}
+
+/// Response body for `POST /api/v1/outbound/mail/send`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SendOutboundMailResponse {
+    pub delivery: OutboundMailDeliveryDto,
+    #[ts(type = "number")]
+    pub approval_audit_id: i64,
+    #[ts(type = "number")]
+    pub outcome_audit_id: i64,
 }
