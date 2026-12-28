@@ -44,7 +44,7 @@ pub async fn host_origin_guard(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Err(err) = validate_host_header(req.headers(), state.allowed_non_loopback_ip) {
+    if let Err(err) = validate_host_header(req.headers(), state.allowed_bind_ip) {
         return err.into_response();
     }
     if req.headers().contains_key(header::ORIGIN) {
@@ -58,11 +58,11 @@ pub async fn host_origin_guard(
 /// Validates that the request carries exactly one allowed `Host` header.
 pub fn validate_host_header(
     headers: &HeaderMap,
-    allowed_non_loopback_ip: Option<IpAddr>,
+    allowed_bind_ip: Option<IpAddr>,
 ) -> Result<(), HttpError> {
     let host = extract_single_header(headers, header::HOST)
         .ok_or_else(|| HttpError::forbidden("invalid_host", "missing or invalid Host header"))?;
-    if !is_allowed_host(host, allowed_non_loopback_ip) {
+    if !is_allowed_host(host, allowed_bind_ip) {
         return Err(HttpError::forbidden(
             "invalid_host",
             format!("Host `{host}` is not allowed"),
@@ -130,8 +130,9 @@ pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Checks whether a `Host` header value matches loopback hosts (`127.0.0.1`, `localhost`,
-/// `[::1]`) or an explicitly opted-in non-loopback bind IP, with optional valid port.
-pub fn is_allowed_host(host: &str, allowed_non_loopback_ip: Option<IpAddr>) -> bool {
+/// `[::1]`) or the configured bind IP (such as `127.0.0.2` or an explicitly opted-in
+/// concrete non-loopback interface IP), with optional valid port.
+pub fn is_allowed_host(host: &str, allowed_bind_ip: Option<IpAddr>) -> bool {
     let Some((hostname, _port)) = parse_authority(host) else {
         return false;
     };
@@ -144,7 +145,7 @@ pub fn is_allowed_host(host: &str, allowed_non_loopback_ip: Option<IpAddr>) -> b
     match ip {
         IpAddr::V4(v4) if v4 == std::net::Ipv4Addr::LOCALHOST => true,
         IpAddr::V6(v6) if v6 == std::net::Ipv6Addr::LOCALHOST => true,
-        other => allowed_non_loopback_ip == Some(other),
+        other => allowed_bind_ip == Some(other),
     }
 }
 

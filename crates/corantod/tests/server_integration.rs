@@ -905,3 +905,58 @@ async fn shutdown_returns_despite_incomplete_http_request_body() {
         .expect("shutdown must return once shutdown_grace elapses");
     drop(stalled);
 }
+
+#[tokio::test]
+#[cfg(target_os = "linux")]
+async fn allows_configured_alternate_loopback_bind_ip() {
+    let missing_dir = tempfile::tempdir().expect("tempdir").path().join("missing");
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 2], 0)),
+        allow_non_loopback: false,
+        static_dir: missing_dir,
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
+        ..DaemonConfig::default()
+    };
+    let handle = start_server(config)
+        .await
+        .expect("start daemon on 127.0.0.2");
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+
+    let health = send_http(addr, "GET", "/api/v1/health", &[("Host", &host)], None).await;
+    assert_eq!(health.status, 200, "unexpected body: {}", health.body);
+
+    let (cookie, _session) = create_session(addr, &host, &origin).await;
+    let url = format!("ws://{addr}/api/v1/ws");
+    let mut request = url.into_client_request().expect("ws request");
+    request
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_str(&host).expect("host"));
+    request
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_str(&origin).expect("origin"));
+    request
+        .headers_mut()
+        .insert(COOKIE, HeaderValue::from_str(&cookie).expect("cookie"));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("ws connect on 127.0.0.2");
+    let ready = ws.next().await.expect("ready msg").expect("ws ok");
+    assert!(matches!(ready, WsMessage::Text(_)));
+
+    // Unrelated alternate loopback IP must still be rejected.
+    let other_host = format!("127.0.0.3:{}", addr.port());
+    let rejected = send_http(
+        addr,
+        "GET",
+        "/api/v1/health",
+        &[("Host", &other_host)],
+        None,
+    )
+    .await;
+    assert_eq!(rejected.status, 403);
+
+    handle.shutdown().await.expect("clean shutdown");
+}

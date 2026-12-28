@@ -76,11 +76,17 @@ impl DaemonConfig {
         Ok(())
     }
 
-    /// Extra bind IP allowed in the HTTP `Host` header only when non-loopback
-    /// binding has been explicitly opted into.
-    pub fn allowed_non_loopback_ip(&self) -> Option<IpAddr> {
-        if self.allow_non_loopback && !self.bind_addr.ip().is_loopback() {
-            Some(self.bind_addr.ip())
+    /// Concrete bind IP allowed in the HTTP `Host` header in addition to
+    /// `localhost`, `127.0.0.1`, and `[::1]`. Covers alternate loopback
+    /// addresses (e.g. `127.0.0.2`) as well as an explicitly opted-in
+    /// concrete non-loopback bind IP.
+    pub fn allowed_bind_ip(&self) -> Option<IpAddr> {
+        let ip = self.bind_addr.ip();
+        if ip.is_unspecified() {
+            return None;
+        }
+        if ip.is_loopback() || self.allow_non_loopback {
+            Some(ip)
         } else {
             None
         }

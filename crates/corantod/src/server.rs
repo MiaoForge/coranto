@@ -37,7 +37,7 @@ use crate::ws::ws_handler;
 #[derive(Clone)]
 pub struct AppState {
     pub bind_addr: SocketAddr,
-    pub allowed_non_loopback_ip: Option<IpAddr>,
+    pub allowed_bind_ip: Option<IpAddr>,
     pub trusted_origins: Arc<HashSet<NormalizedOrigin>>,
     pub static_dir: PathBuf,
     pub static_assets_available: bool,
@@ -116,7 +116,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     }
 
     let static_assets_available = config.static_assets_available();
-    let allowed_non_loopback_ip = config.allowed_non_loopback_ip();
+    let allowed_bind_ip = config.allowed_bind_ip();
     let bootstrap_secret = match config.bootstrap_secret {
         Some(secret) => secret,
         None => generate_random_hex_token()?,
@@ -135,7 +135,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let state = AppState {
         bind_addr: local_addr,
-        allowed_non_loopback_ip,
+        allowed_bind_ip,
         trusted_origins: Arc::new(trusted_origins),
         static_dir: config.static_dir,
         static_assets_available,
