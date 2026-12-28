@@ -204,6 +204,19 @@ fn exec_confined(_parsed: ParsedArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let mut raw_args = std::env::args_os().skip(1);
+    if let (Some(first), None) = (raw_args.next(), raw_args.next()) {
+        if first == "--probe" {
+            return match coranto_sandbox::landlock::probe_mount_ns_in_helper() {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("coranto-landlock-exec: {err}");
+                    ExitCode::from(126)
+                }
+            };
+        }
+    }
+
     let parsed = match parse_args() {
         Ok(parsed) => parsed,
         Err(msg) => {

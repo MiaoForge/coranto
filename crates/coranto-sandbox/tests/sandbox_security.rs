@@ -772,8 +772,9 @@ echo "discard" > /dev/null
         "original-outside-content"
     );
 
-    // 3b. Metadata mutations (`chmod`, `chown`, `setxattr`) are blocked by seccomp-bpf
-    //     with EPERM while keeping the target's mode intact.
+    // 3b. Metadata mutations (`chmod`, `chown`, `setxattr`) outside worktree are
+    //     blocked by the read-only mount namespace (EROFS) while `chmod +x` inside
+    //     `worktree_dir` and `temp_dir` succeeds for build steps like Autoconf.
     #[cfg(unix)]
     let orig_mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -793,13 +794,7 @@ echo "discard" > /dev/null
         !out_chmod.success(),
         "landlock chmod outside worktree must fail"
     );
-    let chmod_err = out_chmod.stderr_lossy().to_ascii_lowercase();
-    assert!(
-        chmod_err.contains("operation not permitted")
-            || chmod_err.contains("eperm")
-            || chmod_err.contains("permission denied"),
-        "expected EPERM for landlock chmod, got: {chmod_err:?}"
-    );
+    assert_write_denied(&out_chmod.stderr_lossy(), "outside_chmod");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -820,6 +815,7 @@ echo "discard" > /dev/null
                 "-c",
                 r#"import errno, os, sys
 path = sys.argv[1]
+allowed = {errno.EROFS, errno.EPERM, errno.EACCES}
 for name, fn in [
     ("chmod", lambda: os.chmod(path, 0)),
     ("fchmod", lambda: os.fchmod(os.open(path, os.O_RDONLY), 0)),
@@ -829,10 +825,10 @@ for name, fn in [
     try:
         fn()
     except OSError as exc:
-        if exc.errno != errno.EPERM:
-            raise SystemExit(f"{name} raised errno={exc.errno} instead of EPERM")
+        if exc.errno not in allowed:
+            raise SystemExit(f"{name} raised errno={exc.errno} instead of EROFS/EPERM/EACCES")
         continue
-    raise SystemExit(f"{name} unexpectedly succeeded under Landlock+seccomp")
+    raise SystemExit(f"{name} unexpectedly succeeded outside worktree under Landlock mount-ns")
 print("metadata-blocked")
 "#,
                 fx.outside_file.to_str().unwrap(),
@@ -841,6 +837,49 @@ print("metadata-blocked")
         .expect("prepare landlock python metadata check");
         let out_meta = runner.run_checked(&prepared_meta.cli_spec).await.unwrap();
         assert!(out_meta.stdout_lossy().contains("metadata-blocked"));
+    }
+
+    // 3c. Verify `chmod +x` succeeds inside both `worktree_dir` and `temp_dir`
+    //     (Autoconf `chmod +x config.status` build workflow).
+    let config_status = fx.worktree.join("config.status");
+    fs::write(&config_status, "#!/bin/sh\necho ran\n").unwrap();
+    let prepared_wt_chmod = SandboxSpec::new(
+        fx.base_config(BackendPreference::LandlockOnly),
+        &fx.wt_root,
+        &fx.worktree,
+    )
+    .env(env.clone())
+    .prepare(
+        "/bin/sh",
+        [
+            "-c",
+            r#"set -eu
+chmod +x "$1/config.status"
+test -x "$1/config.status"
+printf '#!/bin/sh\necho tmp-ran\n' > "$TMPDIR/run.sh"
+chmod +x "$TMPDIR/run.sh"
+test -x "$TMPDIR/run.sh"
+echo "in-tree-chmod-ok"
+"#,
+            "sh",
+            fx.worktree.to_str().unwrap(),
+        ],
+    )
+    .expect("prepare landlock in-tree chmod +x check");
+    let out_wt_chmod = runner
+        .run_checked(&prepared_wt_chmod.cli_spec)
+        .await
+        .unwrap();
+    assert!(out_wt_chmod.stdout_lossy().contains("in-tree-chmod-ok"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&config_status).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "config.status must have executable bit set after in-worktree chmod +x (mode={mode:#o})"
+        );
     }
 
     // 4. Sensitive env vars are absent inside Landlock-confined child.

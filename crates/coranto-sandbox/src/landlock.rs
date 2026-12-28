@@ -188,11 +188,14 @@ mod linux_impl {
         Ok(())
     }
 
-    /// Applies kernel-enforced Landlock write confinement AND a `seccomp-bpf`
-    /// metadata-mutation filter (`chmod`/`chown`/`xattr` denied with `EPERM`)
-    /// to the current process: the entire filesystem is read-only/executable,
-    /// standard null/zero/full/tty character devices remain readable/writable,
-    /// and full write access is granted strictly to `worktree_dir` and `temp_dir`.
+    /// Enters a private unprivileged user + mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`)
+    /// where every existing mountpoint is remounted read-only except dedicated RW
+    /// bind mounts at `worktree_dir` and `temp_dir`, then applies Landlock ABI v3+
+    /// as defense-in-depth.
+    ///
+    /// This blocks writes, truncates, `chmod`, `chown`, and `xattr` mutations on
+    /// host paths outside `worktree_dir`/`temp_dir` with `EROFS`, while preserving
+    /// `chmod +x` and normal build workflows inside `worktree_dir` and `temp_dir`.
     pub fn apply_landlock_policy(
         worktree_dir: &Path,
         temp_dir: &Path,
@@ -200,7 +203,13 @@ mod linux_impl {
         let abi = probe_kernel_abi()
             .and_then(crate::landlock::validate_abi_supported)
             .map_err(SandboxError::Landlock)?;
-        seccomp_metadata::probe_support().map_err(SandboxError::Landlock)?;
+
+        // Establish the read-only mount namespace FIRST so host paths outside
+        // `worktree_dir`/`temp_dir` reject `chmod`, `chown`, and `xattr` with `EROFS`
+        // while keeping those operations working inside `worktree_dir`/`temp_dir`.
+        mount_ns::isolate_readonly_except(worktree_dir, temp_dir)
+            .map_err(SandboxError::Landlock)?;
+
         let handled_fs = handled_fs_access_for_abi(abi);
 
         let attr = LandlockRulesetAttr {
@@ -272,223 +281,216 @@ mod linux_impl {
             )));
         }
 
-        // Landlock does not mediate `chmod`, `chown`, or `xattr` mutations.
-        // Install a tight seccomp-bpf filter denying those syscalls with `EPERM`
-        // (and rejecting mismatched/compat ABIs) so agents cannot mutate metadata
-        // on user-owned paths outside the worktree.
-        seccomp_metadata::apply_filter().map_err(SandboxError::Landlock)?;
-
         Ok(abi)
     }
 
-    pub fn probe_seccomp_metadata() -> Result<(), String> {
-        seccomp_metadata::probe_support()
+    /// Probes Landlock ABI >= v3 and unprivileged `CLONE_NEWUSER | CLONE_NEWNS`
+    /// read-only remount support. Must only be called from a single-threaded
+    /// helper process (e.g. `coranto-landlock-exec --probe`) because it mutates
+    /// the calling process's namespaces.
+    pub fn probe_mount_ns_in_helper() -> Result<u32, SandboxError> {
+        let abi = probe_kernel_abi()
+            .and_then(crate::landlock::validate_abi_supported)
+            .map_err(SandboxError::Landlock)?;
+        mount_ns::probe_readonly_mount_ns().map_err(SandboxError::Landlock)?;
+        Ok(abi)
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    mod seccomp_metadata {
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct SockFilter {
-            code: u16,
-            jt: u8,
-            jf: u8,
-            k: u32,
-        }
+    mod mount_ns {
+        use std::collections::BTreeMap;
+        use std::ffi::CString;
+        use std::fs;
+        use std::io;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::{Path, PathBuf};
 
-        #[repr(C)]
-        struct SockFprog {
-            len: u16,
-            filter: *const SockFilter,
-        }
+        fn enter_user_and_mount_ns() -> Result<(), String> {
+            // SAFETY: `getuid`/`getgid` have no preconditions and always succeed.
+            let uid = unsafe { libc::getuid() };
+            let gid = unsafe { libc::getgid() };
 
-        // Classic BPF opcode constants (`linux/bpf_common.h`).
-        const BPF_LD_W_ABS: u16 = 0x20;
-        const BPF_JMP_JEQ_K: u16 = 0x15;
-        #[cfg(target_arch = "x86_64")]
-        const BPF_JMP_JGE_K: u16 = 0x35;
-        const BPF_RET_K: u16 = 0x06;
-
-        // `struct seccomp_data` field offsets (`linux/seccomp.h`).
-        const SECCOMP_DATA_NR_OFFSET: u32 = 0;
-        const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
-
-        // Seccomp operations and return codes (`linux/seccomp.h`).
-        const SECCOMP_SET_MODE_FILTER: u32 = 1;
-        const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
-        const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-        const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
-        const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
-
-        #[cfg(target_arch = "x86_64")]
-        const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
-        #[cfg(target_arch = "aarch64")]
-        const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
-
-        // Unified Linux syscall numbers (Linux 6.6+ / 6.13+) that may not be
-        // present in older `libc` crate versions.
-        const SYS_FCHMODAT2: u32 = 452;
-        const SYS_SETXATTRAT: u32 = 463;
-        const SYS_REMOVEXATTRAT: u32 = 466;
-
-        #[cfg(target_arch = "x86_64")]
-        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-
-        #[cfg(target_arch = "x86_64")]
-        const DENIED_METADATA_SYSCALLS: &[u32] = &[
-            libc::SYS_chmod as u32,
-            libc::SYS_fchmod as u32,
-            libc::SYS_fchmodat as u32,
-            SYS_FCHMODAT2,
-            libc::SYS_chown as u32,
-            libc::SYS_lchown as u32,
-            libc::SYS_fchown as u32,
-            libc::SYS_fchownat as u32,
-            libc::SYS_setxattr as u32,
-            libc::SYS_lsetxattr as u32,
-            libc::SYS_fsetxattr as u32,
-            libc::SYS_removexattr as u32,
-            libc::SYS_lremovexattr as u32,
-            libc::SYS_fremovexattr as u32,
-            SYS_SETXATTRAT,
-            SYS_REMOVEXATTRAT,
-        ];
-
-        #[cfg(target_arch = "aarch64")]
-        const DENIED_METADATA_SYSCALLS: &[u32] = &[
-            libc::SYS_fchmod as u32,
-            libc::SYS_fchmodat as u32,
-            SYS_FCHMODAT2,
-            libc::SYS_fchown as u32,
-            libc::SYS_fchownat as u32,
-            libc::SYS_setxattr as u32,
-            libc::SYS_lsetxattr as u32,
-            libc::SYS_fsetxattr as u32,
-            libc::SYS_removexattr as u32,
-            libc::SYS_lremovexattr as u32,
-            libc::SYS_fremovexattr as u32,
-            SYS_SETXATTRAT,
-            SYS_REMOVEXATTRAT,
-        ];
-
-        const fn stmt(code: u16, k: u32) -> SockFilter {
-            SockFilter {
-                code,
-                jt: 0,
-                jf: 0,
-                k,
-            }
-        }
-
-        const fn jump(code: u16, k: u32, jt: u8, jf: u8) -> SockFilter {
-            SockFilter { code, jt, jf, k }
-        }
-
-        fn deny_eperm_action() -> u32 {
-            SECCOMP_RET_ERRNO | ((libc::EPERM as u32) & SECCOMP_RET_DATA)
-        }
-
-        fn build_filter() -> Vec<SockFilter> {
-            let deny_eperm = deny_eperm_action();
-            let mut filter = Vec::with_capacity(DENIED_METADATA_SYSCALLS.len() + 8);
-
-            // Reject non-native ABI syscalls (e.g. 32-bit compat `int 0x80` on x86_64).
-            filter.push(stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARCH_OFFSET));
-            filter.push(jump(BPF_JMP_JEQ_K, EXPECTED_AUDIT_ARCH, 1, 0));
-            filter.push(stmt(BPF_RET_K, deny_eperm));
-
-            // Load syscall number.
-            filter.push(stmt(BPF_LD_W_ABS, SECCOMP_DATA_NR_OFFSET));
-
-            // On x86_64, reject x32 ABI syscalls (`nr >= __X32_SYSCALL_BIT`).
-            #[cfg(target_arch = "x86_64")]
-            {
-                filter.push(jump(BPF_JMP_JGE_K, X32_SYSCALL_BIT, 0, 1));
-                filter.push(stmt(BPF_RET_K, deny_eperm));
-            }
-
-            let deny_count = DENIED_METADATA_SYSCALLS.len();
-            for (idx, &syscall_nr) in DENIED_METADATA_SYSCALLS.iter().enumerate() {
-                // Skip remaining comparisons plus the shared ALLOW instruction
-                // to land directly on the shared DENY return.
-                let jt = u8::try_from(deny_count - idx).unwrap_or(0);
-                filter.push(jump(BPF_JMP_JEQ_K, syscall_nr, jt, 0));
-            }
-
-            filter.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
-            filter.push(stmt(BPF_RET_K, deny_eperm));
-            filter
-        }
-
-        pub(super) fn probe_support() -> Result<(), String> {
-            // SAFETY: `PR_GET_SECCOMP` takes no pointers and reports whether
-            // seccomp is compiled into the kernel.
-            let mode = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
-            if mode < 0 {
-                return Err(format!(
-                    "seccomp is unavailable (prctl PR_GET_SECCOMP failed: {})",
-                    std::io::Error::last_os_error()
-                ));
-            }
-            let action = SECCOMP_RET_ERRNO;
-            // SAFETY: `action` is a valid `u32` pointer queried read-only by
-            // `SECCOMP_GET_ACTION_AVAIL`.
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_seccomp,
-                    SECCOMP_GET_ACTION_AVAIL,
-                    0u32,
-                    (&raw const action).cast::<libc::c_void>(),
-                )
-            };
+            // SAFETY: Called from a single-threaded helper process prior to exec.
+            let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) };
             if rc != 0 {
                 return Err(format!(
-                    "seccomp-bpf SECCOMP_RET_ERRNO is unavailable: {}",
-                    std::io::Error::last_os_error()
+                    "unshare(CLONE_NEWUSER | CLONE_NEWNS) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            // Writing "deny" to setgroups is required before writing gid_map in
+            // unprivileged user namespaces on Linux 3.19+.
+            if let Err(err) = fs::write("/proc/self/setgroups", "deny") {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(format!("failed to write /proc/self/setgroups: {err}"));
+                }
+            }
+            fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))
+                .map_err(|err| format!("failed to write /proc/self/uid_map: {err}"))?;
+            fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))
+                .map_err(|err| format!("failed to write /proc/self/gid_map: {err}"))?;
+
+            let root = c"/";
+            // SAFETY: `root` is a valid NUL-terminated static C string.
+            let priv_rc = unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    root.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    std::ptr::null(),
+                )
+            };
+            if priv_rc != 0 {
+                return Err(format!(
+                    "mount(/, MS_REC | MS_PRIVATE) failed: {}",
+                    io::Error::last_os_error()
                 ));
             }
             Ok(())
         }
 
-        pub(super) fn apply_filter() -> Result<(), String> {
-            let filter = build_filter();
-            let len = u16::try_from(filter.len())
-                .map_err(|_| format!("seccomp BPF program too large: {}", filter.len()))?;
-            let prog = SockFprog {
-                len,
-                filter: filter.as_ptr(),
-            };
-            // SAFETY: `PR_SET_NO_NEW_PRIVS` was already enabled by the caller,
-            // and `prog` points to a valid BPF program live for this syscall.
+        fn unescape_mountinfo_path(raw: &str) -> PathBuf {
+            let bytes = raw.as_bytes();
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 3 < bytes.len() {
+                    if let Ok(oct) = std::str::from_utf8(&bytes[i + 1..i + 4]) {
+                        if let Ok(val) = u8::from_str_radix(oct, 8) {
+                            out.push(val);
+                            i += 4;
+                            continue;
+                        }
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(out))
+        }
+
+        fn parse_mount_flags(options: &str) -> u64 {
+            let mut flags = 0u64;
+            for opt in options.split(',') {
+                match opt {
+                    "ro" => flags |= libc::MS_RDONLY,
+                    "nosuid" => flags |= libc::MS_NOSUID,
+                    "nodev" => flags |= libc::MS_NODEV,
+                    "noexec" => flags |= libc::MS_NOEXEC,
+                    "noatime" => flags |= libc::MS_NOATIME,
+                    "nodiratime" => flags |= libc::MS_NODIRATIME,
+                    "relatime" => flags |= libc::MS_RELATIME,
+                    "strictatime" => flags |= libc::MS_STRICTATIME,
+                    "sync" => flags |= libc::MS_SYNCHRONOUS,
+                    "dirsync" => flags |= libc::MS_DIRSYNC,
+                    _ => {}
+                }
+            }
+            flags
+        }
+
+        /// Reads `/proc/self/mountinfo`, keeping the last (topmost visible) entry
+        /// for each mountpoint so stacked lower mounts (e.g., `autofs` under
+        /// `binfmt_misc`) never supply stale locked flags during remount.
+        fn read_top_mounts() -> Result<BTreeMap<PathBuf, u64>, String> {
+            let text = fs::read_to_string("/proc/self/mountinfo")
+                .map_err(|err| format!("failed to read /proc/self/mountinfo: {err}"))?;
+            let mut mounts = BTreeMap::new();
+            for line in text.lines() {
+                let mut fields = line.split_whitespace();
+                let (Some(mp_raw), Some(opts)) = (fields.nth(4), fields.next()) else {
+                    continue;
+                };
+                mounts.insert(unescape_mountinfo_path(mp_raw), parse_mount_flags(opts));
+            }
+            Ok(mounts)
+        }
+
+        fn bind_self(path: &Path) -> Result<(), String> {
+            let c_path = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| format!("path contains NUL byte: {}", path.display()))?;
+            // SAFETY: `c_path` is a valid NUL-terminated path; `MS_BIND` creates an
+            // independent writable mount entry owned by the new user namespace.
             let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_seccomp,
-                    SECCOMP_SET_MODE_FILTER,
-                    0u32,
-                    (&raw const prog).cast::<libc::c_void>(),
+                libc::mount(
+                    c_path.as_ptr(),
+                    c_path.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
                 )
             };
             if rc != 0 {
                 return Err(format!(
-                    "seccomp(SECCOMP_SET_MODE_FILTER) failed: {}",
-                    std::io::Error::last_os_error()
+                    "mount(MS_BIND) failed for `{}`: {}",
+                    path.display(),
+                    io::Error::last_os_error()
                 ));
             }
             Ok(())
         }
-    }
 
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    mod seccomp_metadata {
-        pub(super) fn probe_support() -> Result<(), String> {
-            Err(
-                "Landlock fallback seccomp-bpf metadata confinement is only implemented on Linux x86_64 and aarch64"
-                    .to_owned(),
-            )
+        fn remount_ro(mp: &Path, existing_flags: u64) -> Result<(), String> {
+            let c_mp = CString::new(mp.as_os_str().as_bytes())
+                .map_err(|_| format!("mountpoint contains NUL byte: {}", mp.display()))?;
+            let flags = libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | existing_flags;
+            // SAFETY: `c_mp` is a valid NUL-terminated mountpoint; preserving
+            // `existing_flags` retains kernel-locked mount attributes in userns.
+            let rc = unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    c_mp.as_ptr(),
+                    std::ptr::null(),
+                    flags,
+                    std::ptr::null(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!(
+                    "remount read-only failed for `{}` (flags={flags:#x}): {}",
+                    mp.display(),
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(())
         }
 
-        pub(super) fn apply_filter() -> Result<(), String> {
-            probe_support()
+        pub(super) fn isolate_readonly_except(
+            worktree_dir: &Path,
+            temp_dir: &Path,
+        ) -> Result<(), String> {
+            enter_user_and_mount_ns()?;
+            let mounts = read_top_mounts()?;
+
+            // Bind `worktree_dir` and `temp_dir` onto themselves first so they keep
+            // independent RW mounts when their parent mountpoints are remounted RO.
+            bind_self(worktree_dir)?;
+            if !temp_dir.starts_with(worktree_dir) {
+                bind_self(temp_dir)?;
+            }
+
+            for (mp, flags) in mounts {
+                if (flags & libc::MS_RDONLY) != 0 {
+                    continue;
+                }
+                if mp == worktree_dir || mp == temp_dir {
+                    continue;
+                }
+                remount_ro(&mp, flags)?;
+            }
+            Ok(())
+        }
+
+        pub(super) fn probe_readonly_mount_ns() -> Result<(), String> {
+            enter_user_and_mount_ns()?;
+            let mounts = read_top_mounts()?;
+            let root_flags = mounts.get(Path::new("/")).copied().unwrap_or(0);
+            if (root_flags & libc::MS_RDONLY) == 0 {
+                remount_ro(Path::new("/"), root_flags)?;
+            }
+            Ok(())
         }
     }
 }
@@ -506,8 +508,24 @@ pub fn apply_landlock_policy(_worktree_dir: &Path, _temp_dir: &Path) -> Result<u
     ))
 }
 
-/// Probes kernel Landlock ABI support and verifies that the `coranto-landlock-exec`
-/// trampoline binary exists and is executable.
+/// Probes Landlock ABI >= v3 and unprivileged user/mount namespace read-only
+/// remount support in the current (single-threaded) helper process.
+#[cfg(target_os = "linux")]
+pub fn probe_mount_ns_in_helper() -> Result<u32, SandboxError> {
+    linux_impl::probe_mount_ns_in_helper()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_mount_ns_in_helper() -> Result<u32, SandboxError> {
+    Err(SandboxError::Landlock(
+        "Landlock is only supported on Linux".to_owned(),
+    ))
+}
+
+/// Probes kernel Landlock ABI support, verifies `coranto-landlock-exec` exists
+/// and is executable, and runs `<helper> --probe` in a child process to confirm
+/// unprivileged `CLONE_NEWUSER | CLONE_NEWNS` read-only remount support without
+/// mutating the caller's namespaces.
 #[cfg(target_os = "linux")]
 pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
     let abi_version = match linux_impl::probe_kernel_abi() {
@@ -519,7 +537,7 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
                 helper_bin: helper_bin.map(Path::to_path_buf),
                 error: Some(err),
                 remediation: vec![
-                    "Upgrade to Linux 5.13+ with `CONFIG_SECURITY_LANDLOCK=y` and `landlock` enabled in the kernel `lsm=` parameter."
+                    "Upgrade to Linux 6.2+ (Landlock ABI v3+) with `CONFIG_SECURITY_LANDLOCK=y` and `landlock` enabled in the kernel `lsm=` parameter."
                         .to_owned(),
                 ],
             };
@@ -534,19 +552,6 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
             error: Some(err),
             remediation: vec![
                 "Upgrade to Linux 6.2+ (Landlock ABI v3+) for LANDLOCK_ACCESS_FS_TRUNCATE enforcement, or install and enable bubblewrap (`bwrap`)."
-                    .to_owned(),
-            ],
-        };
-    }
-
-    if let Err(err) = linux_impl::probe_seccomp_metadata() {
-        return LandlockProbe {
-            available: false,
-            abi_version: Some(abi_version),
-            helper_bin: helper_bin.map(Path::to_path_buf),
-            error: Some(err),
-            remediation: vec![
-                "Enable Linux `CONFIG_SECCOMP_FILTER=y` on x86_64/aarch64 for Landlock metadata-mutation confinement, or install and enable bubblewrap (`bwrap`)."
                     .to_owned(),
             ],
         };
@@ -582,12 +587,73 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
         };
     }
 
+    if let Err(err) = run_helper_probe(&helper) {
+        return LandlockProbe {
+            available: false,
+            abi_version: Some(abi_version),
+            helper_bin: Some(helper),
+            error: Some(err),
+            remediation: vec![
+                "Landlock alone cannot confine host metadata mutations (`chmod`/`chown`/`xattr`) without breaking in-worktree `chmod`. Enable unprivileged user/mount namespaces (e.g., `sysctl -w kernel.unprivileged_userns_clone=1`) or install and enable bubblewrap (`bwrap`)."
+                    .to_owned(),
+            ],
+        };
+    }
+
     LandlockProbe {
         available: true,
         abi_version: Some(abi_version),
         helper_bin: Some(helper),
         error: None,
         remediation: Vec::new(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_helper_probe(helper: &Path) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+    let mut child = Command::new(helper)
+        .arg("--probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn Landlock helper probe: {err}"))?;
+
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child
+                    .wait_with_output()
+                    .map_err(|err| format!("failed to read Landlock helper probe output: {err}"))?;
+                if out.status.success() {
+                    return Ok(());
+                }
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let detail = if stderr.is_empty() {
+                    format!("exit status {}", out.status)
+                } else {
+                    stderr
+                };
+                return Err(format!("Landlock mount-namespace probe failed: {detail}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Landlock mount-namespace probe timed out after {PROBE_TIMEOUT:?}"
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(format!("failed waiting on Landlock helper probe: {err}")),
+        }
     }
 }
 
