@@ -301,6 +301,7 @@ export class CorantoApiClient {
     decode: Decoder<T>,
     body?: unknown,
     options?: {
+      signal?: AbortSignal;
       skipUnauthorizedEvent?: boolean;
       skipErrorLog?: boolean;
       csrfRetried?: boolean;
@@ -321,12 +322,13 @@ export class CorantoApiClient {
     try {
       response = await fetch(`${API_BASE}${path}`, {
         method,
+        signal:options?.signal,
         headers,
         credentials: "same-origin",
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
     } catch (err) {
-      if (shouldLogError) {
+      if (shouldLogError && !options?.signal?.aborted) {
         logger.error("api", err instanceof Error ? err.message : "Network request failed", {
           method,
           path,
@@ -519,6 +521,10 @@ export class CorantoApiClient {
 
   listPinnedRepos(): Promise<PinnedRepoTilesResponse> {
     return this.requestJson("GET", "/repos/pinned", decodePinnedRepoTilesResponse);
+  }
+
+  openItem(itemId: string,signal?:AbortSignal): Promise<ItemDetailResponse> {
+    return this.requestJson("POST", `/items/${encodeURIComponent(itemId)}/open`, decodeItemDetailResponse,undefined,{signal});
   }
 
   getItemDetail(itemId: string): Promise<ItemDetailResponse> {

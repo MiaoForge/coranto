@@ -177,11 +177,13 @@ function installFetchMock(options?: {
   sessionStatus?: number;
   createSessionStatus?: number;
   hasMoreFirstPage?: boolean;
+  lazyPr?: boolean;
   syncFailed?: boolean;
   emptyInbox?: boolean;
 }) {
   let authed = !(options?.startUnauthenticated ?? false);
   let activeCsrf = "hydrated-csrf";
+  let opened = false;
   const inboxCalls: string[] = [];
   const triageCalls: Array<{ url: string; csrf: string | null; body: unknown }> = [];
   const syncCalls: string[] = [];
@@ -279,6 +281,12 @@ function installFetchMock(options?: {
         });
       }
 
+      if (options?.lazyPr) {
+        return jsonResponse({
+          items: [{ ...SAMPLE_ITEMS[2], detail_pending: !opened }],
+          total: 1, limit: 50, offset, has_more: false,
+        });
+      }
       if (options?.hasMoreFirstPage) {
         if (offset === 0) {
           return jsonResponse({
@@ -369,7 +377,8 @@ function installFetchMock(options?: {
     }
 
     if (url.startsWith("/api/v1/items/")) {
-      const itemId = url.split("/").pop() ?? "item-1";
+      if (url.endsWith("/open") && method === "POST") opened = true;
+      const itemId = url.replace(/\/open$/, "").split("/").pop() ?? "item-1";
       const item = SAMPLE_ITEMS.find((i) => i.id === itemId) ?? SAMPLE_ITEMS[1]!;
       const navigation_targets =
         item.id === "item-1"
@@ -725,6 +734,21 @@ describe("Coranto frontend shell (M1.5a)", () => {
     textarea.remove();
     select.remove();
     editable.remove();
+  });
+
+  it("opens a listed PR only on selection and waits for the snapshot before requesting Diff", async () => {
+    const user = userEvent.setup();
+    const { mock } = installFetchMock({lazyPr: true});
+    renderApp();
+    const title = await screen.findByText(SAMPLE_ITEMS[2]!.title);
+    const calls = () => mock.mock.calls.map(([url]) => String(url));
+    expect(calls().some(url => url.includes("/items/item-2"))).toBe(false);
+    await user.click(title);
+    await screen.findByRole("heading", {name:SAMPLE_ITEMS[2]!.title});
+    await waitFor(() => expect(calls().some(url => url.includes("/items/item-2/diff"))).toBe(true));
+    const open = calls().indexOf("/api/v1/items/item-2/open");
+    expect(open).toBeGreaterThan(-1);
+    expect(calls().findIndex(url => url.includes("/items/item-2/diff"))).toBeGreaterThan(open);
   });
 
   it("loads next inbox page when has_more is true", async () => {

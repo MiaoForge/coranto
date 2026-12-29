@@ -107,6 +107,7 @@ async fn auto_discovers_github_pr_queues_without_manual_subscriptions_and_suppor
 
     let script = r#"#!/bin/sh
 case "$*" in
+  *CorantoCachedStates*) echo '{"data":{"repository":{"p30":{"state":"OPEN"},"p40":{"state":"MERGED","updatedAt":"2026-12-30T00:00:00Z"}}}}'; exit 0 ;;
   *CorantoSearch*involves:@me*cursor=personal*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
   *CorantoSearch*involves:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":2,"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"personal"}}}}'; exit 0 ;;
   *CorantoSearch*author:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":10,"title":"My authored PR","state":"OPEN","isDraft":true,"author":{"login":"me-user","name":"Me"},"updatedAt":"2026-12-29T01:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/mine","headRefOid":"h10","baseRefOid":"b10","mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED","labels":{"nodes":[{"name":"backend"},{"name":"wip"}]},"reviewRequests":{"nodes":[]},"additions":88,"deletions":12,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
@@ -536,6 +537,39 @@ esac
             .count(),
         0
     );
+    // A PR can leave the first page because it merged. Do not wait for a
+    // detail request or infer closure for other rows that just moved down.
+    let moved = changed.replace(
+        r#""number":40,"title":"Public PR""#,
+        r#""number":41,"title":"Public PR""#,
+    );
+    write_exec_script(&mock_gh, &moved);
+    let (_, body, _) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{}/sync", repo.id),
+        &mut_auth,
+        None,
+    )
+    .await;
+    let result: SyncRunResultDto = serde_json::from_str(&body).unwrap();
+    assert_eq!(result.status, SyncStatus::Succeeded, "{body}");
+    assert_eq!(
+        handle
+            .db()
+            .get_item(&public.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "merged"
+    );
+    let open = handle
+        .db()
+        .list_open_pr_numbers_for_repo(&repo.id)
+        .await
+        .unwrap();
+    assert!(open.contains(&30) && !open.contains(&40));
     handle.shutdown().await.expect("shutdown");
 }
 
