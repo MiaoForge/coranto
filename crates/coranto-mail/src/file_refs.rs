@@ -62,20 +62,41 @@ fn trim_wrapping_punctuation(raw: &str) -> &str {
 }
 
 fn parse_file_line_token(token: &str) -> Option<FileLineRef> {
-    let (path_raw, line_part) = token.rsplit_once(':')?;
-    if path_raw.is_empty() || line_part.is_empty() {
+    // Strip a single trailing colon from compiler diagnostics such as
+    // `drivers/foo.c:42:15:` without disturbing `From:` (which loses its only `:`).
+    let token = token.strip_suffix(':').unwrap_or(token);
+    let (path_raw, rest) = token.split_once(':')?;
+    if path_raw.is_empty() || rest.is_empty() {
         return None;
     }
-    // Reject mail headers (e.g. `From:`) and paths containing schemes or colons.
-    if path_raw.contains(':') || path_raw.contains('\\') {
+    // Reject paths containing backslashes or schemes.
+    if path_raw.contains('\\') {
         return None;
     }
     // Reject bare times like `12:34`.
     if !path_raw.chars().any(|c| c.is_ascii_alphabetic()) {
         return None;
     }
-    // Validate `line_part` strictly so `foo.c:12abc` and `foo.c:12-` are rejected.
-    let (start_line, end_line) = parse_line_range(line_part)?;
+
+    let (start_line, end_line) = if let Some((line_part, col_part)) = rest.split_once(':') {
+        // Compiler diagnostic format `file:line:col`: require strictly numeric
+        // line (> 0) and column (no second colon or trailing garbage).
+        if line_part.is_empty()
+            || col_part.is_empty()
+            || !line_part.bytes().all(|b| b.is_ascii_digit())
+            || !col_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let line: u32 = line_part.parse().ok()?;
+        if line == 0 {
+            return None;
+        }
+        (line, None)
+    } else {
+        // Validate `rest` strictly so `foo.c:12abc` and `foo.c:12-` are rejected.
+        parse_line_range(rest)?
+    };
 
     let path = path_raw.strip_prefix("./").unwrap_or(path_raw);
     if !is_plausible_source_path(path) {

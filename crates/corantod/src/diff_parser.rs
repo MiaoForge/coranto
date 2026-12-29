@@ -16,6 +16,10 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFileDto> {
 
     while i < lines.len() {
         let line = lines[i];
+        // Email signature delimiter outside an active hunk ends the patch.
+        if line == "-- " {
+            break;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             let (file, next_i) = parse_git_file_section(&lines, i + 1, rest);
             files.push(file);
@@ -626,6 +630,11 @@ pub fn parse_range_diff(raw_output: &str) -> Vec<RangeDiffEntryDto> {
 }
 
 fn parse_range_diff_header(line: &str) -> Option<RangeDiffEntryDto> {
+    // Commit headers emitted by `git range-diff` start at column 0;
+    // indented lines belong to the diff body and must never split entries.
+    if line.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() < 5 {
         return None;
@@ -649,16 +658,20 @@ fn parse_range_diff_header(line: &str) -> Option<RangeDiffEntryDto> {
             t.parse::<u32>().ok().map(Some)
         }
     };
-    let parse_sha = |t: &str| -> Option<String> {
-        if t.bytes().all(|b| b == b'-') {
-            None
+    let parse_sha = |t: &str| -> Option<Option<String>> {
+        if !t.is_empty() && t.bytes().all(|b| b == b'-') {
+            Some(None)
+        } else if t.len() >= 4 && t.len() <= 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(Some(t.to_owned()))
         } else {
-            Some(t.to_owned())
+            None
         }
     };
 
     let old_index = parse_idx(old_idx_tok)?;
     let new_index = parse_idx(new_idx_tok)?;
+    let old_sha = parse_sha(old_sha_tok)?;
+    let new_sha = parse_sha(new_sha_tok)?;
     let title = if tokens.len() > 5 {
         tokens[5..].join(" ")
     } else {
@@ -667,9 +680,9 @@ fn parse_range_diff_header(line: &str) -> Option<RangeDiffEntryDto> {
 
     Some(RangeDiffEntryDto {
         old_index,
-        old_sha: parse_sha(old_sha_tok),
+        old_sha,
         new_index,
-        new_sha: parse_sha(new_sha_tok),
+        new_sha,
         status,
         title,
         raw_diff: String::new(),
@@ -827,5 +840,43 @@ Binary files a/img.png and b/img.png differ
         assert_eq!(entries[2].new_index, Some(3));
         assert_eq!(entries[3].status, RangeDiffEntryStatus::Removed);
         assert_eq!(entries[3].new_index, None);
+    }
+
+    #[test]
+    fn stops_at_email_signature_delimiter_outside_hunk_and_rejects_indented_range_diff_headers() {
+        let email_with_sig = "Patch intro\n\
+diff --git a/real.c b/real.c\n\
+index 1111111..2222222 100644\n\
+--- a/real.c\n\
++++ b/real.c\n\
+@@ -1 +1 @@\n\
+-old\n\
++new\n\
+-- \n\
+diff --git a/sig.c b/sig.c\n\
+--- a/sig.c\n\
++++ b/sig.c\n\
+@@ -1 +1 @@\n\
+-ignored\n\
++ignored\n";
+        let files = parse_unified_diff(email_with_sig);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].display_path, "real.c");
+
+        let raw_rd = concat!(
+            "1:  abc1234 ! 1:  def5678 sched: real commit\n",
+            "    @@ -1 +1 @@\n",
+            "    1:  1112223 ! 1:  4445556 indented fake header\n",
+            "1:  NOTHEX ! 1:  ALSOBAD invalid oid header\n",
+            "    +kept inside entry 1\n",
+            "-:  ------- > 2:  7778889 sched: second commit\n",
+        );
+        let entries = parse_range_diff(raw_rd);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].title, "sched: real commit");
+        assert!(entries[0].raw_diff.contains("indented fake header"));
+        assert!(entries[0].raw_diff.contains("invalid oid header"));
+        assert_eq!(entries[1].title, "sched: second commit");
+        assert_eq!(entries[1].status, RangeDiffEntryStatus::Added);
     }
 }

@@ -182,7 +182,15 @@ impl MailIngestor {
             let Some(representative) = pick_representative_message(&group_msgs) else {
                 continue;
             };
-            let incoming_max_version = group_msgs
+            // Only non-reply patch messages advance the item's `latest_revision`.
+            // Replies mentioning a future version (e.g. `Re: [PATCH v3]`) must
+            // never push an existing `v2` series to a patch-less `v3`.
+            let non_reply_max_version = group_msgs
+                .iter()
+                .filter(|m| !m.series.is_reply && m.series.has_patch_tag)
+                .map(|m| m.series.version)
+                .max();
+            let fallback_max_version = group_msgs
                 .iter()
                 .map(|m| m.series.version)
                 .max()
@@ -201,7 +209,8 @@ impl MailIngestor {
                     ) = merge_item_metadata(
                         existing.as_ref(),
                         representative,
-                        incoming_max_version,
+                        non_reply_max_version,
+                        fallback_max_version,
                     );
                     // Promote `external_id` using the exact same monotonic version guard
                     // as title/author updates so replaying an older cover never downgrades
@@ -236,7 +245,8 @@ impl MailIngestor {
                                 let recomputed = merge_item_metadata(
                                     existing.as_ref(),
                                     representative,
-                                    incoming_max_version,
+                                    non_reply_max_version,
+                                    fallback_max_version,
                                 );
                                 title = recomputed.0;
                                 author_name = recomputed.1;
@@ -268,7 +278,8 @@ impl MailIngestor {
                         merge_item_metadata(
                             existing.as_ref(),
                             representative,
-                            incoming_max_version,
+                            non_reply_max_version,
+                            fallback_max_version,
                         );
                     let root_msgid = group_msgs
                         .first()
@@ -525,6 +536,13 @@ fn pick_series_anchor<'a>(msgs: &[&'a ParsedMessage]) -> Option<&'a ParsedMessag
 
 fn pick_representative_message<'a>(msgs: &[&'a ParsedMessage]) -> Option<&'a ParsedMessage> {
     msgs.iter().copied().max_by_key(|m| {
+        let message_class = if !m.series.is_reply && m.series.has_patch_tag {
+            2u8
+        } else if !m.series.is_reply {
+            1u8
+        } else {
+            0u8
+        };
         let role_rank = if m.series.is_cover_letter && !m.series.is_reply {
             3u8
         } else if !m.series.is_reply {
@@ -533,6 +551,7 @@ fn pick_representative_message<'a>(msgs: &[&'a ParsedMessage]) -> Option<&'a Par
             1u8
         };
         (
+            message_class,
             m.series.version,
             role_rank,
             std::cmp::Reverse(m.series.patch_index.unwrap_or(0)),
@@ -543,19 +562,26 @@ fn pick_representative_message<'a>(msgs: &[&'a ParsedMessage]) -> Option<&'a Par
 fn merge_item_metadata(
     existing: Option<&ItemRecord>,
     representative: &ParsedMessage,
-    incoming_max_version: u32,
+    non_reply_max_version: Option<u32>,
+    fallback_max_version: u32,
 ) -> (String, String, Option<String>, String, bool) {
     let existing_version = existing
         .and_then(|item| parse_revision_version(&item.latest_revision))
         .unwrap_or(0);
-    let latest_version = incoming_max_version.max(existing_version);
+    let latest_version = match existing {
+        Some(_) => match non_reply_max_version {
+            Some(inc) => inc.max(existing_version),
+            None => existing_version.max(1),
+        },
+        None => non_reply_max_version.unwrap_or(fallback_max_version),
+    };
     let latest_revision = format!("v{latest_version}");
 
     if let Some(ex) = existing {
         let is_cover = representative.series.is_cover_letter && !representative.series.is_reply;
         let should_refresh = !representative.series.is_reply
-            && (incoming_max_version > existing_version
-                || (incoming_max_version == existing_version && is_cover));
+            && non_reply_max_version
+                .is_some_and(|inc| inc > existing_version || (inc == existing_version && is_cover));
         if should_refresh {
             (
                 representative.subject.clone(),
