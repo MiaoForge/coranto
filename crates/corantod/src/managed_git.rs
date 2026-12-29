@@ -285,6 +285,25 @@ impl<'a> ManagedGit<'a> {
         Ok(())
     }
 
+    pub(crate) async fn target_tip(&self, branch: &str) -> Result<String, ManagedError> {
+        self.check_store().await?;
+        let remote = format!("refs/heads/{branch}");
+        if coranto_core::validate_git_ref_strict(&remote).is_err()
+            || remote.contains(':')
+            || remote.contains('*')
+        {
+            return Err(ManagedError::Invalid);
+        }
+        let local = format!("refs/coranto/targets/{branch}");
+        self.fetch(&remote, &local, "同步评审目标分支").await?;
+        self.run(
+            &self.path,
+            &["rev-parse", "--verify", &local],
+            "读取目标版本",
+        )
+        .await
+    }
+
     pub(crate) async fn prepare_pr(&self, number: i64, sha: &str) -> Result<(), ManagedError> {
         if number <= 0 || !is_valid_commit_sha_40(sha) {
             return Err(ManagedError::Invalid);
@@ -389,6 +408,12 @@ mod tests {
         assert_eq!(git(&store.path, &["rev-parse", "HEAD"]).await, base);
         git(&remote, &["branch", "-m", "release/stable"]).await;
         git(&remote, &["commit", "--allow-empty", "-m", "next"]).await;
+        assert_eq!(
+            store.target_tip("release/stable").await.unwrap(),
+            git(&remote, &["rev-parse", "HEAD"]).await
+        );
+        assert!(store.target_tip("trunk:refs/heads/evil").await.is_err());
+        assert_eq!(git(&store.path, &["rev-parse", "HEAD"]).await, base);
         store.sync().await.unwrap();
         assert_eq!(mainline(&store.path).as_deref(), Some("release/stable"));
         assert_eq!(

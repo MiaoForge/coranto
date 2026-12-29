@@ -407,6 +407,17 @@ impl McpServer {
     ///
     /// Returns `None` for notifications (frames without an `id`).
     pub async fn handle_rpc(&self, frame: Value, binding: &McpSessionBinding) -> Option<Value> {
+        self.handle_rpc_with_verification(frame, binding, None)
+            .await
+    }
+
+    pub async fn handle_rpc_with_verification(
+        &self,
+        frame: Value,
+        binding: &McpSessionBinding,
+        verification: Option<&crate::verification::Verification>,
+    ) -> Option<Value> {
+        let verification = verification.filter(|_| binding.ensemble_scope.is_none());
         let Some(obj) = frame.as_object() else {
             return Some(rpc_error(Value::Null, -32600, "invalid JSON-RPC frame"));
         };
@@ -436,7 +447,39 @@ impl McpServer {
                     "version": self.server_version,
                 }
             })),
-            "tools/list" => Ok(Self::tool_definitions_for_binding(binding)),
+            "tools/list" => {
+                let mut defs = Self::tool_definitions_for_binding(binding);
+                if verification.is_some() {
+                    if let (Some(list), Some(extra)) = (
+                        defs["tools"].as_array_mut(),
+                        crate::verification::Verification::tools()["tools"].as_array(),
+                    ) {
+                        list.extend(extra.iter().cloned());
+                    }
+                }
+                Ok(defs)
+            }
+            "tools/call"
+                if matches!(
+                    params["name"].as_str(),
+                    Some("verify_cmake" | "run_verification" | "wait_verification")
+                ) =>
+            {
+                let name = params["name"].as_str().unwrap_or_default();
+                match verification {
+                    Some(v) => {
+                        v.call(
+                            name,
+                            params
+                                .get("arguments")
+                                .cloned()
+                                .unwrap_or_else(|| json!({})),
+                        )
+                        .await
+                    }
+                    None => Err(McpError::ToolNotFound(name.into())),
+                }
+            }
             "tools/call" => self.handle_tool_call(params, binding).await,
             other => Err(McpError::MethodNotFound(other.to_owned())),
         };

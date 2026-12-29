@@ -1040,8 +1040,13 @@ pub async fn start_agent_run_handler(
             .await
             .map_err(map_mcp_error)?;
     }
+    let run_suffix = generate_random_hex_token()
+        .map_err(|err| HttpError::internal("id_error", err.to_string()))?;
+    let run_id = format!("run-{}", &run_suffix[..16]);
     let review = intent.map(|intent| {
         review::Review {
+            snapshot: Default::default(),
+            run_id: run_id.clone(),
             state: state.clone(),
             item: item.clone(),
             revision: revision.clone(),
@@ -1065,8 +1070,6 @@ pub async fn start_agent_run_handler(
         .await
     };
 
-    let run_suffix = generate_random_hex_token()
-        .map_err(|err| HttpError::internal("id_error", err.to_string()))?;
     let session_suffix = generate_random_hex_token()
         .map_err(|err| HttpError::internal("id_error", err.to_string()))?;
     let session_token = generate_random_hex_token()
@@ -1092,7 +1095,7 @@ pub async fn start_agent_run_handler(
         .agent_coordinator
         .start_with_history(
             StartAgentSessionInput {
-                run_id: format!("run-{}", &run_suffix[..16]),
+                run_id,
                 session_id: format!("sess-{}", &session_suffix[..16]),
                 session_token,
                 item_id: item.id,
@@ -1437,7 +1440,12 @@ pub async fn mcp_rpc_handler(
         },
     };
 
-    match state.mcp_server.handle_rpc(frame, &binding).await {
+    let verification = state.agent_coordinator.verification(token);
+    match state
+        .mcp_server
+        .handle_rpc_with_verification(frame, &binding, verification.as_deref())
+        .await
+    {
         Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     }

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use coranto_build::{
-    compute_worktree_fingerprint, execute_recipe_steps, validate_recipe_steps, ActiveBuildRegistry,
-    BuildError, BuildExecutionEvent, RunRecipeParams,
+    compute_worktree_fingerprint, runner::execute_recipe_steps_with_input, validate_recipe_steps,
+    ActiveBuildRegistry, BuildError, BuildExecutionEvent, RunRecipeParams,
 };
 use coranto_cli::CliRunner;
 use coranto_core::{
@@ -133,6 +133,7 @@ struct TrackedBuildTask {
 
 #[derive(Default)]
 struct BuildTaskTrackerState {
+    prewarms: HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
     next_token: u64,
     tasks: HashMap<String, TrackedBuildTask>,
 }
@@ -175,6 +176,19 @@ impl std::fmt::Debug for BuildTaskTracker {
 }
 
 impl BuildTaskTracker {
+    /// Concurrent reviews of the same target wait for one publisher. A failed
+    /// or cancelled publisher leaves the next waiter free to warm the cache.
+    pub(crate) fn prewarm_lock(&self, seed: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.prewarms.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(active) = state.prewarms.get(seed).and_then(std::sync::Weak::upgrade) {
+            return active;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        state.prewarms.insert(seed.into(), Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -253,6 +267,17 @@ pub struct BuildOrchestrator {
     builds: ActiveBuildRegistry,
     build_tasks: BuildTaskTracker,
     shutdown: CancellationToken,
+}
+
+pub(crate) enum RecipeSource<'a> {
+    Saved(&'a str),
+    Automatic(&'a BuildRecipeStepDto),
+    Agent(
+        &'a BuildRecipeStepDto,
+        &'a str,
+        &'a Path,
+        coranto_build::runner::ExecutionInputs,
+    ),
 }
 
 impl BuildOrchestrator {
@@ -431,18 +456,19 @@ impl BuildOrchestrator {
         item_id: &str,
         recipe_id: &str,
     ) -> Result<VerificationRunDto, BuildOrchestratorError> {
-        self.launch_build(item_id, recipe_id, None).await
+        self.launch_build(item_id, RecipeSource::Saved(recipe_id), None)
+            .await
     }
 
     /// Wait for this exact build (including log flush), never unrelated builds.
     pub(crate) async fn verify_for_review(
         &self,
         item_id: &str,
-        recipe_id: &str,
+        source: RecipeSource<'_>,
         cancel: &CancellationToken,
     ) -> Result<VerificationRunDto, BuildOrchestratorError> {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let started = self.launch_build(item_id, recipe_id, Some(tx)).await?;
+        let started = self.launch_build(item_id, source, Some(tx)).await?;
         tokio::select! {
             _ = &mut rx => {}
             _ = cancel.cancelled() => {
@@ -456,7 +482,7 @@ impl BuildOrchestrator {
     async fn launch_build(
         &self,
         item_id: &str,
-        recipe_id: &str,
+        source: RecipeSource<'_>,
         completion: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<VerificationRunDto, BuildOrchestratorError> {
         let item =
@@ -468,28 +494,42 @@ impl BuildOrchestrator {
                     message: format!("item `{item_id}` not found"),
                 })?;
 
-        let recipe = self.db.get_build_recipe(recipe_id).await?.ok_or_else(|| {
-            BuildOrchestratorError::NotFound {
-                code: "recipe_not_found",
-                message: format!("build recipe `{recipe_id}` not found"),
+        let automatic = !matches!(source, RecipeSource::Saved(_));
+        let provenance = if matches!(source, RecipeSource::Agent(..)) {
+            VerificationSource::AgentMcpNote
+        } else {
+            VerificationSource::DaemonRecipeRunner
+        };
+        let (recipe_id, recipe_name, steps) = match source {
+            RecipeSource::Automatic(step) | RecipeSource::Agent(step, ..) => {
+                (None, step.name.clone(), vec![step.clone()])
             }
-        })?;
-        if recipe.repo_id != item.repo_id {
-            return Err(BuildOrchestratorError::BadRequest {
-                code: "recipe_repo_mismatch",
-                message: format!(
-                    "recipe `{}` does not belong to repository `{}`",
-                    recipe.id, item.repo_id
-                ),
-            });
-        }
-        if !recipe.enabled {
-            return Err(BuildOrchestratorError::Conflict {
-                code: "recipe_disabled",
-                message: format!("build recipe `{}` is disabled", recipe.name),
-            });
-        }
-        let steps = parse_steps_json(&recipe.steps_json)?;
+            RecipeSource::Saved(recipe_id) => {
+                let recipe = self.db.get_build_recipe(recipe_id).await?.ok_or_else(|| {
+                    BuildOrchestratorError::NotFound {
+                        code: "recipe_not_found",
+                        message: format!("build recipe `{recipe_id}` not found"),
+                    }
+                })?;
+                if recipe.repo_id != item.repo_id {
+                    return Err(BuildOrchestratorError::BadRequest {
+                        code: "recipe_repo_mismatch",
+                        message: format!(
+                            "recipe `{}` does not belong to repository `{}`",
+                            recipe.id, item.repo_id
+                        ),
+                    });
+                }
+                if !recipe.enabled {
+                    return Err(BuildOrchestratorError::Conflict {
+                        code: "recipe_disabled",
+                        message: format!("build recipe `{}` is disabled", recipe.name),
+                    });
+                }
+                let steps = parse_steps_json(&recipe.steps_json)?;
+                (Some(recipe.id), recipe.name, steps)
+            }
+        };
         validate_recipe_steps(&steps)?;
 
         let worktree = self
@@ -563,13 +603,27 @@ impl BuildOrchestrator {
         )
         .await?;
 
+        let input = if let RecipeSource::Agent(_, revision, path, input) = source {
+            if worktree.applied_revision != revision
+                || fingerprint.head_sha != revision
+                || wt_path != path
+            {
+                return Err(BuildOrchestratorError::Conflict {
+                    code: "stale_review",
+                    message: "Review worktree or HEAD changed".into(),
+                });
+            }
+            input
+        } else {
+            Default::default()
+        };
         let started_at = now_i64();
         let run_record = VerificationRunRecord {
             id: run_id.clone(),
             item_id: item.id.clone(),
             repo_id: item.repo_id.clone(),
-            recipe_id: Some(recipe.id.clone()),
-            recipe_name: recipe.name.clone(),
+            recipe_id: recipe_id.clone(),
+            recipe_name: recipe_name.clone(),
             worktree_id: Some(worktree.id.clone()),
             worktree_path: worktree.path.clone(),
             revision: worktree.applied_revision.clone(),
@@ -579,7 +633,7 @@ impl BuildOrchestrator {
             worktree_mutated_during_run: false,
             status: VerificationRunStatus::Running,
             // Strictly daemon-authored; NEVER accepted from client or agent input.
-            source: VerificationSource::DaemonRecipeRunner,
+            source: provenance,
             started_at,
             completed_at: None,
             summary_text: format!("Running {} step(s)…", steps.len()),
@@ -617,13 +671,13 @@ impl BuildOrchestrator {
 
         let start_audit = serde_json::json!({
             "run_id": run_id,
-            "recipe_id": recipe.id,
-            "recipe_name": recipe.name,
+            "recipe_id": recipe_id,
+            "recipe_name": recipe_name,
             "worktree_id": worktree.id,
             "worktree_path": worktree.path,
             "git_head_sha": fingerprint.head_sha,
             "worktree_tree_digest": fingerprint.tree_digest,
-            "source": VerificationSource::DaemonRecipeRunner.as_str(),
+            "source": provenance.as_str(),
         });
 
         let mut tx = self.db.begin_immediate().await?;
@@ -635,7 +689,7 @@ impl BuildOrchestrator {
             &mut tx,
             &NewAuditLogEntry {
                 created_at: started_at,
-                actor: VerificationSource::DaemonRecipeRunner.as_str().to_owned(),
+                actor: provenance.as_str().to_owned(),
                 event_type: AuditEventKind::BuildRunStarted,
                 item_id: Some(item.id.clone()),
                 payload_json: redacted_json_string(start_audit),
@@ -649,7 +703,7 @@ impl BuildOrchestrator {
             repo_id = %item.repo_id,
             item_id = %item.id,
             run_id = %run_id,
-            recipe_name = %recipe.name,
+            recipe_name = %recipe_name,
             "started build run"
         );
 
@@ -660,7 +714,7 @@ impl BuildOrchestrator {
             run_id: run_id.clone(),
             item_id: item.id.clone(),
             repo_id: item.repo_id.clone(),
-            recipe_name: recipe.name.clone(),
+            recipe_name: recipe_name.clone(),
             status: VerificationRunStatus::Running,
             summary_text: run_record.summary_text.clone(),
             tested_by_eligible: false,
@@ -693,11 +747,17 @@ impl BuildOrchestrator {
             steps: step_records.into_iter().map(step_record_to_dto).collect(),
         };
 
-        let task_orch = self.clone();
+        let mut task_orch = self.clone();
+        if provenance == VerificationSource::AgentMcpNote {
+            task_orch.sandbox_config.preference = coranto_sandbox::BackendPreference::BwrapOnly;
+        }
+        if automatic {
+            task_orch.sandbox_config.unshare_net = true;
+        }
         let task_run_id = run_id.clone();
         let task_item_id = item.id;
         let task_repo_id = item.repo_id;
-        let task_recipe_name = recipe.name;
+        let task_recipe_name = recipe_name;
         let task_wt_id = worktree.id;
         let task_wt_path = wt_path;
         let task_initial_head = fingerprint.head_sha;
@@ -706,6 +766,8 @@ impl BuildOrchestrator {
             let _guard = BuildUnregisterGuard::new(task_orch.builds.clone(), task_run_id.clone());
             run_build_background(
                 task_orch,
+                input,
+                provenance,
                 task_run_id,
                 task_item_id,
                 task_repo_id,
@@ -781,6 +843,8 @@ enum StepDbCommand {
 #[allow(clippy::too_many_arguments)]
 async fn run_build_background(
     orch: BuildOrchestrator,
+    input: coranto_build::runner::ExecutionInputs,
+    provenance: VerificationSource,
     run_id: String,
     item_id: String,
     repo_id: String,
@@ -871,7 +935,7 @@ async fn run_build_background(
     let wt_root = orch.worktrees.root().to_path_buf();
     let sandbox = orch.sandbox_config.clone();
 
-    let exec_result = execute_recipe_steps(
+    let exec_result = execute_recipe_steps_with_input(
         &orch.cli_runner,
         orch.worktrees.leases(),
         &RunRecipeParams {
@@ -887,6 +951,7 @@ async fn run_build_background(
             steps,
         },
         cancel_token,
+        &input,
         move |event| match event {
             BuildExecutionEvent::StepStarted {
                 step_index,
@@ -1007,7 +1072,7 @@ async fn run_build_background(
         "run_id": run_id,
         "recipe_name": recipe_name,
         "status": status.as_str(),
-        "source": VerificationSource::DaemonRecipeRunner.as_str(),
+        "source": provenance.as_str(),
         "initial_worktree_tree_digest": initial_digest,
         "post_tree_digest": post_tree_digest,
         "worktree_mutated_during_run": worktree_mutated_during_run,
@@ -1036,7 +1101,7 @@ async fn run_build_background(
                         &mut db_tx,
                         &NewAuditLogEntry {
                             created_at: completed_at,
-                            actor: VerificationSource::DaemonRecipeRunner.as_str().to_owned(),
+                            actor: provenance.as_str().to_owned(),
                             event_type: audit_kind,
                             item_id: Some(item_id.clone()),
                             payload_json: redacted_json_string(audit_payload),
@@ -1090,7 +1155,7 @@ async fn run_build_background(
     }
 
     let (tested_by_eligible, invalidation_reason) = evaluate_tested_by_eligibility(
-        VerificationSource::DaemonRecipeRunner,
+        provenance,
         status,
         worktree_mutated_during_run,
         &initial_digest,

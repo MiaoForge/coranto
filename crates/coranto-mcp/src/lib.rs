@@ -32,3 +32,4 @@ pub use validation::{
     validate_line_range, validate_non_empty, validate_provider_for_binding, validate_relative_path,
     wrap_72_columns, MAILING_LIST_WRAP_COLS,
 };
+pub mod verification;
