@@ -6,8 +6,8 @@ pub use coranto_sandbox::{
     probe_sandbox, probe_sandbox_cached, BackendPreference, SandboxConfig, SandboxError,
 };
 pub use digest::{
-    compute_worktree_fingerprint, parse_porcelain_z_paths, parse_porcelain_z_raw_paths,
-    strip_credentials, WorktreeFingerprint,
+    compute_worktree_fingerprint, compute_worktree_fingerprint_sandboxed, parse_porcelain_z_paths,
+    parse_porcelain_z_raw_paths, strip_credentials, WorktreeFingerprint,
 };
 pub use error::BuildError;
 pub use runner::{

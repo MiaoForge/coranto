@@ -13,7 +13,7 @@ use coranto_sandbox::{SandboxConfig, SandboxSpec};
 use coranto_worktree::{normalize_lease_path, ActiveWorktreeLeases, ExclusiveWorktreeGuard};
 use tokio_util::sync::CancellationToken;
 
-use crate::digest::{compute_worktree_fingerprint, strip_credentials};
+use crate::digest::{compute_worktree_fingerprint_sandboxed, strip_credentials};
 use crate::error::BuildError;
 
 /// Maximum per-stream output bytes retained in SQLite per step.
@@ -674,13 +674,16 @@ where
         VerificationRunStatus::Passed
     };
 
-    // Recompute post-run fingerprint and compare strictly against the pre-run
-    // snapshot. NEVER overwrite `initial_tree_digest`: any mid-run modification,
-    // HEAD move, or digest failure sets `worktree_mutated_during_run = true`.
-    let post_fp = compute_worktree_fingerprint(
+    // Recompute post-run fingerprint inside the sandbox (read-only worktree) and
+    // compare strictly against the pre-run snapshot. NEVER overwrite
+    // `initial_tree_digest`: any mid-run modification, HEAD move, or digest
+    // failure sets `worktree_mutated_during_run = true`.
+    let post_fp = compute_worktree_fingerprint_sandboxed(
         runner,
         &params.git_bin,
+        &params.wt_root,
         &params.worktree_path,
+        &params.sandbox,
         params.git_timeout,
         CancellationToken::new(),
     )

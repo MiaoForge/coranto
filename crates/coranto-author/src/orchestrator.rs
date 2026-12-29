@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use coranto_acp::{AcpClient, SessionNewParams, SessionPromptParams, WorktreeIsolation};
 use coranto_build::{
-    compute_worktree_fingerprint, execute_recipe_steps_with_exclusive_guard, BuildExecutionEvent,
-    RunRecipeParams,
+    compute_worktree_fingerprint_sandboxed, execute_recipe_steps_with_exclusive_guard,
+    BuildExecutionEvent, RunRecipeParams,
 };
 use coranto_cli::{CliError, CliRunner, CliSpec};
 use coranto_core::{
@@ -1289,10 +1289,12 @@ async fn run_verify_hook(
             }))
         }
         VerifyHook::Recipe { label, steps } => {
-            let fp = compute_worktree_fingerprint(
+            let fp = compute_worktree_fingerprint_sandboxed(
                 runner,
                 git_bin,
+                worktree_root,
                 worktree_path,
+                sandbox_config,
                 git_timeout,
                 cancel.child_token(),
             )
