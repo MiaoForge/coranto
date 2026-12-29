@@ -165,6 +165,13 @@ pub struct AgentReviewCommentDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub submitted_body: Option<String>,
+    // Only populated for a uniquely matched GitHub inline comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submitted_author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub submitted_at: Option<i64>,
     #[ts(type = "number")]
     pub created_at: i64,
 }

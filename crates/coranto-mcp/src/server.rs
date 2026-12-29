@@ -606,6 +606,8 @@ impl McpServer {
             decision_note: None,
             submitted_url: None,
             submitted_body: None,
+            submitted_author: None,
+            submitted_at: None,
             created_at: unix_secs_now(),
         };
 

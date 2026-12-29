@@ -49,6 +49,8 @@ fn source<'a>(
 pub(super) struct Receipt {
     pub url: Option<String>,
     pub body: String,
+    pub author: Option<String>,
+    pub created_at: Option<i64>,
 }
 
 pub(super) async fn receipts(
@@ -120,9 +122,9 @@ pub(super) async fn receipts(
             let Some(id) = source(comment, &adopted) else {
                 continue;
             };
-            let urls = sqlx::query_scalar::<_, String>(
+            let matches = sqlx::query_as::<_, (String, String, i64)>(
                 r#"
-                SELECT comment_url FROM pr_comments WHERE item_id=? AND review_url=?
+                SELECT comment_url, author_login, created_at FROM pr_comments WHERE item_id=? AND review_url=?
                 AND file_path=? AND diff_side=? AND start_line=? AND end_line=?
                 AND in_reply_to_id IS NULL AND comment_url IS NOT NULL AND body_markdown=?
                 LIMIT 2
@@ -137,15 +139,19 @@ pub(super) async fn receipts(
             .bind(&comment.body)
             .fetch_all(&mut *conn)
             .await?;
-            let link = match urls.as_slice() {
-                [url] if url.starts_with(&format!("{pr}#discussion_r")) => Some(url.clone()),
-                _ => review.clone(),
+            let (link, author, created_at) = match matches.as_slice() {
+                [(url, login, time)] if url.starts_with(&format!("{pr}#discussion_r")) => {
+                    (Some(url.clone()), Some(login.clone()), Some(*time))
+                }
+                _ => (review.clone(), None, None),
             };
             // Use the exact outbound Markdown even before sync or after a remote edit.
             receipts.insert(
                 id.to_owned(),
                 Receipt {
                     url: link,
+                    author,
+                    created_at,
                     body: comment.body.clone(),
                 },
             );

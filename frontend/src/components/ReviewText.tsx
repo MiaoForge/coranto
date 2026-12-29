@@ -1,3 +1,6 @@
+import { Fragment, jsx, jsxs } from "react/jsx-runtime";
+import { toJsxRuntime } from "hast-util-to-jsx-runtime";
+import type { Root } from "hast";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { isSafeHttpUrl } from "../utils/links";
@@ -28,7 +31,8 @@ const components: Components = {
 };
 
 // Markdown is untrusted. Keep remote images inert and never insert raw HTML.
-export function ReviewText({ text }: { text: string }) {
+export function ReviewText({ text, tree }: { text: string; tree?: Root }) {
+  if (tree) return toJsxRuntime(tree, { Fragment, jsx, jsxs, components });
   return (
     <Markdown skipHtml remarkPlugins={[remarkGfm]} components={components}>
       {text}

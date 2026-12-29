@@ -1,6 +1,6 @@
 import { activityLabel } from "../utils/agentConversation";
 import { CircleCheck, CircleAlert, Loader2, CornerDownRight, Sparkles, Terminal } from "lucide-react";
-import type { AgentRunDto } from "../generated";
+import type { AgentReviewCommentDto, AgentRunDto } from "../generated";
 import { ReviewText } from "./ReviewText";
 
 const labels = {
@@ -31,7 +31,8 @@ function ReviewProgress({run}: {run: AgentRunDto}) {
   );
 }
 
-export function AgentHistory({ runs, disabled, restore, follow }: {
+export function AgentHistory({ comments, runs, disabled, restore, follow }: {
+  comments: AgentReviewCommentDto[];
   runs: AgentRunDto[];
   disabled: boolean;
   restore: (run: AgentRunDto) => void;
@@ -68,12 +69,7 @@ export function AgentHistory({ runs, disabled, restore, follow }: {
               </ol>
             </details>
           ) : null}
-          {run.response && <div className="leading-relaxed"><ReviewText text={run.response} /></div>}
-          {run.status === "completed" && run.review_steps?.length ? (
-            <p className="border-l-2 border-blue-300 pl-2 text-ui-sm text-[#485769]">
-              此次评审仅在本地运行。Agent 记录建议不会自动发布，发布状态以建议卡片为准。
-            </p>
-          ) : null}
+          <ReviewResponse run={run} comments={comments}/>
           {run.status === "completed" && (
             <>
               {!run.response && <p>任务结束，未返回文字总结。</p>}
@@ -94,4 +90,25 @@ export function AgentHistory({ runs, disabled, restore, follow }: {
       ))}
     </div>
   );
+}
+
+function ReviewResponse({run, comments}: {run: AgentRunDto; comments: AgentReviewCommentDto[]}) {
+  const response = run.response && <div className="leading-relaxed"><ReviewText text={run.response} /></div>;
+  if (!run.review_steps?.length || run.status !== "completed") return response;
+
+  const local = comments.filter(c => c.session_id === run.session_id);
+  const published = local.filter(c => c.status === "submitted").length;
+  // Older providers sometimes reported recording MCP findings as a successful
+  // submission. Preserve the transcript, but separate it from actual receipts.
+  const claimsPublication = /成功提交|已(?:经)?(?:提交|发布|发送)(?!到本地)|\b(?:successfully |I |have |were )(?:submitted|published|posted)\b/i.test(run.response ?? "");
+  return <>
+    <div className="border-l-2 border-blue-300 pl-2 text-ui-sm text-[#485769]">
+      {local.length > 0 && <p className="font-semibold">已记录到本地 {local.length} 条 · 已发布 {published} 条</p>}
+      <p>Agent 仅记录本地建议，发布状态以建议卡片为准。</p>
+    </div>
+    {claimsPublication ? <details>
+      <summary className="cursor-pointer text-ui-sm text-[#0062C4]">查看 Agent 原始回复</summary>
+      {response}
+    </details> : response}
+  </>;
 }

@@ -1255,6 +1255,8 @@ pub async fn list_agent_suggestions_handler(
             if let Some(receipt) = receipts.remove(&comment.suggestion_id) {
                 comment.status = AgentSuggestionStatus::Submitted;
                 comment.submitted_url = receipt.url;
+                comment.submitted_author = receipt.author;
+                comment.submitted_at = receipt.created_at;
                 comment.submitted_body = Some(receipt.body);
             }
         }
