@@ -1514,7 +1514,7 @@ export function ReplyTab({
     return (
       <section
         role="alert"
-        className="max-w-[1040px] rounded-[12px] border border-[#CF222E]/25 bg-[#FFF3F2] p-5 space-y-3 text-[12.5px] text-[#7C1D24]"
+        className="w-full rounded-[12px] border border-[#CF222E]/25 bg-[#FFF3F2] p-5 space-y-3 text-[12.5px] text-[#7C1D24]"
       >
         <div className="flex items-center gap-2 font-semibold">
           <AlertTriangle className="w-4 h-4" />
@@ -1542,7 +1542,7 @@ export function ReplyTab({
       {staleHeadBanner && (
         <div
           role="alert"
-          className="w-full max-w-[1040px] rounded-[10px] border border-[#FF9500]/40 bg-[#FFF8EB] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[#8A4B00]"
+          className="w-full rounded-[10px] border border-[#FF9500]/40 bg-[#FFF8EB] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[#8A4B00]"
         >
           <div className="flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -1562,7 +1562,7 @@ export function ReplyTab({
       {isStaleDraft && (
         <div
           role="alert"
-          className="w-full max-w-[1040px] rounded-[10px] border border-[#FF9500]/35 bg-[#FFF8EB] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[#8A4B00]"
+          className="w-full rounded-[10px] border border-[#FF9500]/35 bg-[#FFF8EB] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[#8A4B00]"
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -1582,7 +1582,7 @@ export function ReplyTab({
       )}
 
       {isML ? (
-        <div className="w-full max-w-[1040px] rounded-[12px] border border-black/[0.08] overflow-hidden bg-white shadow-[0_1px_3px_rgba(0,0,0,0.03)] grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] xl:grid-cols-[minmax(0,1fr)_340px]">
+        <div className="w-full rounded-[12px] border border-black/[0.08] overflow-hidden bg-white shadow-[0_1px_3px_rgba(0,0,0,0.03)] grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_320px] xl:grid-cols-[minmax(0,1fr)_360px]">
           <div className="flex flex-col min-w-0">
             <div className="px-5 py-2.5 bg-[#FAFAFB] hairline-b flex flex-wrap items-center justify-between gap-2 text-[12px]">
               <span className="font-medium text-[#1D1D1F]">
@@ -1866,7 +1866,7 @@ export function ReplyTab({
           </aside>
         </div>
       ) : (
-        <section className="w-full max-w-[1040px] rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-5 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+        <section className="w-full rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-5 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <span className="text-[13px] font-semibold text-[#1D1D1F]">
@@ -2105,7 +2105,7 @@ export function ReplyTab({
       {saveError && (
         <div
           role="alert"
-          className="max-w-[1040px] rounded-[8px] border border-[#CF222E]/25 bg-[#FFF3F2] px-4 py-2.5 text-[12px] text-[#7C1D24]"
+          className="w-full rounded-[8px] border border-[#CF222E]/25 bg-[#FFF3F2] px-4 py-2.5 text-[12px] text-[#7C1D24]"
         >
           {saveError}
         </div>
@@ -2114,7 +2114,7 @@ export function ReplyTab({
       {visibleDryRun && (
         <section
           aria-label="Dry-Run 校验预览"
-          className="w-full max-w-[1040px] rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
+          className="w-full rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[13px] font-semibold">
@@ -2177,7 +2177,7 @@ export function ReplyTab({
       {isML && lastMailOutcome && (
         <section
           aria-label="最近一次发信结果"
-          className={`w-full max-w-[1040px] rounded-[12px] border p-4 space-y-2.5 text-[12px] ${
+          className={`w-full rounded-[12px] border p-4 space-y-2.5 text-[12px] ${
             lastMailOutcome.delivery.status === "sent"
               ? "border-[#34C759]/30 bg-[#F2FBF4]"
               : "border-[#FF9500]/35 bg-[#FFF8EB]"
@@ -2233,7 +2233,7 @@ export function ReplyTab({
       {!isML && lastGithubOutcome && (
         <section
           aria-label="最近一次 GitHub Review 提交结果"
-          className={`w-full max-w-[1040px] rounded-[12px] border p-4 space-y-1.5 text-[12px] ${
+          className={`w-full rounded-[12px] border p-4 space-y-1.5 text-[12px] ${
             lastGithubOutcome.submission.status === "submitted"
               ? "border-[#34C759]/30 bg-[#F2FBF4]"
               : "border-[#FF9500]/35 bg-[#FFF8EB]"

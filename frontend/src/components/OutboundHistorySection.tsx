@@ -171,7 +171,7 @@ export function MailDeliveryHistory({
   return (
     <section
       aria-label={title}
-      className="w-full max-w-[1040px] rounded-[12px] border border-black/[0.08] bg-white p-4 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
+      className="w-full rounded-[12px] border border-black/[0.08] bg-white p-4 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#1D1D1F]">
@@ -376,7 +376,7 @@ export function GithubReviewHistory({
   return (
     <section
       aria-label={title}
-      className="w-full max-w-[1040px] rounded-[12px] border border-black/[0.08] bg-white p-4 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
+      className="w-full rounded-[12px] border border-black/[0.08] bg-white p-4 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[#1D1D1F]">

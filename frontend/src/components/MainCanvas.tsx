@@ -287,7 +287,7 @@ export function MainCanvas({
           {!selectedItem && activeTab === "build" ? (
             <section
               aria-label="本地 Worktree 与构建总览"
-              className="max-w-[920px] space-y-6 pt-2"
+              className="w-full max-w-[1160px] mx-auto space-y-6 pt-2"
             >
               <div className="pb-4 hairline-b flex items-start justify-between gap-4">
                 <div>
@@ -435,7 +435,7 @@ export function MainCanvas({
               )}
             </section>
           ) : !selectedItem ? (
-            <div className="pt-20 text-center">
+            <div className="min-h-[60vh] flex flex-col items-center justify-center text-center">
               <BrandLogo className="h-9 w-auto mx-auto mb-5 opacity-95" />
               <p className="text-[15px] font-medium text-[#1D1D1F]">
                 从左侧队列选择一条补丁系列或 PR
