@@ -397,7 +397,8 @@ async fn mailing_list_draft_persists_across_restart_and_audits_dry_run() {
         .preview_text
         .contains("Reviewed-by: Jane Reviewer <jane@example.org>"));
     assert!(!dr.preview_text.contains("@Bob"));
-    assert!(dr.read_only_notice.contains("只读演练"));
+    assert!(dr.read_only_notice.is_ascii());
+    assert!(dr.read_only_notice.to_ascii_lowercase().contains("dry-run"));
 
     // Gate 2: BOTH Tested-by AND Signed-off-by stay blocked in M1.7 even if client sends `true`.
     let mut blocked_draft = save_req.clone();
@@ -572,6 +573,7 @@ async fn mailing_list_draft_persists_across_restart_and_audits_dry_run() {
         patch_index: None,
         message_id: None,
         user_edited: None,
+        code_context: None,
     });
     let bad_ml_resp = send_http(
         addr,
@@ -869,6 +871,7 @@ impl From<GithubInlineCommentDtoLike> for DraftInlineCommentDto {
             patch_index: None,
             message_id: None,
             user_edited: Some(true),
+            code_context: None,
         }
     }
 }

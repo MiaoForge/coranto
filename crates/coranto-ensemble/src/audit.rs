@@ -1,7 +1,8 @@
 use coranto_core::{
-    AuditEventKind, EnsembleClusterDto, EnsembleClusterKind, EnsembleFindingCategory,
-    EnsembleFindingDto, EnsembleFindingSeverity, EnsembleProviderAttributionDto,
-    EnsembleProviderOutcomeDto, EnsembleRunResultDto, EnsembleStance, EnsembleStanceGroupDto,
+    AuditEventKind, EnsembleClusterDto, EnsembleClusterKind, EnsembleDiffTruncationDto,
+    EnsembleFindingCategory, EnsembleFindingDto, EnsembleFindingSeverity,
+    EnsembleProviderAttributionDto, EnsembleProviderOutcomeDto, EnsembleRunResultDto,
+    EnsembleStance, EnsembleStanceGroupDto,
 };
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::NewAuditLogEntry;
@@ -32,6 +33,8 @@ pub struct EnsembleRunSummaryPayload {
     pub low_signal_noise_count: u32,
     pub raw_finding_count: u32,
     pub cluster_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_truncation: Option<EnsembleDiffTruncationDto>,
 }
 
 /// Serialized `audit_log` payload for `AuditEventKind::EnsembleVoteAdjudicated`.
@@ -92,6 +95,7 @@ pub async fn record_ensemble_audit_tx(
         low_signal_noise_count: result.low_signal_noise_count,
         raw_finding_count: result.raw_finding_count,
         cluster_count: u32::try_from(result.clusters.len()).unwrap_or(u32::MAX),
+        diff_truncation: result.diff_truncation.clone(),
     };
     let summary_json = serialize_redacted(&summary_payload)?;
     let summary_audit_id = append_audit_log_tx(

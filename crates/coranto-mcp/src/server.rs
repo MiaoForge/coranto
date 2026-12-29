@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use coranto_acp::BoxFuture;
 use coranto_core::{
     AgentBuildNoteDto, AgentProviderChoice, AgentReviewCommentDto, AgentReviewSeverity,
-    AgentReviewSide, AgentSuggestionStatus, AGENT_BUILD_NOTE_SOURCE,
+    AgentReviewSide, AgentSuggestionStatus, EnsembleStance, AGENT_BUILD_NOTE_SOURCE,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,8 +23,17 @@ pub const JSONRPC_VERSION: &str = "2.0";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const TOOL_EMIT_REVIEW_COMMENT: &str = "emit_review_comment";
 pub const TOOL_REPORT_BUILD_RESULT: &str = "report_build_result";
+pub const TOOL_EMIT_ENSEMBLE_FINDING: &str = "emit_ensemble_finding";
 /// Maximum line size accepted over the stdio MCP bridge (4 MiB).
 pub const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Additional scope attached when an MCP session belongs to a single provider
+/// participating in a Multi-Agent Ensemble run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpEnsembleScope {
+    pub run_id: String,
+    pub provider: String,
+}
 
 /// Immutable session scope binding every MCP tool call to one isolated review
 /// worktree, item, revision, and provider.
@@ -35,13 +44,41 @@ pub struct McpSessionBinding {
     pub revision: String,
     pub provider: AgentProviderChoice,
     pub worktree_path: Option<PathBuf>,
+    pub ensemble_scope: Option<McpEnsembleScope>,
+}
+
+/// Validated structured ensemble finding emitted through `emit_ensemble_finding`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpEnsembleFinding {
+    pub run_id: String,
+    pub item_id: String,
+    pub revision: String,
+    pub id: String,
+    pub provider: String,
+    pub file_path: String,
+    pub hunk_index: u32,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub category: String,
+    pub severity: String,
+    pub stance: EnsembleStance,
+    pub title: String,
+    pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_patch: Option<String>,
 }
 
 /// Sink invoked after an MCP tool call passes strict schema & policy validation.
 ///
 /// `corantod` implements this trait to persist `AuditEventKind::AiSuggestion` /
 /// `AuditEventKind::AiBuildNote` rows into SQLite `audit_log` and fan out live
-/// WebSocket events.
+/// WebSocket events. Ensemble findings are routed through `on_ensemble_finding`
+/// so they remain scoped to the active ensemble run and never pollute
+/// individual-agent suggestion state.
 pub trait McpEventSink: Send + Sync {
     fn on_review_comment<'a>(
         &'a self,
@@ -52,6 +89,17 @@ pub trait McpEventSink: Send + Sync {
         &'a self,
         note: &'a AgentBuildNoteDto,
     ) -> BoxFuture<'a, Result<(), McpError>>;
+
+    fn on_ensemble_finding<'a>(
+        &'a self,
+        _finding: &'a McpEnsembleFinding,
+    ) -> BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async {
+            Err(McpError::ToolNotFound(
+                TOOL_EMIT_ENSEMBLE_FINDING.to_owned(),
+            ))
+        })
+    }
 }
 
 /// In-memory sink useful for offline unit tests.
@@ -59,6 +107,7 @@ pub trait McpEventSink: Send + Sync {
 pub struct InMemoryMcpSink {
     comments: Mutex<Vec<AgentReviewCommentDto>>,
     build_notes: Mutex<Vec<AgentBuildNoteDto>>,
+    ensemble_findings: Mutex<Vec<McpEnsembleFinding>>,
 }
 
 impl InMemoryMcpSink {
@@ -75,6 +124,13 @@ impl InMemoryMcpSink {
 
     pub fn build_notes(&self) -> Vec<AgentBuildNoteDto> {
         self.build_notes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn ensemble_findings(&self) -> Vec<McpEnsembleFinding> {
+        self.ensemble_findings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -101,6 +157,17 @@ impl McpEventSink for InMemoryMcpSink {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(note.clone());
+        Box::pin(async { Ok(()) })
+    }
+
+    fn on_ensemble_finding<'a>(
+        &'a self,
+        finding: &'a McpEnsembleFinding,
+    ) -> BoxFuture<'a, Result<(), McpError>> {
+        self.ensemble_findings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(finding.clone());
         Box::pin(async { Ok(()) })
     }
 }
@@ -139,6 +206,48 @@ pub struct ReportBuildResultParams {
     pub exit_code: Option<i32>,
     pub notes: String,
     pub provider: String,
+}
+
+/// Strict arguments for `emit_ensemble_finding` (`additionalProperties: false`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EmitEnsembleFindingParams {
+    pub item_id: String,
+    pub revision: String,
+    pub id: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub hunk_index: u32,
+    pub start_line: u32,
+    #[serde(default)]
+    pub end_line: Option<u32>,
+    #[serde(default = "default_ensemble_category")]
+    pub category: String,
+    #[serde(default = "default_ensemble_severity")]
+    pub severity: String,
+    #[serde(default = "default_ensemble_stance")]
+    pub stance: EnsembleStance,
+    pub title: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub evidence_snippet: Option<String>,
+    #[serde(default)]
+    pub evidence_symbol: Option<String>,
+    #[serde(default)]
+    pub suggested_patch: Option<String>,
+    pub provider: String,
+}
+
+fn default_ensemble_category() -> String {
+    "correctness".to_owned()
+}
+
+fn default_ensemble_severity() -> String {
+    "medium".to_owned()
+}
+
+fn default_ensemble_stance() -> EnsembleStance {
+    EnsembleStance::Defect
 }
 
 fn unix_secs_now() -> i64 {
@@ -238,6 +347,62 @@ impl McpServer {
         })
     }
 
+    /// Returns the JSON Schema tool definitions advertised for a specific session binding.
+    pub fn tool_definitions_for_binding(binding: &McpSessionBinding) -> Value {
+        if binding.ensemble_scope.is_some() {
+            return json!({
+                "tools": [
+                    {
+                        "name": TOOL_EMIT_ENSEMBLE_FINDING,
+                        "description": "Emit a structured code review finding strictly bound to the active ensemble run, item, revision, and provider. Forbidden trailers (Signed-off-by:, Tested-by:) are rejected.",
+                        "inputSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                                "item_id",
+                                "revision",
+                                "id",
+                                "file_path",
+                                "start_line",
+                                "title",
+                                "rationale",
+                                "provider"
+                            ],
+                            "properties": {
+                                "item_id": { "type": "string", "minLength": 1 },
+                                "revision": { "type": "string", "minLength": 1 },
+                                "id": { "type": "string", "minLength": 1 },
+                                "file_path": { "type": "string", "minLength": 1 },
+                                "hunk_index": { "type": "integer", "minimum": 0 },
+                                "start_line": { "type": "integer", "minimum": 1 },
+                                "end_line": { "type": ["integer", "null"], "minimum": 1 },
+                                "category": { "type": "string", "minLength": 1 },
+                                "severity": { "type": "string", "minLength": 1 },
+                                "stance": {
+                                    "type": "string",
+                                    "enum": [
+                                        "defect",
+                                        "intentional",
+                                        "safe",
+                                        "needs_human_verification",
+                                        "style_suggestion"
+                                    ]
+                                },
+                                "title": { "type": "string", "minLength": 1 },
+                                "rationale": { "type": "string", "minLength": 1 },
+                                "evidence_snippet": { "type": ["string", "null"] },
+                                "evidence_symbol": { "type": ["string", "null"] },
+                                "suggested_patch": { "type": ["string", "null"] },
+                                "provider": { "type": "string", "minLength": 1 }
+                            }
+                        }
+                    }
+                ]
+            });
+        }
+        Self::tool_definitions()
+    }
+
     /// Dispatches a single JSON-RPC 2.0 request frame bound to `binding`.
     ///
     /// Returns `None` for notifications (frames without an `id`).
@@ -271,7 +436,7 @@ impl McpServer {
                     "version": self.server_version,
                 }
             })),
-            "tools/list" => Ok(Self::tool_definitions()),
+            "tools/list" => Ok(Self::tool_definitions_for_binding(binding)),
             "tools/call" => self.handle_tool_call(params, binding).await,
             other => Err(McpError::MethodNotFound(other.to_owned())),
         };
@@ -325,6 +490,13 @@ impl McpServer {
 
         match name {
             TOOL_EMIT_REVIEW_COMMENT => {
+                if binding.ensemble_scope.is_some() {
+                    return Err(McpError::InvalidArgument {
+                        field: "name",
+                        reason: "emit_review_comment is not allowed in ensemble-scoped sessions"
+                            .to_owned(),
+                    });
+                }
                 let parsed: EmitReviewCommentParams =
                     serde_json::from_value(arguments).map_err(|err| McpError::InvalidArgument {
                         field: "arguments",
@@ -339,6 +511,13 @@ impl McpServer {
                 }))
             }
             TOOL_REPORT_BUILD_RESULT => {
+                if binding.ensemble_scope.is_some() {
+                    return Err(McpError::InvalidArgument {
+                        field: "name",
+                        reason: "report_build_result is not allowed in ensemble-scoped sessions"
+                            .to_owned(),
+                    });
+                }
                 let parsed: ReportBuildResultParams =
                     serde_json::from_value(arguments).map_err(|err| McpError::InvalidArgument {
                         field: "arguments",
@@ -349,6 +528,20 @@ impl McpServer {
                 Ok(json!({
                     "content": [{ "type": "text", "text": text }],
                     "structuredContent": note,
+                    "isError": false,
+                }))
+            }
+            TOOL_EMIT_ENSEMBLE_FINDING => {
+                let parsed: EmitEnsembleFindingParams =
+                    serde_json::from_value(arguments).map_err(|err| McpError::InvalidArgument {
+                        field: "arguments",
+                        reason: err.to_string(),
+                    })?;
+                let finding = self.emit_ensemble_finding(parsed, binding).await?;
+                let text = serde_json::to_string(&finding)?;
+                Ok(json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "structuredContent": finding,
                     "isError": false,
                 }))
             }
@@ -473,6 +666,115 @@ impl McpServer {
 
         self.sink.on_build_note(&note).await?;
         Ok(note)
+    }
+
+    /// Validates and emits a structured [`McpEnsembleFinding`] strictly scoped to
+    /// the session's `(ensemble_scope.run_id, item_id, revision, ensemble_scope.provider)`.
+    pub async fn emit_ensemble_finding(
+        &self,
+        params: EmitEnsembleFindingParams,
+        binding: &McpSessionBinding,
+    ) -> Result<McpEnsembleFinding, McpError> {
+        let Some(scope) = binding.ensemble_scope.as_ref() else {
+            return Err(McpError::InvalidArgument {
+                field: "name",
+                reason: "emit_ensemble_finding is only allowed in ensemble-scoped sessions"
+                    .to_owned(),
+            });
+        };
+
+        let item_id = validate_non_empty("item_id", &params.item_id)?;
+        let revision = validate_non_empty("revision", &params.revision)?;
+        if item_id != binding.item_id {
+            return Err(McpError::ItemMismatch {
+                expected: binding.item_id.clone(),
+                actual: item_id,
+            });
+        }
+        if revision != binding.revision {
+            return Err(McpError::RevisionMismatch {
+                expected: binding.revision.clone(),
+                actual: revision,
+            });
+        }
+
+        let provider = params.provider.as_str();
+        if provider.is_empty()
+            || provider.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            || provider != scope.provider
+        {
+            return Err(McpError::InvalidArgument {
+                field: "provider",
+                reason: format!(
+                    "provider `{provider}` does not match bound ensemble provider `{}`",
+                    scope.provider
+                ),
+            });
+        }
+
+        let id = validate_non_empty("id", &params.id)?;
+        let file_path = validate_relative_path(&params.file_path)?;
+        let end_line = params.end_line.unwrap_or(params.start_line);
+        validate_line_range(params.start_line, end_line)?;
+        let category = validate_non_empty("category", &params.category)?;
+        let severity = validate_non_empty("severity", &params.severity)?;
+        let title = validate_non_empty("title", &params.title)?;
+        let rationale = validate_non_empty("rationale", &params.rationale)?;
+
+        check_no_forbidden_trailers("category", &category)?;
+        check_no_forbidden_trailers("severity", &severity)?;
+        check_no_forbidden_trailers("title", &title)?;
+        check_no_forbidden_trailers("rationale", &rationale)?;
+        if let Some(ref snippet) = params.evidence_snippet {
+            if snippet.contains('\0') {
+                return Err(McpError::InvalidArgument {
+                    field: "evidence_snippet",
+                    reason: "evidence_snippet must not contain NUL bytes".to_owned(),
+                });
+            }
+            check_no_forbidden_trailers("evidence_snippet", snippet)?;
+        }
+        if let Some(ref symbol) = params.evidence_symbol {
+            if symbol.contains('\0') {
+                return Err(McpError::InvalidArgument {
+                    field: "evidence_symbol",
+                    reason: "evidence_symbol must not contain NUL bytes".to_owned(),
+                });
+            }
+            check_no_forbidden_trailers("evidence_symbol", symbol)?;
+        }
+        if let Some(ref patch) = params.suggested_patch {
+            if patch.contains('\0') {
+                return Err(McpError::InvalidArgument {
+                    field: "suggested_patch",
+                    reason: "suggested_patch must not contain NUL bytes".to_owned(),
+                });
+            }
+            check_no_forbidden_trailers("suggested_patch", patch)?;
+        }
+
+        let finding = McpEnsembleFinding {
+            run_id: scope.run_id.clone(),
+            item_id: binding.item_id.clone(),
+            revision: binding.revision.clone(),
+            id,
+            provider: scope.provider.clone(),
+            file_path,
+            hunk_index: params.hunk_index,
+            start_line: params.start_line,
+            end_line,
+            category,
+            severity,
+            stance: params.stance,
+            title,
+            rationale,
+            evidence_snippet: params.evidence_snippet,
+            evidence_symbol: params.evidence_symbol,
+            suggested_patch: params.suggested_patch,
+        };
+
+        self.sink.on_ensemble_finding(&finding).await?;
+        Ok(finding)
     }
 
     /// Runs a bounded line-framed JSON-RPC 2.0 stdio bridge until EOF or cancellation.

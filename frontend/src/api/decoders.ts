@@ -48,6 +48,7 @@ import type {
   EnsembleClusterDecisionResponse,
   EnsembleClusterDto,
   EnsembleClusterKind,
+  EnsembleDiffTruncationDto,
   EnsembleFindingCategory,
   EnsembleFindingDto,
   EnsembleFindingSeverity,
@@ -1367,11 +1368,29 @@ function decodeEnsembleProviderOutcome(
   };
 }
 
+function decodeEnsembleDiffTruncation(
+  value: unknown,
+  label: string,
+): EnsembleDiffTruncationDto {
+  const obj = asRecord(value, label);
+  return {
+    truncated: reqBoolean(obj, "truncated", label),
+    included_bytes: reqNumber(obj, "included_bytes", label),
+    total_bytes: reqNumber(obj, "total_bytes", label),
+    omitted_file_count: reqNumber(obj, "omitted_file_count", label),
+    omitted_files:
+      obj.omitted_files === undefined || obj.omitted_files === null
+        ? []
+        : reqArray(obj.omitted_files, `${label}.omitted_files`, decodeStringItem),
+  };
+}
+
 function decodeEnsembleRunResult(
   value: unknown,
   label: string,
 ): EnsembleRunResultDto {
   const obj = asRecord(value, label);
+  const diffTruncationRaw = obj.diff_truncation;
   return {
     run_id: reqString(obj, "run_id", label),
     item_id: reqString(obj, "item_id", label),
@@ -1388,6 +1407,13 @@ function decodeEnsembleRunResult(
     single_provider_count: reqNumber(obj, "single_provider_count", label),
     low_signal_noise_count: reqNumber(obj, "low_signal_noise_count", label),
     raw_finding_count: reqNumber(obj, "raw_finding_count", label),
+    diff_truncation:
+      diffTruncationRaw === undefined || diffTruncationRaw === null
+        ? undefined
+        : decodeEnsembleDiffTruncation(
+            diffTruncationRaw,
+            `${label}.diff_truncation`,
+          ),
   };
 }
 
@@ -2195,6 +2221,7 @@ function decodeDraftInlineComment(
       obj.user_edited === undefined || obj.user_edited === null
         ? undefined
         : reqBoolean(obj, "user_edited", label),
+    code_context: optString(obj, "code_context", label),
   };
 }
 
@@ -2564,6 +2591,12 @@ function decodeOutboundPayload(
       cc: reqStringArray(obj.cc, `${label}.cc`),
       trailers: reqArray(obj.trailers, `${label}.trailers`, decodeMailTrailer),
       target_revision: optString(obj, "target_revision", label),
+      total_patches: optNumber(obj, "total_patches", label),
+      in_reply_to: optString(obj, "in_reply_to", label),
+      references:
+        obj.references === undefined || obj.references === null
+          ? undefined
+          : reqStringArray(obj.references, `${label}.references`),
     };
   }
   if (kind === "github_pr_review") {

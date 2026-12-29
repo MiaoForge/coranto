@@ -9,14 +9,16 @@ pub use bridge::{
     forward_json_rpc_http, parse_loopback_mcp_url, run_stdio_http_bridge, LoopbackMcpTarget,
 };
 pub use coordinator::{
-    compose_agent_prompt, resolve_default_mcp_bridge_command, AgentRunObserver,
-    AgentSessionCoordinator, AgentTransportFactory, ConnectedAcpClient, McpBridgeConfig,
-    MockAgentTransportFactory, StartAgentSessionInput,
+    compose_agent_prompt, compose_agent_prompt_with_contexts, resolve_default_mcp_bridge_command,
+    truncate_utf8_bounded, AgentRunObserver, AgentSessionCoordinator, AgentTransportFactory,
+    ConnectedAcpClient, McpBridgeConfig, MockAgentTransportFactory, MountedContextSection,
+    StartAgentSessionInput, MAX_MOUNTED_CONTEXT_BYTES,
 };
 pub use error::McpError;
 pub use server::{
-    EmitReviewCommentParams, InMemoryMcpSink, McpEventSink, McpServer, McpSessionBinding,
-    ReportBuildResultParams, JSONRPC_VERSION, MAX_STDIO_LINE_BYTES, MCP_PROTOCOL_VERSION,
+    EmitEnsembleFindingParams, EmitReviewCommentParams, InMemoryMcpSink, McpEnsembleFinding,
+    McpEnsembleScope, McpEventSink, McpServer, McpSessionBinding, ReportBuildResultParams,
+    JSONRPC_VERSION, MAX_STDIO_LINE_BYTES, MCP_PROTOCOL_VERSION, TOOL_EMIT_ENSEMBLE_FINDING,
     TOOL_EMIT_REVIEW_COMMENT, TOOL_REPORT_BUILD_RESULT,
 };
 pub use translate::{

@@ -20,6 +20,16 @@ import {
   clusterMarginCards,
   computeNonCrossingMarginLayout,
 } from "../utils/marginLayout";
+import {
+  enqueueDraftOperation,
+  getQueuedDraftState,
+  markDraftSaved,
+  reconcileSavedDraftSnapshot,
+  recordDraftEdit,
+  resetDraftQueueForTests,
+  waitForDraftQueueIdle,
+} from "../utils/draftQueue";
+import { buildMailingListInlineDraftSavePayload } from "../utils/replyComposer";
 
 function evalCubicBezierY(y1: number, y2: number, t: number): number {
   const mt = 1 - t;
@@ -1380,5 +1390,500 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     expect(screen.getByLabelText("In-Reply-To")).toHaveValue("review-1@example.org");
     const mailBody = screen.getByLabelText("Mailing List 72 列回信正文");
     expect(mailBody instanceof HTMLTextAreaElement ? mailBody.value : "").not.toContain("@Linus");
+  });
+
+  it("persists PR inline draft add/edit/delete from Changes without opening Reply and hydrates on a second client", async () => {
+    const user = userEvent.setup();
+    let serverDraft: {
+      id: string;
+      item_id: string;
+      protocol: "github_pr";
+      target_revision: string;
+      to: string[];
+      cc: string[];
+      review_decision: "request_changes";
+      body_text: string;
+      inline_comments: Array<{
+        id?: string;
+        file_path: string;
+        diff_side: "LEFT" | "RIGHT";
+        start_line: number;
+        end_line?: number;
+        body: string;
+        origin?: string;
+        code_context?: string;
+      }>;
+      dismissed_inline_ids: string[];
+      trim_context: boolean;
+      trailers: [];
+      updated_at: number;
+    } = {
+      id: "reply-draft:pr-margin-1",
+      item_id: "pr-margin-1",
+      protocol: "github_pr",
+      target_revision: "sha-v2",
+      to: [],
+      cc: [],
+      review_decision: "request_changes",
+      body_text: "Existing top-level PR summary",
+      inline_comments: [],
+      dismissed_inline_ids: ["prev-dismissed"],
+      trim_context: false,
+      trailers: [],
+      updated_at: 300,
+    };
+    const putCalls: Array<typeof serverDraft> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-sync", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-margin-1/draft" && method === "GET") {
+        return jsonResponse({ draft: serverDraft });
+      }
+      if (url === "/api/v1/items/pr-margin-1/draft" && method === "PUT") {
+        const parsed = JSON.parse(String(init?.body)) as typeof serverDraft;
+        putCalls.push(parsed);
+        serverDraft = {
+          ...serverDraft,
+          ...parsed,
+          updated_at: serverDraft.updated_at + 10,
+        };
+        return jsonResponse({ draft: serverDraft, audit_id: putCalls.length });
+      }
+      if (url === "/api/v1/items/pr-margin-1/discussion") {
+        return jsonResponse(PR_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
+        return jsonResponse(PR_DIFF);
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "pr-margin-1",
+          revision: "sha-v2",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url === "/api/v1/items/pr-margin-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    // Client A stays purely on Changes (`DiffTab`), never opens Reply.
+    const clientA = renderApp();
+    await user.click(
+      await screen.findByRole("button", { name: "在 src/tlb.rs:12 (new) 添加评论" }),
+    );
+    await user.type(
+      screen.getByLabelText("人工行间评论输入"),
+      "Saved from Changes tab",
+    );
+    await user.click(screen.getByRole("button", { name: "保存草稿" }));
+
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(1);
+    });
+    expect(putCalls[0]!.body_text).toBe("Existing top-level PR summary");
+    expect(putCalls[0]!.review_decision).toBe("request_changes");
+    expect(putCalls[0]!.dismissed_inline_ids).toEqual(["prev-dismissed"]);
+    expect(putCalls[0]!.inline_comments).toHaveLength(1);
+    expect(putCalls[0]!.inline_comments[0]!.body).toBe("Saved from Changes tab");
+    expect(putCalls[0]!.inline_comments[0]!.code_context).toBe("  let len = end - start;");
+    const savedId = putCalls[0]!.inline_comments[0]!.id!;
+
+    // Edit inline draft in Changes -> persists updated body via PUT /draft.
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const editBox = screen.getByLabelText("编辑行间草稿");
+    await user.clear(editBox);
+    await user.type(editBox, "Edited from Changes tab");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(2);
+    });
+    expect(putCalls[1]!.inline_comments[0]!.body).toBe("Edited from Changes tab");
+    clientA.unmount();
+
+    // Client B starts with completely empty local marginStore -> hydrates from itemDraft on Changes.
+    useMarginStore.getState().resetAll();
+    const clientB = renderApp();
+    expect(await screen.findByText("Edited from Changes tab")).toBeInTheDocument();
+
+    // Deleting on Client B persists removal and adds ID to dismissed_inline_ids.
+    await user.click(screen.getByRole("button", { name: "删除" }));
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(3);
+    });
+    expect(putCalls[2]!.inline_comments).toHaveLength(0);
+    expect(putCalls[2]!.dismissed_inline_ids).toEqual(
+      expect.arrayContaining(["prev-dismissed", savedId]),
+    );
+    clientB.unmount();
+  });
+
+  it("persists Mailing List margin drafts as a single plain-text reply without PR-only fields (#79)", async () => {
+    const user = userEvent.setup();
+    useUiStore.setState({
+      selectedItemId: "ml-margin-1",
+      activeTab: "diff",
+      diffViewMode: "unified",
+      authenticated: true,
+    });
+
+    const putPayloads: Array<{
+      body_text: string;
+      quote_block?: string;
+      manual_body?: string;
+      closing_note?: string;
+      review_decision?: string;
+      inline_comments: unknown[];
+      dismissed_inline_ids: string[];
+      subject?: string;
+      to: string[];
+      cc: string[];
+    }> = [];
+
+    let serverDraft = {
+      id: "draft-ml-1",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["author@example.org"],
+      cc: ["linux-mm@kvack.org"],
+      body_text: "Existing intro",
+      manual_body: "Existing intro",
+      closing_note: "Thanks",
+      inline_comments: [] as unknown[],
+      dismissed_inline_ids: [] as string[],
+      trim_context: false,
+      trailers: [],
+      updated_at: 400,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-ml-sync", expires_at_unix_secs: 9999999999 });
+      }
+      if (
+        url === "/api/v1/repos/pinned" ||
+        url === "/api/v1/repos" ||
+        url.startsWith("/api/v1/subscriptions")
+      ) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/ml-margin-1/draft" && method === "GET") {
+        return jsonResponse({ draft: serverDraft });
+      }
+      if (url === "/api/v1/items/ml-margin-1/draft" && method === "PUT") {
+        const parsed = JSON.parse(String(init?.body)) as (typeof putPayloads)[number];
+        putPayloads.push(parsed);
+        serverDraft = {
+          ...serverDraft,
+          body_text: parsed.body_text,
+          inline_comments: [],
+          dismissed_inline_ids: [],
+          updated_at: serverDraft.updated_at + 10,
+        };
+        return jsonResponse({ draft: serverDraft, audit_id: putPayloads.length });
+      }
+      if (url === "/api/v1/items/ml-margin-1/discussion") {
+        return jsonResponse(ML_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/ml-margin-1/diff")) {
+        return jsonResponse(ML_DIFF);
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "ml-margin-1",
+          revision: "v2",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url === "/api/v1/items/ml-margin-1") {
+        return jsonResponse(ML_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const view = renderApp();
+    await user.click(
+      await screen.findByRole("button", { name: "在 src/tlb.rs:12 (new) 添加评论" }),
+    );
+    await user.type(
+      screen.getByLabelText("人工行间评论输入"),
+      "Check overflow on len here.",
+    );
+    await user.click(screen.getByRole("button", { name: "保存草稿" }));
+
+    await waitFor(() => {
+      expect(putPayloads).toHaveLength(1);
+    });
+    expect(putPayloads[0]!.inline_comments).toEqual([]);
+    expect(putPayloads[0]!.dismissed_inline_ids).toEqual([]);
+    expect(putPayloads[0]!.review_decision).toBeUndefined();
+    expect(putPayloads[0]!.subject).toBe("Re: [PATCH v2 1/1] mm: fix tlb flush");
+    expect(putPayloads[0]!.to).toEqual(["author@example.org"]);
+    expect(putPayloads[0]!.quote_block).toContain("> +  let len = end - start;");
+    expect(putPayloads[0]!.quote_block).toContain("Check overflow on len here.");
+    expect(putPayloads[0]!.body_text).toContain("Check overflow on len here.");
+    expect(putPayloads[0]!.body_text).toContain("Existing intro");
+    expect(putPayloads[0]!.body_text).toContain("Thanks");
+    view.unmount();
+  });
+
+  it("preserves another browser's quote comments, Reply edits, targeted participant quotes, and legacy ML sections (#79)", () => {
+    const newDraft = {
+      id: "manual-b-1",
+      itemId: "ml-margin-1",
+      revision: "v2",
+      filePath: "src/tlb.rs",
+      side: "new" as const,
+      startLine: 12,
+      endLine: 12,
+      body: "Browser B comment on len.",
+      origin: "manual" as const,
+      anchorLineContent: "  let len = end - start;",
+      updatedAt: 500,
+    };
+
+    // (a) Existing quote_block already contains Browser A's comment AND a direct Reply edit.
+    const existingFromOtherBrowser = {
+      id: "draft-ml-other",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["author@example.org"],
+      cc: ["linux-mm@kvack.org"],
+      body_text: "old",
+      quote_block: [
+        "> diff --git a/src/tlb.rs b/src/tlb.rs",
+        "> -  flush_tlb(start, end);",
+        "> +  if start >= end { return; }",
+        "",
+        "Browser A comment saved earlier.",
+        "",
+        "> +  let len = end - start;",
+        "",
+        "Hand-edited inline note in Reply.",
+      ].join("\n"),
+      manual_body: "Overall looks close.",
+      closing_note: "Best",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+      updated_at: 410,
+    };
+
+    const mergedAdd = buildMailingListInlineDraftSavePayload({
+      existing: existingFromOtherBrowser,
+      diff: ML_DIFF,
+      revision: "v2",
+      marginDrafts: [newDraft],
+      mutation: { kind: "upsert", draft: newDraft },
+    });
+    expect(mergedAdd.skippedReason).toBeUndefined();
+    if (!mergedAdd.skippedReason) {
+      expect(mergedAdd.payload.quote_block).toContain("Browser A comment saved earlier.");
+      expect(mergedAdd.payload.quote_block).toContain("Hand-edited inline note in Reply.");
+      expect(mergedAdd.payload.quote_block).toContain("Browser B comment on len.");
+      expect(mergedAdd.payload.manual_body).toBe("Overall looks close.");
+      expect(mergedAdd.payload.closing_note).toBe("Best");
+      expect(mergedAdd.payload.body_text).toContain("Browser A comment saved earlier.");
+      expect(mergedAdd.payload.body_text).toContain("Browser B comment on len.");
+
+      // Editing Browser B's comment updates only Browser B's comment in place.
+      const editedDraft = { ...newDraft, body: "Browser B edited comment." };
+      const mergedEdit = buildMailingListInlineDraftSavePayload({
+        existing: {
+          ...existingFromOtherBrowser,
+          quote_block: mergedAdd.payload.quote_block,
+          body_text: mergedAdd.payload.body_text,
+        },
+        diff: ML_DIFF,
+        revision: "v2",
+        marginDrafts: [editedDraft],
+        mutation: { kind: "upsert", draft: editedDraft, previousDraft: newDraft },
+      });
+      expect(mergedEdit.skippedReason).toBeUndefined();
+      if (!mergedEdit.skippedReason) {
+        expect(mergedEdit.payload.quote_block).toContain("Browser A comment saved earlier.");
+        expect(mergedEdit.payload.quote_block).toContain("Hand-edited inline note in Reply.");
+        expect(mergedEdit.payload.quote_block).toContain("Browser B edited comment.");
+        expect(mergedEdit.payload.quote_block).not.toContain("Browser B comment on len.");
+
+        // Deleting Browser B's comment removes only Browser B's comment.
+        const mergedDelete = buildMailingListInlineDraftSavePayload({
+          existing: {
+            ...existingFromOtherBrowser,
+            quote_block: mergedEdit.payload.quote_block,
+            body_text: mergedEdit.payload.body_text,
+          },
+          diff: ML_DIFF,
+          revision: "v2",
+          marginDrafts: [],
+          mutation: { kind: "delete", draftId: editedDraft.id, previousDraft: editedDraft },
+        });
+        expect(mergedDelete.skippedReason).toBeUndefined();
+        if (!mergedDelete.skippedReason) {
+          expect(mergedDelete.payload.quote_block).toContain("Browser A comment saved earlier.");
+          expect(mergedDelete.payload.quote_block).toContain("Hand-edited inline note in Reply.");
+          expect(mergedDelete.payload.quote_block).not.toContain("Browser B edited comment.");
+        }
+      }
+    }
+
+    // (b) Targeted participant reply keeps the participant's quoted email instead of replacing with patch diff.
+    const targetedReplyDraft = {
+      id: "draft-ml-target",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      target_message_id: "<review-1@example.org>",
+      reply_to_addr: "alice@example.org",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["alice@example.org"],
+      cc: ["linux-mm@kvack.org"],
+      body_text: "On Thu, Alice wrote:\n> Please verify edge case.",
+      quote_block: "On Thu, Alice wrote:\n> Please verify edge case.",
+      manual_body: "Good point.",
+      closing_note: "",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+      updated_at: 420,
+    };
+
+    const mergedTargeted = buildMailingListInlineDraftSavePayload({
+      existing: targetedReplyDraft,
+      diff: ML_DIFF,
+      revision: "v2",
+      marginDrafts: [newDraft],
+      mutation: { kind: "upsert", draft: newDraft },
+    });
+    expect(mergedTargeted.skippedReason).toBeUndefined();
+    if (!mergedTargeted.skippedReason) {
+      expect(mergedTargeted.payload.target_message_id).toBe("<review-1@example.org>");
+      expect(mergedTargeted.payload.quote_block).toContain("On Thu, Alice wrote:");
+      expect(mergedTargeted.payload.quote_block).toContain("> Please verify edge case.");
+      expect(mergedTargeted.payload.quote_block).not.toContain("> diff --git a/src/tlb.rs");
+      expect(mergedTargeted.payload.quote_block).toContain("Browser B comment on len.");
+    }
+
+    // (c) Legacy Mailing List draft without structured section fields recovers manual_body and closing_note.
+    const legacyDraft = {
+      id: "draft-ml-legacy",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["author@example.org"],
+      cc: [],
+      body_text: "Legacy handwritten reply body.\n\n-- \nRegards, Reviewer",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+      updated_at: 430,
+    };
+
+    const mergedLegacy = buildMailingListInlineDraftSavePayload({
+      existing: legacyDraft,
+      diff: ML_DIFF,
+      revision: "v2",
+      marginDrafts: [newDraft],
+      mutation: { kind: "upsert", draft: newDraft },
+    });
+    expect(mergedLegacy.skippedReason).toBeUndefined();
+    if (!mergedLegacy.skippedReason) {
+      expect(mergedLegacy.payload.manual_body).toBe("Legacy handwritten reply body.");
+      expect(mergedLegacy.payload.closing_note).toBe("Regards, Reviewer");
+      expect(mergedLegacy.payload.body_text).toContain("Legacy handwritten reply body.");
+      expect(mergedLegacy.payload.body_text).toContain("Regards, Reviewer");
+      expect(mergedLegacy.payload.body_text).toContain("Browser B comment on len.");
+    }
+  });
+
+  it("reconciles draftQueue.latestSnapshot after Changes margin save without overwriting newer uncommitted edits (#79)", async () => {
+    resetDraftQueueForTests();
+    const itemId = "ml-queue-reconcile";
+    const initialReplyPayload = {
+      target_revision: "v2",
+      to: ["author@example.org"],
+      cc: [],
+      body_text: "Initial reply body",
+      quote_block: "> old quote",
+      manual_body: "Initial reply body",
+      closing_note: "",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+    };
+    const mergedChangesPayload = {
+      ...initialReplyPayload,
+      quote_block: "> old quote\n\nNew margin comment from Changes.",
+      body_text: "> old quote\n\nNew margin comment from Changes.\n\nInitial reply body",
+    };
+
+    // 1. Reply has an in-flight PUT when user leaves Reply -> Changes -> returns to Reply.
+    let releaseReplyPut!: () => void;
+    const replyPutGate = new Promise<void>((resolve) => {
+      releaseReplyPut = resolve;
+    });
+    const gen = recordDraftEdit(itemId, initialReplyPayload);
+    const replyOp = enqueueDraftOperation(itemId, async () => {
+      await replyPutGate;
+      markDraftSaved(itemId, gen);
+    });
+
+    // 2. Changes queues its merged margin save right behind Reply's in-flight PUT.
+    const changesOp = enqueueDraftOperation(itemId, async () => {
+      reconcileSavedDraftSnapshot(itemId, mergedChangesPayload);
+    });
+
+    // 3. Reply remounts and waits for queue idle before hydrating from latestSnapshot.
+    const idleWait = waitForDraftQueueIdle(itemId);
+    releaseReplyPut();
+    await Promise.all([replyOp, changesOp, idleWait]);
+
+    const afterReconcile = getQueuedDraftState(itemId);
+    expect(afterReconcile.latestSnapshot?.quote_block).toContain(
+      "New margin comment from Changes.",
+    );
+    expect(afterReconcile.hasUncommittedEdit).toBe(false);
+
+    // 4. Newer uncommitted edit must NEVER be overwritten by an out-of-band reconcile.
+    const newerEdit = {
+      ...mergedChangesPayload,
+      manual_body: "Newer uncommitted typing",
+    };
+    recordDraftEdit(itemId, newerEdit);
+    reconcileSavedDraftSnapshot(itemId, initialReplyPayload);
+    expect(getQueuedDraftState(itemId).latestSnapshot?.manual_body).toBe(
+      "Newer uncommitted typing",
+    );
+    resetDraftQueueForTests();
   });
 });

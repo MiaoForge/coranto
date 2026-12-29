@@ -112,12 +112,6 @@ export function recordDraftEdit(
   return st.generation;
 }
 
-export function nextDraftGeneration(itemId: string): number {
-  const st = getOrCreate(itemId);
-  st.generation += 1;
-  return st.generation;
-}
-
 /**
  * Marks a DELETE request as in-flight and explicitly records the current
  * editor snapshot so a DELETE failure rolls back to the actual pre-delete
@@ -147,6 +141,36 @@ export function clearQueueSnapshot(itemId: string): void {
     return;
   }
   st.latestSnapshot = null;
+}
+
+/**
+ * Updates the queued hydration snapshot after a serialized out-of-band save
+ * (such as a Changes margin mutation saved inside `enqueueDraftOperation`)
+ * without overwriting any newer uncommitted editor edits, pending debounced
+ * saves, or in-flight deletes.
+ */
+export function reconcileSavedDraftSnapshot(
+  itemId: string,
+  snapshot: SaveReplyDraftRequest,
+): void {
+  const st = stateByItem.get(itemId);
+  if (
+    !st ||
+    st.hasUncommittedEdit ||
+    st.deleteInFlight ||
+    st.pendingTimer !== null
+  ) {
+    return;
+  }
+  st.latestCleared = false;
+  st.lastDeleteError = null;
+  if (
+    st.latestSnapshot !== null ||
+    st.idleWaiterCount > 0 ||
+    st.inFlightCount > 0
+  ) {
+    st.latestSnapshot = snapshot;
+  }
 }
 
 /**
@@ -182,13 +206,6 @@ export function rollbackDraftDelete(
   st.latestCleared = false;
   st.lastDeleteError = errorMessage;
   return true;
-}
-
-export function clearDraftDeleteError(itemId: string): void {
-  const st = stateByItem.get(itemId);
-  if (st) {
-    st.lastDeleteError = null;
-  }
 }
 
 export function markDraftSaved(itemId: string, gen: number): boolean {

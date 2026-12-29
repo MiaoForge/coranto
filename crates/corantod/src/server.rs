@@ -156,6 +156,7 @@ pub struct AppState {
     pub github_review_submitter: GithubReviewSubmitter,
     pub mcp_server: Arc<McpServer>,
     pub agent_coordinator: Arc<AgentSessionCoordinator>,
+    pub ensemble_mcp: Arc<crate::ensemble_acp::EnsembleMcpRegistry>,
     pub ensemble_providers: EnsembleProviderRegistry,
     pub active_ensemble_runs: ActiveEnsembleRuns,
     pub ensemble_tasks: EnsembleTaskTracker,
@@ -278,6 +279,7 @@ pub struct DaemonHandle {
     sync: SyncManager,
     build_tasks: BuildTaskTracker,
     agent_coordinator: Arc<AgentSessionCoordinator>,
+    ensemble_mcp: Arc<crate::ensemble_acp::EnsembleMcpRegistry>,
     ensemble_tasks: EnsembleTaskTracker,
     server_task: JoinHandle<Result<(), std::io::Error>>,
     _db_lock: Option<DaemonDbLock>,
@@ -329,6 +331,10 @@ impl DaemonHandle {
 
     pub fn agent_coordinator(&self) -> &Arc<AgentSessionCoordinator> {
         &self.agent_coordinator
+    }
+
+    pub fn ensemble_mcp(&self) -> &Arc<crate::ensemble_acp::EnsembleMcpRegistry> {
+        &self.ensemble_mcp
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -495,8 +501,13 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let builds = build_registry();
     let build_tasks = BuildTaskTracker::new();
-    let (mcp_server, agent_coordinator) =
-        build_mcp_components(db.clone(), events.clone(), config.agent_transport_factory);
+    let ensemble_mcp = Arc::new(crate::ensemble_acp::EnsembleMcpRegistry::new());
+    let (mcp_server, agent_coordinator) = build_mcp_components(
+        db.clone(),
+        events.clone(),
+        config.agent_transport_factory,
+        Arc::clone(&ensemble_mcp),
+    );
     agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
 
     let state_dir = derive_state_dir(&db_path);
@@ -511,6 +522,9 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             worktrees.root().to_path_buf(),
             worktrees.leases().clone(),
             sandbox_config.clone(),
+            config.generic_acp_bin,
+            agent_coordinator.mcp_bridge(),
+            Arc::clone(&ensemble_mcp),
         )
     } else {
         config.ensemble_providers
@@ -549,6 +563,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         github_review_submitter,
         mcp_server,
         agent_coordinator: Arc::clone(&agent_coordinator),
+        ensemble_mcp: Arc::clone(&ensemble_mcp),
         ensemble_providers,
         active_ensemble_runs: ActiveEnsembleRuns::new(),
         ensemble_tasks: ensemble_tasks.clone(),
@@ -576,6 +591,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sync,
         build_tasks,
         agent_coordinator,
+        ensemble_mcp,
         ensemble_tasks,
         server_task,
         _db_lock: db_lock,
@@ -1057,6 +1073,9 @@ mod tests {
             handle.worktrees().root().to_path_buf(),
             handle.worktrees().leases().clone(),
             handle.sandbox_config().clone(),
+            None,
+            handle.agent_coordinator().mcp_bridge(),
+            Arc::new(crate::ensemble_acp::EnsembleMcpRegistry::new()),
         );
         assert_eq!(providers.len(), 4);
         for provider in &providers {

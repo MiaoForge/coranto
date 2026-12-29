@@ -220,6 +220,11 @@ impl EnsembleCoordinator {
             u32::try_from(clusters.iter().filter(|c| c.is_low_signal_noise).count())
                 .unwrap_or(u32::MAX);
 
+        let bounded_diff = crate::diff_budget::prepare_bounded_ensemble_diff(
+            &request.diff_text,
+            crate::diff_budget::MAX_DIFF_PROMPT_BYTES,
+        );
+
         EnsembleRunResultDto {
             run_id: request.run_id.clone(),
             item_id: request.item_id.clone(),
@@ -232,6 +237,7 @@ impl EnsembleCoordinator {
             single_provider_count,
             low_signal_noise_count,
             raw_finding_count,
+            diff_truncation: Some(bounded_diff.truncation),
         }
     }
 }

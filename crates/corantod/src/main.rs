@@ -84,6 +84,10 @@ struct CliArgs {
     #[arg(long, env = "CORANTO_GIT_BIN", default_value = "git")]
     git_bin: PathBuf,
 
+    /// Optional executable path or binary name for the `generic_acp` provider adapter.
+    #[arg(long, env = "CORANTO_GENERIC_ACP_BIN")]
+    generic_acp_bin: Option<PathBuf>,
+
     /// GitHub login(s) belonging to the local user for automatic `Authored` role detection.
     #[arg(
         long = "github-login",
@@ -139,6 +143,7 @@ async fn run() -> Result<(), DaemonError> {
         b4_bin: args.b4_bin,
         gh_bin: args.gh_bin,
         git_bin: args.git_bin,
+        generic_acp_bin: args.generic_acp_bin,
         github_logins: args.github_logins,
         mail_addresses: args.mail_addresses,
         pty_root: args.wt_root,

@@ -52,10 +52,10 @@ pub use domain::{AuditEventKind, FileLineRef, ItemRole, MailTrailer, ProtocolKin
 pub use ensemble::{
     CancelEnsembleRunResponse, EnsembleClusterDecisionKind, EnsembleClusterDecisionRequest,
     EnsembleClusterDecisionResponse, EnsembleClusterDto, EnsembleClusterKind,
-    EnsembleFindingCategory, EnsembleFindingDto, EnsembleFindingSeverity,
-    EnsembleProviderAttributionDto, EnsembleProviderOutcomeDto, EnsembleProviderStatus,
-    EnsembleRunListResponse, EnsembleRunRecordDto, EnsembleRunResultDto, EnsembleRunStatus,
-    EnsembleStance, EnsembleStanceGroupDto, StartEnsembleRunRequest,
+    EnsembleDiffTruncationDto, EnsembleFindingCategory, EnsembleFindingDto,
+    EnsembleFindingSeverity, EnsembleProviderAttributionDto, EnsembleProviderOutcomeDto,
+    EnsembleProviderStatus, EnsembleRunListResponse, EnsembleRunRecordDto, EnsembleRunResultDto,
+    EnsembleRunStatus, EnsembleStance, EnsembleStanceGroupDto, StartEnsembleRunRequest,
 };
 pub use env::{
     is_sensitive_env_key, is_sensitive_env_key_str, SCRUBBED_ENV_KEYS, SCRUBBED_ENV_PREFIXES,

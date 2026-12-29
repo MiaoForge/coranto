@@ -473,4 +473,35 @@ describe("EnsemblePanel", () => {
       document.querySelector('[data-cluster-kind="noise"]'),
     ).toBeInTheDocument();
   });
+
+  it("displays a partial-diff notice with byte counts and omitted files when truncated", () => {
+    const base = makePartialRunFixture();
+    const truncatedRun: EnsembleRunRecordDto = {
+      ...base,
+      result: {
+        ...base.result!,
+        diff_truncation: {
+          truncated: true,
+          included_bytes: 60_000,
+          total_bytes: 120_000,
+          omitted_file_count: 2,
+          omitted_files: ["mm/big_file.c", "kernel/sched/core.c"],
+        },
+      },
+    };
+
+    renderPanel({
+      itemId: "item-1",
+      revision: "v2",
+      runs: [truncatedRun],
+    });
+
+    const notice = screen.getByRole("status", { name: "部分 Diff 提示" });
+    expect(notice).toBeInTheDocument();
+    expect(notice.textContent).toContain("60,000");
+    expect(notice.textContent).toContain("120,000");
+    expect(notice.textContent).toContain("mm/big_file.c");
+    expect(notice.textContent).toContain("kernel/sched/core.c");
+    expect(notice.textContent).toContain("未覆盖全部改动");
+  });
 });

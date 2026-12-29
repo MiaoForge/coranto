@@ -27,6 +27,7 @@ fn binding() -> McpSessionBinding {
         revision: "v3".to_owned(),
         provider: AgentProviderChoice::Codex,
         worktree_path: None,
+        ensemble_scope: None,
     }
 }
 
@@ -421,6 +422,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
             worktree_path: None,
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
             prompt: "Review".to_owned(),
             started_at: 100,
             resource_guard: None,
@@ -442,6 +444,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
                 AgentContextAttachment::CurrentDiff,
                 AgentContextAttachment::WorktreeLogs,
             ],
+            context_contents: Vec::new(),
             prompt: "Review locking changes".to_owned(),
             started_at: 100,
             resource_guard: None,
@@ -461,6 +464,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
             worktree_path: Some(wt_dir.path().to_path_buf()),
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
             prompt: "Dup".to_owned(),
             started_at: 101,
             resource_guard: None,
@@ -492,6 +496,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
             worktree_path: Some(wt_dir.path().to_path_buf()),
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
             prompt: "Late".to_owned(),
             started_at: 102,
             resource_guard: None,
@@ -513,6 +518,7 @@ async fn coordinator_fails_closed_without_transport_factory() {
             worktree_path: Some(PathBuf::from("/tmp/fake-wt")),
             provider: AgentProviderChoice::Omp,
             contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
             prompt: "Run review".to_owned(),
             started_at: 100,
             resource_guard: None,
@@ -542,10 +548,12 @@ async fn translation_helper_wraps_72col_strips_wrapped_trailers_and_times_out_cl
         }])
     });
 
+    let wt_root = tempfile::tempdir().expect("wt root");
     let cancel = CancellationToken::new();
     let res = translate_draft(
         Some(&factory),
         "item-1",
+        wt_root.path(),
         None,
         &TranslateDraftRequest {
             target: TranslateTargetKind::MailingList72Col,
@@ -573,6 +581,7 @@ async fn translation_helper_wraps_72col_strips_wrapped_trailers_and_times_out_cl
     let timed_out = translate_draft_with_timeout(
         Some(&hanging_factory),
         "item-1",
+        wt_root.path(),
         None,
         &TranslateDraftRequest {
             target: TranslateTargetKind::GithubPrSummary,
@@ -595,6 +604,42 @@ async fn translation_helper_wraps_72col_strips_wrapped_trailers_and_times_out_cl
     // Sanity check wrapper preserves quotes.
     let wrapped = wrap_72_columns("> this is a quoted line");
     assert_eq!(wrapped, "> this is a quoted line");
+
+    // Regression (#89): long `>` quotes (> 72 cols) and repeated internal spaces
+    // on short lines must be preserved verbatim in both wrapper and fallback.
+    let long_quote = "> This quoted mailing list line is deliberately longer than seventy-two columns and must remain intact on a single line.";
+    let spaced_short = "foo    bar";
+    let long_prose = "This ordinary prose line is deliberately longer than seventy-two columns so it wraps cleanly across lines.";
+    let combined = format!("{long_quote}\n{spaced_short}\n{long_prose}");
+    let wrapped_combined = wrap_72_columns(&combined);
+    let wrapped_lines: Vec<&str> = wrapped_combined.lines().collect();
+    assert_eq!(wrapped_lines[0], long_quote);
+    assert_eq!(wrapped_lines[1], spaced_short);
+    assert!(wrapped_lines.len() >= 4);
+    for line in &wrapped_lines[2..] {
+        assert!(
+            line.chars().count() <= 72,
+            "prose line exceeded 72 cols: {line}"
+        );
+    }
+
+    let fallback_res = translate_draft(
+        None,
+        "item-1",
+        wt_root.path(),
+        None,
+        &TranslateDraftRequest {
+            target: TranslateTargetKind::MailingList72Col,
+            source_text: combined,
+            context_hint: None,
+            provider: Some(AgentProviderChoice::Codex),
+        },
+        &cancel,
+    )
+    .await
+    .expect("fallback translate ok");
+    assert!(fallback_res.used_fallback);
+    assert_eq!(fallback_res.suggested_text, wrapped_combined);
 }
 
 struct CapturingMockFactory {
@@ -660,6 +705,7 @@ async fn coordinator_mounts_authenticated_coranto_mcp_server_in_session_new() {
             worktree_path: Some(wt_dir.path().to_path_buf()),
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
             prompt: "Review".to_owned(),
             started_at: 100,
             resource_guard: None,
@@ -772,6 +818,7 @@ async fn coordinator_start_run_atomic_registration_and_bounded_retention() {
                 worktree_path: Some(tmp.path().to_path_buf()),
                 provider: AgentProviderChoice::Codex,
                 contexts: Vec::new(),
+                context_contents: Vec::new(),
                 prompt: "fast check".to_owned(),
                 started_at: i as i64,
                 resource_guard: None,
@@ -808,6 +855,7 @@ async fn coordinator_start_run_atomic_registration_and_bounded_retention() {
                 worktree_path: Some(tmp.path().to_path_buf()),
                 provider: AgentProviderChoice::Codex,
                 contexts: Vec::new(),
+                context_contents: Vec::new(),
                 prompt: "bounded retention".to_owned(),
                 started_at: i as i64,
                 resource_guard: None,
@@ -833,4 +881,318 @@ async fn coordinator_start_run_atomic_registration_and_bounded_retention() {
     );
 
     coord.shutdown().await;
+}
+
+#[test]
+fn bridge_echoes_request_id_on_non_2xx_and_suppresses_notifications() {
+    use coranto_mcp::{forward_json_rpc_http, parse_loopback_mcp_url};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+    let addr = listener.local_addr().expect("local addr");
+    let target = parse_loopback_mcp_url(&format!("http://{addr}/api/v1/mcp/rpc")).expect("target");
+
+    let server = thread::spawn(move || {
+        let statuses = [
+            (401, "unauthorized"),
+            (500, "internal boom"),
+            (401, "null-id"),
+            (500, "notify"),
+        ];
+        for (code, body) in statuses {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).expect("read req");
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = std::str::from_utf8(&req_buf[..pos]).expect("utf8 head");
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    if req_buf.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {code} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).expect("write resp");
+            sock.flush().expect("flush resp");
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+        }
+    });
+
+    // Integer id echoed verbatim.
+    let r1 = forward_json_rpc_http(
+        &target,
+        "tok",
+        r#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#,
+    )
+    .expect("ok")
+    .expect("frame");
+    let v1: Value = serde_json::from_str(&r1).expect("json");
+    assert_eq!(v1["id"], json!(42));
+    assert!(v1["error"]["message"].as_str().unwrap().contains("401"));
+
+    // String id echoed verbatim.
+    let r2 = forward_json_rpc_http(
+        &target,
+        "tok",
+        r#"{"jsonrpc":"2.0","id":"req-xyz","method":"tools/call"}"#,
+    )
+    .expect("ok")
+    .expect("frame");
+    let v2: Value = serde_json::from_str(&r2).expect("json");
+    assert_eq!(v2["id"], json!("req-xyz"));
+    assert!(v2["error"]["message"].as_str().unwrap().contains("500"));
+
+    // Explicit `id: null` still emits an error response with `id: null`.
+    let r3 = forward_json_rpc_http(
+        &target,
+        "tok",
+        r#"{"jsonrpc":"2.0","id":null,"method":"initialize"}"#,
+    )
+    .expect("ok")
+    .expect("frame");
+    let v3: Value = serde_json::from_str(&r3).expect("json");
+    assert_eq!(v3["id"], Value::Null);
+
+    // Notification (no `id` key) must NOT emit a response frame on stdout.
+    let r4 = forward_json_rpc_http(
+        &target,
+        "tok",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+    )
+    .expect("ok");
+    assert!(
+        r4.is_none(),
+        "notification must not emit error frame: {r4:?}"
+    );
+
+    server.join().expect("server thread");
+}
+
+#[tokio::test]
+async fn ensemble_mcp_tool_isolation_and_generic_acp_validation() {
+    use coranto_mcp::{
+        validate_provider_for_binding, McpEnsembleScope, TOOL_EMIT_ENSEMBLE_FINDING,
+    };
+
+    assert_eq!(
+        validate_provider_for_binding("generic_acp", AgentProviderChoice::Ensemble).expect("ok"),
+        "generic_acp"
+    );
+
+    let sink = Arc::new(InMemoryMcpSink::new());
+    let server = McpServer::new(sink.clone());
+
+    let individual = binding();
+    let ensemble_generic = McpSessionBinding {
+        session_id: "sess-ens-1".to_owned(),
+        item_id: "item-riscv-1".to_owned(),
+        revision: "v3".to_owned(),
+        provider: AgentProviderChoice::Ensemble,
+        worktree_path: None,
+        ensemble_scope: Some(McpEnsembleScope {
+            run_id: "ens-99".to_owned(),
+            provider: "generic_acp".to_owned(),
+        }),
+    };
+
+    // `tools/list` exposes strictly scoped tools.
+    let ens_tools = server
+        .handle_rpc(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &ensemble_generic,
+        )
+        .await
+        .expect("list");
+    let names: Vec<&str> = ens_tools["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, vec![TOOL_EMIT_ENSEMBLE_FINDING]);
+
+    let valid_finding = json!({
+        "item_id": "item-riscv-1",
+        "revision": "v3",
+        "id": "f-1",
+        "file_path": "arch/riscv/mm/tlbflush.c",
+        "hunk_index": 1,
+        "start_line": 42,
+        "end_line": 45,
+        "category": "concurrency",
+        "severity": "high",
+        "stance": "defect",
+        "title": "Missing irqsave",
+        "rationale": "IRQ reentry can deadlock while holding the lock.",
+        "evidence_snippet": "raw_spin_lock(&lock);",
+        "evidence_symbol": "flush_tlb_mm",
+        "provider": "generic_acp"
+    });
+
+    // Individual sessions cannot call `emit_ensemble_finding`.
+    let denied_ind = server
+        .handle_rpc(
+            tool_call(2, TOOL_EMIT_ENSEMBLE_FINDING, valid_finding.clone()),
+            &individual,
+        )
+        .await
+        .expect("resp");
+    assert_eq!(denied_ind["error"]["code"], -32602);
+
+    // Ensemble sessions cannot pollute `emit_review_comment` or `report_build_result`.
+    let denied_comment = server
+        .handle_rpc(
+            tool_call(3, TOOL_EMIT_REVIEW_COMMENT, valid_review_args()),
+            &ensemble_generic,
+        )
+        .await
+        .expect("resp");
+    assert_eq!(denied_comment["error"]["code"], -32602);
+
+    // Spoofing another provider inside ensemble scope fails closed.
+    let mut spoof = valid_finding.clone();
+    spoof["provider"] = json!("codex");
+    let denied_spoof = server
+        .handle_rpc(
+            tool_call(4, TOOL_EMIT_ENSEMBLE_FINDING, spoof),
+            &ensemble_generic,
+        )
+        .await
+        .expect("resp");
+    assert_eq!(denied_spoof["error"]["code"], -32602);
+
+    // Gate 2 trailer rejection inside `emit_ensemble_finding`.
+    let mut bad_trailer = valid_finding.clone();
+    bad_trailer["rationale"] = json!("Looks fine\nSigned-off-by: Bot <b@e>");
+    let denied_trailer = server
+        .handle_rpc(
+            tool_call(5, TOOL_EMIT_ENSEMBLE_FINDING, bad_trailer),
+            &ensemble_generic,
+        )
+        .await
+        .expect("resp");
+    assert_eq!(denied_trailer["error"]["code"], -32602);
+
+    // Valid finding emitted by `generic_acp` succeeds without touching individual comments.
+    let ok = server
+        .handle_rpc(
+            tool_call(6, TOOL_EMIT_ENSEMBLE_FINDING, valid_finding),
+            &ensemble_generic,
+        )
+        .await
+        .expect("resp");
+    assert!(ok.get("error").is_none(), "unexpected error: {ok}");
+    assert_eq!(sink.ensemble_findings().len(), 1);
+    assert_eq!(sink.ensemble_findings()[0].run_id, "ens-99");
+    assert_eq!(sink.ensemble_findings()[0].provider, "generic_acp");
+    assert!(sink.comments().is_empty());
+    assert!(sink.build_notes().is_empty());
+}
+
+#[test]
+fn compose_agent_prompt_embeds_bounded_contexts_and_unavailable_notes() {
+    use coranto_mcp::{
+        compose_agent_prompt_with_contexts, MountedContextSection, MAX_MOUNTED_CONTEXT_BYTES,
+    };
+
+    let big_diff = format!(
+        "diff --git a/src/lib.rs b/src/lib.rs\n{}",
+        "+line\n".repeat(7000)
+    );
+    let prompt = compose_agent_prompt_with_contexts(
+        "item-1",
+        "v2",
+        AgentProviderChoice::Codex,
+        &[
+            AgentContextAttachment::CurrentDiff,
+            AgentContextAttachment::WorktreeLogs,
+        ],
+        &[
+            MountedContextSection {
+                attachment: AgentContextAttachment::CurrentDiff,
+                content: Some(big_diff.clone()),
+                note: None,
+                truncated: true,
+                total_bytes: big_diff.len(),
+            },
+            MountedContextSection {
+                attachment: AgentContextAttachment::WorktreeLogs,
+                content: None,
+                note: Some("no build logs recorded".to_owned()),
+                truncated: false,
+                total_bytes: 0,
+            },
+        ],
+        "Check locking",
+    );
+
+    assert!(prompt.contains("diff --git a/src/lib.rs b/src/lib.rs"));
+    assert!(prompt.contains("[truncated: included "));
+    assert!(prompt.contains("(unavailable: no build logs recorded)"));
+    assert!(prompt.len() < MAX_MOUNTED_CONTEXT_BYTES + 2048);
+}
+
+#[tokio::test]
+async fn translate_without_worktree_stays_inside_wt_root_and_cleans_up() {
+    let wt_root = tempfile::tempdir().expect("wt root");
+    let canon_root = std::fs::canonicalize(wt_root.path()).expect("canon root");
+    let factory = Arc::new(CapturingMockFactory {
+        handles: Mutex::new(Vec::new()),
+    });
+
+    let cancel = CancellationToken::new();
+    let _res = translate_draft(
+        Some(factory.as_ref()),
+        "item-tr",
+        wt_root.path(),
+        None,
+        &TranslateDraftRequest {
+            target: TranslateTargetKind::GithubPrSummary,
+            source_text: "修复空指针问题".to_owned(),
+            context_hint: None,
+            provider: Some(AgentProviderChoice::Codex),
+        },
+        &cancel,
+    )
+    .await
+    .expect("translate ok");
+
+    let handles = factory.handles.lock().unwrap();
+    let session_new = handles[0]
+        .recorded_frames()
+        .into_iter()
+        .find(|f| f.get("method").and_then(Value::as_str) == Some("session/new"))
+        .expect("session/new frame");
+    let cwd = session_new["params"]["cwd"].as_str().expect("cwd string");
+    let cwd_path = PathBuf::from(cwd);
+    assert!(
+        cwd_path.starts_with(&canon_root) && cwd_path != canon_root,
+        "expected ephemeral translation cwd `{cwd}` strictly inside `{}`",
+        canon_root.display()
+    );
+    assert!(
+        !cwd_path.exists(),
+        "ephemeral translation dir `{cwd}` must be cleaned up by RAII drop guard"
+    );
 }

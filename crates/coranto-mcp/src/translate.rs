@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use coranto_acp::{AcpClient, SessionNewParams, SessionPromptParams};
+use coranto_acp::{AcpClient, SessionNewParams, SessionPromptParams, WorktreeIsolation};
 use coranto_core::{
     AcpSessionEvent, AgentProviderChoice, TranslateDraftRequest, TranslateDraftResponse,
     TranslateTargetKind,
@@ -121,22 +121,41 @@ async fn run_translation_prompt(
     Ok(collected)
 }
 
-fn create_isolated_temp_dir() -> Result<tempfile::TempDir, std::io::Error> {
+fn create_isolated_temp_dir_in(
+    wt_root: &Path,
+) -> Result<(tempfile::TempDir, WorktreeIsolation), std::io::Error> {
+    std::fs::create_dir_all(wt_root)?;
     let dir = tempfile::Builder::new()
-        .prefix("coranto-translate-")
-        .tempdir()?;
+        .prefix(".coranto-translate-")
+        .tempdir_in(wt_root)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
     }
-    Ok(dir)
+    let meta = std::fs::symlink_metadata(dir.path())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "ephemeral translation workspace must be a non-symlink directory",
+        ));
+    }
+    let isolation = WorktreeIsolation::new(wt_root, dir.path()).map_err(|err| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, err.to_string())
+    })?;
+    Ok((dir, isolation))
 }
 
 /// High-level controlled translation entry point using [`DEFAULT_TRANSLATION_TIMEOUT`].
+///
+/// When `worktree_path` is `None`, allocates an ephemeral non-symlink working
+/// directory strictly inside `wt_root` (validated via [`WorktreeIsolation`])
+/// and deletes it deterministically via RAII drop guard on completion, error,
+/// timeout, or cancellation.
 pub async fn translate_draft(
     transport_factory: Option<&dyn AgentTransportFactory>,
     item_id: &str,
+    wt_root: &Path,
     worktree_path: Option<&Path>,
     req: &TranslateDraftRequest,
     cancel: &CancellationToken,
@@ -144,6 +163,7 @@ pub async fn translate_draft(
     translate_draft_with_timeout(
         transport_factory,
         item_id,
+        wt_root,
         worktree_path,
         req,
         cancel,
@@ -156,10 +176,12 @@ pub async fn translate_draft(
 ///
 /// Always returns a non-destructive suggestion that gracefully falls back to the
 /// caller's sanitized original text when no provider is available, the provider
-/// fails, or the timeout expires. Never passes unscoped `"."` as `cwd`.
+/// fails, or the timeout expires. Never passes unscoped `"."` or `/tmp` outside
+/// `wt_root` as `cwd`.
 pub async fn translate_draft_with_timeout(
     transport_factory: Option<&dyn AgentTransportFactory>,
     item_id: &str,
+    wt_root: &Path,
     worktree_path: Option<&Path>,
     req: &TranslateDraftRequest,
     cancel: &CancellationToken,
@@ -202,9 +224,9 @@ pub async fn translate_draft_with_timeout(
         ));
     };
 
-    let isolated_temp = if worktree_path.is_none() {
-        match create_isolated_temp_dir() {
-            Ok(dir) => Some(dir),
+    let (isolated_temp, ephemeral_isolation) = if worktree_path.is_none() {
+        match create_isolated_temp_dir_in(wt_root) {
+            Ok((dir, iso)) => (Some(dir), Some(iso)),
             Err(err) => {
                 return Ok(fallback(format!(
                     "Failed to allocate isolated translation workspace ({err}); kept original draft."
@@ -212,10 +234,14 @@ pub async fn translate_draft_with_timeout(
             }
         }
     } else {
-        None
+        (None, None)
     };
 
-    let effective_cwd_path = worktree_path.or_else(|| isolated_temp.as_ref().map(|d| d.path()));
+    let effective_cwd_path = worktree_path.or_else(|| {
+        ephemeral_isolation
+            .as_ref()
+            .map(WorktreeIsolation::worktree_path)
+    });
     let Some(cwd_path) = effective_cwd_path else {
         return Ok(fallback(
             "No isolated workspace available for translation; kept original draft.".to_owned(),

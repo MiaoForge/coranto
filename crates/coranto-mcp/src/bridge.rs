@@ -124,8 +124,22 @@ fn resolve_loopback_addr(target: &LoopbackMcpTarget) -> Result<SocketAddr, McpEr
     })
 }
 
+/// Extracts whether a JSON-RPC payload contains an `id` member and returns its
+/// exact JSON value. Notifications (objects without an `id` member) return
+/// `(false, Null)` so HTTP errors do not emit bogus response frames on stdout.
+fn extract_json_rpc_id(json_line: &str) -> (bool, serde_json::Value) {
+    match serde_json::from_str::<serde_json::Value>(json_line) {
+        Ok(serde_json::Value::Object(map)) => match map.get("id") {
+            Some(id) => (true, id.clone()),
+            None => (false, serde_json::Value::Null),
+        },
+        _ => (true, serde_json::Value::Null),
+    }
+}
+
 /// Forwards a single JSON-RPC 2.0 request line over loopback HTTP POST with
-/// `Authorization: Bearer <token>`. Returns `None` on HTTP `204 No Content`.
+/// `Authorization: Bearer <token>`. Returns `None` on HTTP `204 No Content`
+/// or when a notification (no `id` member) receives a non-2xx HTTP status.
 pub fn forward_json_rpc_http(
     target: &LoopbackMcpTarget,
     bearer_token: &str,
@@ -190,9 +204,13 @@ pub fn forward_json_rpc_http(
     };
 
     if !(200..300).contains(&status_code) {
+        let (has_id, req_id) = extract_json_rpc_id(json_line);
+        if !has_id {
+            return Ok(None);
+        }
         let err_frame = serde_json::json!({
             "jsonrpc": "2.0",
-            "id": serde_json::Value::Null,
+            "id": req_id,
             "error": {
                 "code": -32000,
                 "message": format!("MCP RPC HTTP {status_code}: {}", decoded_body.trim()),

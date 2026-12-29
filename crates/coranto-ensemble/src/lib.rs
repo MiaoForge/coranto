@@ -10,6 +10,7 @@ pub mod adjudication;
 pub mod audit;
 pub mod clustering;
 pub mod coordinator;
+pub mod diff_budget;
 pub mod error;
 pub mod normalize;
 pub mod provider;
@@ -27,6 +28,10 @@ pub use clustering::{
     cluster_findings, cluster_findings_with_distance, FindingCluster, DEFAULT_PROXIMITY_LINES,
 };
 pub use coordinator::{EnsembleCoordinator, EnsembleReviewRequest};
+pub use diff_budget::{
+    prepare_bounded_ensemble_diff, BoundedEnsembleDiff, MAX_DIFF_PROMPT_BYTES,
+    MAX_OMITTED_FILE_PATHS,
+};
 pub use error::{EnsembleError, EnsembleProviderError};
 pub use normalize::{
     has_concrete_evidence, is_evidence_free_style, normalize_category, normalize_finding,

@@ -1063,3 +1063,192 @@ async fn startup_reconciles_interrupted_running_ensemble_runs() {
 
     handle2.shutdown().await.expect("shutdown 2");
 }
+
+#[tokio::test]
+async fn pr_revision_availability_aligns_and_rejects_missing_stored_diff() {
+    use coranto_db::store::upsert_pr_diff_tx;
+    use coranto_db::PrDiffRecord;
+
+    let (dir, handle) = start_daemon(vec![Arc::new(MockProvider {
+        name: "codex",
+        delay: Duration::from_millis(0),
+        timeout: None,
+        findings: Vec::new(),
+    })])
+    .await;
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = authenticate(addr, handle.bootstrap_secret()).await;
+
+    // Seed a commit-history-only SHA (no pr_diffs row, not pr_record.head_sha).
+    let mut tx = handle.db().begin().await.expect("begin");
+    sqlx::query(
+        r#"
+        INSERT INTO pr_commits (item_id, commit_sha, position, author_name, message_headline, committed_at)
+        VALUES ('item-pr-1', 'commitonly111', 0, 'Bob', 'intermediate commit', 101)
+        "#,
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("insert pr_commit");
+    tx.commit().await.expect("commit");
+
+    // Commit-only SHA must be rejected by ensemble review (matching individual review).
+    let commit_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr-1/ensemble/run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(r#"{"providers":["codex"],"revision":"commitonly111"}"#),
+    )
+    .await;
+    assert_eq!(commit_resp.status, 404, "{}", commit_resp.body);
+
+    // PR head_sha without a stored diff row must also be rejected instead of
+    // launching with empty diff text.
+    let no_diff_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr-1/ensemble/run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(r#"{"providers":["codex"],"revision":"abc1234"}"#),
+    )
+    .await;
+    assert_eq!(no_diff_resp.status, 404, "{}", no_diff_resp.body);
+    assert!(no_diff_resp.body.contains("no stored diff"));
+
+    // Once a non-empty diff is stored for `abc1234`, ensemble accepts the run.
+    let mut tx2 = handle.db().begin().await.expect("begin 2");
+    upsert_pr_diff_tx(
+        &mut tx2,
+        &PrDiffRecord {
+            item_id: "item-pr-1".to_owned(),
+            head_sha: "abc1234".to_owned(),
+            base_ref: "main".to_owned(),
+            base_sha: "base000".to_owned(),
+            raw_diff: "diff --git a/a.c b/a.c\n@@ -1,1 +1,1 @@\n+int x = 1;\n".to_owned(),
+            updated_at: 102,
+        },
+    )
+    .await
+    .expect("upsert pr diff");
+    tx2.commit().await.expect("commit 2");
+
+    let ok_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr-1/ensemble/run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(r#"{"providers":["codex"],"revision":"abc1234"}"#),
+    )
+    .await;
+    assert_eq!(ok_resp.status, 202, "{}", ok_resp.body);
+    let _ = dir;
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn ensemble_mcp_rpc_scopes_findings_and_accepts_generic_acp_without_polluting_suggestions() {
+    let (_dir, handle) = start_daemon(Vec::new()).await;
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = authenticate(addr, handle.bootstrap_secret()).await;
+
+    let (token, guard) = handle
+        .ensemble_mcp()
+        .register_session(
+            "ens-rpc-1",
+            "item-1",
+            "v2",
+            coranto_core::ProviderKind::GenericAcp,
+            handle.worktrees().root().join("wt-ens-rpc"),
+        )
+        .expect("register ensemble mcp");
+
+    let call_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "emit_ensemble_finding",
+            "arguments": {
+                "item_id": "item-1",
+                "revision": "v2",
+                "id": "f-gen-1",
+                "file_path": "mm/tlb.c",
+                "hunk_index": 0,
+                "start_line": 10,
+                "end_line": 12,
+                "category": "correctness",
+                "severity": "high",
+                "stance": "defect",
+                "title": "Generic ACP finding",
+                "rationale": "Emitted via authenticated loopback MCP.",
+                "provider": "generic_acp"
+            }
+        }
+    })
+    .to_string();
+
+    let auth_header = format!("Bearer {token}");
+    let rpc_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/mcp/rpc",
+        &[("Authorization", &auth_header)],
+        Some(&call_body),
+    )
+    .await;
+    assert_eq!(rpc_resp.status, 200, "{}", rpc_resp.body);
+    let rpc_json: serde_json::Value = serde_json::from_str(&rpc_resp.body).expect("json");
+    assert!(
+        rpc_json.get("error").is_none(),
+        "unexpected error: {rpc_json}"
+    );
+
+    // Individual agent suggestions must NOT be polluted by ensemble MCP findings.
+    let sug_resp = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/item-1/agent/suggestions?revision=v2",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(sug_resp.status, 200, "{}", sug_resp.body);
+    let sug_json: serde_json::Value = serde_json::from_str(&sug_resp.body).expect("json");
+    assert_eq!(sug_json["comments"].as_array().expect("comments").len(), 0);
+
+    let collected = guard.finish();
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].provider, "generic_acp");
+
+    // Token must be revoked immediately after `finish()`.
+    let late_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/mcp/rpc",
+        &[("Authorization", &auth_header)],
+        Some(&call_body),
+    )
+    .await;
+    assert_eq!(late_resp.status, 401, "{}", late_resp.body);
+
+    handle.shutdown().await.expect("shutdown");
+}

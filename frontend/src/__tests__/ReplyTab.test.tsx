@@ -23,6 +23,7 @@ import {
   buildMailingListQuoteBlock,
   buildMailingListReplyBody,
   findDefaultMlRootMessage,
+  migratePrInlineComments,
   splitPersistedMlSections,
   syncPrInlineComments,
   wrap72,
@@ -329,6 +330,13 @@ describe("replyComposer pure helpers", () => {
     expect(wrap72("[...]")).toBe("[...]");
     expect(wrap72("Reviewed-by: Very Long Reviewer Name <very.long.email@example.org>")).toBe(
       "Reviewed-by: Very Long Reviewer Name <very.long.email@example.org>",
+    );
+
+    // Issue #89: long `>` quotes (> 72 cols) and repeated internal spaces on
+    // short lines stay intact alongside ordinary wrapped prose.
+    const longQuote = `> ${long}`;
+    expect(wrap72(`${longQuote}\nfoo    bar\n${long}`)).toBe(
+      `${longQuote}\nfoo    bar\n${wrapped}`,
     );
   });
 
@@ -795,7 +803,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
           },
           errors: [],
           warnings: [],
-          read_only_notice: "只读演练（Dry-Run）：校验快照已写入 SQLite audit_log，不会向外部发送任何邮件。",
+          read_only_notice: "Dry-run preview only; no email or GitHub review was sent.",
         });
       }
       if (url === "/api/v1/items/ml-reply-1") {
@@ -858,6 +866,9 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     const previewPanel = await screen.findByLabelText("Dry-Run 校验预览");
     expect(previewPanel).toHaveTextContent("校验通过（只读演练）");
     expect(previewPanel).toHaveTextContent("audit_log #12");
+    // Issue #118: UI renders frontend-owned localized notice instead of daemon prose verbatim.
+    expect(previewPanel).toHaveTextContent("不会向外部发送任何邮件");
+    expect(previewPanel).not.toHaveTextContent("Dry-run preview only; no email or GitHub review was sent.");
 
     // Editing payload immediately hides stale Dry-Run badge.
     await user.type(bodyArea, " Extra edit.");
@@ -2339,6 +2350,229 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       expect(storedDraft?.dismissed_inline_ids).toEqual([]);
       expect(storedDraft?.inline_comments).toHaveLength(1);
       expect(storedDraft?.inline_comments[0]?.body).toBe("@bob ");
+    });
+    view.unmount();
+  });
+
+  it("remaps uniquely shifted PR inline comments and flags uncertain locations on head migration", () => {
+    const newDiff: ItemDiffResponse = {
+      item_id: "pr-mig",
+      protocol: "github_pr",
+      revision: "new-sha",
+      available_revisions: ["old-sha", "new-sha"],
+      total_additions: 4,
+      total_deletions: 0,
+      viewed_count: 0,
+      files: [
+        {
+          old_path: "src/app.rs",
+          new_path: "src/app.rs",
+          display_path: "src/app.rs",
+          status: "modified",
+          additions: 4,
+          deletions: 0,
+          viewed: false,
+          hunks: [
+            {
+              header: "@@ -10,4 +10,5 @@",
+              old_start: 10,
+              old_lines: 4,
+              new_start: 10,
+              new_lines: 5,
+              lines: [
+                { kind: "context", old_line: 10, new_line: 10, content: "let unique_anchor = 42;", no_newline_at_eof: false },
+                { kind: "context", old_line: 11, new_line: 11, content: "let dup = true;", no_newline_at_eof: false },
+                { kind: "addition", new_line: 12, content: "let changed_code = 99;", no_newline_at_eof: false },
+                { kind: "context", old_line: 12, new_line: 13, content: "let dup = true;", no_newline_at_eof: false },
+                { kind: "addition", new_line: 14, content: "let shifted_line = 7;", no_newline_at_eof: false },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const result = migratePrInlineComments({
+      newDiff,
+      comments: [
+        {
+          id: "c-unchanged",
+          file_path: "src/app.rs",
+          diff_side: "RIGHT",
+          start_line: 10,
+          body: "Unchanged comment",
+          code_context: "let unique_anchor = 42;",
+        },
+        {
+          id: "c-shifted",
+          file_path: "src/app.rs",
+          diff_side: "RIGHT",
+          start_line: 120,
+          body: "Shifted comment",
+          code_context: "let shifted_line = 7;",
+        },
+        {
+          id: "c-changed",
+          file_path: "src/app.rs",
+          diff_side: "RIGHT",
+          start_line: 12,
+          body: "Changed code comment",
+          code_context: "let old_code = 1;",
+        },
+        {
+          id: "c-ambiguous",
+          file_path: "src/app.rs",
+          diff_side: "RIGHT",
+          start_line: 99,
+          body: "Ambiguous comment",
+          code_context: "let dup = true;",
+        },
+        {
+          id: "c-removed-file",
+          file_path: "src/deleted.rs",
+          diff_side: "RIGHT",
+          start_line: 5,
+          body: "Deleted file comment",
+          code_context: "fn gone() {}",
+        },
+      ],
+    });
+
+    expect(result.comments.find((c) => c.id === "c-unchanged")?.start_line).toBe(10);
+    expect(result.uncertainById["c-unchanged"]).toBeUndefined();
+
+    expect(result.comments.find((c) => c.id === "c-shifted")?.start_line).toBe(14);
+    expect(result.relocatedById["c-shifted"]?.reason).toBe("remapped");
+    expect(result.uncertainById["c-shifted"]).toBeUndefined();
+
+    expect(result.comments.find((c) => c.id === "c-changed")?.body).toBe("Changed code comment");
+    expect(result.uncertainById["c-changed"]?.reason).toBe("content_changed");
+
+    expect(result.comments.find((c) => c.id === "c-ambiguous")?.body).toBe("Ambiguous comment");
+    expect(result.uncertainById["c-ambiguous"]?.reason).toBe("ambiguous_match");
+
+    expect(result.comments.find((c) => c.id === "c-removed-file")?.body).toBe("Deleted file comment");
+    expect(result.uncertainById["c-removed-file"]?.reason).toBe("file_missing");
+  });
+
+  it("blocks Dry-Run after migrating a PR draft with uncertain locations until reviewer confirms", async () => {
+    const user = userEvent.setup();
+    const staleDraft: ReplyDraftDto = {
+      id: "reply-draft:pr-reply-1",
+      item_id: "pr-reply-1",
+      protocol: "github_pr",
+      target_revision: "oldsha-head",
+      to: [],
+      cc: [],
+      review_decision: "approve",
+      body_text: "Approved on old head",
+      inline_comments: [
+        {
+          id: "c-shifted",
+          file_path: "src/reply.ts",
+          diff_side: "RIGHT",
+          start_line: 120,
+          body: "Check shifted helper.",
+          origin: "manual",
+          code_context: "export function guardEmpty() {}",
+        },
+        {
+          id: "c-uncertain",
+          file_path: "src/removed.ts",
+          diff_side: "RIGHT",
+          start_line: 15,
+          body: "Do not lose this comment text.",
+          origin: "manual",
+          code_context: "const removed = true;",
+        },
+      ],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+      updated_at: 400,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-mig", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-reply-1/discussion") {
+        return jsonResponse({ item_id: "pr-reply-1", protocol: "github_pr", messages: [] });
+      }
+      if (url.startsWith("/api/v1/items/pr-reply-1/diff")) {
+        return jsonResponse({
+          item_id: "pr-reply-1",
+          protocol: "github_pr",
+          revision: "abcdef1234567",
+          available_revisions: ["abcdef1234567"],
+          total_additions: 1,
+          total_deletions: 0,
+          viewed_count: 0,
+          files: [
+            {
+              old_path: "src/reply.ts",
+              new_path: "src/reply.ts",
+              display_path: "src/reply.ts",
+              status: "modified",
+              additions: 1,
+              deletions: 0,
+              viewed: false,
+              hunks: [
+                {
+                  header: "@@ -149,1 +149,2 @@",
+                  old_start: 149,
+                  old_lines: 1,
+                  new_start: 149,
+                  new_lines: 2,
+                  lines: [
+                    { kind: "addition", new_line: 150, content: "export function guardEmpty() {}", no_newline_at_eof: false },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/items/pr-reply-1/draft" && method === "GET") {
+        return jsonResponse({ draft: staleDraft });
+      }
+      if (url === "/api/v1/items/pr-reply-1/draft" && method === "PUT") {
+        const body = decodeSaveRequestBody(init?.body);
+        return jsonResponse({ draft: { ...staleDraft, ...body, updated_at: 600 }, audit_id: 9 });
+      }
+      if (url === "/api/v1/items/pr-reply-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const view = renderApp();
+    await screen.findByRole("button", { name: "迁移并重置审核决定" });
+    await user.click(screen.getByRole("button", { name: "迁移并重置审核决定" }));
+
+    // Shifted comment remapped 120 -> 150 with notice badge.
+    expect(await screen.findByText("src/reply.ts:150 (RIGHT)")).toBeInTheDocument();
+    expect(screen.getByText("已重映射")).toBeInTheDocument();
+
+    // Missing file comment preserves body, flags uncertain location, and blocks Dry-Run.
+    expect(screen.getByLabelText("行内评论 src/removed.ts:15 (RIGHT)")).toHaveValue(
+      "Do not lose this comment text.",
+    );
+    expect(screen.getByText("位置待确认")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dry-Run 校验与预览" })).toBeDisabled();
+
+    // Confirming the uncertain location unblocks Dry-Run.
+    await user.click(screen.getByRole("button", { name: "确认位置无误 src/removed.ts:15 (RIGHT)" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Dry-Run 校验与预览" })).toBeEnabled();
     });
     view.unmount();
   });
