@@ -625,6 +625,40 @@ pub struct ResumeOutboundMailRequest {
     pub options: PreSendValidationOptionsDto,
 }
 
+/// Request body for `POST /api/v1/outbound/mail/deliveries/:delivery_id/resume/preflight`.
+///
+/// When `payload` is omitted, the daemon recovers the original full
+/// `mailing_list_series` payload from its matching `dry_run_snapshot` row in
+/// `audit_log` so partial-failure resume works across browser reloads and
+/// daemon restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResumeOutboundMailPreflightRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub payload: Option<OutboundPayloadDto>,
+    #[serde(default)]
+    pub options: PreSendValidationOptionsDto,
+}
+
+/// Response body for `POST /api/v1/outbound/mail/deliveries/:delivery_id/resume/preflight`.
+///
+/// Exposes the exact original payload matching the `partial_failure` delivery
+/// and the daemon-computed reduced unsent-subset payload whose SHA-256 must be
+/// approved with a fresh single-use `approval_token` before resuming.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResumeOutboundMailPreflightResponse {
+    pub delivery_id: String,
+    pub transport: OutboundMailTransport,
+    pub original_payload: OutboundPayloadDto,
+    pub unsent_payload: OutboundPayloadDto,
+    pub ok: bool,
+    pub payload_sha256: String,
+    #[ts(type = "number")]
+    pub dry_run_audit_id: i64,
+    pub errors: Vec<PreSendIssueDto>,
+    pub warnings: Vec<PreSendIssueDto>,
+}
+
 /// Response body for `POST /api/v1/outbound/mail/send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SendOutboundMailResponse {

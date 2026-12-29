@@ -27,6 +27,7 @@ import type {
   FrontendLogEventResponse,
   GetReplyDraftResponse,
   GithubRepoSearchResponse,
+  GithubReviewSubmissionDto,
   EnsembleClusterDecisionRequest,
   EnsembleClusterDecisionResponse,
   EnsembleRunListResponse,
@@ -36,18 +37,28 @@ import type {
   InboxView,
   InspectLocalRepoRequest,
   InspectLocalRepoResponse,
+  IssueApprovalTokenRequest,
+  IssueApprovalTokenResponse,
   ItemDetailResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
   LogListResponse,
+  OutboundMailDeliveryDto,
   PinnedRepoTilesResponse,
+  PreSendCheckRequest,
+  PreSendCheckResponse,
   PrepareWorktreeRequest,
   RangeDiffResponse,
   RepositoryDto,
+  ResumeOutboundMailPreflightRequest,
+  ResumeOutboundMailPreflightResponse,
+  ResumeOutboundMailRequest,
   SaveCoverLetterRequest,
   SaveCoverLetterResponse,
   SaveReplyDraftRequest,
   SaveReplyDraftResponse,
+  SendOutboundMailRequest,
+  SendOutboundMailResponse,
   SeriesCheckpatchRequest,
   SeriesCheckpatchResponse,
   SeriesMaintainersRequest,
@@ -64,6 +75,8 @@ import type {
   StartBuildRequest,
   StartEnsembleRunRequest,
   StateExportDto,
+  SubmitGithubPrReviewRequest,
+  SubmitGithubPrReviewResponse,
   SubscriptionDto,
   SyncRunResultDto,
   TranslateDraftRequest,
@@ -100,21 +113,27 @@ import {
   decodeFrontendLogEventResponse,
   decodeGetReplyDraftResponse,
   decodeGithubRepoSearchResponse,
+  decodeGithubReviewSubmissionList,
   decodeEnsembleClusterDecisionResponse,
   decodeEnsembleRunListResponse,
   decodeEnsembleRunRecord,
   decodeInboxListResponse,
   decodeInspectLocalRepoResponse,
+  decodeIssueApprovalTokenResponse,
   decodeItemDetailResponse,
   decodeItemDiffResponse,
   decodeItemDiscussionResponse,
   decodeLogListResponse,
+  decodeOutboundMailDeliveryList,
   decodePinnedRepoTilesResponse,
+  decodePreSendCheckResponse,
   decodeRangeDiffResponse,
   decodeRepository,
   decodeRepositoryList,
+  decodeResumeOutboundMailPreflightResponse,
   decodeSaveCoverLetterResponse,
   decodeSaveReplyDraftResponse,
+  decodeSendOutboundMailResponse,
   decodeSeriesCheckpatchResponse,
   decodeSeriesMaintainersResponse,
   decodeSeriesPreflightResponse,
@@ -123,6 +142,7 @@ import {
   decodeSessionInfo,
   decodeSetFileViewedResponse,
   decodeStateExport,
+  decodeSubmitGithubPrReviewResponse,
   decodeSubscription,
   decodeSubscriptionList,
   decodeSyncRunResult,
@@ -1089,6 +1109,97 @@ export class CorantoApiClient {
       "GET",
       "/logs/export",
       decodeDiagnosticLogBundle,
+    );
+  }
+
+  outboundDryRun(payload: PreSendCheckRequest): Promise<PreSendCheckResponse> {
+    return this.requestJson(
+      "POST",
+      "/outbound/dry-run",
+      decodePreSendCheckResponse,
+      payload,
+    );
+  }
+
+  approveOutbound(
+    payload: IssueApprovalTokenRequest,
+  ): Promise<IssueApprovalTokenResponse> {
+    return this.requestJson(
+      "POST",
+      "/outbound/approve",
+      decodeIssueApprovalTokenResponse,
+      payload,
+    );
+  }
+
+  sendOutboundMail(
+    payload: SendOutboundMailRequest,
+  ): Promise<SendOutboundMailResponse> {
+    return this.requestJson(
+      "POST",
+      "/outbound/mail/send",
+      decodeSendOutboundMailResponse,
+      payload,
+    );
+  }
+
+  resumeOutboundMailPreflight(
+    deliveryId: string,
+    payload: ResumeOutboundMailPreflightRequest = {
+      options: {
+        allow_human_signed_off_by: false,
+        allow_human_tested_by: false,
+      },
+    },
+  ): Promise<ResumeOutboundMailPreflightResponse> {
+    return this.requestJson(
+      "POST",
+      `/outbound/mail/deliveries/${encodeURIComponent(deliveryId)}/resume/preflight`,
+      decodeResumeOutboundMailPreflightResponse,
+      payload,
+    );
+  }
+
+  resumeOutboundMail(
+    deliveryId: string,
+    payload: ResumeOutboundMailRequest,
+  ): Promise<SendOutboundMailResponse> {
+    return this.requestJson(
+      "POST",
+      `/outbound/mail/deliveries/${encodeURIComponent(deliveryId)}/resume`,
+      decodeSendOutboundMailResponse,
+      payload,
+    );
+  }
+
+  listItemOutboundMailDeliveries(
+    itemId: string,
+  ): Promise<OutboundMailDeliveryDto[]> {
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/outbound/mail/deliveries`,
+      decodeOutboundMailDeliveryList,
+    );
+  }
+
+  submitGithubPrReview(
+    payload: SubmitGithubPrReviewRequest,
+  ): Promise<SubmitGithubPrReviewResponse> {
+    return this.requestJson(
+      "POST",
+      "/outbound/github/review",
+      decodeSubmitGithubPrReviewResponse,
+      payload,
+    );
+  }
+
+  listItemGithubReviewSubmissions(
+    itemId: string,
+  ): Promise<GithubReviewSubmissionDto[]> {
+    return this.requestJson(
+      "GET",
+      `/items/${encodeURIComponent(itemId)}/outbound/github/submissions`,
+      decodeGithubReviewSubmissionList,
     );
   }
 }

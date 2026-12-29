@@ -4,14 +4,21 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use coranto_approval::ApprovalError;
+use coranto_approval::{canonical_payload_sha256, pre_send_dry_run, ApprovalError};
 use coranto_core::{
-    OutboundMailDeliveryDto, OutboundMailMessageRecordDto, OutboundMailTransport, ProtocolKind,
-    ResumeOutboundMailRequest, SendOutboundMailRequest, SendOutboundMailResponse, WorktreeStatus,
+    OutboundMailDeliveryDto, OutboundMailDeliveryStatus, OutboundMailMessageRecordDto,
+    OutboundMailTransport, OutboundPayloadDto, ProtocolKind, ResumeOutboundMailPreflightRequest,
+    ResumeOutboundMailPreflightResponse, ResumeOutboundMailRequest, SendOutboundMailRequest,
+    SendOutboundMailResponse, WorktreeStatus, WsServerEvent,
 };
+use coranto_db::outbound_mail::get_delivery_with_messages;
 use coranto_db::{OutboundMailDeliveryMessageRecord, OutboundMailDeliveryRecord};
-use coranto_outbound_mail::{OutboundMailError, ResumeOutboundMailInput, SendOutboundMailInput};
+use coranto_outbound_mail::{
+    resume_unsent_payload, OutboundMailError, ResumeOutboundMailInput, SendOutboundMailInput,
+};
 use coranto_worktree::{verify_leaf_worktree_path, ExclusiveWorktreeGuard, WorktreeError};
+use serde::Deserialize;
+use sqlx::Row;
 
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
@@ -322,8 +329,15 @@ pub async fn send_outbound_mail_handler(
 
     match outcome {
         Ok(outcome) => {
+            let delivery = delivery_to_dto(outcome.delivery, outcome.messages);
+            state.events.publish(WsServerEvent::OutboundMailUpdated {
+                item_id: delivery.item_id.clone(),
+                delivery_id: delivery.id.clone(),
+                status: delivery.status,
+                updated_at: delivery.updated_at,
+            });
             let response = SendOutboundMailResponse {
-                delivery: delivery_to_dto(outcome.delivery, outcome.messages),
+                delivery,
                 approval_audit_id: outcome.approval_audit_id,
                 outcome_audit_id: outcome.outcome_audit_id,
             };
@@ -331,6 +345,171 @@ pub async fn send_outbound_mail_handler(
         }
         Err(err) => map_outbound_mail_error(err),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct DryRunSnapshotWithPayload {
+    payload_sha256: String,
+    payload: Option<OutboundPayloadDto>,
+}
+
+async fn load_original_payload_from_audit(
+    state: &AppState,
+    item_id: &str,
+    expected_sha256: &str,
+) -> Result<Option<OutboundPayloadDto>, HttpError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT payload_json
+        FROM audit_log
+        WHERE event_type = 'dry_run_snapshot'
+          AND item_id = ?1
+        ORDER BY id DESC
+        "#,
+    )
+    .bind(item_id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
+
+    for row in rows {
+        let raw: String = row
+            .try_get("payload_json")
+            .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
+        let Ok(snapshot) = serde_json::from_str::<DryRunSnapshotWithPayload>(&raw) else {
+            continue;
+        };
+        if snapshot.payload_sha256 != expected_sha256 {
+            continue;
+        }
+        let Some(payload) = snapshot.payload else {
+            continue;
+        };
+        if payload.item_id() == item_id && canonical_payload_sha256(&payload) == expected_sha256 {
+            return Ok(Some(payload));
+        }
+    }
+    Ok(None)
+}
+
+/// `POST /api/v1/outbound/mail/deliveries/:delivery_id/resume/preflight`
+///
+/// Computes and dry-run validates the exact reduced unsent-subset payload for a
+/// `partial_failure` mailing list series delivery so the UI can show the exact
+/// remaining messages and SHA-256 before requesting a fresh approval token.
+pub async fn resume_outbound_mail_preflight_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(delivery_id): AxumPath<String>,
+    Json(req): Json<ResumeOutboundMailPreflightRequest>,
+) -> Response {
+    if let Err(err) = require_mutation_auth(&state, &headers) {
+        return err.into_response();
+    }
+
+    let (existing, prev_messages) =
+        match get_delivery_with_messages(state.db.pool(), &delivery_id).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return HttpError::not_found(
+                    "delivery_not_found",
+                    format!("outbound mail delivery `{delivery_id}` not found"),
+                )
+                .into_response();
+            }
+            Err(err) => {
+                return HttpError::internal("db_error", err.to_string()).into_response();
+            }
+        };
+
+    if existing.status != OutboundMailDeliveryStatus::PartialFailure {
+        return map_outbound_mail_error(OutboundMailError::DeliveryNotResumable {
+            delivery_id: existing.id,
+            status: existing.status,
+        });
+    }
+
+    let original_payload = match req.payload {
+        Some(payload) => {
+            if payload.item_id() != existing.item_id {
+                return map_outbound_mail_error(OutboundMailError::ResumeMismatch(format!(
+                    "delivery `{}` belongs to item `{}`, got `{}`",
+                    existing.id,
+                    existing.item_id,
+                    payload.item_id()
+                )));
+            }
+            let sha = canonical_payload_sha256(&payload);
+            if sha != existing.payload_sha256 {
+                return map_outbound_mail_error(OutboundMailError::ResumeMismatch(format!(
+                    "original payload SHA-256 `{sha}` does not match delivery `{}` (`{}`)",
+                    existing.id, existing.payload_sha256
+                )));
+            }
+            payload
+        }
+        None => {
+            match load_original_payload_from_audit(
+                &state,
+                &existing.item_id,
+                &existing.payload_sha256,
+            )
+            .await
+            {
+                Ok(Some(payload)) => payload,
+                Ok(None) => {
+                    return HttpError::not_found(
+                        "original_payload_not_found",
+                        format!(
+                            "no archived dry_run_snapshot payload found for delivery `{}` (sha256 `{}`)",
+                            existing.id, existing.payload_sha256
+                        ),
+                    )
+                    .into_response();
+                }
+                Err(err) => return err.into_response(),
+            }
+        }
+    };
+
+    let unsent_payload = match resume_unsent_payload(&original_payload, &prev_messages) {
+        Ok(payload) => payload,
+        Err(err) => return map_outbound_mail_error(err),
+    };
+
+    let verified_build_evidence =
+        match resolve_verified_build_evidence(&state, &unsent_payload).await {
+            Ok(evidence) => evidence,
+            Err(err) => return err.into_response(),
+        };
+
+    let dry_run = match pre_send_dry_run(
+        &state.db,
+        &unsent_payload,
+        req.options,
+        verified_build_evidence.as_ref(),
+        Some(&existing.item_id),
+        "human",
+        now_i64(),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => return HttpError::internal("approval_error", err.to_string()).into_response(),
+    };
+
+    let resp = ResumeOutboundMailPreflightResponse {
+        delivery_id: existing.id,
+        transport: existing.transport,
+        original_payload,
+        unsent_payload,
+        ok: dry_run.report.ok,
+        payload_sha256: dry_run.report.payload_sha256,
+        dry_run_audit_id: dry_run.dry_run_audit_id,
+        errors: dry_run.report.errors,
+        warnings: dry_run.report.warnings,
+    };
+    (StatusCode::OK, Json(resp)).into_response()
 }
 
 /// `POST /api/v1/outbound/mail/deliveries/:delivery_id/resume`
@@ -401,8 +580,15 @@ pub async fn resume_outbound_mail_handler(
 
     match outcome {
         Ok(outcome) => {
+            let delivery = delivery_to_dto(outcome.delivery, outcome.messages);
+            state.events.publish(WsServerEvent::OutboundMailUpdated {
+                item_id: delivery.item_id.clone(),
+                delivery_id: delivery.id.clone(),
+                status: delivery.status,
+                updated_at: delivery.updated_at,
+            });
             let response = SendOutboundMailResponse {
-                delivery: delivery_to_dto(outcome.delivery, outcome.messages),
+                delivery,
                 approval_audit_id: outcome.approval_audit_id,
                 outcome_audit_id: outcome.outcome_audit_id,
             };

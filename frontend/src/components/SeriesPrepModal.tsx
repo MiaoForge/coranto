@@ -9,6 +9,7 @@ import {
   ListOrdered,
   Play,
   Plus,
+  Send,
   ShieldCheck,
   Trash2,
   Users,
@@ -17,6 +18,10 @@ import {
 import type {
   CheckpatchSeverity,
   InboxItemSummaryDto,
+  OutboundMailDeliveryDto,
+  OutboundMailTransport,
+  OutboundPayloadDto,
+  PreSendValidationOptionsDto,
   SeriesCheckpatchResponse,
   SeriesCommitDto,
   SeriesMaintainersResponse,
@@ -26,6 +31,12 @@ import type {
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
+import {
+  OutboundConfirmModal,
+  type OutboundConfirmExecutionInput,
+  type OutboundPreflightSnapshot,
+} from "./OutboundConfirmModal";
+import { MailDeliveryHistory } from "./OutboundHistorySection";
 
 type PrepSection =
   | "cover"
@@ -39,6 +50,21 @@ interface ChangelogRow {
   version: string;
   notes: string;
 }
+
+interface SeriesConfirmSession {
+  mode: "send" | "resume";
+  payload: OutboundPayloadDto;
+  originalPayload?: OutboundPayloadDto;
+  options: PreSendValidationOptionsDto;
+  preflight: OutboundPreflightSnapshot;
+  transport: OutboundMailTransport;
+  resumeDeliveryId?: string;
+}
+
+const DEFAULT_SERIES_VALIDATION_OPTIONS: PreSendValidationOptionsDto = {
+  allow_human_signed_off_by: false,
+  allow_human_tested_by: false,
+};
 
 interface SeriesPrepModalProps {
   open: boolean;
@@ -186,6 +212,13 @@ export function SeriesPrepModal({
   const [preflight, setPreflight] = useState<SeriesPreflightResponse | null>(
     null,
   );
+  const [confirmSession, setConfirmSession] =
+    useState<SeriesConfirmSession | null>(null);
+  const [lastDelivery, setLastDelivery] =
+    useState<OutboundMailDeliveryDto | null>(null);
+  const [resumingDeliveryId, setResumingDeliveryId] = useState<string | null>(
+    null,
+  );
   const [statusError, setStatusError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
@@ -200,6 +233,13 @@ export function SeriesPrepModal({
     queryKey: queryKeys.seriesPrep(itemId),
     queryFn: () => apiClient.getSeriesPrep(itemId),
     enabled: open && isMailingList && itemId.length > 0,
+  });
+
+  const deliveriesQuery = useQuery<OutboundMailDeliveryDto[]>({
+    queryKey: queryKeys.outboundMailDeliveries(itemId),
+    queryFn: () => apiClient.listItemOutboundMailDeliveries(itemId),
+    enabled: open && isMailingList && itemId.length > 0,
+    retry: false,
   });
 
   // Reset ALL draft, commit, and diagnostic state immediately on item switch
@@ -219,6 +259,9 @@ export function SeriesPrepModal({
     setMaintainers(null);
     setCheckpatch(null);
     setPreflight(null);
+    setConfirmSession(null);
+    setLastDelivery(null);
+    setResumingDeliveryId(null);
     setStatusError(null);
     setStatusNotice(null);
     setSection("cover");
@@ -252,7 +295,17 @@ export function SeriesPrepModal({
     prepQuery.data?.item_id === itemId && !prepQuery.isError;
   const worktreeAvailable =
     isHydratedForItem && (prepQuery.data?.worktree_available ?? false);
+  const b4Available =
+    worktreeAvailable && Boolean(prepQuery.data?.tools.b4.available);
   const longLineCount = useMemo(() => countLongLines(body72), [body72]);
+  const deliveries = deliveriesQuery.data ?? [];
+
+  // Gate 3: any edit to cover letter, recipients, version, base ref, or commit
+  // ordering immediately invalidates any prior series preflight / send modal.
+  const invalidateSeriesPreflight = () => {
+    setPreflight(null);
+    setConfirmSession((prev) => (prev?.mode === "send" ? null : prev));
+  };
 
   const buildCoverPayload = () => ({
     subject,
@@ -316,6 +369,7 @@ export function SeriesPrepModal({
       setStatusError(null);
       setOrderedCommits(res.commits);
       setReorderDirty(false);
+      invalidateSeriesPreflight();
       const b4Note = res.b4_prep_detected ? "，检测到 b4 prep" : "";
       const msg = `已完成调序（${res.method}${b4Note}，audit #${res.audit_id}）`;
       setStatusNotice(msg);
@@ -397,9 +451,11 @@ export function SeriesPrepModal({
     mutationFn: async ({
       targetItemId,
       saveBeforeRun,
+      openConfirmAfter,
     }: {
       targetItemId: string;
       saveBeforeRun: boolean;
+      openConfirmAfter?: boolean;
     }) => {
       if (saveBeforeRun) {
         await apiClient.saveCoverLetter(targetItemId, buildCoverPayload());
@@ -409,9 +465,9 @@ export function SeriesPrepModal({
         include_maintainers: true,
         include_checkpatch: true,
       });
-      return { targetItemId, saveBeforeRun, res };
+      return { targetItemId, saveBeforeRun, openConfirmAfter: Boolean(openConfirmAfter), res };
     },
-    onSuccess: ({ targetItemId, saveBeforeRun, res }) => {
+    onSuccess: ({ targetItemId, saveBeforeRun, openConfirmAfter, res }) => {
       if (activeItemIdRef.current !== targetItemId) {
         return;
       }
@@ -432,9 +488,24 @@ export function SeriesPrepModal({
       const savedPrefix = saveBeforeRun ? "已自动保存草稿，" : "";
       setStatusNotice(
         res.ok
-          ? `${savedPrefix}Dry-Run 预检通过（仅预览，未发送），audit #${res.dry_run_audit_id}`
-          : `${savedPrefix}Dry-Run 预检发现 ${res.errors.length} 项错误（仅预览，未发送），audit #${res.dry_run_audit_id}`,
+          ? `${savedPrefix}Dry-Run 预检通过，audit #${res.dry_run_audit_id}`
+          : `${savedPrefix}Dry-Run 预检发现 ${res.errors.length} 项错误，audit #${res.dry_run_audit_id}`,
       );
+      if (openConfirmAfter) {
+        setConfirmSession({
+          mode: "send",
+          payload: res.payload,
+          options: DEFAULT_SERIES_VALIDATION_OPTIONS,
+          preflight: {
+            ok: res.ok,
+            payload_sha256: res.payload_sha256,
+            dry_run_audit_id: res.dry_run_audit_id,
+            errors: res.errors,
+            warnings: res.warnings,
+          },
+          transport: "git_send_email",
+        });
+      }
     },
     onError: (err, vars) => {
       if (activeItemIdRef.current !== vars.targetItemId) {
@@ -444,6 +515,120 @@ export function SeriesPrepModal({
       setStatusError(err instanceof Error ? err.message : "预检失败");
     },
   });
+
+  const handleOpenSeriesSendConfirm = () => {
+    if (!isHydratedForItem || !worktreeAvailable || preflightMutation.isPending) {
+      return;
+    }
+    if (preflight && !coverDirty && !reorderDirty) {
+      setConfirmSession({
+        mode: "send",
+        payload: preflight.payload,
+        options: DEFAULT_SERIES_VALIDATION_OPTIONS,
+        preflight: {
+          ok: preflight.ok,
+          payload_sha256: preflight.payload_sha256,
+          dry_run_audit_id: preflight.dry_run_audit_id,
+          errors: preflight.errors,
+          warnings: preflight.warnings,
+        },
+        transport: "git_send_email",
+      });
+      return;
+    }
+    preflightMutation.mutate({
+      targetItemId: itemId,
+      saveBeforeRun: coverDirty,
+      openConfirmAfter: true,
+    });
+  };
+
+  const handleOpenSeriesResumeConfirm = async (
+    delivery: OutboundMailDeliveryDto,
+  ) => {
+    setResumingDeliveryId(delivery.id);
+    setStatusError(null);
+    try {
+      const res = await apiClient.resumeOutboundMailPreflight(delivery.id, {
+        options: DEFAULT_SERIES_VALIDATION_OPTIONS,
+      });
+      setConfirmSession({
+        mode: "resume",
+        payload: res.unsent_payload,
+        originalPayload: res.original_payload,
+        options: DEFAULT_SERIES_VALIDATION_OPTIONS,
+        preflight: {
+          ok: res.ok,
+          payload_sha256: res.payload_sha256,
+          dry_run_audit_id: res.dry_run_audit_id,
+          errors: res.errors,
+          warnings: res.warnings,
+        },
+        transport: res.transport,
+        resumeDeliveryId: delivery.id,
+      });
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : "准备续发预检失败",
+      );
+    } finally {
+      setResumingDeliveryId(null);
+    }
+  };
+
+  const handleExecuteSeriesConfirmed = async ({
+    approvalToken,
+    transport,
+  }: OutboundConfirmExecutionInput): Promise<void> => {
+    const session = confirmSession;
+    if (!session) {
+      throw new Error("确认会话已失效，请重新预检");
+    }
+    if (session.mode === "resume") {
+      if (!session.resumeDeliveryId || !session.originalPayload) {
+        throw new Error("缺少原始系列载荷或投递 ID");
+      }
+      try {
+        const res = await apiClient.resumeOutboundMail(
+          session.resumeDeliveryId,
+          {
+            approval_token: approvalToken,
+            transport: session.transport,
+            payload: session.originalPayload,
+            options: session.options,
+          },
+        );
+        setLastDelivery(res.delivery);
+        setConfirmSession(null);
+        const msg = `续发完成：${res.delivery.status}（${res.delivery.sent_count}/${res.delivery.total_messages} 已发送）`;
+        setStatusNotice(msg);
+        onNotify?.(msg);
+      } finally {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.outboundMailDeliveries(itemId),
+        });
+      }
+      return;
+    }
+
+    try {
+      const res = await apiClient.sendOutboundMail({
+        approval_token: approvalToken,
+        transport,
+        payload: session.payload,
+        options: session.options,
+      });
+      setLastDelivery(res.delivery);
+      setConfirmSession(null);
+      const msg = `补丁系列发送结束：${res.delivery.status}（${res.delivery.sent_count}/${res.delivery.total_messages} 已发送）`;
+      setStatusNotice(msg);
+      onNotify?.(msg);
+    } finally {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.outboundMailDeliveries(itemId),
+      });
+    }
+  };
 
   if (!open) {
     return null;
@@ -470,6 +655,7 @@ export function SeriesPrepModal({
       })),
     );
     setReorderDirty(true);
+    invalidateSeriesPreflight();
   };
 
   const applyMaintainersToDraft = () => {
@@ -487,6 +673,7 @@ export function SeriesPrepModal({
     setToText(nextTo.join("\n"));
     setCcText(nextCc.join("\n"));
     setCoverDirty(true);
+    invalidateSeriesPreflight();
     setStatusNotice("已将解析出的 To/Cc 合并至 Cover Letter 草稿");
   };
 
@@ -497,6 +684,7 @@ export function SeriesPrepModal({
         : `v${Math.max(1, version - changelog.length)}`;
     setChangelog((prev) => [...prev, createChangelogRow(nextVersion, "")]);
     setCoverDirty(true);
+    invalidateSeriesPreflight();
   };
 
   const updateChangelogRow = (
@@ -507,11 +695,13 @@ export function SeriesPrepModal({
       prev.map((row) => (row.id === rowId ? { ...row, ...patch } : row)),
     );
     setCoverDirty(true);
+    invalidateSeriesPreflight();
   };
 
   const removeChangelogRow = (rowId: string) => {
     setChangelog((prev) => prev.filter((row) => row.id !== rowId));
     setCoverDirty(true);
+    invalidateSeriesPreflight();
   };
 
   return (
@@ -542,7 +732,7 @@ export function SeriesPrepModal({
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73] border border-black/[0.06]">
-              仅本地准备 · 不会自动发信
+              Gate 3 人工确认后发信
             </span>
             <button
               type="button"
@@ -651,6 +841,7 @@ export function SeriesPrepModal({
                         onChange={(e) => {
                           setSubject(e.target.value);
                           setCoverDirty(true);
+                          invalidateSeriesPreflight();
                         }}
                         placeholder="系列标题，例如 sched/fair: fix load tracking"
                         className="w-full h-[34px] px-3 rounded-[8px] bg-white border border-black/[0.1] text-[13px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] disabled:opacity-60"
@@ -669,6 +860,7 @@ export function SeriesPrepModal({
                           const parsed = Number.parseInt(e.target.value, 10);
                           setVersion(Number.isFinite(parsed) && parsed >= 1 ? parsed : 1);
                           setCoverDirty(true);
+                          invalidateSeriesPreflight();
                         }}
                         className="w-full h-[34px] px-3 rounded-[8px] bg-white border border-black/[0.1] text-[13px] font-mono-code text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] disabled:opacity-60"
                       />
@@ -684,6 +876,7 @@ export function SeriesPrepModal({
                         onChange={(e) => {
                           setBaseRef(e.target.value);
                           setCoverDirty(true);
+                          invalidateSeriesPreflight();
                         }}
                         placeholder={prepQuery.data?.base_commit?.slice(0, 12) ?? "HEAD~N"}
                         className="w-full h-[34px] px-3 rounded-[8px] bg-white border border-black/[0.1] text-[12.5px] font-mono-code text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] disabled:opacity-60"
@@ -719,6 +912,7 @@ export function SeriesPrepModal({
                         onChange={(e) => {
                           setBody72(e.target.value);
                           setCoverDirty(true);
+                          invalidateSeriesPreflight();
                         }}
                         rows={10}
                         spellCheck={false}
@@ -804,6 +998,7 @@ export function SeriesPrepModal({
                         onChange={(e) => {
                           setToText(e.target.value);
                           setCoverDirty(true);
+                          invalidateSeriesPreflight();
                         }}
                         placeholder="Linus Torvalds <torvalds@linux-foundation.org>"
                         className="w-full p-2.5 rounded-[8px] bg-white border border-black/[0.1] font-mono-code text-[12px] text-[#1D1D1F] resize-y disabled:opacity-60"
@@ -821,6 +1016,7 @@ export function SeriesPrepModal({
                         onChange={(e) => {
                           setCcText(e.target.value);
                           setCoverDirty(true);
+                          invalidateSeriesPreflight();
                         }}
                         placeholder="linux-kernel@vger.kernel.org"
                         className="w-full p-2.5 rounded-[8px] bg-white border border-black/[0.1] font-mono-code text-[12px] text-[#1D1D1F] resize-y disabled:opacity-60"
@@ -1134,35 +1330,51 @@ export function SeriesPrepModal({
 
               {section === "preflight" && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
                       生成不可变 <code className="font-mono-code">OutboundPayloadDto::MailingListSeries</code>{" "}
-                      快照与 SHA-256 摘要并写入 <code className="font-mono-code">audit_log</code>（只读预览，不会执行任何发信命令）。
+                      快照与 SHA-256 摘要并写入 <code className="font-mono-code">audit_log</code>，通过后可进入 Gate 3 确认发信。
                     </p>
-                    <button
-                      type="button"
-                      disabled={
-                        !isHydratedForItem ||
-                        !worktreeAvailable ||
-                        preflightMutation.isPending
-                      }
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12px] font-medium cursor-pointer disabled:opacity-40 shrink-0"
-                      onClick={() =>
-                        preflightMutation.mutate({
-                          targetItemId: itemId,
-                          saveBeforeRun: coverDirty,
-                        })
-                      }
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      <span>
-                        {preflightMutation.isPending
-                          ? "预检中…"
-                          : coverDirty
-                            ? "保存并运行预检 Dry-Run"
-                            : "运行预检 Dry-Run"}
-                      </span>
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={
+                          !isHydratedForItem ||
+                          !worktreeAvailable ||
+                          preflightMutation.isPending
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12px] font-medium cursor-pointer disabled:opacity-40"
+                        onClick={() =>
+                          preflightMutation.mutate({
+                            targetItemId: itemId,
+                            saveBeforeRun: coverDirty,
+                          })
+                        }
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {preflightMutation.isPending
+                            ? "预检中…"
+                            : coverDirty
+                              ? "保存并运行预检 Dry-Run"
+                              : "运行预检 Dry-Run"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          !isHydratedForItem ||
+                          !worktreeAvailable ||
+                          preflightMutation.isPending ||
+                          (preflight !== null && !preflight.ok && !coverDirty && !reorderDirty)
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[8px] bg-[#0071E3] hover:bg-[#0062C4] text-white text-[12px] font-medium cursor-pointer disabled:opacity-40"
+                        onClick={handleOpenSeriesSendConfirm}
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        <span>预检并发送系列</span>
+                      </button>
+                    </div>
                   </div>
 
                   {coverDirty && isHydratedForItem && (
@@ -1257,12 +1469,112 @@ export function SeriesPrepModal({
                       )}
                     </div>
                   )}
+
+                  {lastDelivery && (
+                    <div
+                      aria-label="本次系列发送结果"
+                      className={`rounded-[9px] border p-3.5 space-y-2 text-[12px] ${
+                        lastDelivery.status === "sent"
+                          ? "border-[#34C759]/30 bg-[#F2FBF4]"
+                          : "border-[#FF9500]/35 bg-[#FFF8EB]"
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-[#1D1D1F]">
+                          投递状态：{lastDelivery.status}（{lastDelivery.sent_count}/
+                          {lastDelivery.total_messages} 已发送 ·{" "}
+                          {lastDelivery.transport === "b4_send"
+                            ? "b4 send"
+                            : "git send-email"}
+                          ）
+                        </span>
+                        {lastDelivery.status === "partial_failure" && (
+                          <button
+                            type="button"
+                            disabled={resumingDeliveryId === lastDelivery.id}
+                            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-[7px] bg-[#1D1D1F] hover:bg-[#0071E3] text-white text-[11.5px] font-medium cursor-pointer disabled:opacity-50"
+                            onClick={() =>
+                              void handleOpenSeriesResumeConfirm(lastDelivery)
+                            }
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>
+                              {resumingDeliveryId === lastDelivery.id
+                                ? "正在准备续发…"
+                                : "继续发送未成功补丁 (Resume)"}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                      {lastDelivery.error_summary && (
+                        <p className="text-[#7C1D24]">
+                          {lastDelivery.error_summary}
+                        </p>
+                      )}
+                      <ul className="space-y-1 font-mono-code text-[11.5px]">
+                        {lastDelivery.messages.map((m) => (
+                          <li
+                            key={m.id}
+                            className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[#1D1D1F]"
+                          >
+                            <span className="text-[#6E6E73]">{m.label}</span>
+                            <span>[{m.status}]</span>
+                            <span>{m.subject}</span>
+                            {m.error_message && (
+                              <span className="text-[#CF222E]">
+                                — {m.error_message}
+                              </span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <MailDeliveryHistory
+                    title="系列发信历史记录"
+                    deliveries={deliveries}
+                    isLoading={deliveriesQuery.isLoading}
+                    isError={deliveriesQuery.isError}
+                    errorMessage={
+                      deliveriesQuery.error instanceof Error
+                        ? deliveriesQuery.error.message
+                        : null
+                    }
+                    resumingDeliveryId={resumingDeliveryId}
+                    defaultExpandedId={lastDelivery?.id ?? null}
+                    onRefresh={() => void deliveriesQuery.refetch()}
+                    onResumeDelivery={(delivery) =>
+                      void handleOpenSeriesResumeConfirm(delivery)
+                    }
+                  />
                 </div>
               )}
             </div>
           </>
         )}
       </div>
+
+      {confirmSession && (
+        <OutboundConfirmModal
+          open={true}
+          title={
+            confirmSession.mode === "resume"
+              ? "确认继续发送未成功补丁 (Resume)"
+              : "确认发送补丁系列"
+          }
+          payload={confirmSession.payload}
+          options={confirmSession.options}
+          preflight={confirmSession.preflight}
+          initialTransport={confirmSession.transport}
+          allowTransportChoice={confirmSession.mode === "send"}
+          b4Available={b4Available}
+          isResume={confirmSession.mode === "resume"}
+          resumeDeliveryId={confirmSession.resumeDeliveryId ?? null}
+          onClose={() => setConfirmSession(null)}
+          onExecute={handleExecuteSeriesConfirmed}
+        />
+      )}
     </div>
   );
 }

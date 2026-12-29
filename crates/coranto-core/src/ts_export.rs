@@ -40,6 +40,7 @@ use crate::{
     PreSendValidationOptionsDto, PrepareWorktreeRequest, ProtocolKind, ProviderAuthState,
     ProviderKind, ProviderStatusDto, PtyClientFrame, PtyServerFrame, RangeDiffEntryDto,
     RangeDiffEntryStatus, RangeDiffResponse, ReplyDraftDto, RepositoryDto,
+    ResumeOutboundMailPreflightRequest, ResumeOutboundMailPreflightResponse,
     ResumeOutboundMailRequest, SandboxBackendKind, SandboxDiagnosticsDto, SaveCoverLetterRequest,
     SaveCoverLetterResponse, SaveReplyDraftRequest, SaveReplyDraftResponse,
     SendOutboundMailRequest, SendOutboundMailResponse, SeriesChangelogEntryDto,
@@ -354,6 +355,14 @@ fn export_ts_bindings() {
         ("RangeDiffResponse", RangeDiffResponse::export_all),
         ("ReplyDraftDto", ReplyDraftDto::export_all),
         ("RepositoryDto", RepositoryDto::export_all),
+        (
+            "ResumeOutboundMailPreflightRequest",
+            ResumeOutboundMailPreflightRequest::export_all,
+        ),
+        (
+            "ResumeOutboundMailPreflightResponse",
+            ResumeOutboundMailPreflightResponse::export_all,
+        ),
         (
             "ResumeOutboundMailRequest",
             ResumeOutboundMailRequest::export_all,
