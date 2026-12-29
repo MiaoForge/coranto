@@ -48,6 +48,46 @@ describe("OutboundConfirmModal", () => {
     vi.restoreAllMocks();
   });
 
+  it.each(["github_pr_comment", "github_review_thread"] as const)(
+    "renders %s Markdown while keeping approval metadata internal",
+    async (kind) => {
+      const sha = "d".repeat(64);
+      const body = 'Compare **two examples** with `"percent": null`.';
+      const target = { item_id: "pr-1", repo_slug: "owner/repo", pr_number: 42, head_sha: "1".repeat(40), body };
+      const payload: OutboundPayloadDto = kind === "github_pr_comment"
+        ? { ...target, kind }
+        : { ...target, kind, operation: "reply", thread_id: "PRRT_private" };
+      const approve = vi.spyOn(apiClient, "approveOutbound").mockResolvedValue({
+        token_id: "token-id", approval_token: "one-use", protocol: "github_pr",
+        action_kind: "github_pr_review", payload_sha256: sha, created_at: 100,
+        expires_at: 400, dry_run_audit_id: 4512,
+      });
+      render(
+        <OutboundConfirmModal
+          open title="确认评论" payload={payload} options={DEFAULT_OPTIONS}
+          previewText={kind === "github_pr_comment" ? "PR 讨论" : "tasks.py 第 40 行"}
+          confirmLabel="确认发布"
+          preflight={{ok:true, payload_sha256:sha, dry_run_audit_id:4512, errors:[], warnings:[]}}
+          onClose={vi.fn()} onExecute={vi.fn().mockResolvedValue(undefined)}
+        />,
+      );
+      const dialog = screen.getByRole("dialog");
+      expect(dialog).toHaveFocus();
+      expect(dialog).not.toHaveTextContent(/audit_log|4512|PRRT_private|指纹/);
+      expect(dialog).toHaveTextContent("owner/repo #42");
+      expect(screen.getByText("two examples").tagName).toBe("STRONG");
+      expect(screen.getByText('"percent": null').tagName).toBe("CODE");
+      expect(dialog).not.toHaveTextContent(body);
+      fireEvent.click(screen.getByText("查看 Markdown 原文"));
+      expect(await screen.findByText(body)).toBeVisible();
+      fireEvent.click(screen.getByRole("button", {name:"确认发布"}));
+      await waitFor(() => expect(approve).toHaveBeenCalledWith({
+        payload, options: DEFAULT_OPTIONS, expected_payload_sha256:sha,
+        dry_run_audit_id:4512, human_confirmed:true,
+      }));
+    },
+  );
+
   it("blocks confirmation when daemon preflight fails and displays errors and warnings", async () => {
     const sha = "a".repeat(64);
     const dryRunSpy = vi.spyOn(apiClient, "outboundDryRun").mockResolvedValue({
@@ -94,7 +134,7 @@ describe("OutboundConfirmModal", () => {
       await screen.findByText(/at least one recipient is required/),
     ).toBeInTheDocument();
     expect(screen.getByText(/line 3 exceeds 72 columns/)).toBeInTheDocument();
-    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(sha);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(sha);
 
     const confirmBtn = screen.getByRole("button", { name: "确认并发送回信" });
     expect(confirmBtn).toBeDisabled();
@@ -103,7 +143,7 @@ describe("OutboundConfirmModal", () => {
     expect(onExecute).not.toHaveBeenCalled();
   });
 
-  it("shows exact outgoing content + SHA-256 and issues a single-use approval token on confirm", async () => {
+  it("shows outgoing content without the fingerprint and binds approval to its digest", async () => {
     const sha = "b".repeat(64);
     const approveSpy = vi.spyOn(apiClient, "approveOutbound").mockResolvedValue({
       token_id: "atok-1",
@@ -147,7 +187,7 @@ describe("OutboundConfirmModal", () => {
       screen.getByText("Reviewed-by: Bob <bob@example.org>"),
     ).toBeInTheDocument();
     expect(screen.getByText("Looks good to me.")).toBeInTheDocument();
-    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(sha);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(sha);
 
     fireEvent.click(screen.getByRole("button", { name: "确认并发送回信" }));
 
@@ -210,6 +250,8 @@ describe("OutboundConfirmModal", () => {
       />,
     );
 
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(/SHA-256|指纹/);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(sha);
     expect(screen.getByText("owner/repo #42")).toBeInTheDocument();
     expect(screen.getByText("Request changes")).toBeInTheDocument();
     expect(screen.getByText(/Use atomic store here\./)).toBeInTheDocument();

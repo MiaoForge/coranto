@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { ReviewText } from "./ReviewText";
+import { GithubReviewPreview } from "./GithubReviewPreview";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -41,6 +43,7 @@ export interface OutboundConfirmModalProps {
   preflight?: OutboundPreflightSnapshot | null;
   /** Optional formatted preview text (e.g. from `POST /items/:id/draft/dry-run`). */
   previewText?: string | null;
+  threadContext?: string;
   /** Defaults to `git_send_email`. Locked when resuming or when `allowTransportChoice` is false. */
   initialTransport?: OutboundMailTransport;
   /** Whether the user can choose between `git send-email` and `b4 send`. */
@@ -59,17 +62,6 @@ export interface OutboundConfirmModalProps {
   onRecheckStaleHead?: () => void;
 }
 
-function decisionLabel(decision: "comment" | "approve" | "request_changes"): string {
-  switch (decision) {
-    case "approve":
-      return "Approve";
-    case "request_changes":
-      return "Request changes";
-    case "comment":
-      return "Comment";
-  }
-}
-
 function isStaleHeadError(err: unknown): boolean {
   if (err instanceof CorantoApiError) {
     return (
@@ -82,6 +74,21 @@ function isStaleHeadError(err: unknown): boolean {
   return false;
 }
 
+function CommentPreview({ body }: { body: string }) {
+  const [showSource, setShowSource] = useState(false);
+  return (
+    <div className="space-y-2 [overflow-wrap:anywhere]">
+      <div className="rounded-lg border border-black/[0.08] px-3 py-2 text-ui leading-[1.65]">
+        <ReviewText text={body} />
+      </div>
+      <details onToggle={(event) => setShowSource(event.currentTarget.open)}>
+        <summary className="cursor-pointer text-ui-sm text-[#62626B]">查看 Markdown 原文</summary>
+        {showSource && <pre className="mt-2 whitespace-pre-wrap font-mono-code text-code">{body}</pre>}
+      </details>
+    </div>
+  );
+}
+
 /**
  * Reusable Gate-3 confirmation dialog shared by `ReplyTab` and `SeriesPrepModal`.
  *
@@ -89,8 +96,8 @@ function isStaleHeadError(err: unknown): boolean {
  * 1. Runs (or displays) daemon preflight for the exact `OutboundPayloadDto` and
  *    blocks confirmation whenever any preflight error is present.
  * 2. Displays the exact outgoing headers, recipients, body/patches/inline
- *    comments, and canonical `SHA-256`, then requests a fresh single-use
- *    `approval_token` bound to that exact digest immediately before sending.
+ *    comments, then requests a fresh single-use approval token bound to the
+ *    preflight digest immediately before sending.
  *
  * Tokens are never cached or reused across edits or retries.
  */
@@ -101,6 +108,7 @@ export function OutboundConfirmModal({
   options,
   preflight: preflightProp = null,
   previewText = null,
+  threadContext,
   initialTransport = "git_send_email",
   allowTransportChoice = false,
   b4Available = false,
@@ -122,6 +130,20 @@ export function OutboundConfirmModal({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [staleHeadDetected, setStaleHeadDetected] = useState(false);
+
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
+    const trigger = document.activeElement;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.open = true;
+    dialog.focus({ preventScroll: true });
+    return () => {
+      dialog.close?.();
+      if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
+    };
+  }, [open]);
 
   const payloadKey = JSON.stringify(payload);
   const optionsKey = JSON.stringify(options);
@@ -192,7 +214,8 @@ export function OutboundConfirmModal({
     !preflightError &&
     !submitting;
 
-  const isMail = payload.kind !== "github_pr_review";
+  const threadAction = payload.kind === "github_review_thread";
+  const isMail = payload.kind === "mailing_list_reply" || payload.kind === "mailing_list_series";
   const resolvedConfirmLabel =
     confirmLabel ??
     (isResume
@@ -239,8 +262,16 @@ export function OutboundConfirmModal({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-[60] bg-black/[0.28] flex items-center justify-center p-4"
+    <dialog
+      ref={dialogRef}
+      aria-modal="true"
+      aria-label={title}
+      tabIndex={-1}
+      className="fixed inset-0 z-[60] m-0 w-full h-full max-w-none max-h-none bg-black/[0.28] backdrop:bg-transparent open:flex items-center justify-center p-4"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!submitting) onClose();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget && !submitting) {
           onClose();
@@ -248,9 +279,6 @@ export function OutboundConfirmModal({
       }}
     >
       <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
         className="raycast-glass animate-pop w-full max-w-[780px] max-h-[88vh] rounded-[14px] flex flex-col overflow-hidden bg-white"
       >
         <div className="px-5 py-3.5 hairline-b flex items-center justify-between gap-3 shrink-0 bg-white/90">
@@ -265,7 +293,7 @@ export function OutboundConfirmModal({
                 {title}
               </h2>
               <p className="text-[11px] text-[#6E6E73] truncate">
-                Gate 3 人工确认 · 单次 approval_token 严格绑定下方精确载荷 SHA-256
+                {threadAction ? "请核对 GitHub 仓库、代码位置和操作" : "本次确认仅对下方内容有效，修改后需重新确认"}
                 {isResume && resumeDeliveryId
                   ? ` · Resume ${resumeDeliveryId}`
                   : ""}
@@ -314,11 +342,6 @@ export function OutboundConfirmModal({
                   </>
                 )}
               </div>
-              {preflight && (
-                <span className="font-mono-code text-[11px] text-[#6E6E73]">
-                  audit_log #{preflight.dry_run_audit_id}
-                </span>
-              )}
             </div>
 
             {preflightError && (
@@ -354,20 +377,6 @@ export function OutboundConfirmModal({
                 ))}
               </ul>
             )}
-
-            {preflight && (
-              <div className="rounded-[8px] bg-[#F5F5F7] border border-black/[0.06] px-3 py-2 space-y-0.5">
-                <div className="text-[10.5px] font-medium text-[#6E6E73]">
-                  Payload SHA-256 指纹
-                </div>
-                <code
-                  data-testid="outbound-payload-sha256"
-                  className="block font-mono-code text-[11.5px] text-[#1D1D1F] break-all select-all"
-                >
-                  {preflight.payload_sha256}
-                </code>
-              </div>
-            )}
           </section>
 
           {/* Step 2: Exact outgoing payload review */}
@@ -378,7 +387,7 @@ export function OutboundConfirmModal({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[#1D1D1F]">
                 <ShieldCheck className="w-4 h-4 text-[#0071E3]" />
-                <span>步骤 2/2：核对待发送精确内容</span>
+                <span>{threadAction ? "步骤 2/2：核对讨论操作" : "步骤 2/2：核对待发送精确内容"}</span>
               </div>
               {isResume && (
                 <span className="px-2 py-0.5 rounded-full bg-[#FFF8EB] border border-[#FF9500]/30 text-[11px] font-medium text-[#8A4B00]">
@@ -540,73 +549,20 @@ export function OutboundConfirmModal({
               </div>
             )}
 
-            {payload.kind === "github_pr_review" && (
-              <div className="space-y-3 text-[12px]">
-                <dl className="grid grid-cols-1 sm:grid-cols-[110px_1fr] gap-y-1.5 gap-x-3">
-                  <dt className="text-[#86868B]">目标 PR</dt>
-                  <dd className="font-mono-code text-[#1D1D1F]">
-                    {payload.repo_slug} #{payload.pr_number}
-                  </dd>
-                  <dt className="text-[#86868B]">Head SHA</dt>
-                  <dd className="font-mono-code text-[#1D1D1F] break-all">
-                    {payload.head_sha}
-                  </dd>
-                  <dt className="text-[#86868B]">Review 决定</dt>
-                  <dd>
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded-[5px] text-[11px] font-medium ${
-                        payload.decision === "approve"
-                          ? "bg-[#F2FBF4] text-[#1A7F37]"
-                          : payload.decision === "request_changes"
-                            ? "bg-[#FFF1F0] text-[#CF222E]"
-                            : "bg-[#F0F7FF] text-[#0058B3]"
-                      }`}
-                    >
-                      {decisionLabel(payload.decision)}
-                    </span>
-                  </dd>
-                  <dt className="text-[#86868B]">行内评论</dt>
-                  <dd className="text-[#1D1D1F]">
-                    {payload.inline_comments.length} 条
-                  </dd>
-                </dl>
-
-                <div className="space-y-1">
-                  <div className="text-[11px] font-medium text-[#6E6E73]">
-                    Review 总结
-                  </div>
-                  <pre className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] px-3 py-2 text-[12px] leading-[1.6] text-[#1D1D1F] whitespace-pre-wrap max-h-[140px] overflow-y-auto">
-                    {payload.summary || "（无顶层总结）"}
-                  </pre>
-                </div>
-
-                {payload.inline_comments.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-[#6E6E73]">
-                      行内评论预览（{payload.inline_comments.length}）
-                    </div>
-                    <ul className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] divide-y divide-black/[0.05] max-h-[200px] overflow-y-auto">
-                      {payload.inline_comments.map((c, idx) => (
-                        <li
-                          key={`${c.file_path}:${c.start_line}:${idx}`}
-                          className="px-3 py-2 space-y-1"
-                        >
-                          <div className="font-mono-code text-[11px] text-[#0058B3]">
-                            {c.file_path}:
-                            {c.end_line !== undefined && c.end_line > c.start_line
-                              ? `${c.start_line}-${c.end_line}`
-                              : c.start_line}{" "}
-                            ({c.diff_side})
-                          </div>
-                          <p className="text-[11.5px] text-[#1D1D1F] whitespace-pre-wrap">
-                            {c.body}
-                          </p>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
+            {(payload.kind === "github_review_thread" || payload.kind === "github_pr_comment") && (
+              <div className="space-y-2 break-words text-ui-sm">
+                <strong>{title} · {payload.repo_slug} #{payload.pr_number}</strong>
+                <p>{previewText} · {payload.head_sha.slice(0, 12)}</p>
+                {threadAction && threadContext && (
+                  <blockquote className="line-clamp-2 border-l-2 pl-3 text-[#62626B]">
+                    {threadContext}
+                  </blockquote>
                 )}
+                {payload.body && <CommentPreview body={payload.body} />}
               </div>
+            )}
+            {payload.kind === "github_pr_review" && (
+              <GithubReviewPreview payload={payload} />
             )}
           </section>
 
@@ -646,7 +602,9 @@ export function OutboundConfirmModal({
 
         <div className="px-5 py-3.5 hairline-t bg-white/95 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <p className="text-[11px] text-[#86868B]">
-            确认将向守护进程申请单次 token 并立即执行外部发送；编辑草稿会使本次确认失效。
+            {threadAction && payload.operation !== "reply"
+              ? "确认后会立即更改 GitHub 上的讨论状态，不会发送回复。"
+              : "确认后将立即发送。修改内容后需重新确认。"}
           </p>
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -668,11 +626,11 @@ export function OutboundConfirmModal({
               ) : (
                 <Send className="w-3.5 h-3.5" />
               )}
-              <span>{submitting ? "正在授权并发送…" : resolvedConfirmLabel}</span>
+              <span>{submitting ? "正在提交…" : resolvedConfirmLabel}</span>
             </button>
           </div>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

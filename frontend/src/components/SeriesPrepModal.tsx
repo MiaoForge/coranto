@@ -732,7 +732,7 @@ export function SeriesPrepModal({
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73] border border-black/[0.06]">
-              Gate 3 人工确认后发信
+              人工确认后发信
             </span>
             <button
               type="button"

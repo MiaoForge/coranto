@@ -1163,7 +1163,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     });
 
     renderApp();
-    expect(await screen.findByText("src/reply.ts:42-44 (RIGHT)")).toBeInTheDocument();
+    expect(await screen.findByText("src/reply.ts:42-44 (新侧)")).toBeInTheDocument();
 
     // Targeted reply on thread `th-b` (`src/b.rs:20`) creates a dedicated inline
     // comment with `@bob`, leaving `src/reply.ts:42-44` untouched.
@@ -1181,16 +1181,16 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
         startLine: 20,
       });
     });
-    expect(await screen.findByText("src/b.rs:20 (RIGHT)")).toBeInTheDocument();
-    expect(screen.getByLabelText("行内评论 src/b.rs:20 (RIGHT)")).toHaveValue("@bob ");
-    expect(screen.getByLabelText("行内评论 src/reply.ts:42-44 (RIGHT)")).toHaveValue(
+    expect(await screen.findByText("src/b.rs:20 (新侧)")).toBeInTheDocument();
+    expect(screen.getByLabelText("行内评论 src/b.rs:20 (新侧)")).toHaveValue("@bob ");
+    expect(screen.getByLabelText("行内评论 src/reply.ts:42-44 (新侧)")).toHaveValue(
       "Guard empty recipient list.",
     );
 
     // Deleting both inline comments keeps the list empty (does not fall back to stale data).
-    await user.click(screen.getByRole("button", { name: "移除行内评论 src/b.rs:20 (RIGHT)" }));
-    await user.click(screen.getByRole("button", { name: "移除行内评论 src/reply.ts:42-44 (RIGHT)" }));
-    expect(screen.getByText("附带行内 Review Threads（0 条）")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "移除行内评论 src/b.rs:20 (新侧)" }));
+    await user.click(screen.getByRole("button", { name: "移除行内评论 src/reply.ts:42-44 (新侧)" }));
+    expect(screen.getByText("行内评论（0 条）")).toBeInTheDocument();
 
     // In-flight slow PUT followed by DELETE must serialize cleanly and NOT resurrect the draft.
     delayNextPut = true;
@@ -1227,6 +1227,11 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
 
   it("ignores late Dry-Run responses from older snapshots", async () => {
     const user = userEvent.setup();
+    vi.spyOn(apiClient, "getGithubAuthStatus").mockResolvedValue({
+      gh_available: true,
+      active_account: "Grace",
+      accounts: [{host: "github.com", username: "Grace", active: true, scopes: []}],
+    });
     const slowDryRun = createDeferred<Response>();
     let dryRunCall = 0;
 
@@ -1309,13 +1314,18 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
         });
       }
       if (url === "/api/v1/items/pr-reply-1") {
-        return jsonResponse(PR_DETAIL);
+        return jsonResponse({...PR_DETAIL, pr_author_login: "grace"});
       }
       return jsonResponse({ code: "not_found", message: url }, 404);
     });
 
     renderApp();
     const summary = await screen.findByLabelText("PR Review 总结");
+    // The inbox role is to_review; the authenticated author still cannot self-approve.
+    expect(await screen.findByText(/你是此 PR 的作者/)).toBeVisible();
+    expect(screen.getByRole("button", {name: "Approve"})).toBeDisabled();
+    expect(screen.getByRole("button", {name: "Request changes"})).toBeDisabled();
+    expect(screen.getByRole("button", {name: "Comment"})).toBeEnabled();
     await user.type(summary, "First");
     await user.click(screen.getByRole("button", { name: "Dry-Run 校验与预览" }));
     await waitFor(() => expect(dryRunCall).toBe(1));
@@ -1350,7 +1360,11 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
 
     await user.click(screen.getByRole("button", { name: "Dry-Run 校验与预览" }));
     const panel = await screen.findByLabelText("Dry-Run 校验预览");
-    expect(panel).toHaveTextContent("LATEST_PREVIEW");
+    expect(panel).toHaveTextContent("example/coranto #42");
+    expect(within(panel).getByText("Second")).toBeVisible();
+    expect(within(panel).getByText("LATEST_PREVIEW")).not.toBeVisible();
+    await user.click(within(panel).getByText("查看原始 JSON"));
+    expect(within(panel).getByText("LATEST_PREVIEW")).toBeVisible();
     expect(panel).not.toHaveTextContent("STALE_PREVIEW");
   });
 
@@ -1574,16 +1588,16 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
 
     const view1 = renderApp();
     // Remote SQLite comment preserved verbatim alongside local margin draft.
-    expect(await screen.findByLabelText("行内评论 src/remote.rs:15 (RIGHT)")).toHaveValue(
+    expect(await screen.findByLabelText("行内评论 src/remote.rs:15 (新侧)")).toHaveValue(
       "From another browser",
     );
-    const localBox = screen.getByLabelText("行内评论 src/local.rs:8 (RIGHT)");
+    const localBox = screen.getByLabelText("行内评论 src/local.rs:8 (新侧)");
     expect(localBox).toHaveValue("original");
 
     // Edit local comment and delete remote comment; unmount flushes both with metadata.
     await user.clear(localBox);
     await user.type(localBox, "edited");
-    await user.click(screen.getByRole("button", { name: "移除行内评论 src/remote.rs:15 (RIGHT)" }));
+    await user.click(screen.getByRole("button", { name: "移除行内评论 src/remote.rs:15 (新侧)" }));
     view1.unmount();
 
     await waitFor(() => {
@@ -1595,8 +1609,8 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
 
     // Remount: edited text MUST stay "edited" (never reverted to "original") and deleted remote MUST stay gone.
     renderApp();
-    expect(await screen.findByLabelText("行内评论 src/local.rs:8 (RIGHT)")).toHaveValue("edited");
-    expect(screen.queryByLabelText("行内评论 src/remote.rs:15 (RIGHT)")).not.toBeInTheDocument();
+    expect(await screen.findByLabelText("行内评论 src/local.rs:8 (新侧)")).toHaveValue("edited");
+    expect(screen.queryByLabelText("行内评论 src/remote.rs:15 (新侧)")).not.toBeInTheDocument();
   });
 
   it("restores ML 3-section boundaries without duplicating diffs on trim toggle and migrates stale v1 draft to v2 root", async () => {
@@ -1808,25 +1822,25 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     });
 
     const view1 = renderApp();
-    expect(await screen.findByLabelText("行内评论 src/reply.ts:10 (RIGHT)")).toHaveValue("Old margin note");
+    expect(await screen.findByLabelText("行内评论 src/reply.ts:10 (新侧)")).toHaveValue("Old margin note");
     await user.type(screen.getByLabelText("PR Review 总结"), "Initial summary");
     await waitFor(() => expect(putCount).toBe(1));
 
     await user.click(screen.getByRole("button", { name: "清空草稿" }));
     await waitFor(() => {
-      expect(screen.getByText("附带行内 Review Threads（0 条）")).toBeInTheDocument();
+      expect(screen.getByText("行内评论（0 条）")).toBeInTheDocument();
       expect(storedDraft).toBeUndefined();
     });
 
     // Wait longer than the 350ms autosave debounce: NO second PUT may fire.
     await new Promise((r) => setTimeout(r, 420));
     expect(putCount).toBe(1);
-    expect(screen.getByText("附带行内 Review Threads（0 条）")).toBeInTheDocument();
+    expect(screen.getByText("行内评论（0 条）")).toBeInTheDocument();
     view1.unmount();
 
     // Remount keeps suppressed old margin draft out of the empty draft.
     renderApp();
-    expect(await screen.findByText("附带行内 Review Threads（0 条）")).toBeInTheDocument();
+    expect(await screen.findByText("行内评论（0 条）")).toBeInTheDocument();
     expect(putCount).toBe(1);
   });
 
@@ -1907,10 +1921,10 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
         startLine: 10,
       });
     });
-    expect(await screen.findByLabelText("行内评论 src/a.rs:10 (RIGHT)")).toHaveValue("@bob ");
+    expect(await screen.findByLabelText("行内评论 src/a.rs:10 (新侧)")).toHaveValue("@bob ");
 
     // Delete the targeted inline comment -> persists dismissed_inline_ids=["thread:T1"].
-    await user.click(screen.getByRole("button", { name: "移除行内评论 src/a.rs:10 (RIGHT)" }));
+    await user.click(screen.getByRole("button", { name: "移除行内评论 src/a.rs:10 (新侧)" }));
     await waitFor(() => {
       expect(storedDraft?.dismissed_inline_ids).toContain("thread:T1");
     });
@@ -1920,7 +1934,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     for (let i = 0; i < 2; i += 1) {
       act(() => useUiStore.getState().setActiveTab("thread"));
       act(() => useUiStore.getState().setActiveTab("reply"));
-      expect(await screen.findByText("附带行内 Review Threads（0 条）")).toBeInTheDocument();
+      expect(await screen.findByText("行内评论（0 条）")).toBeInTheDocument();
     }
     await new Promise((r) => setTimeout(r, 80));
     expect(putBodies).toHaveLength(putsAfterDelete);
@@ -2062,11 +2076,11 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     });
 
     renderApp();
-    expect(await screen.findByLabelText("行内评论 src/remote.rs:3 (RIGHT)")).toHaveValue(
+    expect(await screen.findByLabelText("行内评论 src/remote.rs:3 (新侧)")).toHaveValue(
       "From another browser",
     );
-    expect(screen.queryByLabelText("行内评论 src/local.rs:5 (RIGHT)")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("行内评论 src/ai.rs:12 (RIGHT)")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("行内评论 src/local.rs:5 (新侧)")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("行内评论 src/ai.rs:12 (新侧)")).not.toBeInTheDocument();
 
     await user.type(screen.getByLabelText("PR Review 总结"), " updated");
     await waitFor(() => expect(putBodies.length).toBeGreaterThanOrEqual(1));
@@ -2353,8 +2367,8 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
 
     // First targeted reply -> delete -> dismissed_inline_ids contains "thread:T1".
     act(() => useUiStore.getState().setReplyTarget(targetPayload));
-    expect(await screen.findByLabelText("行内评论 src/a.rs:10 (RIGHT)")).toHaveValue("@bob ");
-    await user.click(screen.getByRole("button", { name: "移除行内评论 src/a.rs:10 (RIGHT)" }));
+    expect(await screen.findByLabelText("行内评论 src/a.rs:10 (新侧)")).toHaveValue("@bob ");
+    await user.click(screen.getByRole("button", { name: "移除行内评论 src/a.rs:10 (新侧)" }));
     await waitFor(() => {
       expect(storedDraft?.dismissed_inline_ids).toContain("thread:T1");
     });
@@ -2362,7 +2376,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     // User explicitly clicks reply on T1 AGAIN (fresh nonce) -> MUST atomically
     // un-dismiss AND keep `@bob ` inserted (never filtered out in same commit).
     act(() => useUiStore.getState().setReplyTarget(targetPayload));
-    expect(await screen.findByLabelText("行内评论 src/a.rs:10 (RIGHT)")).toHaveValue("@bob ");
+    expect(await screen.findByLabelText("行内评论 src/a.rs:10 (新侧)")).toHaveValue("@bob ");
     await waitFor(() => {
       expect(storedDraft?.dismissed_inline_ids).toEqual([]);
       expect(storedDraft?.inline_comments).toHaveLength(1);
@@ -2576,18 +2590,18 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     await user.click(screen.getByRole("button", { name: "迁移并重置审核决定" }));
 
     // Shifted comment remapped 120 -> 150 with notice badge.
-    expect(await screen.findByText("src/reply.ts:150 (RIGHT)")).toBeInTheDocument();
+    expect(await screen.findByText("src/reply.ts:150 (新侧)")).toBeInTheDocument();
     expect(screen.getByText("已重映射")).toBeInTheDocument();
 
     // Missing file comment preserves body, flags uncertain location, and blocks Dry-Run.
-    expect(screen.getByLabelText("行内评论 src/removed.ts:15 (RIGHT)")).toHaveValue(
+    expect(screen.getByLabelText("行内评论 src/removed.ts:15 (新侧)")).toHaveValue(
       "Do not lose this comment text.",
     );
     expect(screen.getByText("位置待确认")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Dry-Run 校验与预览" })).toBeDisabled();
 
     // Confirming the uncertain location unblocks Dry-Run.
-    await user.click(screen.getByRole("button", { name: "确认位置无误 src/removed.ts:15 (RIGHT)" }));
+    await user.click(screen.getByRole("button", { name: "确认位置无误 src/removed.ts:15 (新侧)" }));
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Dry-Run 校验与预览" })).toBeEnabled();
     });
@@ -3033,7 +3047,7 @@ describe("Wave F3 outbound approval, send, submit & history", () => {
     expect(
       await screen.findByRole("dialog", { name: "确认发送 Mailing List 回信" }),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(sha);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(sha);
 
     // Confirm and send.
     await user.click(screen.getByRole("button", { name: "确认并发送回信" }));
@@ -3352,6 +3366,9 @@ describe("Wave F3 outbound approval, send, submit & history", () => {
 
     // Past GitHub submission rendered on mount.
     expect(await screen.findByText(/review #777/)).toBeInTheDocument();
+
+    expect(screen.queryByText(/sha256:/i)).toBeNull();
+    expect(screen.queryByTitle("8".repeat(64))).toBeNull();
 
     // First attempt returns 409 stale_head_sha.
     await user.click(screen.getByRole("button", { name: "预检并提交 Review" }));

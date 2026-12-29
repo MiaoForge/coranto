@@ -587,9 +587,7 @@ describe("SeriesPrepModal", () => {
     expect(
       await screen.findByRole("dialog", { name: "确认发送补丁系列" }),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(
-      fullSha,
-    );
+    expect(screen.getByRole("dialog", { name: "确认发送补丁系列" })).not.toHaveTextContent(fullSha);
 
     fireEvent.click(screen.getByRole("button", { name: "确认并发送补丁系列" }));
     await waitFor(() => {
@@ -626,9 +624,7 @@ describe("SeriesPrepModal", () => {
         name: "确认继续发送未成功补丁 (Resume)",
       }),
     ).toBeInTheDocument();
-    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(
-      resumeSha,
-    );
+    expect(screen.getByRole("dialog", { name: "确认继续发送未成功补丁 (Resume)" })).not.toHaveTextContent(resumeSha);
 
     fireEvent.click(
       screen.getByRole("button", { name: "确认并继续发送未成功补丁" }),

@@ -608,6 +608,7 @@ export function MainCanvas({
 
               {activeTab === "reply" && (
                 <ReplyTab
+                  prAuthorLogin={detail?.pr_author_login}
                   key={selectedItem.id}
                   item={selectedItem}
                   activeRevision={activeRevision ?? selectedItem.latest_revision}
