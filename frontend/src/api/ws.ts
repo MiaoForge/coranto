@@ -173,6 +173,43 @@ export function parseWsServerEvent(raw: string): WsServerEvent | null {
   return decodeWsServerEvent(parsed);
 }
 
+function invalidateAllDaemonQueries(
+  queryClient: QueryClient,
+  activeItemId?: string | null,
+): void {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.repos });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
+  if (activeItemId) {
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDetail(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDiscussion(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDiff(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemBuilds(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.agentSuggestions(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.ensembleRuns(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDraft(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.seriesPrep(activeItemId),
+    });
+  }
+}
+
 /**
  * Maps typed `corantod` WebSocket events to targeted TanStack Query cache
  * invalidations.
@@ -180,7 +217,12 @@ export function parseWsServerEvent(raw: string): WsServerEvent | null {
 export function invalidateQueriesForWsEvent(
   queryClient: QueryClient,
   event: WsServerEvent,
-  options?: { isReconnectReady?: boolean; activeItemId?: string | null },
+  options?: {
+    isReconnectReady?: boolean;
+    activeItemId?: string | null;
+    isViewedToggleInFlight?: (itemId: string) => boolean;
+    onViewedInvalidationDeferred?: (itemId: string) => void;
+  },
 ): void {
   switch (event.type) {
     case "triage_updated":
@@ -194,17 +236,23 @@ export function invalidateQueriesForWsEvent(
         queryKey: queryKeys.itemDiscussion(event.payload.item_id),
       });
       break;
-    case "file_viewed_updated":
+    case "file_viewed_updated": {
+      const itemId = event.payload.item_id;
+      if (options?.isViewedToggleInFlight?.(itemId)) {
+        options.onViewedInvalidationDeferred?.(itemId);
+        break;
+      }
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.itemDetail(event.payload.item_id),
+        queryKey: queryKeys.itemDetail(itemId),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.itemDiscussion(event.payload.item_id),
+        queryKey: queryKeys.itemDiscussion(itemId),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.itemDiff(event.payload.item_id),
+        queryKey: queryKeys.itemDiff(itemId),
       });
       break;
+    }
     case "repo_updated":
       void queryClient.invalidateQueries({ queryKey: queryKeys.repos });
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
@@ -252,22 +300,7 @@ export function invalidateQueriesForWsEvent(
       break;
     case "ready":
       if (options?.isReconnectReady) {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
-        if (options.activeItemId) {
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.itemDetail(options.activeItemId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.itemDiscussion(options.activeItemId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.itemDiff(options.activeItemId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.ensembleRuns(options.activeItemId),
-          });
-        }
+        invalidateAllDaemonQueries(queryClient, options.activeItemId);
       }
       break;
     case "agent_run_progress":
@@ -288,22 +321,7 @@ export function invalidateQueriesForWsEvent(
       break;
     case "error":
       if (event.payload.code === "events_lagged") {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
-        if (options?.activeItemId) {
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.itemDetail(options.activeItemId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.itemDiscussion(options.activeItemId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.itemDiff(options.activeItemId),
-          });
-          void queryClient.invalidateQueries({
-            queryKey: queryKeys.ensembleRuns(options.activeItemId),
-          });
-        }
+        invalidateAllDaemonQueries(queryClient, options?.activeItemId);
       }
       break;
     case "pong":

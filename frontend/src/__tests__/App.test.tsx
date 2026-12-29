@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { apiClient } from "../api/client";
+import { invalidateQueriesForWsEvent, queryKeys } from "../api/ws";
 import type {
   InboxItemSummaryDto,
   PinnedRepoTileDto,
@@ -124,8 +125,40 @@ const SAMPLE_ITEMS: InboxItemSummaryDto[] = [
 
 class MockWebSocket {
   static readonly OPEN = 1;
+  static instances: MockWebSocket[] = [];
   readyState = MockWebSocket.OPEN;
-  addEventListener() {}
+  private listeners = new Map<string, Set<(event: Event) => void>>();
+
+  constructor() {
+    MockWebSocket.instances.push(this);
+  }
+
+  addEventListener(name: string, listener: EventListenerOrEventListenerObject) {
+    if (typeof listener !== "function") {
+      return;
+    }
+    let set = this.listeners.get(name);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(name, set);
+    }
+    set.add(listener as (event: Event) => void);
+  }
+
+  removeEventListener(name: string, listener: EventListenerOrEventListenerObject) {
+    if (typeof listener !== "function") {
+      return;
+    }
+    this.listeners.get(name)?.delete(listener as (event: Event) => void);
+  }
+
+  emitMessage(data: unknown) {
+    const raw = typeof data === "string" ? data : JSON.stringify(data);
+    for (const fn of this.listeners.get("message") ?? []) {
+      fn(new MessageEvent("message", { data: raw }));
+    }
+  }
+
   send() {}
   close() {}
 }
@@ -144,6 +177,7 @@ function installFetchMock(options?: {
   createSessionStatus?: number;
   hasMoreFirstPage?: boolean;
   syncFailed?: boolean;
+  emptyInbox?: boolean;
 }) {
   let authed = !(options?.startUnauthenticated ?? false);
   let activeCsrf = "hydrated-csrf";
@@ -225,6 +259,16 @@ function installFetchMock(options?: {
       const offset = Number(parsed.searchParams.get("offset") ?? "0");
 
       if (triage === "snoozed" || triage === "muted" || triage === "archived") {
+        return jsonResponse({
+          items: [],
+          total: 0,
+          limit: 50,
+          offset,
+          has_more: false,
+        });
+      }
+
+      if (options?.emptyInbox) {
         return jsonResponse({
           items: [],
           total: 0,
@@ -629,7 +673,8 @@ describe("Coranto frontend shell (M1.5a)", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog", { name: "键盘快捷键" })).not.toBeInTheDocument();
 
-    // Strict input guard: single-key shortcuts must NOT fire inside editable elements.
+    // Strict input guard: single-key shortcuts must NOT fire inside editable elements,
+    // while Cmd+K / Ctrl+K toggles the command palette open and closed (#173).
     const searchInput = screen.getByLabelText("检索收件箱");
     const textarea = document.createElement("textarea");
     const select = document.createElement("select");
@@ -641,8 +686,6 @@ describe("Coranto frontend shell (M1.5a)", () => {
       for (const key of ["j", "k", "[", "]", "1", "2", "3", "4", "r", "b", "/", "?"]) {
         fireEvent.keyDown(target, { key, bubbles: true });
       }
-      fireEvent.keyDown(target, { key: "k", ctrlKey: true, bubbles: true });
-      fireEvent.keyDown(target, { key: "k", metaKey: true, bubbles: true });
     }
 
     expect(useUiStore.getState().selectedItemId).toBe("item-1");
@@ -650,6 +693,16 @@ describe("Coranto frontend shell (M1.5a)", () => {
     expect(useUiStore.getState().drawerCollapsed).toBe(false);
     expect(useUiStore.getState().commandPaletteOpen).toBe(false);
     expect(useUiStore.getState().shortcutsOpen).toBe(false);
+
+    // Cmd+K / Ctrl+K toggles the command palette even while focused inside input/textarea.
+    fireEvent.keyDown(searchInput, { key: "k", ctrlKey: true, bubbles: true });
+    expect(useUiStore.getState().commandPaletteOpen).toBe(true);
+    fireEvent.keyDown(searchInput, { key: "k", ctrlKey: true, bubbles: true });
+    expect(useUiStore.getState().commandPaletteOpen).toBe(false);
+    fireEvent.keyDown(textarea, { key: "k", metaKey: true, bubbles: true });
+    expect(useUiStore.getState().commandPaletteOpen).toBe(true);
+    fireEvent.keyDown(textarea, { key: "k", metaKey: true, bubbles: true });
+    expect(useUiStore.getState().commandPaletteOpen).toBe(false);
 
     textarea.remove();
     select.remove();
@@ -723,5 +776,137 @@ describe("Coranto frontend shell (M1.5a)", () => {
 
     expect(await screen.findByLabelText("Bootstrap Secret")).toBeInTheDocument();
     expect(createSessionBodies).toEqual([{ bootstrap_secret: null }]);
+  });
+
+  it("syncs all configured repositories in All Inbox even when empty, and only selected repo when filtered (#172)", async () => {
+    const user = userEvent.setup();
+    const { syncCalls } = installFetchMock({ emptyInbox: true });
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByText("从左侧队列选择一条补丁系列或 PR")).toBeInTheDocument();
+    });
+
+    // Empty All Inbox: must still sync ALL configured repos.
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => {
+      expect(syncCalls).toContain("/api/v1/repos/repo-linux/sync");
+      expect(syncCalls).toContain("/api/v1/repos/repo-llvm/sync");
+    });
+
+    // Filtered to a single repository: must sync ONLY that repo.
+    syncCalls.length = 0;
+    useUiStore.setState({ selectedRepoId: "repo-llvm" });
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => {
+      expect(syncCalls).toEqual(["/api/v1/repos/repo-llvm/sync"]);
+    });
+  });
+
+  it("syncs all configured repositories in All Inbox when an item is selected (#172)", async () => {
+    const user = userEvent.setup();
+    const { syncCalls } = installFetchMock();
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => {
+      expect(syncCalls).toContain("/api/v1/repos/repo-linux/sync");
+      expect(syncCalls).toContain("/api/v1/repos/repo-llvm/sync");
+    });
+  });
+
+  it("invalidates all daemon query families on WS reconnect and events_lagged (#175)", () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    const expectedKeys = [
+      queryKeys.inbox,
+      queryKeys.pinnedRepos,
+      queryKeys.repos,
+      queryKeys.subscriptions,
+      queryKeys.worktrees,
+      queryKeys.itemDetail("item-1"),
+      queryKeys.itemDiscussion("item-1"),
+      queryKeys.itemDiff("item-1"),
+      queryKeys.itemBuilds("item-1"),
+      queryKeys.agentSuggestions("item-1"),
+      queryKeys.ensembleRuns("item-1"),
+      queryKeys.itemDraft("item-1"),
+      queryKeys.seriesPrep("item-1"),
+    ];
+
+    invalidateQueriesForWsEvent(
+      qc,
+      { type: "ready", payload: { version: "0.1.0", api_version: "v1" } },
+      { isReconnectReady: true, activeItemId: "item-1" },
+    );
+    for (const key of expectedKeys) {
+      expect(spy).toHaveBeenCalledWith({ queryKey: key });
+    }
+
+    spy.mockClear();
+    invalidateQueriesForWsEvent(
+      qc,
+      { type: "error", payload: { code: "events_lagged", message: "lagged" } },
+      { activeItemId: "item-1" },
+    );
+    for (const key of expectedKeys) {
+      expect(spy).toHaveBeenCalledWith({ queryKey: key });
+    }
+  });
+
+  it("defers file_viewed_updated invalidation while optimistic Viewed toggle is in flight (#175)", () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const spy = vi.spyOn(qc, "invalidateQueries");
+    const onDeferred = vi.fn();
+
+    invalidateQueriesForWsEvent(
+      qc,
+      {
+        type: "file_viewed_updated",
+        payload: {
+          item_id: "item-1",
+          repo_id: "repo-linux",
+          revision: "v3",
+          file_path: "src/a.rs",
+          viewed: true,
+          updated_at: 100,
+        },
+      },
+      {
+        activeItemId: "item-1",
+        isViewedToggleInFlight: (id) => id === "item-1",
+        onViewedInvalidationDeferred: onDeferred,
+      },
+    );
+
+    expect(spy).not.toHaveBeenCalled();
+    expect(onDeferred).toHaveBeenCalledWith("item-1");
+
+    // Different item without in-flight toggle invalidates immediately.
+    invalidateQueriesForWsEvent(
+      qc,
+      {
+        type: "file_viewed_updated",
+        payload: {
+          item_id: "item-2",
+          repo_id: "repo-llvm",
+          revision: "v1",
+          file_path: "src/b.rs",
+          viewed: true,
+          updated_at: 101,
+        },
+      },
+      {
+        activeItemId: "item-1",
+        isViewedToggleInFlight: (id) => id === "item-1",
+        onViewedInvalidationDeferred: onDeferred,
+      },
+    );
+
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.itemDiff("item-2") });
   });
 });

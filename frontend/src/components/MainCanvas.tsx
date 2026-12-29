@@ -66,7 +66,8 @@ interface MainCanvasProps {
   onCancelBuild: (runId: string) => void;
   onCreateRecipe: (payload: CreateBuildRecipeRequest) => Promise<void>;
   onDeleteRecipe: (recipeId: string) => Promise<void>;
-  onAttachBuildToReply: (text: string, label: string) => void;
+  onAttachBuildToReply: (text: string, label: string) => Promise<void>;
+  isAttachingBuildToReply?: boolean;
 }
 
 function roleLabel(role: InboxItemSummaryDto["role"]): string {
@@ -167,26 +168,24 @@ export function MainCanvas({
   onCreateRecipe,
   onDeleteRecipe,
   onAttachBuildToReply,
+  isAttachingBuildToReply = false,
 }: MainCanvasProps) {
   const activeTab = useUiStore((s) => s.activeTab);
   const pendingCodeJump = useUiStore((s) => s.pendingCodeJump);
   const pendingBuildStepJump = useUiStore((s) => s.pendingBuildStepJump);
-  const replyDraftAttachments = useUiStore((s) => s.replyDraftAttachments);
   const replyTarget = useUiStore((s) => s.replyTarget);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const clearPendingCodeJump = useUiStore((s) => s.clearPendingCodeJump);
   const jumpToBuildStep = useUiStore((s) => s.jumpToBuildStep);
   const clearPendingBuildStepJump = useUiStore((s) => s.clearPendingBuildStepJump);
-  const clearReplyDraftAttachments = useUiStore((s) => s.clearReplyDraftAttachments);
   const clearReplyTarget = useUiStore((s) => s.clearReplyTarget);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
   const openSettings = useUiStore((s) => s.openSettings);
   const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
 
   const latestBuildRun = buildRuns[0] ?? null;
-  const currentReplyAttachments = selectedItem
-    ? replyDraftAttachments[selectedItem.id] ?? []
-    : [];
+  const readyWorktreePath =
+    worktree?.status === "ready" ? worktree.path : undefined;
   const activeJump =
     selectedItem && pendingCodeJump?.anchor.itemId === selectedItem.id
       ? pendingCodeJump
@@ -502,46 +501,15 @@ export function MainCanvas({
               )}
 
               {activeTab === "reply" && (
-                <div className="space-y-4">
-                  <ReplyTab
-                    key={selectedItem.id}
-                    item={selectedItem}
-                    activeRevision={activeRevision ?? selectedItem.latest_revision}
-                    diff={diff}
-                    discussion={discussion}
-                    replyTarget={replyTarget}
-                    onClearReplyTarget={clearReplyTarget}
-                  />
-                  {currentReplyAttachments.length > 0 && (
-                    <div
-                      data-testid="reply-draft-attachments"
-                      className="max-w-[1040px] rounded-[8px] bg-white border border-black/[0.08] p-4 space-y-2.5"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[12px]">
-                        <span className="font-semibold text-[#1D1D1F]">
-                          已附加的验证记录草稿（未自动发送）
-                        </span>
-                        <button
-                          type="button"
-                          className="text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
-                          onClick={() =>
-                            clearReplyDraftAttachments(selectedItem.id)
-                          }
-                        >
-                          清除附件
-                        </button>
-                      </div>
-                      {currentReplyAttachments.map((block, idx) => (
-                        <pre
-                          key={idx}
-                          className="rounded-[6px] bg-[#F7F7F9] border border-black/[0.05] px-3 py-2 font-mono-code text-[11.5px] text-[#1D1D1F] whitespace-pre-wrap break-words"
-                        >
-                          {block}
-                        </pre>
-                      ))}
-                    </div>
-                  )}
-                </div>
+                <ReplyTab
+                  key={selectedItem.id}
+                  item={selectedItem}
+                  activeRevision={activeRevision ?? selectedItem.latest_revision}
+                  diff={diff}
+                  discussion={discussion}
+                  replyTarget={replyTarget}
+                  onClearReplyTarget={clearReplyTarget}
+                />
               )}
 
               {activeTab === "build" && (
@@ -557,6 +525,7 @@ export function MainCanvas({
                     isStarting={isStartingBuild}
                     isCancelling={isCancellingBuild}
                     isPreparingWorktree={isPreparingWorktree}
+                    isAttachingToReplyDraft={isAttachingBuildToReply}
                     errorMessage={buildError}
                     onClearPendingJump={clearPendingBuildStepJump}
                     onPrepareWorktree={onPrepareWorktree}
@@ -566,7 +535,10 @@ export function MainCanvas({
                     onDeleteRecipe={onDeleteRecipe}
                     onAttachToReplyDraft={onAttachBuildToReply}
                   />
-                  <EmbeddedTerminal />
+                  <EmbeddedTerminal
+                    key={`${selectedItem.id}:${readyWorktreePath ?? ""}`}
+                    cwd={readyWorktreePath}
+                  />
                 </div>
               )}
             </>

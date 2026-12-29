@@ -38,6 +38,7 @@ interface BuildTabProps {
   isStarting: boolean;
   isCancelling: boolean;
   isPreparingWorktree: boolean;
+  isAttachingToReplyDraft?: boolean;
   errorMessage: string | null;
   onClearPendingJump: () => void;
   onPrepareWorktree: () => void;
@@ -45,7 +46,7 @@ interface BuildTabProps {
   onCancelBuild: (runId: string) => void;
   onCreateRecipe: (payload: CreateBuildRecipeRequest) => Promise<void>;
   onDeleteRecipe: (recipeId: string) => Promise<void>;
-  onAttachToReplyDraft: (text: string, label: string) => void;
+  onAttachToReplyDraft: (text: string, label: string) => Promise<void> | void;
 }
 
 const RECIPE_KINDS: ReadonlyArray<{ value: BuildRecipeKind; label: string }> = [
@@ -218,6 +219,7 @@ export function BuildTab({
   isStarting,
   isCancelling,
   isPreparingWorktree,
+  isAttachingToReplyDraft = false,
   errorMessage,
   onClearPendingJump,
   onPrepareWorktree,
@@ -663,30 +665,55 @@ export function BuildTab({
               {activeRun.status === "passed" ? (
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] transition-colors cursor-pointer"
+                  disabled={isAttachingToReplyDraft}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   onClick={() =>
-                    onAttachToReplyDraft(
+                    void onAttachToReplyDraft(
                       formatSummaryAttachment(activeRun),
                       "已将验证结论附加到回信草稿（未自动发送）",
                     )
                   }
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" />
-                  <span>附加验证结论到回信草稿</span>
+                  <span>
+                    {isAttachingToReplyDraft
+                      ? "附加中…"
+                      : "附加验证结论到回信草稿"}
+                  </span>
                 </button>
-              ) : (
+              ) : activeRun.status === "failed" ||
+                activeRun.status === "error" ? (
                 <button
                   type="button"
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] transition-colors cursor-pointer"
+                  disabled={isAttachingToReplyDraft}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   onClick={() =>
-                    onAttachToReplyDraft(
+                    void onAttachToReplyDraft(
                       formatFailureAttachment(activeRun),
                       "已将失败归因附加到回信草稿（未自动发送）",
                     )
                   }
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" />
-                  <span>附加失败归因到回信草稿</span>
+                  <span>
+                    {isAttachingToReplyDraft
+                      ? "附加中…"
+                      : "附加失败归因到回信草稿"}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  title="仅支持在构建通过或失败后附加到回信草稿"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-[#6E6E73] bg-[#F2F2F7] border border-black/[0.06] opacity-70 cursor-not-allowed"
+                >
+                  <MessageSquarePlus className="w-3.5 h-3.5" />
+                  <span>
+                    {activeRun.status === "cancelled"
+                      ? "已取消，不可附加到回信草稿"
+                      : "构建完成后可附加到回信草稿"}
+                  </span>
                 </button>
               )}
             </div>

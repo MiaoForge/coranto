@@ -61,16 +61,16 @@ export function useKeyboardShortcuts({
         return;
       }
 
-      if (isEditableTarget(event.target)) {
-        return;
-      }
-
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         if (blockingModalOpen || !store.authenticated) {
           return;
         }
         event.preventDefault();
         store.setCommandPaletteOpen(!store.commandPaletteOpen);
+        return;
+      }
+
+      if (isEditableTarget(event.target)) {
         return;
       }
 
