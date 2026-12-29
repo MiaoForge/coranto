@@ -26,6 +26,7 @@ jobs:
       run_rust: ${{ steps.changes.outputs.run_rust }}
       run_frontend: ${{ steps.changes.outputs.run_frontend }}
       run_tauri: ${{ steps.changes.outputs.run_tauri }}
+      run_packages: ${{ github.event_name == 'pull_request' && steps.changes.outputs.run_packages || 'false' }}
 
     steps:
       - name: Checkout repository
@@ -269,6 +270,11 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
+  packages:
+    needs: detect
+    if: needs.detect.outputs.run_packages == 'true'
+    uses: ./.github/workflows/linux-packages.yml
+
   verify:
     # Keep this exact job name: branch protection rules require `Build, Test & Lint`.
     name: Build, Test & Lint
@@ -279,6 +285,7 @@ jobs:
       - rust
       - frontend
       - tauri-shell
+      - packages
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -291,6 +298,8 @@ jobs:
           HYGIENE_RESULT: ${{ needs.hygiene.result }}
           RUST_RESULT: ${{ needs.rust.result }}
           FRONTEND_RESULT: ${{ needs.frontend.result }}
+          PACKAGES_RESULT: ${{ needs.packages.result }}
+          RUN_PACKAGES: ${{ needs.detect.outputs.run_packages }}
           TAURI_RESULT: ${{ needs.tauri-shell.result }}
           RUN_SCRIPTS: ${{ needs.detect.outputs.run_scripts }}
           RUN_HYGIENE: ${{ needs.detect.outputs.run_hygiene }}
@@ -332,6 +341,7 @@ jobs:
           check_required_job "hygiene" "$HYGIENE_RESULT" "$RUN_HYGIENE"
           check_required_job "rust" "$RUST_RESULT" "$RUN_RUST"
           check_required_job "frontend" "$FRONTEND_RESULT" "$RUN_FRONTEND"
+          check_required_job "packages" "$PACKAGES_RESULT" "$RUN_PACKAGES"
           check_required_job "tauri-shell" "$TAURI_RESULT" "$RUN_TAURI"
 
           if [ "$FAILED" -ne 0 ]; then

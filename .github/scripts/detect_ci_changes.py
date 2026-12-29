@@ -15,6 +15,7 @@ ALL_MODULES = (
     "run_rust",
     "run_frontend",
     "run_tauri",
+    "run_packages",
 )
 
 SHARED_INFRA_FILES = frozenset({
@@ -74,6 +75,16 @@ def classify_changes(paths: Iterable[str]) -> dict[str, bool]:
             result["run_frontend"] = True
         if path.startswith(FRONTEND_PREFIXES):
             result["run_frontend"] = True
+        if path in {
+            ".github/workflows/linux-packages.yml",
+            ".github/workflows/release.yml",
+            ".github/scripts/linux_release.py",
+            ".github/scripts/check_linux_packages.sh",
+            "src-tauri/scripts/prepare-sidecars.sh",
+            "src-tauri/tauri.conf.json",
+            "src-tauri/tauri.linux.conf.json",
+        }:
+            result["run_packages"] = True
         if path.startswith(TAURI_PREFIXES):
             result["run_tauri"] = True
     return result

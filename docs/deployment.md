@@ -93,20 +93,28 @@ cd src-tauri && cargo tauri dev
 In development mode, `cargo tauri dev` starts Vite HMR and aligns the spawned
 daemon with `CORANTO_API_TARGET` (`127.0.0.1:3737` by default).
 
-### Build a Packaged Desktop Bundle
+### Package for Linux x86_64
 
-Pre-built `.deb`, `.AppImage`, `.dmg`, and `.msi` installers are not yet
-published in this repository. To package locally on your target OS:
+Run **Linux packages** in GitHub Actions for a rehearsal on Ubuntu 24.04.
+The workflow uploads a seven-day artifact with Debian, RPM and AppImage desktop
+packages, a standalone server archive and SHA-256 checksums. Packaging changes
+also run this job on pull requests. Neither path creates a release.
+
+For a local build, use a clean checkout with Rust, Node.js 22, pnpm, Python 3.11+
+and the Linux dependencies listed in `.github/workflows/linux-packages.yml`.
 
 ```sh
-# 1. Build target-triple sidecar binaries into src-tauri/binaries/
-#    (corantod, coranto-mcp-stdio, and on Linux coranto-landlock-exec)
+pnpm --dir frontend install --frozen-lockfile
 src-tauri/scripts/prepare-sidecars.sh
-
-# 2. Build the frontend bundle and desktop installer
-pnpm --dir frontend build
-cd src-tauri && cargo tauri build
+(cd src-tauri && npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --ci --bundles deb,rpm,appimage -- --locked)
+python3 .github/scripts/linux_release.py --stage target/release-assets
+.github/scripts/check_linux_packages.sh target/release-assets
 ```
+
+For a release, align the workspace, desktop, Tauri and frontend versions and add
+`docs/release/releasenote-vX.Y.Z.md`. Pushing the matching stable tag on a commit
+reachable from `main` prepares a draft with the checked assets. Review the draft
+and install the packages on target systems before publishing manually.
 
 At runtime, the desktop shell resolves `corantod` from `CORANTO_DAEMON_BIN`,
 a sibling `corantod` or `corantod-<target>` sidecar, or `PATH`. It resolves

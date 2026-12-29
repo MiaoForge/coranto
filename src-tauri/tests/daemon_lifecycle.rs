@@ -894,6 +894,11 @@ fn tauri_conf_bundles_sidecars_and_avoids_duplicate_frontend_dist() {
 
     assert_ne!(conf["build"]["frontendDist"], "../frontend/dist");
     assert_eq!(conf["bundle"]["resources"]["../frontend/dist"], "dist");
+    assert_eq!(
+        conf["build"]["beforeBuildCommand"],
+        "pnpm --dir frontend build"
+    );
+    assert_eq!(conf["build"]["beforeDevCommand"], "pnpm --dir frontend dev");
     let before_dev = conf["build"]["beforeDevCommand"]
         .as_str()
         .expect("beforeDevCommand");
