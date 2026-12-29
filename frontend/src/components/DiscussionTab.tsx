@@ -1,8 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { GithubAvatar } from "./GithubAvatar";
+import { groupReviews } from "../utils/githubReview";
+import { GithubReviewGroup } from "./GithubReviewGroup";
+import { ReviewText } from "./ReviewText";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -54,6 +60,7 @@ interface DiscussionTabProps {
   isLoading: boolean;
   errorMessage: string | null;
   onJumpToCode: (anchor: CodeAnchor) => void;
+  onCommentReply?: (message: DiscussionMessageDto, source: HTMLElement) => void;
   onReplyToFloor: (target: ReplyTarget) => void;
 }
 
@@ -168,10 +175,14 @@ export function DiscussionTab({
   errorMessage,
   onJumpToCode,
   onReplyToFloor,
+  onCommentReply,
 }: DiscussionTabProps) {
   const queryClient = useQueryClient();
   const viewMode = useUiStore((s) => s.discussionViewMode);
   const setViewMode = useUiStore((s) => s.setDiscussionViewMode);
+  const order = useUiStore((s) => s.preferences.prCommentOrder);
+  const updatePreferences = useUiStore((s) => s.updatePreferences);
+  const direction = protocol === "github_pr" && order === "newest" ? -1 : 1;
   const iterationResult = useUiStore(
     (s) => s.authorIterationsByItem[itemId] ?? null,
   );
@@ -183,18 +194,13 @@ export function DiscussionTab({
   const notifySuccess = useUiStore((s) => s.notifySuccess);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
 
-  const messages = useMemo(
-    () => discussion?.messages ?? [],
-    [discussion?.messages],
-  );
-
-  const chronologicalMessages = useMemo(
-    () =>
-      [...messages].sort(
-        (a, b) => a.sent_at - b.sent_at || a.id.localeCompare(b.id),
-      ),
-    [messages],
-  );
+  const description = protocol === "github_pr"
+    ? discussion?.messages.find((m) => m.id === `pr-body:${itemId}`)
+    : undefined;
+  const messages = useMemo(() => {
+    const rows = discussion?.messages ?? [];
+    return description ? rows.filter((m) => m !== description) : rows;
+  }, [discussion?.messages, description]);
 
   const descendantCounts = useMemo(
     () =>
@@ -204,13 +210,38 @@ export function DiscussionTab({
     [messages, viewMode],
   );
 
-  const visibleMessages = useMemo(
-    () =>
-      viewMode === "tree"
-        ? computeVisibleTreeMessages(messages, collapsedIds)
-        : chronologicalMessages,
-    [viewMode, messages, collapsedIds, chronologicalMessages],
-  );
+  const { visibleMessages, reviews } = useMemo(() => {
+    if (viewMode === "chronological") {
+      return {
+        visibleMessages: [...messages].sort(
+          (a, b) => direction * (a.sent_at - b.sent_at) || a.id.localeCompare(b.id),
+        ),
+        reviews: null,
+      };
+    }
+    const tree = computeVisibleTreeMessages(messages, collapsedIds);
+    if (protocol !== "github_pr") return { visibleMessages: tree, reviews: null };
+
+    // Group in daemon order first: later replies can have their own review IDs.
+    const reviews = detail ? groupReviews(tree) : null;
+    const blocks: { time: number; rows: DiscussionMessageDto[] }[] = [];
+    const parents = new Map<string, DiscussionMessageDto[]>();
+    for (const message of tree) {
+      const group = reviews?.get(message.id);
+      if (group === null) continue;
+      const parent = message.parent_id && parents.get(message.parent_id);
+      if (parent) {
+        parent.push(message);
+        parents.set(message.id, parent);
+      } else {
+        const rows = [message];
+        blocks.push({ time: group?.summary?.sent_at ?? message.sent_at, rows });
+        parents.set(message.id, rows);
+      }
+    }
+    blocks.sort((a, b) => direction * (a.time - b.time));
+    return { visibleMessages: blocks.flatMap((block) => block.rows), reviews };
+  }, [viewMode, messages, collapsedIds, protocol, detail, direction]);
 
   const toggleCollapse = (id: string) => {
     setCollapsedIds((prev) => {
@@ -548,6 +579,36 @@ export function DiscussionTab({
 
   return (
     <div className="space-y-5">
+      {description && (
+        <article aria-label="PR 描述" className="space-y-2">
+          <header className="flex items-center gap-2 text-ui-sm text-[#62626B]">
+            <GithubAvatar name={description.author_login || description.author_name} />
+            <strong className="text-[#1D1D1F]">@{description.author_login || description.author_name}</strong>
+            <span>{formatDate(description.sent_at)}</span>
+            <button type="button" className="ml-auto inline-flex items-center gap-1 hover:text-[#0062C4]"
+              onClick={(event) => onCommentReply?.(description, event.currentTarget)}>
+              <Reply size={14} />回复
+            </button>
+          </header>
+          <div className="text-ui leading-[1.7] [overflow-wrap:anywhere]">
+            {description.body.trim() ? <ReviewText text={description.body} /> : "暂无 PR 描述"}
+          </div>
+          {description.file_refs.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {description.file_refs.map((ref) => (
+                <button key={formatFileRefLabel(ref)} type="button"
+                  className="font-mono-code text-ui-sm text-[#0062C4] hover:underline"
+                  onClick={() => onJumpToCode({
+                    itemId, revision: latestRevision, sourceRevision: description.revision,
+                    filePath: ref.path, startLine: ref.start_line, endLine: ref.end_line,
+                  })}>
+                  {formatFileRefLabel(ref)}
+                </button>
+              ))}
+            </div>
+          )}
+        </article>
+      )}
       {checklist && (
         <section
           aria-label="作者迭代清单"
@@ -566,7 +627,7 @@ export function DiscussionTab({
             </div>
             <span className="inline-flex items-center gap-1 text-[11px] text-[#6E6E73]">
               <ShieldCheck className="w-3.5 h-3.5 text-[#1A7F37]" />
-              M3.2 · 仅本地修改，绝不自动推送或发信
+              仅在本地修改，不会自动推送或发信
             </span>
           </div>
 
@@ -623,9 +684,9 @@ export function DiscussionTab({
                           )}
                         </div>
                         {entry.body && (
-                          <p className="mt-1 text-[12px] text-[#6E6E73] line-clamp-2 leading-[1.5]">
-                            {entry.body}
-                          </p>
+                          <div className="mt-1 text-[12px] text-[#6E6E73] line-clamp-2 leading-[1.5]">
+                            {protocol === "github_pr" ? <ReviewText text={entry.body} /> : entry.body}
+                          </div>
                         )}
                         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                           {entryAnchor && (
@@ -846,29 +907,45 @@ export function DiscussionTab({
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div
-          role="group"
-          aria-label="讨论排序模式"
-          className="seg-track shrink-0"
-        >
-          <button
-            type="button"
-            aria-pressed={viewMode === "tree"}
-            className={`seg-btn flex items-center gap-1.5 ${viewMode === "tree" ? "active" : ""}`}
-            onClick={() => setViewMode("tree")}
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="group"
+            aria-label="讨论排序模式"
+            className="seg-track shrink-0"
           >
-            <ListTree className="w-3.5 h-3.5" />
-            对话树
-          </button>
-          <button
-            type="button"
-            aria-pressed={viewMode === "chronological"}
-            className={`seg-btn flex items-center gap-1.5 ${viewMode === "chronological" ? "active" : ""}`}
-            onClick={() => setViewMode("chronological")}
-          >
-            <Clock className="w-3.5 h-3.5" />
-            时间顺序
-          </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "tree"}
+              className={`seg-btn flex items-center gap-1.5 ${viewMode === "tree" ? "active" : ""}`}
+              onClick={() => setViewMode("tree")}
+            >
+              <ListTree className="w-3.5 h-3.5" />
+              对话树
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === "chronological"}
+              className={`seg-btn flex items-center gap-1.5 ${viewMode === "chronological" ? "active" : ""}`}
+              onClick={() => setViewMode("chronological")}
+            >
+              <Clock className="w-3.5 h-3.5" />
+              时间顺序
+            </button>
+          </div>
+          {protocol === "github_pr" && (
+            <div role="group" aria-label="评论排序" className="seg-track shrink-0">
+              <button type="button" aria-pressed={order === "newest"}
+                className={`seg-btn flex items-center gap-1.5 ${order === "newest" ? "active" : ""}`}
+                onClick={() => updatePreferences({ prCommentOrder: "newest" })}>
+                <ArrowDown size={14} />最新在前
+              </button>
+              <button type="button" aria-pressed={order === "oldest"}
+                className={`seg-btn flex items-center gap-1.5 ${order === "oldest" ? "active" : ""}`}
+                onClick={() => updatePreferences({ prCommentOrder: "oldest" })}>
+                <ArrowUp size={14} />最早在前
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -915,11 +992,13 @@ export function DiscussionTab({
       {!isLoading && !errorMessage && visibleMessages.length > 0 && (
         <ol aria-label="讨论楼层列表" className="space-y-2.5">
           {visibleMessages.map((msg) => {
+            const group = reviews?.get(msg.id);
+            if (group && detail) return <GithubReviewGroup key={msg.id} group={group} detail={detail} onJumpToCode={onJumpToCode}/>;
             const isCollapsed = collapsedIds.has(msg.id);
             const hiddenReplies =
               viewMode === "tree" ? descendantCounts.get(msg.id) ?? 0 : 0;
             const visualDepth =
-              viewMode === "tree" ? Math.min(msg.depth, 5) : 0;
+              viewMode === "tree" ? Math.min(Math.max(0, msg.depth - (description ? 1 : 0)), 5) : 0;
             const indentPx = visualDepth * 20;
             const displayAuthor = msg.author_login
               ? `@${msg.author_login}`
@@ -939,6 +1018,12 @@ export function DiscussionTab({
                     patchIndex: msg.patch_index,
                   }
                 : null;
+            const statusPost = protocol === "github_pr" &&
+              /^chatgpt-codex-connector(?:\[bot\])?$/i.test(msg.author_login ?? msg.author_name) &&
+              msg.body.trimStart().startsWith("<!-- codex-pull-request-review-summary -->");
+            const statusTitle = statusPost
+              ? msg.body.match(/<summary>(.*?)<\/summary>/i)?.[1]?.replace(/<[^>]+>/g, "") ?? "Codex 评审状态"
+              : null;
             const bodySegments = splitBodyWithFileLinks(msg.body, msg.file_refs);
 
             return (
@@ -953,8 +1038,8 @@ export function DiscussionTab({
                 }
               >
                 <article className="rounded-[10px] bg-white border border-black/[0.07] shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-                  <header className="px-4 py-2.5 bg-[#FAFAFC] hairline-b flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 min-w-0">
+                  <header className="px-4 py-2.5 bg-[#FAFAFC] hairline-b flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <button
                         type="button"
                         aria-expanded={!isCollapsed}
@@ -973,7 +1058,8 @@ export function DiscussionTab({
                         )}
                       </button>
 
-                      <span className="text-[12.5px] font-semibold text-[#1D1D1F] truncate">
+                      {protocol === "github_pr" && msg.author_login && <GithubAvatar name={msg.author_login}/>}
+                      <span className="text-ui-sm font-semibold text-[#1D1D1F] truncate">
                         {displayAuthor}
                       </span>
                       {msg.author_address && (
@@ -982,8 +1068,10 @@ export function DiscussionTab({
                         </span>
                       )}
                       {msg.revision && (
-                        <span className="font-mono-code text-[10.5px] text-[#6E6E73] bg-black/[0.04] px-1.5 py-0.5 rounded-[4px] shrink-0">
-                          {msg.revision}
+                        <span title={msg.revision} className="font-mono-code text-[11px] text-[#606067] bg-black/[0.04] px-1.5 py-0.5 rounded-[4px] truncate">
+                          {protocol === "github_pr" && /^[a-f0-9]{40}$/i.test(msg.revision)
+                            ? msg.revision.slice(0, 10)
+                            : msg.revision}
                           {msg.patch_index !== undefined
                             ? ` · #${msg.patch_index}`
                             : ""}
@@ -1013,8 +1101,10 @@ export function DiscussionTab({
                       <button
                         type="button"
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11.5px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
-                        onClick={() =>
-                          onReplyToFloor(
+                        onClick={(event) =>
+                          protocol === "github_pr" && onCommentReply && !msg.thread_id
+                            ? onCommentReply(msg, event.currentTarget)
+                            : onReplyToFloor(
                             buildReplyTargetFromMessage(
                               protocol,
                               itemId,
@@ -1032,7 +1122,7 @@ export function DiscussionTab({
 
                   {isCollapsed ? (
                     <div className="px-4 py-2 text-[12px] text-[#6E6E73] truncate">
-                      {firstSnippetLine(msg.body)}
+                      {statusTitle ?? firstSnippetLine(msg.body)}
                     </div>
                   ) : (
                     <div className="px-4 py-3 space-y-2.5">
@@ -1057,10 +1147,22 @@ export function DiscussionTab({
                         </button>
                       )}
 
-                      <div className="text-[13px] text-[#1D1D1F] leading-[1.6] whitespace-pre-wrap break-words">
-                        {bodySegments.map((seg, idx) =>
+                      <div className={`max-w-[96ch] text-ui text-[#1D1D1F] leading-[1.7] [overflow-wrap:anywhere] ${protocol === "github_pr" ? "" : "whitespace-pre-wrap"}`}>
+                        {statusTitle ? (
+                          <details className="whitespace-normal">
+                            <summary className="cursor-pointer font-medium">{statusTitle}</summary>
+                            <ReviewText text={msg.body
+                              .replace(/<!--[\s\S]*?-->/g, "")
+                              .replace(/<summary>.*?<\/summary>/gi, "")
+                              .replace(/<\/?details>|<br\s*\/?>/gi, "").trim()} />
+                          </details>
+                        ) : bodySegments.map((seg, idx) =>
                           seg.kind === "text" ? (
-                            <span key={idx}>{seg.text}</span>
+                            <Fragment key={idx}>
+                              {protocol === "github_pr"
+                                ? <ReviewText text={seg.text} />
+                                : seg.text}
+                            </Fragment>
                           ) : (
                             <button
                               key={idx}

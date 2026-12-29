@@ -1019,10 +1019,16 @@ export function App() {
 
   const handleReplyToFloor = useCallback(
     (target: ReplyTarget) => {
+      if (target.protocol === "github_pr" && target.threadId &&
+        discussionQuery.data?.messages.some(m => m.thread_id === target.threadId && (m.review_id || m.diff_hunk))) {
+        useUiStore.setState({ discussionViewMode: "tree", threadToFocus: target.threadId });
+        setActiveTab("thread");
+        return;
+      }
       setReplyTarget(target);
       setActiveTab("reply");
     },
-    [setActiveTab, setReplyTarget],
+    [discussionQuery.data, setActiveTab, setReplyTarget],
   );
 
   const viewedMutation = useMutation({

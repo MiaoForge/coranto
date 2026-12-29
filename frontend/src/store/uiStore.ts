@@ -392,6 +392,9 @@ export interface UiState {
   codeJumpNotice: string | null;
   pendingBuildStepJump: PendingBuildStepJump | null;
   authorIterationsByItem: Record<string, AuthorIterationResultDto>;
+  threadReplies: Record<string, string>;
+  threadToFocus: string | null;
+  setThreadReply: (id: string, body: string) => void;
   authorChangelogsByItem: Record<string, string>;
   replyTarget: ReplyTarget | null;
   drawerCollapsed: boolean;
@@ -485,6 +488,20 @@ export interface UiState {
   closeAllOverlays: () => void;
 }
 
+const discussionPrefix = "coranto.discussion.v1:";
+export function loadDiscussionDrafts(): Record<string,string> {
+  const drafts: Record<string,string> = {};
+  try {
+    for (let i=0;i<window.localStorage.length;i++) {
+      const key = window.localStorage.key(i);
+      if (!key?.startsWith(discussionPrefix)) continue;
+      const body = window.localStorage.getItem(key);
+      if (body) drafts[key.slice(discussionPrefix.length)] = body;
+    }
+  } catch { /* Storage can be disabled in private windows. */ }
+  return drafts;
+}
+
 export const useUiStore = create<UiState>((set) => ({
   selectedView: "all",
   triageFilter: "active",
@@ -502,6 +519,18 @@ export const useUiStore = create<UiState>((set) => ({
   codeJumpNotice: null,
   pendingBuildStepJump: null,
   authorIterationsByItem: {},
+  threadReplies: loadDiscussionDrafts(),
+  threadToFocus: null,
+  setThreadReply: (id, body) => set((state) => {
+    try {
+      if (body) window.localStorage.setItem(discussionPrefix+id,body);
+      else window.localStorage.removeItem(discussionPrefix+id);
+    } catch { /* Preserve the in-memory draft even if storage is full. */ }
+    const threadReplies = { ...state.threadReplies };
+    if (body) threadReplies[id] = body;
+    else delete threadReplies[id];
+    return { threadReplies };
+  }),
   authorChangelogsByItem: {},
   replyTarget: null,
   drawerCollapsed: false,

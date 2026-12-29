@@ -1,3 +1,4 @@
+import { createMemoryStorage } from "./memoryStorage";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -11,7 +12,7 @@ import type {
   ItemDiffResponse,
   ItemDiscussionResponse,
 } from "../generated";
-import { useUiStore } from "../store/uiStore";
+import { loadDiscussionDrafts, useUiStore } from "../store/uiStore";
 import {
   computeHiddenDescendantCounts,
   resolveDiffAnchor,
@@ -381,7 +382,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function installMock(
   items: InboxItemSummaryDto[],
-  overrides?: { mlDetail?: ItemDetailResponse },
+  overrides?: { mlDetail?: ItemDetailResponse; prDiscussion?: ItemDiscussionResponse },
 ) {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input.toString();
@@ -436,7 +437,7 @@ function installMock(
       return jsonResponse(overrides?.mlDetail ?? ML_DETAIL);
     }
     if (url === "/api/v1/items/pr-1/discussion") {
-      return jsonResponse(PR_DISCUSSION);
+      return jsonResponse(overrides?.prDiscussion ?? PR_DISCUSSION);
     }
     if (url.startsWith("/api/v1/items/pr-1/diff")) {
       return jsonResponse(PR_DIFF);
@@ -591,8 +592,10 @@ describe("Discussion utilities", () => {
 describe("Discussion tab (M1.5b)", () => {
   beforeEach(() => {
     vi.stubGlobal("WebSocket", MockWebSocket);
+    vi.stubGlobal("localStorage", createMemoryStorage());
     apiClient.setCsrfToken(null);
     useUiStore.setState({
+      threadReplies: {},
       selectedView: "all",
       triageFilter: "active",
       showArchived: false,
@@ -706,6 +709,243 @@ describe("Discussion tab (M1.5b)", () => {
     });
   });
 
+  it("keeps regular comments separate from reviews and restores browser drafts", async () => {
+    const user = userEvent.setup();
+    installMock([PR_ITEM]);
+    renderApp();
+    await user.click(await screen.findByRole("button", {name:"写下普通评论…"}));
+    const editor = screen.getByRole("textbox", {name:"普通评论"});
+    expect(screen.getByRole("button", {name:"预检并评论"})).toBeDisabled();
+    await user.type(editor, "**Hello**");
+    expect(editor).toHaveAttribute("rows", "1");
+    const tools = within(screen.getByRole("group", { name: "普通评论编辑器" }));
+    await user.click(tools.getByRole("button", { name: "预览" }));
+    expect(tools.getByText("Hello").tagName).toBe("STRONG");
+    await user.click(tools.getByRole("button", { name: "编写" }));
+    expect(editor).toHaveFocus();
+    expect(loadDiscussionDrafts()["pr-1:comment"]).toBe("**Hello**");
+    expect(screen.getByRole("button", {name:"预检并评论"})).toBeEnabled();
+    await user.clear(editor);
+    expect(loadDiscussionDrafts()["pr-1:comment"]).toBeUndefined();
+  });
+
+  it("collapses on outside clicks without losing drafts or swallowing a reply click", async () => {
+    const user = userEvent.setup();
+    installMock([PR_ITEM]);
+    renderApp();
+    const panel = within(await screen.findByRole("region", { name: "讨论悬浮窗" }));
+    const outside = screen.getByRole("article", { name: "PR 描述" });
+    const click = (name: string) => user.click(panel.getByRole("button", {name}));
+    await click("写下普通评论…");
+    await user.type(panel.getByRole("textbox"), "Top draft");
+    await click("预览");
+    expect(panel.getByLabelText("普通评论预览")).toHaveTextContent("Top draft");
+    await user.click(outside);
+    expect(panel.queryByRole("textbox")).toBeNull();
+    await click("Top draft");
+    expect(panel.getByRole("textbox")).toHaveValue("Top draft");
+    await click("问 Agent");
+    await user.type(panel.getByRole("textbox"), "Check changes");
+    await click("附加上下文");
+    expect(panel.getByRole("button", {name:"附加上下文"})).toHaveAttribute("aria-expanded", "true");
+    await user.click(outside);
+    expect(panel.queryByRole("textbox")).toBeNull();
+    await click("问 Agent");
+    expect(panel.getByRole("textbox")).toHaveValue("Check changes");
+    expect(panel.getByRole("button", {name:"附加上下文"})).toHaveAttribute("aria-expanded", "false");
+    await user.click(within(outside).getByRole("button", {name: "回复"}));
+    await user.keyboard("Thanks");
+    await user.click(outside);
+    await click("继续回复");
+    expect(panel.getByRole("textbox")).toHaveValue("@grace Thanks");
+  });
+
+  it("reserves space for the expanded composer without scrolling the discussion", async () => {
+    const user = userEvent.setup();
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private callback: () => void) {}
+      observe(element: Element) { observers.set(element, this.callback); }
+      disconnect() { observers.clear(); }
+    });
+    installMock([PR_ITEM]);
+    renderApp();
+    const panel = await screen.findByRole("region", {name: "讨论悬浮窗"});
+    const area = panel.previousElementSibling;
+    if (!(area instanceof HTMLElement)) throw new Error("Missing discussion scroll area");
+    Object.defineProperties(area, {
+      clientHeight: {value: 800},
+      scrollHeight: {value: 1000},
+    });
+    area.scrollTop = 200;
+    await user.click(screen.getByRole("button", {name: "写下普通评论…"}));
+    Object.defineProperty(panel, "offsetHeight", {value: 225});
+    observers.get(panel)?.();
+    expect(area.style.paddingBottom).toBe("245px");
+    expect(area.scrollTop).toBe(200);
+  });
+
+  it("moves above a covered reply target until dragged or switched back to a top-level comment", async () => {
+    const user = userEvent.setup();
+    installMock([PR_ITEM]);
+    renderApp();
+    const panel = await screen.findByRole("region", { name: "讨论悬浮窗" });
+    const area = panel.previousElementSibling;
+    if (!(area instanceof HTMLElement)) throw new Error("Missing discussion scroll area");
+    const target = screen.getByRole("article", { name: "PR 描述" });
+    vi.spyOn(area, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 60, 1000, 800));
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 720, 1000, 130));
+    Object.defineProperty(panel, "offsetHeight", {value: 116});
+    const bottom = () => panel.style.getPropertyValue("--reply-bottom");
+    await user.click(within(target).getByRole("button", {name: "回复"}));
+    expect(bottom()).toBe("152px");
+    fireEvent.keyDown(within(panel).getByRole("button", {name:"移动讨论悬浮窗"}), {key: "ArrowUp"});
+    expect(bottom()).toBe("");
+    await user.click(within(panel).getByRole("button", {name:"复位悬浮窗"}));
+    expect(bottom()).toBe("152px");
+    await user.click(within(panel).getByRole("button", {name:"写顶层评论"}));
+    expect(bottom()).toBe("");
+  });
+
+  it("keeps the PR composer outside the scrolling discussion and separates replies from top-level drafts", async () => {
+    const user = userEvent.setup();
+    installMock([PR_ITEM]);
+    renderApp();
+    const composer = await screen.findByRole("region", { name: "PR 普通评论" });
+    const discussion = await screen.findByRole("group", { name: "讨论排序模式" });
+    const floating = screen.getByRole("region", { name: "讨论悬浮窗" });
+    expect(floating.parentElement).toBe(discussion.closest("main"));
+    expect(floating).toContainElement(composer);
+    expect(floating).not.toContainElement(discussion);
+    const grip = within(floating).getByRole("button", {name: "移动讨论悬浮窗"});
+    fireEvent.keyDown(grip, {key: "ArrowUp"});
+    expect(floating.style.top).toContain("-12px");
+    await user.click(within(floating).getByRole("button", {name: "复位悬浮窗"}));
+    expect(floating.style.top).toBe("");
+    expect(composer.closest("main")).toContainElement(discussion);
+    const controls = within(composer);
+    await user.click(controls.getByRole("button", { name: "发评论" }));
+    const editor = () => controls.getByRole("textbox", { name: "普通评论" });
+    expect(editor()).toHaveFocus();
+    await user.type(editor(), "Top level");
+    expect(screen.queryByRole("textbox", {name:"Coding Agent 指令输入"})).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", {name:"问 Agent"}));
+    expect(screen.queryByRole("textbox", {name:"普通评论"})).not.toBeInTheDocument();
+    const agentInput = () => screen.getByRole("textbox", {name:"Coding Agent 指令输入"});
+    expect(floating).toContainElement(agentInput());
+    expect(agentInput()).toHaveAttribute("rows", "1");
+    expect(within(floating).queryByRole("button", {name:"预览"})).toBeNull();
+    await user.type(agentInput(), "Check{Shift>}{Enter}{/Shift}diff");
+    expect(agentInput()).toHaveValue("Check\ndiff");
+    await user.click(within(floating).getByRole("button", {name:"收起"}));
+    await user.click(within(floating).getByRole("button", {name:"继续输入 Agent 指令"}));
+    await user.click(screen.getByRole("button", {name:"发评论"}));
+    expect(editor()).toHaveValue("Top level");
+    await user.click(screen.getByRole("button", {name:"问 Agent"}));
+    expect(agentInput()).toHaveValue("Check\ndiff");
+    const root = screen.getByRole("article", { name: "PR 描述" });
+    expect(root).not.toHaveTextContent(PR_ITEM.title);
+    expect(root).toHaveTextContent("Updates src/mask.rs:10-12.");
+    expect(root.compareDocumentPosition(screen.getByLabelText("作者迭代清单")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.getByLabelText("讨论楼层列表")).not.toContainElement(root);
+    if (!root) throw new Error("Missing PR description");
+    const reply = within(root).getByRole("button", { name: "回复" });
+    await user.click(reply);
+    expect(editor()).toHaveValue("@grace ");
+    expect(controls.getByRole("button", {name:"预检并评论"})).toBeDisabled();
+    await user.keyboard("Thanks");
+    expect(editor()).toHaveValue("@grace Thanks");
+    await user.click(controls.getByRole("button", {name:"写顶层评论"}));
+    expect(editor()).toHaveValue("Top level");
+    await user.click(reply);
+    expect(editor()).toHaveValue("@grace Thanks");
+    await user.click(screen.getByRole("button", { name: "改动" }));
+    expect(screen.queryByRole("region", { name: "PR 普通评论" })).not.toBeInTheDocument();
+    for (const tab of ["改动", "回信", "构建"]) {
+      await user.click(screen.getByRole("button", { name: tab }));
+      const window = screen.getByRole("region", { name: "Agent 悬浮窗" });
+      const area = window.previousElementSibling;
+      if (!(area instanceof HTMLElement)) throw new Error("Missing tab scroll area");
+      expect(window).toHaveClass("absolute");
+      expect(area.className).not.toMatch(/\bmb-/);
+      // Diff has its own scroller. Only document tabs extend the outer scroll range.
+      expect(area.style.paddingBottom).toBe(tab === "改动" ? "" : "20px");
+      const panel = within(window);
+      await user.click(panel.getByRole("button", { name: "问 Agent" }));
+      expect(agentInput()).toHaveValue("Check\ndiff");
+      await user.click(panel.getByRole("button", { name: "发评论" }));
+      expect(editor()).toHaveValue("Top level");
+      expect(panel.getByRole("button", { name: "预检并评论" })).toBeVisible();
+    }
+  });
+
+  it("orders PR blocks by publication time without reversing a review thread", async () => {
+    const user = userEvent.setup();
+    const [description, comment] = PR_DISCUSSION.messages;
+    if (!description || !comment) throw new Error("Missing PR fixture");
+    installMock([PR_ITEM], { prDiscussion: {
+      ...PR_DISCUSSION,
+      messages: [
+        description,
+        { ...comment, review_id: "review1", diff_hunk: "@@ -12 +12 @@\n-old bounds" },
+        { ...comment, id: "reply", review_id: "review2", parent_id: comment.id, depth: 2, sent_at: 500, body: "Later reply" },
+        { ...description, id: "summary", review_id: "review1", sent_at: 300, body: "Review summary" },
+        { ...description, id: "early", sent_at: 250, body: "Earlier comment" },
+        { ...description, id: "late", sent_at: 400, body: "Latest comment" },
+      ],
+    }});
+    renderApp();
+    const list = await screen.findByLabelText("讨论楼层列表");
+    expect(list.textContent).toMatch(/Latest comment.*Review summary.*Check bounds here.*Later reply.*Earlier comment/s);
+    await user.click(screen.getByRole("button", {name: "最早在前"}));
+    expect(list.textContent).toMatch(/Earlier comment.*Review summary.*Check bounds here.*Later reply.*Latest comment/s);
+    expect(localStorage.getItem("coranto.preferences.v1")).toContain('"prCommentOrder":"oldest"');
+    await user.click(screen.getByRole("button", {name: "时间顺序"}));
+    expect(list.textContent).toMatch(/Check bounds here.*Earlier comment.*Review summary.*Latest comment.*Later reply/s);
+    await user.click(screen.getByRole("button", {name: "最新在前"}));
+    expect(list.textContent).toMatch(/Later reply.*Latest comment.*Review summary.*Earlier comment.*Check bounds here/s);
+  });
+
+  it("groups a GitHub review even when its summary follows the thread", async () => {
+    const user = userEvent.setup();
+    const [description, comment] = PR_DISCUSSION.messages;
+    if (!description || !comment) throw new Error("Missing PR fixture");
+    installMock([PR_ITEM], { prDiscussion: {
+      ...PR_DISCUSSION,
+      messages: [
+        description,
+        { ...comment, review_id: "review1", diff_hunk: "@@ -12 +12 @@\n-old bounds" },
+        { ...comment, id: "reply", review_id: "review2", parent_id: comment.id, body: "Following up" },
+        { ...description, id: "review1", review_id: "review1", body: "**Summary**" },
+      ],
+    }});
+    renderApp();
+    const article = (await screen.findByText("Summary")).closest("article");
+    if (!article) throw new Error("Missing review card");
+    expect(article).toHaveTextContent("Check bounds here.");
+    expect(article).toHaveTextContent("Following up");
+    const parentLink = within(article).getByRole("button", { name: "回复 @bob" });
+    const parent = screen.getByText("Check bounds here.").closest("li");
+    expect(parentLink).toHaveAttribute("aria-controls", parent?.id);
+    expect(parentLink.closest("li")).not.toBe(parent);
+    await user.click(parentLink);
+    expect(parentLink).toHaveAttribute("aria-pressed", "true");
+    await user.click(parentLink);
+    expect(parentLink).toHaveAttribute("aria-pressed", "false");
+    expect(article).toHaveTextContent("-old bounds");
+    expect(screen.getAllByText("Check bounds here.")).toHaveLength(1);
+    await user.click(within(article).getByRole("button", {name: "写下回复…"}));
+    expect(within(article).getByRole("button", {name: "预检并回复"})).toBeDisabled();
+    expect(within(article).getByRole("button", {name: "解决讨论"})).toBeEnabled();
+    await user.type(within(article).getByLabelText("回复讨论"), "Still checking");
+    expect(loadDiscussionDrafts()["pr-1:thread-9"]).toBe("Still checking");
+    expect(article.querySelector("img")).toHaveAttribute("referrerpolicy", "no-referrer");
+    await user.click(within(article).getByRole("button", {name:"查看改动"}));
+    await user.click(await screen.findByRole("button", { name: "讨论" }));
+    await user.click(await screen.findByRole("button", { name: "Still checking" }));
+    expect(await screen.findByLabelText("回复讨论")).toHaveValue("Still checking");
+  });
+
   it("renders PR hunk lines with scroll+flash, handles missing line/file fallbacks, and preserves diff_side on reply", async () => {
     const user = userEvent.setup();
     installMock([PR_ITEM]);
@@ -715,7 +955,7 @@ describe("Discussion tab (M1.5b)", () => {
 
     const checklist = await screen.findByLabelText("作者迭代清单");
     expect(checklist).toHaveTextContent("ci/llvm-check");
-    expect(checklist).toHaveTextContent("M3.2");
+    expect(checklist).toHaveTextContent("仅在本地修改，不会自动推送或发信");
 
     // Valid range jump renders diff hunk, scrolls exact line into view, and flashes range rows.
     await user.click(within(checklist).getByRole("button", { name: "src/mask.rs:10-12" }));
