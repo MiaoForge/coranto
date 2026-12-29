@@ -289,6 +289,9 @@ export function invalidateQueriesForWsEvent(
       void queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
       if (options?.activeItemId) {
         void queryClient.invalidateQueries({
+          queryKey: queryKeys.agentSuggestions(options.activeItemId),
+        });
+        void queryClient.invalidateQueries({
           queryKey: queryKeys.itemDetail(options.activeItemId),
         });
         void queryClient.invalidateQueries({
@@ -321,6 +324,7 @@ export function invalidateQueriesForWsEvent(
       });
       break;
     case "github_review_submitted":
+      void queryClient.invalidateQueries({ queryKey: queryKeys.itemDraft(event.payload.item_id) });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.outboundGithubSubmissions(event.payload.item_id),
       });
@@ -332,6 +336,9 @@ export function invalidateQueriesForWsEvent(
       break;
     case "agent_run_progress":
     case "agent_run_completed":
+      if (event.type === "agent_run_completed" || event.payload.stage === "review_ready") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
+      }
       void queryClient.invalidateQueries({
         queryKey: queryKeys.agentSuggestions(event.payload.item_id),
       });

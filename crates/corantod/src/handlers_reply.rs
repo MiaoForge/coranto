@@ -465,17 +465,68 @@ pub async fn get_reply_draft_handler(
     Path(item_id): Path<String>,
 ) -> Result<Json<GetReplyDraftResponse>, HttpError> {
     require_session(&state, &headers)?;
-    let _item = require_item(&state, &item_id).await?;
+    let item = require_item(&state, &item_id).await?;
     let draft = state
         .db
         .get_latest_draft_for_item(&item_id)
         .await
         .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
-    let dto = match draft {
+    let mut dto = match draft {
         Some(record) => Some(record_to_dto(record)?),
         None => None,
     };
-    Ok(Json(GetReplyDraftResponse { draft: dto }))
+    let mut submitted_review_id = None;
+    // A successful send retires only the exact snapshot. Keep the original row for history.
+    if let Some(draft) = dto
+        .as_mut()
+        .filter(|d| d.protocol == ProtocolKind::GithubPr)
+    {
+        if let Some(number) = item
+            .external_id
+            .strip_prefix("pr:")
+            .and_then(|n| n.parse().ok())
+        {
+            if let Some(repo) = state
+                .db
+                .get_repository(&item.repo_id)
+                .await
+                .map_err(|e| HttpError::internal("db_error", e.to_string()))?
+            {
+                let payload = review_payload(
+                    draft,
+                    repo.slug,
+                    number,
+                    draft
+                        .target_revision
+                        .clone()
+                        .unwrap_or_else(|| item.latest_revision.clone()),
+                );
+                let hash = coranto_approval::canonical_payload_sha256(&payload);
+                if let Some(row) = state
+                    .db
+                    .find_blocking_github_review_submission(&hash)
+                    .await
+                    .map_err(|e| HttpError::internal("db_error", e.to_string()))?
+                    .filter(|r| {
+                        r.status == coranto_core::GithubReviewSubmissionStatus::Submitted
+                            && r.item_id == item_id
+                    })
+                {
+                    submitted_review_id = Some(row.github_review_id.unwrap_or(row.id));
+                    draft
+                        .dismissed_inline_ids
+                        .extend(draft.inline_comments.drain(..).filter_map(|c| c.id));
+                    draft.body_text.clear();
+                    draft.review_decision = Some(GithubReviewDecision::Comment);
+                    draft.target_revision = Some(item.latest_revision);
+                }
+            }
+        }
+    }
+    Ok(Json(GetReplyDraftResponse {
+        draft: dto,
+        submitted_review_id,
+    }))
 }
 
 /// `PUT /api/v1/items/:item_id/draft`
@@ -836,36 +887,14 @@ pub async fn dry_run_reply_draft_handler(
                     ));
                 }
             }
-            let head_sha = expected_head_sha;
-            let decision = draft_dto
-                .review_decision
-                .unwrap_or(GithubReviewDecision::Comment);
-            let inline_comments: Vec<GithubInlineCommentDto> = draft_dto
-                .inline_comments
-                .iter()
-                .map(|c| GithubInlineCommentDto {
-                    file_path: c.file_path.clone(),
-                    diff_side: c.diff_side,
-                    start_line: c.start_line,
-                    end_line: c.end_line,
-                    body: c.body.clone(),
-                })
-                .collect();
-            let payload = OutboundPayloadDto::GithubPrReview {
-                item_id: item.id.clone(),
-                repo_slug: repo.slug,
-                pr_number,
-                head_sha,
-                decision,
-                summary: draft_dto.body_text.clone(),
-                inline_comments,
-            };
+            let payload = review_payload(&draft_dto, repo.slug, pr_number, expected_head_sha);
             let preview = serde_json::to_string_pretty(&payload)
                 .map_err(|err| HttpError::internal("encode_error", err.to_string()))?;
             (payload, preview)
         }
     };
 
+    crate::handlers_outbound::check_review_author(&state, &payload).await?;
     let verified_build_evidence = resolve_verified_build_evidence(&state, &payload).await?;
     let dry_run = pre_send_dry_run(
         &state.db,
@@ -891,4 +920,35 @@ pub async fn dry_run_reply_draft_handler(
         warnings: dry_run.report.warnings,
         read_only_notice: READ_ONLY_DRY_RUN_NOTICE.to_owned(),
     }))
+}
+
+pub(crate) fn review_payload(
+    draft_dto: &ReplyDraftDto,
+    repo_slug: String,
+    pr_number: u64,
+    head_sha: String,
+) -> OutboundPayloadDto {
+    let decision = draft_dto
+        .review_decision
+        .unwrap_or(GithubReviewDecision::Comment);
+    let inline_comments: Vec<GithubInlineCommentDto> = draft_dto
+        .inline_comments
+        .iter()
+        .map(|c| GithubInlineCommentDto {
+            file_path: c.file_path.clone(),
+            diff_side: c.diff_side,
+            start_line: c.start_line,
+            end_line: c.end_line,
+            body: c.body.clone(),
+        })
+        .collect();
+    OutboundPayloadDto::GithubPrReview {
+        item_id: draft_dto.item_id.clone(),
+        repo_slug,
+        pr_number,
+        head_sha,
+        decision,
+        summary: draft_dto.body_text.clone(),
+        inline_comments,
+    }
 }

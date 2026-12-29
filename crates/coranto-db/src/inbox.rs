@@ -135,6 +135,10 @@ pub async fn list_cached_pr_sync_states_for_repo(
               AND LENGTH(pr.head_sha) > 0
           ) AS diff_synced_at,
           (
+            SELECT MAX(a.created_at) FROM audit_log a
+            WHERE a.item_id = pr.item_id AND a.event_type = 'github_review_submitted'
+          ) AS last_github_write,
+          (
             LOWER(COALESCE(pr.ci_summary, '')) LIKE 'pending%'
             OR EXISTS (
               SELECT 1 FROM pr_checks c
@@ -159,14 +163,18 @@ pub async fn list_cached_pr_sync_states_for_repo(
         let Ok(pr_number) = u64::try_from(num) else {
             continue;
         };
-        let last_synced_at: Option<i64> = row.try_get("diff_synced_at")?;
+        let diff_synced_at: Option<i64> = row.try_get("diff_synced_at")?;
+        let last_write: Option<i64> = row.try_get("last_github_write")?;
+        // Resolving/reopening a thread need not advance the PR's updatedAt.
+        // A snapshot started in the same second may also predate the write.
+        let last_synced_at = diff_synced_at.filter(|ts| last_write.is_none_or(|write| *ts > write));
         let has_pending_i64: i64 = row.try_get("has_pending_checks")?;
         let review_requested_i64: i64 = row.try_get("review_requested_for_me")?;
         out.push(CachedPrSyncState {
             pr_number,
             status: row.try_get("status")?,
             updated_at: row.try_get("updated_at")?,
-            has_current_diff: last_synced_at.is_some(),
+            has_current_diff: diff_synced_at.is_some(),
             last_synced_at,
             has_pending_checks: has_pending_i64 != 0,
             review_requested_for_me: review_requested_i64 != 0,

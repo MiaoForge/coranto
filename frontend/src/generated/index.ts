@@ -95,6 +95,7 @@ export type { GithubHeadFreshnessDto } from "./GithubHeadFreshnessDto";
 export type { GithubInlineCommentDto } from "./GithubInlineCommentDto";
 export type { GithubRepoSearchItemDto } from "./GithubRepoSearchItemDto";
 export type { GithubRepoSearchResponse } from "./GithubRepoSearchResponse";
+export type { GithubThreadOperation } from "./GithubThreadOperation";
 export type { GithubReviewDecision } from "./GithubReviewDecision";
 export type { GithubReviewSubmissionDto } from "./GithubReviewSubmissionDto";
 export type { GithubReviewSubmissionStatus } from "./GithubReviewSubmissionStatus";

@@ -7,4 +7,4 @@ import type { GithubDiffSide } from "./GithubDiffSide";
  * `user_edited` marks comments explicitly edited or targeted by the user so
  * remounts and cross-browser reloads never overwrite their text.
  */
-export type DraftInlineCommentDto = { id?: string, file_path: string, diff_side: GithubDiffSide, start_line: number, end_line?: number, body: string, origin?: string, source_label?: string, thread_id?: string, patch_index?: number, message_id?: string, user_edited?: boolean, code_context?: string, };
+export type DraftInlineCommentDto = { id?: string, file_path: string, diff_side: GithubDiffSide, start_line: number, end_line?: number, body: string, origin?: string, source_label?: string, source_suggestion_id?: string, thread_id?: string, patch_index?: number, message_id?: string, user_edited?: boolean, code_context?: string, };

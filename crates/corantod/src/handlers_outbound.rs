@@ -26,7 +26,7 @@ fn now_i64() -> i64 {
     i64::try_from(unix_secs_now()).unwrap_or(i64::MAX)
 }
 
-fn map_approval_error(err: ApprovalError) -> HttpError {
+pub(crate) fn map_approval_error(err: ApprovalError) -> HttpError {
     match err {
         ApprovalError::InvalidTtl => HttpError::bad_request("invalid_ttl", err.to_string()),
         ApprovalError::ValidationFailed(_) => {
@@ -49,7 +49,56 @@ fn map_approval_error(err: ApprovalError) -> HttpError {
     }
 }
 
-async fn require_matching_item(
+/// Recheck the caller at each gate: switching accounts does not change the local role.
+pub(crate) async fn check_review_author(
+    state: &AppState,
+    payload: &OutboundPayloadDto,
+) -> Result<(), HttpError> {
+    let OutboundPayloadDto::GithubPrReview {
+        item_id, decision, ..
+    } = payload
+    else {
+        return Ok(());
+    };
+    if *decision == coranto_core::GithubReviewDecision::Comment {
+        return Ok(());
+    }
+    let Some(pr) = state
+        .db
+        .get_pr_record(item_id)
+        .await
+        .map_err(|err| HttpError::internal("db_error", err.to_string()))?
+    else {
+        // Legacy items can lack PR metadata. Never infer identity from display names.
+        return Ok(());
+    };
+    let spec = coranto_cli::CliSpec::new(&state.gh_bin)
+        .args(["api", "user", "--jq", ".login"])
+        .timeout(state.cli_timeout)
+        .max_output_bytes(1024);
+    let output = state.cli_runner.run(&spec).await.map_err(|_| {
+        HttpError::service_unavailable(
+            "github_identity_unavailable",
+            "无法确认当前 GitHub 账号，请检查登录状态和网络后重试。",
+        )
+    })?;
+    let login = String::from_utf8_lossy(&output.stdout);
+    if login.trim().is_empty() {
+        return Err(HttpError::service_unavailable(
+            "github_identity_unavailable",
+            "无法确认当前 GitHub 账号。",
+        ));
+    }
+    if login.trim().eq_ignore_ascii_case(pr.author_login.trim()) {
+        return Err(HttpError::bad_request(
+            "github_self_review",
+            "不能批准自己的 PR 或请求自己修改，请选择 Comment 发表评论。",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn require_matching_item(
     state: &AppState,
     payload: &OutboundPayloadDto,
 ) -> Result<String, HttpError> {
@@ -72,7 +121,38 @@ async fn require_matching_item(
             ),
         ));
     }
-    if let OutboundPayloadDto::GithubPrReview {
+    if let OutboundPayloadDto::GithubReviewThread {
+        head_sha,
+        thread_id,
+        ..
+    } = payload
+    {
+        if item.latest_revision != *head_sha
+            || !state
+                .db
+                .list_pr_comments(item_id)
+                .await
+                .map_err(|e| HttpError::internal("db_error", e.to_string()))?
+                .iter()
+                .any(|c| c.thread_id.as_ref() == Some(thread_id))
+        {
+            return Err(HttpError::conflict(
+                "stale_thread",
+                "Refresh the PR and check the thread",
+            ));
+        }
+    }
+    if let OutboundPayloadDto::GithubReviewThread {
+        repo_slug,
+        pr_number,
+        ..
+    }
+    | OutboundPayloadDto::GithubPrComment {
+        repo_slug,
+        pr_number,
+        ..
+    }
+    | OutboundPayloadDto::GithubPrReview {
         repo_slug,
         pr_number,
         ..
@@ -112,6 +192,7 @@ async fn require_matching_item(
             ));
         }
     }
+    check_review_author(state, payload).await?;
     Ok(item.id)
 }
 
@@ -208,7 +289,9 @@ pub(crate) async fn resolve_verified_build_evidence(
         | OutboundPayloadDto::MailingListSeries {
             target_revision, ..
         } => target_revision.as_deref(),
-        OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
+        OutboundPayloadDto::GithubPrComment { head_sha, .. }
+        | OutboundPayloadDto::GithubReviewThread { head_sha, .. }
+        | OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
     };
     let Some(revision) = target_revision.map(str::trim).filter(|rev| !rev.is_empty()) else {
         return Ok(None);

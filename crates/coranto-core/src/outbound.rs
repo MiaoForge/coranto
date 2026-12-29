@@ -146,6 +146,14 @@ pub struct GithubInlineCommentDto {
     pub body: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubThreadOperation {
+    Reply,
+    Resolve,
+    Reopen,
+}
+
 /// Typed outbound payload covering all supported protocol mutations.
 ///
 /// Every field participates in canonical SHA-256 hashing so any single-byte
@@ -194,6 +202,24 @@ pub enum OutboundPayloadDto {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         references: Vec<String>,
     },
+    GithubPrComment {
+        item_id: String,
+        repo_slug: String,
+        #[ts(type = "number")]
+        pr_number: u64,
+        head_sha: String,
+        body: String,
+    },
+    GithubReviewThread {
+        item_id: String,
+        repo_slug: String,
+        #[ts(type = "number")]
+        pr_number: u64,
+        head_sha: String,
+        thread_id: String,
+        operation: GithubThreadOperation,
+        body: String,
+    },
     GithubPrReview {
         item_id: String,
         repo_slug: String,
@@ -212,6 +238,8 @@ impl OutboundPayloadDto {
         match self {
             Self::MailingListReply { item_id, .. }
             | Self::MailingListSeries { item_id, .. }
+            | Self::GithubPrComment { item_id, .. }
+            | Self::GithubReviewThread { item_id, .. }
             | Self::GithubPrReview { item_id, .. } => item_id,
         }
     }
@@ -220,7 +248,9 @@ impl OutboundPayloadDto {
         match self {
             Self::MailingListReply { .. } => OutboundActionKind::MailingListReply,
             Self::MailingListSeries { .. } => OutboundActionKind::MailingListSeries,
-            Self::GithubPrReview { .. } => OutboundActionKind::GithubPrReview,
+            Self::GithubPrComment { .. }
+            | Self::GithubReviewThread { .. }
+            | Self::GithubPrReview { .. } => OutboundActionKind::GithubPrReview,
         }
     }
 

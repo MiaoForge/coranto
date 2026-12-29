@@ -1191,6 +1191,8 @@ async fn suggestion_decision_uses_bounded_lookup_and_preserves_reversible_audit_
             evidence_snippet: "int x;".to_owned(),
             status: AgentSuggestionStatus::Open,
             decision_note: None,
+            submitted_url: None,
+            submitted_body: None,
             created_at: 100 + i,
         };
         append_audit_log_tx(
@@ -1225,6 +1227,8 @@ async fn suggestion_decision_uses_bounded_lookup_and_preserves_reversible_audit_
         evidence_snippet: "raw_spin_lock(&lock);".to_owned(),
         status: AgentSuggestionStatus::Open,
         decision_note: None,
+        submitted_url: None,
+        submitted_body: None,
         created_at: 500,
     };
     append_audit_log_tx(
@@ -1368,7 +1372,7 @@ async fn mcp_sink_and_suggestion_decision_redact_secrets_in_audit_log() {
         provider: "codex".to_owned(),
         evidence_snippet: "let tok = \"ghp_mcpEvid123\";".to_owned(),
         status: AgentSuggestionStatus::Open,
-        decision_note: None,
+        decision_note: None, submitted_url: None, submitted_body: None,
         created_at: 600,
     };
     sink.on_review_comment(&comment)

@@ -101,7 +101,15 @@ async fn send_http(
 }
 
 async fn start_daemon(db_path: &Path) -> DaemonHandle {
+    let gh_bin = db_path.with_extension("mock-gh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(&gh_bin, "#!/bin/sh\necho reviewer\n").expect("write mock");
+        std::fs::set_permissions(&gh_bin, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    }
     let cfg = DaemonConfig {
+        gh_bin,
         bind_addr: "127.0.0.1:0".parse().expect("loopback"),
         db_path: Some(db_path.to_path_buf()),
         bootstrap_secret: Some("reply-test-secret".to_owned()),
@@ -577,6 +585,7 @@ async fn mailing_list_draft_persists_across_restart_and_audits_dry_run() {
         body: "nope".to_owned(),
         origin: None,
         source_label: None,
+        source_suggestion_id: None,
         thread_id: None,
         patch_index: None,
         message_id: None,
@@ -853,6 +862,25 @@ async fn github_pr_draft_dry_run_and_auth_guards() {
     assert!(dr.preview_text.contains("\"start_line\": 42"));
     assert!(dr.preview_text.contains("\"end_line\": 45"));
 
+    #[cfg(unix)]
+    {
+        std::fs::write(db_path.with_extension("mock-gh"), "#!/bin/sh\necho GrAcE\n")
+            .expect("switch identity");
+        let dr_raw = send_http(
+            addr,
+            "POST",
+            "/api/v1/items/item-pr/draft/dry-run",
+            &[
+                ("Cookie", &cookie),
+                ("Origin", &origin),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some(&serde_json::to_string(&DraftDryRunRequest::default()).expect("serialize")),
+        )
+        .await;
+        assert_eq!(dr_raw.status, 400);
+        assert!(dr_raw.body.contains("github_self_review"));
+    }
     daemon.shutdown().await.expect("shutdown");
 }
 
@@ -875,6 +903,7 @@ impl From<GithubInlineCommentDtoLike> for DraftInlineCommentDto {
             body: v.body,
             origin: Some("manual".to_owned()),
             source_label: None,
+            source_suggestion_id: None,
             thread_id: Some("thread-42".to_owned()),
             patch_index: None,
             message_id: None,

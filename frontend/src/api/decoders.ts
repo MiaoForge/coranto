@@ -1735,7 +1735,7 @@ function decodeAgentSuggestionStatus(
   value: unknown,
   label: string,
 ): AgentSuggestionStatus {
-  if (value === "open" || value === "adopted" || value === "dismissed") {
+  if (value === "open" || value === "submitted" || value === "adopted" || value === "dismissed") {
     return value;
   }
   throw new Error(`Invalid AgentSuggestionStatus at ${label}`);
@@ -1784,6 +1784,8 @@ function decodeAgentReviewComment(
     evidence_snippet: reqString(obj, "evidence_snippet", label),
     status: decodeAgentSuggestionStatus(obj.status, `${label}.status`),
     decision_note: optString(obj, "decision_note", label),
+    submitted_url: optString(obj, "submitted_url", label),
+    submitted_body: optString(obj, "submitted_body", label),
     created_at: reqNumber(obj, "created_at", label),
   };
 }
@@ -2405,6 +2407,7 @@ function decodeDraftInlineComment(
     body: reqString(obj, "body", label),
     origin: optString(obj, "origin", label),
     source_label: optString(obj, "source_label", label),
+    source_suggestion_id: optString(obj, "source_suggestion_id", label),
     thread_id: optString(obj, "thread_id", label),
     patch_index: optNumber(obj, "patch_index", label),
     message_id: optString(obj, "message_id", label),
@@ -2462,6 +2465,7 @@ export function decodeGetReplyDraftResponse(
 ): GetReplyDraftResponse {
   const obj = asRecord(value, "GetReplyDraftResponse");
   return {
+    submitted_review_id: optString(obj,"submitted_review_id","GetReplyDraftResponse"),
     draft:
       obj.draft === undefined || obj.draft === null
         ? undefined

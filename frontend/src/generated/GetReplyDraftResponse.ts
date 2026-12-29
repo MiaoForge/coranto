@@ -4,4 +4,4 @@ import type { ReplyDraftDto } from "./ReplyDraftDto";
 /**
  * Response body for `GET /api/v1/items/:item_id/draft`.
  */
-export type GetReplyDraftResponse = { draft?: ReplyDraftDto, };
+export type GetReplyDraftResponse = { submitted_review_id?: string, draft?: ReplyDraftDto, };

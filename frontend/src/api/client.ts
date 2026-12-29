@@ -1204,6 +1204,18 @@ export class CorantoApiClient {
     );
   }
 
+  submitGithubComment(payload: SubmitGithubPrReviewRequest): Promise<void> {
+    return this.requestJson("POST", "/outbound/github/comment", (result) => {
+      if (result !== true) throw new Error("请刷新核对 GitHub 评论状态");
+    }, payload);
+  }
+
+  submitGithubThread(payload: SubmitGithubPrReviewRequest): Promise<void> {
+    return this.requestJson("POST", "/outbound/github/thread", (result) => {
+      if (result !== true) throw new Error("请刷新核对 GitHub 讨论状态");
+    }, payload);
+  }
+
   submitGithubPrReview(
     payload: SubmitGithubPrReviewRequest,
   ): Promise<SubmitGithubPrReviewResponse> {
