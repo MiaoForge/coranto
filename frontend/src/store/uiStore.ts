@@ -5,6 +5,73 @@ export type WorkspaceTab = "thread" | "diff" | "reply" | "build";
 export type QueueTriageFilter = "active" | "snoozed" | "muted" | "archived";
 export type DiscussionViewMode = "tree" | "chronological";
 export type DiffViewMode = "unified" | "split" | "range-diff";
+export type ToastSeverity = "info" | "success" | "warning" | "error";
+
+export interface ToastItem {
+  id: string;
+  severity: ToastSeverity;
+  message: string;
+  title?: string;
+  dedupeKey?: string;
+  createdAt: number;
+}
+
+export interface PushToastInput {
+  severity: ToastSeverity;
+  message: string;
+  title?: string;
+  dedupeKey?: string;
+}
+
+export const MAX_VISIBLE_TOASTS = 5;
+const CODE_JUMP_TOAST_KEY = "code-jump";
+
+export function isPersistentToastSeverity(severity: ToastSeverity): boolean {
+  return severity === "warning" || severity === "error";
+}
+
+function enqueueToast(
+  existing: ReadonlyArray<ToastItem>,
+  incoming: ToastItem,
+): ToastItem[] {
+  let next: ToastItem[];
+  if (incoming.dedupeKey) {
+    const matchIdx = existing.findIndex(
+      (item) => item.dedupeKey === incoming.dedupeKey,
+    );
+    if (matchIdx >= 0) {
+      next = [...existing];
+      next[matchIdx] = incoming;
+    } else {
+      next = [...existing, incoming];
+    }
+  } else {
+    next = [...existing, incoming];
+  }
+
+  while (next.length > MAX_VISIBLE_TOASTS) {
+    // Evict the oldest routine (info/success) toast first so unread warnings
+    // and errors stay visible until explicitly dismissed by the user.
+    const oldestRoutineIdx = next.findIndex(
+      (item) => !isPersistentToastSeverity(item.severity),
+    );
+    if (oldestRoutineIdx >= 0) {
+      next.splice(oldestRoutineIdx, 1);
+      continue;
+    }
+    break;
+  }
+  return next;
+}
+
+function removeToastByDedupeKey(
+  existing: ReadonlyArray<ToastItem>,
+  dedupeKey: string,
+): ToastItem[] {
+  return existing.some((item) => item.dedupeKey === dedupeKey)
+    ? existing.filter((item) => item.dedupeKey !== dedupeKey)
+    : (existing as ToastItem[]);
+}
 
 /**
  * Canonical code location anchor shared across Discussion, Diff, and Reply.
@@ -88,6 +155,18 @@ export const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; ke
 let nextJumpNonce = 1;
 let nextNavNonce = 1;
 let nextReplyTargetNonce = 1;
+let nextToastSeq = 1;
+
+function createToastItem(input: PushToastInput): ToastItem {
+  return {
+    id: `toast-${nextToastSeq++}`,
+    severity: input.severity,
+    message: input.message,
+    title: input.title,
+    dedupeKey: input.dedupeKey,
+    createdAt: Date.now(),
+  };
+}
 
 export interface UiState {
   selectedView: InboxView;
@@ -113,8 +192,7 @@ export interface UiState {
   settingsOpen: boolean;
   publishPlaceholderOpen: boolean;
   searchQuery: string;
-  toastMessage: string | null;
-  syncMessage: string | null;
+  toasts: ToastItem[];
   wsConnected: boolean;
   authenticated: boolean;
   authPromptOpen: boolean;
@@ -155,8 +233,13 @@ export interface UiState {
   setSettingsOpen: (open: boolean) => void;
   setPublishPlaceholderOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
-  setToastMessage: (message: string | null) => void;
-  setSyncMessage: (message: string | null) => void;
+  pushToast: (input: PushToastInput) => string;
+  notifyInfo: (message: string, title?: string) => string;
+  notifySuccess: (message: string, title?: string) => string;
+  notifyWarning: (message: string, title?: string) => string;
+  notifyError: (message: string, title?: string) => string;
+  dismissToast: (id: string) => void;
+  clearToasts: () => void;
   setWsConnected: (connected: boolean) => void;
   setAuthenticated: (authenticated: boolean) => void;
   setAuthPromptOpen: (open: boolean) => void;
@@ -197,8 +280,7 @@ export const useUiStore = create<UiState>((set) => ({
   settingsOpen: false,
   publishPlaceholderOpen: false,
   searchQuery: "",
-  toastMessage: null,
-  syncMessage: null,
+  toasts: [],
   wsConnected: false,
   authenticated: false,
   authPromptOpen: false,
@@ -230,6 +312,7 @@ export const useUiStore = create<UiState>((set) => ({
             pendingExplicitNav: null,
             pendingCodeJump: null,
             codeJumpNotice: null,
+            toasts: removeToastByDedupeKey(state.toasts, CODE_JUMP_TOAST_KEY),
             pendingBuildStepJump: null,
             replyTarget: null,
           },
@@ -250,6 +333,7 @@ export const useUiStore = create<UiState>((set) => ({
       },
       pendingCodeJump: null,
       codeJumpNotice: null,
+      toasts: removeToastByDedupeKey(state.toasts, CODE_JUMP_TOAST_KEY),
       activeTab: "diff",
       diffViewMode:
         state.diffViewMode === "range-diff"
@@ -263,13 +347,14 @@ export const useUiStore = create<UiState>((set) => ({
       activePatchIndex: Math.max(0, index),
     }),
   clearStaleItemState: () =>
-    set({
+    set((state) => ({
       pendingExplicitNav: null,
       pendingCodeJump: null,
       codeJumpNotice: null,
+      toasts: removeToastByDedupeKey(state.toasts, CODE_JUMP_TOAST_KEY),
       pendingBuildStepJump: null,
       replyTarget: null,
-    }),
+    })),
   setActiveTab: (tab) => set({ activeTab: tab }),
   setDiscussionViewMode: (mode) => set({ discussionViewMode: mode }),
   setDiffViewMode: (mode) =>
@@ -286,6 +371,7 @@ export const useUiStore = create<UiState>((set) => ({
       pendingExplicitNav: null,
       pendingCodeJump: { anchor, nonce },
       codeJumpNotice: null,
+      toasts: removeToastByDedupeKey(state.toasts, CODE_JUMP_TOAST_KEY),
       activeTab: "diff",
       diffViewMode:
         state.diffViewMode === "range-diff"
@@ -294,7 +380,24 @@ export const useUiStore = create<UiState>((set) => ({
     }));
   },
   clearPendingCodeJump: () => set({ pendingCodeJump: null }),
-  setCodeJumpNotice: (notice) => set({ codeJumpNotice: notice }),
+  setCodeJumpNotice: (notice) =>
+    set((state) => {
+      if (!notice) {
+        return {
+          codeJumpNotice: null,
+          toasts: removeToastByDedupeKey(state.toasts, CODE_JUMP_TOAST_KEY),
+        };
+      }
+      const item = createToastItem({
+        severity: "warning",
+        message: notice,
+        dedupeKey: CODE_JUMP_TOAST_KEY,
+      });
+      return {
+        codeJumpNotice: notice,
+        toasts: enqueueToast(state.toasts, item),
+      };
+    }),
   jumpToBuildStep: (runId, stepIndex) => {
     const nonce = nextJumpNonce++;
     set({
@@ -337,8 +440,44 @@ export const useUiStore = create<UiState>((set) => ({
   setSettingsOpen: (open) => set({ settingsOpen: open }),
   setPublishPlaceholderOpen: (open) => set({ publishPlaceholderOpen: open }),
   setSearchQuery: (query) => set({ searchQuery: query }),
-  setToastMessage: (message) => set({ toastMessage: message }),
-  setSyncMessage: (message) => set({ syncMessage: message }),
+  pushToast: (input) => {
+    const item = createToastItem(input);
+    set((state) => ({ toasts: enqueueToast(state.toasts, item) }));
+    return item.id;
+  },
+  notifyInfo: (message, title) => {
+    const item = createToastItem({ severity: "info", message, title });
+    set((state) => ({ toasts: enqueueToast(state.toasts, item) }));
+    return item.id;
+  },
+  notifySuccess: (message, title) => {
+    const item = createToastItem({ severity: "success", message, title });
+    set((state) => ({ toasts: enqueueToast(state.toasts, item) }));
+    return item.id;
+  },
+  notifyWarning: (message, title) => {
+    const item = createToastItem({ severity: "warning", message, title });
+    set((state) => ({ toasts: enqueueToast(state.toasts, item) }));
+    return item.id;
+  },
+  notifyError: (message, title) => {
+    const item = createToastItem({ severity: "error", message, title });
+    set((state) => ({ toasts: enqueueToast(state.toasts, item) }));
+    return item.id;
+  },
+  dismissToast: (id) =>
+    set((state) => {
+      const removed = state.toasts.find((item) => item.id === id);
+      if (!removed) {
+        return state;
+      }
+      return {
+        toasts: state.toasts.filter((item) => item.id !== id),
+        codeJumpNotice:
+          removed.dedupeKey === CODE_JUMP_TOAST_KEY ? null : state.codeJumpNotice,
+      };
+    }),
+  clearToasts: () => set({ toasts: [], codeJumpNotice: null }),
   setWsConnected: (connected) => set({ wsConnected: connected }),
   setAuthenticated: (authenticated) =>
     set({ authenticated, authPromptOpen: !authenticated }),

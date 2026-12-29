@@ -610,8 +610,7 @@ describe("Discussion tab (M1.5b)", () => {
       settingsOpen: false,
       publishPlaceholderOpen: false,
       searchQuery: "",
-      toastMessage: null,
-      syncMessage: null,
+      toasts: [],
       wsConnected: false,
       authenticated: false,
       authPromptOpen: false,
@@ -665,7 +664,7 @@ describe("Discussion tab (M1.5b)", () => {
     // Historical v1 Patch 1 mentioning `missing.rs:5` must NOT falsely match v2 Patch 1!
     const oldMissingBtns = await screen.findAllByRole("button", { name: "missing.rs:5" });
     await user.click(oldMissingBtns[0]!);
-    expect(await screen.findByRole("status")).toHaveTextContent(
+    expect(await screen.findByRole("alert")).toHaveTextContent(
       "未在当前版本 v2 的改动中找到文件 missing.rs（引用自历史版本 v1）",
     );
     expect(useUiStore.getState().pendingCodeJump).toBeNull();
@@ -730,7 +729,7 @@ describe("Discussion tab (M1.5b)", () => {
     await user.click(screen.getByRole("button", { name: "讨论" }));
     const missingLineBtn = await screen.findByRole("button", { name: "src/mask.rs:999" });
     await user.click(missingLineBtn);
-    expect(await screen.findByRole("status")).toHaveTextContent(
+    expect(await screen.findByRole("alert")).toHaveTextContent(
       "在 src/mask.rs（sha-head）的当前改动 hunk 中未找到第 999 行",
     );
     expect(document.querySelectorAll('[data-flashing="true"]')).toHaveLength(0);
@@ -739,7 +738,7 @@ describe("Discussion tab (M1.5b)", () => {
     await user.click(screen.getByRole("button", { name: "讨论" }));
     const missingFileBtn = await screen.findByRole("button", { name: "absent.rs:99" });
     await user.click(missingFileBtn);
-    expect(await screen.findByRole("status")).toHaveTextContent(
+    expect(await screen.findByRole("alert")).toHaveTextContent(
       "未在当前版本 sha-head 的改动中找到文件 absent.rs",
     );
 

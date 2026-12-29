@@ -126,7 +126,9 @@ function toMarginSuggestion(
 export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
   const queryClient = useQueryClient();
   const authenticated = useUiStore((s) => s.authenticated);
-  const setToastMessage = useUiStore((s) => s.setToastMessage);
+  const notifyInfo = useUiStore((s) => s.notifyInfo);
+  const notifySuccess = useUiStore((s) => s.notifySuccess);
+  const notifyError = useUiStore((s) => s.notifyError);
   const rawLiveProgress = useUiStore(
     (s) => s.agentLiveProgress[itemId] ?? null,
   );
@@ -200,7 +202,7 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
     onError: (err) => {
       const msg = err instanceof Error ? err.message : "启动 Coding Agent 失败";
       setErrorMessage(msg);
-      setToastMessage(msg);
+      notifyError(msg);
     },
   });
 
@@ -208,13 +210,13 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
     mutationFn: (runId: string) => apiClient.stopAgentRun(runId),
     onSuccess: (_data, stoppedRunId) => {
       clearAgentLiveProgress(itemId, stoppedRunId);
-      setToastMessage("已停止 Coding Agent");
+      notifyInfo("已停止 Coding Agent");
       void queryClient.invalidateQueries({ queryKey: suggestionsKey });
     },
     onError: (err) => {
       const msg = err instanceof Error ? err.message : "停止 Coding Agent 失败";
       setErrorMessage(msg);
-      setToastMessage(msg);
+      notifyError(msg);
     },
   });
 
@@ -267,12 +269,12 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
           : res.decision === "dismiss"
             ? "已忽略该建议"
             : "已退回建议到待处理";
-      setToastMessage(label);
+      notifySuccess(label);
     },
     onError: (err) => {
       const msg = err instanceof Error ? err.message : "更新建议状态失败";
       setErrorMessage(msg);
-      setToastMessage(msg);
+      notifyError(msg);
     },
   });
 
@@ -290,7 +292,7 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
     onError: (err) => {
       const msg = err instanceof Error ? err.message : "翻译建议生成失败";
       setErrorMessage(msg);
-      setToastMessage(msg);
+      notifyError(msg);
     },
   });
 

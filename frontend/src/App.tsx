@@ -65,12 +65,13 @@ export function App() {
   const appendReplyDraftAttachment = useUiStore(
     (s) => s.appendReplyDraftAttachment,
   );
-  const setToastMessage = useUiStore((s) => s.setToastMessage);
-  const setSyncMessage = useUiStore((s) => s.setSyncMessage);
+  const pushToast = useUiStore((s) => s.pushToast);
+  const notifyInfo = useUiStore((s) => s.notifyInfo);
+  const notifySuccess = useUiStore((s) => s.notifySuccess);
+  const notifyError = useUiStore((s) => s.notifyError);
   const setAgentLiveProgress = useUiStore((s) => s.setAgentLiveProgress);
   const clearAgentLiveProgress = useUiStore((s) => s.clearAgentLiveProgress);
 
-  const [syncIsError, setSyncIsError] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
 
   const wsRef = useRef<CorantoWsClient | null>(null);
@@ -201,19 +202,24 @@ export function App() {
           activeItemId: selectedItemIdRef.current,
         });
         if (event.type === "sync_progress") {
-          setSyncIsError(false);
-          setSyncMessage(event.payload.message);
+          pushToast({
+            severity: "info",
+            message: event.payload.message,
+            dedupeKey: "sync",
+          });
         } else if (event.type === "sync_completed") {
           if (event.payload.status === "failed") {
-            setSyncIsError(true);
-            setSyncMessage(
-              `同步失败：${event.payload.error ?? "未知错误"}`,
-            );
+            pushToast({
+              severity: "error",
+              message: `同步失败：${event.payload.error ?? "未知错误"}`,
+              dedupeKey: "sync",
+            });
           } else {
-            setSyncIsError(false);
-            setSyncMessage(
-              `同步完成：更新 ${event.payload.items_touched} 条记录`,
-            );
+            pushToast({
+              severity: "success",
+              message: `同步完成：更新 ${event.payload.items_touched} 条记录`,
+              dedupeKey: "sync",
+            });
           }
         } else if (event.type === "agent_run_progress") {
           setAgentLiveProgress(event.payload.item_id, {
@@ -240,9 +246,9 @@ export function App() {
     authenticated,
     beginAutoReauth,
     clearAgentLiveProgress,
+    pushToast,
     queryClient,
     setAgentLiveProgress,
-    setSyncMessage,
     setWsConnected,
   ]);
 
@@ -411,10 +417,10 @@ export function App() {
     mutationFn: (itemId: string) => apiClient.prepareWorktree(itemId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
-      setToastMessage("已准备隔离 Worktree");
+      notifySuccess("已准备隔离 Worktree");
     },
     onError: (err) => {
-      setToastMessage(err instanceof Error ? err.message : "准备 Worktree 失败");
+      notifyError(err instanceof Error ? err.message : "准备 Worktree 失败");
     },
   });
 
@@ -426,10 +432,10 @@ export function App() {
         queryKey: queryKeys.itemBuilds(vars.itemId),
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
-      setToastMessage("已启动构建验证");
+      notifyInfo("已启动构建验证");
     },
     onError: (err) => {
-      setToastMessage(err instanceof Error ? err.message : "启动构建失败");
+      notifyError(err instanceof Error ? err.message : "启动构建失败");
     },
   });
 
@@ -440,10 +446,10 @@ export function App() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.itemBuilds(vars.itemId),
       });
-      setToastMessage("已请求取消构建");
+      notifyInfo("已请求取消构建");
     },
     onError: (err) => {
-      setToastMessage(err instanceof Error ? err.message : "取消构建失败");
+      notifyError(err instanceof Error ? err.message : "取消构建失败");
     },
   });
 
@@ -470,9 +476,9 @@ export function App() {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.recipes(activeRepoId),
       });
-      setToastMessage("已保存构建配方");
+      notifySuccess("已保存构建配方");
     },
-    [activeRepoId, queryClient, setToastMessage],
+    [activeRepoId, notifySuccess, queryClient],
   );
 
   const handleDeleteRecipe = useCallback(
@@ -484,9 +490,9 @@ export function App() {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.recipes(activeRepoId),
       });
-      setToastMessage("已删除构建配方");
+      notifySuccess("已删除构建配方");
     },
-    [activeRepoId, queryClient, setToastMessage],
+    [activeRepoId, notifySuccess, queryClient],
   );
 
   const handleAttachBuildToReply = useCallback(
@@ -496,9 +502,9 @@ export function App() {
       }
       appendReplyDraftAttachment(selectedItemId, text);
       setActiveTab("reply");
-      setToastMessage(label);
+      notifySuccess(label);
     },
-    [appendReplyDraftAttachment, selectedItemId, setActiveTab, setToastMessage],
+    [appendReplyDraftAttachment, notifySuccess, selectedItemId, setActiveTab],
   );
 
   const buildError =
@@ -592,10 +598,10 @@ export function App() {
             : vars.action === "mute"
               ? "已静音该线程"
               : "已恢复到活跃信箱";
-      setToastMessage(label);
+      notifySuccess(label);
     },
     onError: (err) => {
-      setToastMessage(err instanceof Error ? err.message : "操作失败");
+      notifyError(err instanceof Error ? err.message : "操作失败");
     },
   });
 
@@ -620,20 +626,27 @@ export function App() {
         });
       }
       if (result && result.status === "failed") {
-        const msg = `同步失败：${result.error ?? "未知错误"}`;
-        setSyncIsError(true);
-        setSyncMessage(msg);
-        setToastMessage(msg);
+        pushToast({
+          severity: "error",
+          message: `同步失败：${result.error ?? "未知错误"}`,
+          dedupeKey: "sync",
+        });
       } else {
-        setSyncIsError(false);
-        setToastMessage(result ? `同步完成（更新 ${result.items_touched} 条）` : "已刷新队列");
+        pushToast({
+          severity: "success",
+          message: result
+            ? `同步完成（更新 ${result.items_touched} 条）`
+            : "已刷新队列",
+          dedupeKey: "sync",
+        });
       }
     },
     onError: (err) => {
-      const msg = err instanceof Error ? err.message : "刷新失败";
-      setSyncIsError(true);
-      setSyncMessage(msg);
-      setToastMessage(msg);
+      pushToast({
+        severity: "error",
+        message: err instanceof Error ? err.message : "刷新失败",
+        dedupeKey: "sync",
+      });
     },
   });
 
@@ -807,7 +820,7 @@ export function App() {
           };
         });
       }
-      setToastMessage(err instanceof Error ? err.message : "更新已阅状态失败");
+      notifyError(err instanceof Error ? err.message : "更新已阅状态失败");
     },
     onSettled: (_data, _err, vars, ctx) => {
       if (ctx) {
@@ -846,7 +859,7 @@ export function App() {
     setAuthenticated(true);
     setAuthPromptOpen(false);
     await queryClient.invalidateQueries();
-    setToastMessage("已连接本地 corantod");
+    notifySuccess("已连接本地 corantod");
   };
 
   const handleTriage = (
@@ -861,7 +874,7 @@ export function App() {
     await apiClient.createRepo(payload);
     await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
-    setToastMessage("已添加仓库");
+    notifySuccess("已添加仓库");
   };
 
   const handleDeleteRepo = async (repoId: string) => {
@@ -869,7 +882,7 @@ export function App() {
     await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
-    setToastMessage("已删除仓库");
+    notifySuccess("已删除仓库");
   };
 
   const handleSyncRepo = async (repoId: string) => {
@@ -882,14 +895,13 @@ export function App() {
       });
     }
     if (result.status === "failed") {
-      const msg = `同步失败：${result.error ?? "未知错误"}`;
-      setSyncIsError(true);
-      setSyncMessage(msg);
-      throw new Error(msg);
+      throw new Error(`同步失败：${result.error ?? "未知错误"}`);
     }
-    setSyncIsError(false);
-    setSyncMessage(`同步完成：更新 ${result.items_touched} 条记录`);
-    setToastMessage("已完成只读同步");
+    pushToast({
+      severity: "success",
+      message: `同步完成：更新 ${result.items_touched} 条记录`,
+      dedupeKey: "sync",
+    });
   };
 
   const handleCreateSubscription = async (
@@ -897,7 +909,7 @@ export function App() {
   ) => {
     await apiClient.createSubscription(payload);
     await queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
-    setToastMessage("已添加订阅");
+    notifySuccess("已添加订阅");
   };
 
   const handleToggleSubscription = async (sub: SubscriptionDto) => {
@@ -908,7 +920,7 @@ export function App() {
   const handleDeleteSubscription = async (subId: string) => {
     await apiClient.deleteSubscription(subId);
     await queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
-    setToastMessage("已删除订阅");
+    notifySuccess("已删除订阅");
   };
 
   const handleExportJson = async () => {
@@ -924,7 +936,7 @@ export function App() {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    setToastMessage("已导出 JSON 备份");
+    notifySuccess("已导出 JSON 备份");
   };
 
   const hasSyncFailure = tiles.some(
@@ -979,7 +991,6 @@ export function App() {
         }
         buildError={buildError}
         isSyncing={isSyncing}
-        syncIsError={syncIsError}
         onRefresh={handleRefresh}
         onJumpToCode={handleJumpToCode}
         onReplyToFloor={handleReplyToFloor}
@@ -1011,7 +1022,7 @@ export function App() {
         open={publishPlaceholderOpen}
         item={selectedItem}
         onClose={() => setPublishPlaceholderOpen(false)}
-        onNotify={(msg) => setToastMessage(msg)}
+        onNotify={(msg) => notifySuccess(msg)}
       />
       <SettingsModal
         repos={repos}

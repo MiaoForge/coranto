@@ -3,7 +3,6 @@ import {
   Mail,
   PanelLeft,
   RefreshCw,
-  X,
 } from "lucide-react";
 import type {
   BuildRecipeDto,
@@ -51,7 +50,6 @@ interface MainCanvasProps {
   diffError: string | null;
   buildError: string | null;
   isSyncing: boolean;
-  syncIsError: boolean;
   onRefresh: () => void;
   onJumpToCode: (anchor: CodeAnchor) => void;
   onReplyToFloor: (target: ReplyTarget) => void;
@@ -108,7 +106,6 @@ export function MainCanvas({
   diffError,
   buildError,
   isSyncing,
-  syncIsError,
   onRefresh,
   onJumpToCode,
   onReplyToFloor,
@@ -122,20 +119,17 @@ export function MainCanvas({
 }: MainCanvasProps) {
   const activeTab = useUiStore((s) => s.activeTab);
   const pendingCodeJump = useUiStore((s) => s.pendingCodeJump);
-  const codeJumpNotice = useUiStore((s) => s.codeJumpNotice);
   const pendingBuildStepJump = useUiStore((s) => s.pendingBuildStepJump);
   const replyDraftAttachments = useUiStore((s) => s.replyDraftAttachments);
   const replyTarget = useUiStore((s) => s.replyTarget);
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const clearPendingCodeJump = useUiStore((s) => s.clearPendingCodeJump);
-  const setCodeJumpNotice = useUiStore((s) => s.setCodeJumpNotice);
   const jumpToBuildStep = useUiStore((s) => s.jumpToBuildStep);
   const clearPendingBuildStepJump = useUiStore((s) => s.clearPendingBuildStepJump);
   const clearReplyDraftAttachments = useUiStore((s) => s.clearReplyDraftAttachments);
   const clearReplyTarget = useUiStore((s) => s.clearReplyTarget);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
-  const syncMessage = useUiStore((s) => s.syncMessage);
 
   const latestBuildRun = buildRuns[0] ?? null;
   const currentReplyAttachments = selectedItem
@@ -223,36 +217,6 @@ export function MainCanvas({
 
       <div className="flex-1 overflow-y-auto">
         <div className="w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-28">
-          {syncMessage && (
-            <div
-              role={syncIsError ? "alert" : "status"}
-              className={`mb-5 px-3.5 py-2 rounded-[8px] border text-[12px] ${
-                syncIsError
-                  ? "bg-[#FFF3F2] border-[#CF222E]/20 text-[#7C1D24]"
-                  : "bg-[#F7F7F9] border-black/[0.06] text-[#6E6E73]"
-              }`}
-            >
-              {syncMessage}
-            </div>
-          )}
-
-          {codeJumpNotice && (
-            <div
-              role="status"
-              className="mb-5 px-3.5 py-2 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/30 text-[12px] text-[#8A4B00] flex items-center justify-between gap-2"
-            >
-              <span>{codeJumpNotice}</span>
-              <button
-                type="button"
-                aria-label="关闭定位提示"
-                className="text-[#8A4B00]/70 hover:text-[#8A4B00] cursor-pointer"
-                onClick={() => setCodeJumpNotice(null)}
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
           {!selectedItem ? (
             <div className="pt-20 text-center">
               <BrandLogo className="h-9 w-auto mx-auto mb-5 opacity-95" />
