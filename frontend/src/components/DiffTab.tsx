@@ -12,6 +12,7 @@ import {
   Layers,
   PanelLeft,
   Plus,
+  WrapText,
   X,
 } from "lucide-react";
 import type {
@@ -250,14 +251,22 @@ function rangeStatusBadge(status: RangeDiffEntryStatus): {
 function HighlightedCode({
   tokens,
   content,
+  wrap = false,
 }: {
   tokens?: ReadonlyArray<HighlightToken>;
   content: string;
+  wrap?: boolean;
 }) {
   const lineTokens = tokens ?? [{ content }];
 
   return (
-    <span className="whitespace-pre">
+    <span
+      className={
+        wrap
+          ? "whitespace-pre-wrap break-words min-w-0"
+          : "whitespace-pre min-w-0"
+      }
+    >
       {lineTokens.map((tok, idx) => (
         <span
           key={idx}
@@ -619,6 +628,7 @@ export function DiffTab({
 
   const queryClient = useQueryClient();
   const [ensembleOpen, setEnsembleOpen] = useState(false);
+  const [wrapLines, setWrapLines] = useState(true);
   const [ensembleActionError, setEnsembleActionError] = useState<string | null>(
     null,
   );
@@ -1129,6 +1139,10 @@ export function DiffTab({
     overscan: 12,
     initialRect: { width: 1000, height: 800 },
   });
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [virtualizer, wrapLines, diffViewMode, fileTreeCollapsed]);
 
   // Scroll the virtualizer ONCE per deep-link jump nonce after the target row
   // is present in `flattened` (post auto-expand), so later collapse/viewed
@@ -2117,6 +2131,7 @@ export function DiffTab({
                 ]
               }
               content={row.line.content}
+              wrap={wrapLines}
             />
           </div>
         );
@@ -2219,7 +2234,11 @@ export function DiffTab({
             : "bg-white text-[#24292F]";
 
         return (
-          <div className="grid grid-cols-2 font-mono-code text-[12px] leading-[1.62] border-b border-black/[0.025]">
+          <div
+            className={`grid grid-cols-2 font-mono-code text-[12px] leading-[1.6] border-b border-black/[0.025] ${
+              wrapLines ? "w-full" : "min-w-[1120px]"
+            }`}
+          >
             <div
               ref={(node) => {
                 if (row.leftLineKey) {
@@ -2257,7 +2276,7 @@ export function DiffTab({
                   setActiveMarginCardId(leftCard.id);
                 }
               }}
-              className={`group grid grid-cols-[18px_36px_14px_1fr] pr-2 border-r border-black/[0.06] min-w-0 overflow-x-auto ${leftBg} ${
+              className={`group grid grid-cols-[40px_12px_minmax(0,1fr)] pr-2 border-r border-black/[0.06] min-w-0 overflow-x-auto ${leftBg} ${
                 leftFlash ? "diff-line-flash" : ""
               } ${
                 leftCard
@@ -2269,13 +2288,13 @@ export function DiffTab({
                   : ""
               } ${leftInRange ? "diff-line-in-range" : ""}`}
             >
-              <div className="flex items-center justify-center">
+              <div className="relative flex items-start justify-end pr-1.5 select-none">
                 {left && leftLineNo !== undefined && (
                   <button
                     type="button"
                     aria-label={`在 ${row.filePath}:${leftLineNo} (old) 添加评论`}
                     title="点击添加评论（Shift+Click 可选择多行范围）"
-                    className="w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                    className="absolute left-0.5 top-[2px] w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleOpenOrExtendLineComment(
@@ -2292,10 +2311,10 @@ export function DiffTab({
                     <Plus className="w-2.5 h-2.5" />
                   </button>
                 )}
+                <span className={`tabular-nums text-[11px] ${left?.line.kind === "deletion" ? "text-[#CF222E]/80" : "text-[#A1A1AA]"}`}>
+                  {leftLineNo ?? ""}
+                </span>
               </div>
-              <span className={`text-right pr-2 select-none text-[11px] ${left?.line.kind === "deletion" ? "text-[#CF222E]/80" : "text-[#A1A1AA]"}`}>
-                {leftLineNo ?? ""}
-              </span>
               <span className="text-center select-none font-semibold">
                 {left?.line.kind === "deletion" ? "-" : " "}
               </span>
@@ -2303,6 +2322,7 @@ export function DiffTab({
                 <HighlightedCode
                   tokens={hunkTokens?.[left.lineIndex]}
                   content={left.line.content}
+                  wrap={wrapLines}
                 />
               ) : (
                 <span />
@@ -2345,7 +2365,7 @@ export function DiffTab({
                   setActiveMarginCardId(rightCard.id);
                 }
               }}
-              className={`group grid grid-cols-[18px_36px_14px_1fr] pr-2 min-w-0 overflow-x-auto ${rightBg} ${
+              className={`group grid grid-cols-[40px_12px_minmax(0,1fr)] pr-2 min-w-0 overflow-x-auto ${rightBg} ${
                 rightFlash ? "diff-line-flash" : ""
               } ${
                 rightCard
@@ -2357,13 +2377,13 @@ export function DiffTab({
                   : ""
               } ${rightInRange ? "diff-line-in-range" : ""}`}
             >
-              <div className="flex items-center justify-center">
+              <div className="relative flex items-start justify-end pr-1.5 select-none">
                 {right && rightLineNo !== undefined && (
                   <button
                     type="button"
                     aria-label={`在 ${row.filePath}:${rightLineNo} (new) 添加评论`}
                     title="点击添加评论（Shift+Click 可选择多行范围）"
-                    className="w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                    className="absolute left-0.5 top-[2px] w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleOpenOrExtendLineComment(
@@ -2380,10 +2400,10 @@ export function DiffTab({
                     <Plus className="w-2.5 h-2.5" />
                   </button>
                 )}
+                <span className="tabular-nums text-[11px] text-[#A1A1AA]">
+                  {rightLineNo ?? ""}
+                </span>
               </div>
-              <span className="text-right pr-2 select-none text-[11px] text-[#A1A1AA]">
-                {rightLineNo ?? ""}
-              </span>
               <span className="text-center select-none font-semibold">
                 {right?.line.kind === "addition" ? "+" : " "}
               </span>
@@ -2391,6 +2411,7 @@ export function DiffTab({
                 <HighlightedCode
                   tokens={hunkTokens?.[right.lineIndex]}
                   content={right.line.content}
+                  wrap={wrapLines}
                 />
               ) : (
                 <span />
@@ -2441,6 +2462,23 @@ export function DiffTab({
                 />
               </div>
             </div>
+          )}
+          {diffViewMode !== "range-diff" && (
+            <button
+              type="button"
+              aria-label="自动换行"
+              aria-pressed={wrapLines}
+              title={wrapLines ? "关闭自动换行（启用横向滚动）" : "开启自动换行"}
+              onClick={() => setWrapLines((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-[6px] text-[12px] font-medium border transition-colors cursor-pointer ${
+                wrapLines
+                  ? "bg-[#0071E3]/10 border-[#0071E3]/30 text-[#0058B3]"
+                  : "bg-white border-black/[0.08] text-[#6E6E73] hover:text-[#1D1D1F]"
+              }`}
+            >
+              <WrapText className="w-3.5 h-3.5" />
+              <span>换行</span>
+            </button>
           )}
           <button
             type="button"
@@ -2525,11 +2563,11 @@ export function DiffTab({
       )}
 
       {!isLoading && !errorMessage && diffViewMode !== "range-diff" && (
-        <div className="flex min-h-[260px] max-h-[70vh]">
+        <div className="flex min-h-[360px] max-h-[calc(100vh-220px)]">
           {!fileTreeCollapsed && files.length > 0 && (
             <aside
               aria-label="改动文件树"
-              className="w-[230px] shrink-0 border-r border-black/[0.06] bg-[#FAFAFC] p-2 overflow-y-auto"
+              className="w-[216px] shrink-0 border-r border-black/[0.06] bg-[#FAFAFC] p-2 overflow-y-auto"
             >
               <FileTreeBranch
                 nodes={treeNodes}
@@ -2638,7 +2676,7 @@ export function DiffTab({
                 <aside
                   ref={marginRailRef}
                   aria-label="行间讨论与 AI 建议"
-                  className="w-[290px] xl:w-[316px] shrink-0 border-l border-black/[0.06] bg-[#F7F7F9]/75 overflow-y-auto relative"
+                  className="w-[272px] xl:w-[300px] shrink-0 border-l border-black/[0.06] bg-[#F7F7F9]/75 overflow-y-auto relative"
                 >
                   <div
                     className="relative w-full"
