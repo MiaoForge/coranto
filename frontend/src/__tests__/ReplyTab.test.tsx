@@ -740,6 +740,16 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       if (url === "/api/v1/auth/session") {
         return jsonResponse({ csrf_token: "csrf-ml", expires_at_unix_secs: 9999999999 });
       }
+      if (url === "/api/v1/info") {
+        return jsonResponse({
+          name: "corantod",
+          version: "0.1.0",
+          api_version: "v1",
+          bind_addr: "127.0.0.1:8080",
+          static_assets_available: true,
+          git_identity: "Real Dev <real.dev@example.org>",
+        });
+      }
       if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
         return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
       }
@@ -845,10 +855,10 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       expect(screen.getByLabelText("To")).toHaveValue("bob@example.org");
     });
     expect(screen.getByLabelText("In-Reply-To")).toHaveValue("review-bob@example.org");
-    const quotePreview = screen.getByLabelText("引用区预览");
-    expect(quotePreview).toHaveTextContent("Bob Reviewer wrote:");
-    expect(quotePreview).toHaveTextContent("Please double-check integer overflow");
-    expect(quotePreview).not.toHaveTextContent("diff --git");
+    const quoteEditor = requireTextarea(screen.getByLabelText("引用区（可直接编辑）"));
+    expect(quoteEditor.value).toContain("Bob Reviewer wrote:");
+    expect(quoteEditor.value).toContain("Please double-check integer overflow");
+    expect(quoteEditor.value).not.toContain("diff --git");
     expect(bodyArea.value).toBe("My handwritten analysis stays intact.");
 
     // Resetting to top-level restores cover-v2@example.org and Ada's address.
@@ -861,6 +871,12 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     expect(screen.getByText("(规范锁定)")).toBeInTheDocument();
     expect(screen.getByText("Tested-by:")).toBeInTheDocument();
 
+    // Wait for daemon git_identity to hydrate Trailer identity (never hardcoded fake).
+    await waitFor(() => {
+      expect(screen.getByLabelText("Trailer 署名")).toHaveValue(
+        "Real Dev <real.dev@example.org>",
+      );
+    });
     await user.click(screen.getByText("Reviewed-by:"));
     await user.click(screen.getByRole("button", { name: "Dry-Run 校验与预览" }));
     const previewPanel = await screen.findByLabelText("Dry-Run 校验预览");
@@ -874,12 +890,12 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     await user.type(bodyArea, " Extra edit.");
     expect(screen.queryByLabelText("Dry-Run 校验预览")).not.toBeInTheDocument();
 
-    // ML payload always sends empty inline_comments and persists closing note via RFC 3676 sentinel.
+    // ML payload always sends empty inline_comments and separates closing note with plain blank lines (no `-- `).
     expect(savedBodies.length).toBeGreaterThanOrEqual(1);
     const lastSaved = savedBodies[savedBodies.length - 1]!;
     expect(lastSaved.inline_comments).toEqual([]);
     expect(lastSaved.trailers).toEqual([
-      { key: "Reviewed-by", value: "Reviewer <reviewer@example.org>" },
+      { key: "Reviewed-by", value: "Real Dev <real.dev@example.org>" },
     ]);
 
     // Unmounting within 350ms immediately flushes the pending PUT snapshot.
@@ -890,7 +906,8 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     });
     const flushed = savedBodies[savedBodies.length - 1]!;
     expect(flushed.body_text).toContain("My handwritten analysis stays intact. Extra edit.");
-    expect(flushed.body_text).toContain("\n\n-- \nBest regards, Reviewer.");
+    expect(flushed.body_text).toContain("\n\nBest regards, Reviewer.");
+    expect(flushed.body_text).not.toContain("-- ");
   });
 
   it("blocks auto-save overwrite when GET /draft fails and recovers on retry", async () => {
@@ -1685,7 +1702,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     // All 3 ML sections restored independently; stale v1 banner displayed.
     expect(await screen.findByLabelText("Mailing List 72 列回信正文")).toHaveValue("My manual note.");
     expect(screen.getByLabelText(/可选结语/)).toHaveValue("Bye.");
-    expect(screen.getByLabelText("引用区预览")).toHaveTextContent("> +old");
+    expect(requireTextarea(screen.getByLabelText("引用区（可直接编辑）")).value).toContain("> +old");
     expect(screen.getByRole("alert")).toHaveTextContent("v1");
 
     // Migrate stale v1 draft to v2: target_message_id & subject switch to v2 cover while manual prose stays intact.
@@ -2575,5 +2592,240 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       expect(screen.getByRole("button", { name: "Dry-Run 校验与预览" })).toBeEnabled();
     });
     view.unmount();
+  });
+
+  it("enables Tested-by for a verified passing build, warns on blank identity, and passes allow_human_tested_by (#169)", async () => {
+    const user = userEvent.setup();
+    const dryRunOptions: Array<{ allow_human_signed_off_by: boolean; allow_human_tested_by: boolean }> = [];
+    const savedPayloads: SaveReplyDraftRequest[] = [];
+
+    useUiStore.setState({ selectedItemId: "ml-reply-1", activeTab: "reply" });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-169", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/info") {
+        return jsonResponse({
+          name: "corantod",
+          version: "0.1.0",
+          api_version: "v1",
+          bind_addr: "127.0.0.1:8080",
+          static_assets_available: true,
+        });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/ml-reply-1/discussion") {
+        return jsonResponse(ML_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/ml-reply-1/diff")) {
+        return jsonResponse(ML_DIFF);
+      }
+      if (url === "/api/v1/items/ml-reply-1/builds") {
+        return jsonResponse({
+          runs: [
+            {
+              id: "build-v2-ok",
+              item_id: "ml-reply-1",
+              repo_id: "repo-ml",
+              revision: "v2",
+              git_head_sha: "abcdef1234567",
+              recipe_id: "r1",
+              recipe_name: "QEMU smoke",
+              worktree_id: "wt-1",
+              worktree_path: "/tmp/wt",
+              status: "passed",
+              source: "daemon_recipe_runner",
+              tested_by_eligible: true,
+              worktree_tree_digest: "deadbeef",
+              worktree_mutated_during_run: false,
+              summary_text: "all passed",
+              steps: [],
+              started_at: 100,
+              completed_at: 200,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "GET") {
+        return jsonResponse({ draft: null });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "PUT") {
+        const body = decodeSaveRequestBody(init?.body);
+        savedPayloads.push(body);
+        return jsonResponse({
+          draft: {
+            id: "reply-draft:ml-reply-1",
+            item_id: "ml-reply-1",
+            protocol: "mailing_list",
+            ...body,
+            updated_at: 300,
+          },
+          audit_id: 1,
+        });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft/dry-run" && method === "POST") {
+        const reqBody = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+          options: { allow_human_signed_off_by: boolean; allow_human_tested_by: boolean };
+        };
+        dryRunOptions.push(reqBody.options);
+        return jsonResponse({
+          ok: true,
+          protocol: "mailing_list",
+          action_kind: "mailing_list_reply",
+          payload_sha256: "b".repeat(64),
+          dry_run_audit_id: 21,
+          preview_text: "ok",
+          payload: {
+            kind: "mailing_list_reply",
+            item_id: "ml-reply-1",
+            subject: "Re: test",
+            references: [],
+            to: ["ada@example.org"],
+            cc: [],
+            body_72col: "Tested fine.",
+            trailers: [{ key: "Tested-by", value: "Alice <alice@example.org>" }],
+            target_revision: "v2",
+          },
+          errors: [],
+          warnings: [],
+          read_only_notice: "Dry-run",
+        });
+      }
+      if (url === "/api/v1/items/ml-reply-1") {
+        return jsonResponse(ML_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const view = renderApp();
+    const identityInput = await screen.findByLabelText("Trailer 署名");
+    expect(identityInput).toHaveValue("");
+    expect(identityInput).toHaveAttribute("placeholder", "Name <email@example.org>");
+
+    const testedByCheckbox = await screen.findByRole("checkbox", { name: /Tested-by:/ });
+    await waitFor(() => {
+      expect(testedByCheckbox).toBeEnabled();
+    });
+
+    await user.click(testedByCheckbox);
+    expect(await screen.findByRole("alert")).toHaveTextContent("请填写署名身份");
+
+    await user.type(identityInput, "Alice <alice@example.org>");
+    await user.click(screen.getByRole("button", { name: "Dry-Run 校验与预览" }));
+    await screen.findByLabelText("Dry-Run 校验预览");
+
+    expect(dryRunOptions).toEqual([
+      { allow_human_signed_off_by: false, allow_human_tested_by: true },
+    ]);
+    expect(savedPayloads[savedPayloads.length - 1]?.trailers).toEqual([
+      { key: "Tested-by", value: "Alice <alice@example.org>" },
+    ]);
+    view.unmount();
+  });
+
+  it("edits quoted hunks inline, merges later margin drafts into restored quote_block, and avoids `-- ` separator (#170)", async () => {
+    const user = userEvent.setup();
+    const savedPayloads: SaveReplyDraftRequest[] = [];
+    const savedDraft = {
+      id: "reply-draft:ml-reply-1",
+      item_id: "ml-reply-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      target_message_id: "cover-v2@example.org",
+      reply_to_addr: "ada@example.org",
+      subject: "Re: [PATCH v2 0/1] riscv: guard empty tlb range",
+      to: ["ada@example.org"],
+      cc: [],
+      body_text: "> diff --git a/arch/riscv/mm/tlbflush.c b/arch/riscv/mm/tlbflush.c\n> +return;",
+      quote_block: "> diff --git a/arch/riscv/mm/tlbflush.c b/arch/riscv/mm/tlbflush.c\n> +return;",
+      manual_body: "Initial note.",
+      closing_note: "Cheers.",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: true,
+      trailers: [],
+      updated_at: 400,
+    };
+
+    // Simulate a margin draft added in Changes after the reply draft was already saved.
+    useMarginStore.getState().saveDraft({
+      id: "manual-later-170",
+      itemId: "ml-reply-1",
+      revision: "v2",
+      filePath: "arch/riscv/mm/tlbflush.c",
+      side: "new",
+      startLine: 11,
+      endLine: 11,
+      body: "Later margin comment from Changes.",
+      origin: "manual",
+      updatedAt: 500,
+    });
+    useUiStore.setState({ selectedItemId: "ml-reply-1", activeTab: "reply" });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-170", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/info") {
+        return jsonResponse({
+          name: "corantod",
+          version: "0.1.0",
+          api_version: "v1",
+          bind_addr: "127.0.0.1:8080",
+          static_assets_available: true,
+        });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/ml-reply-1/discussion") {
+        return jsonResponse(ML_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/ml-reply-1/diff")) {
+        return jsonResponse(ML_DIFF);
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "GET") {
+        return jsonResponse({ draft: savedDraft });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "PUT") {
+        const body = decodeSaveRequestBody(init?.body);
+        savedPayloads.push(body);
+        return jsonResponse({ draft: { ...savedDraft, ...body, updated_at: 600 }, audit_id: 2 });
+      }
+      if (url === "/api/v1/items/ml-reply-1") {
+        return jsonResponse(ML_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const view = renderApp();
+    const quoteEditor = requireTextarea(await screen.findByLabelText("引用区（可直接编辑）"));
+    await waitFor(() => {
+      expect(quoteEditor.value).toContain("Later margin comment from Changes.");
+    });
+
+    await user.type(quoteEditor, "\nInline reply edited directly.");
+    view.unmount();
+
+    await waitFor(() => {
+      expect(savedPayloads.length).toBeGreaterThanOrEqual(1);
+    });
+    const last = savedPayloads[savedPayloads.length - 1]!;
+    expect(last.quote_block).toContain("Inline reply edited directly.");
+    expect(last.body_text).toContain("Initial note.");
+    expect(last.body_text).toContain("Cheers.");
+    expect(last.body_text).not.toContain("-- ");
   });
 });

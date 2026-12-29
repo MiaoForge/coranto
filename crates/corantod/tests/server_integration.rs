@@ -574,6 +574,9 @@ async fn auth_flow_session_cookie_and_csrf_guards() {
     assert_eq!(info.name, "corantod");
     assert_eq!(info.api_version, API_VERSION);
     assert!(!info.static_assets_available);
+    if let Some(identity) = &info.git_identity {
+        assert!(identity.contains('<') && identity.contains('>'));
+    }
 
     // Confirm check requires matching CSRF token.
     let res = send_http(

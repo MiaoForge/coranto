@@ -12,6 +12,10 @@ pub struct DaemonHealth {
 }
 
 /// Authenticated daemon metadata returned by `GET /api/v1/info`.
+///
+/// `git_identity` holds the local reviewer identity resolved from
+/// `git config user.name` and `git config user.email` (`Name <email>`),
+/// omitted when unset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct DaemonInfo {
     pub name: String,
@@ -19,6 +23,9 @@ pub struct DaemonInfo {
     pub api_version: String,
     pub bind_addr: String,
     pub static_assets_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub git_identity: Option<String>,
 }
 
 /// Structured error body returned by all HTTP API error responses.

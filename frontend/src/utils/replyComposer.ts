@@ -793,6 +793,64 @@ function replaceStandaloneBlock(
   return { text: source, replaced: false };
 }
 
+function containsStandaloneBlock(source: string, target: string): boolean {
+  if (!source || !target) {
+    return false;
+  }
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const targetLines = target.replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i <= lines.length - targetLines.length; i += 1) {
+    const beforeOk = i === 0 || lines[i - 1]!.trim() === "";
+    const afterIdx = i + targetLines.length;
+    const afterOk = afterIdx === lines.length || lines[afterIdx]!.trim() === "";
+    if (!beforeOk || !afterOk) {
+      continue;
+    }
+    let matches = true;
+    for (let j = 0; j < targetLines.length; j += 1) {
+      if (lines[i + j] !== targetLines[j]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Merges newly added `marginDrafts` whose cleaned comment text is not already
+ * present as a standalone paragraph into an existing `quoteBlock`, preserving
+ * existing Reply edits and targeted participant replies.
+ */
+export function mergeMissingMarginDraftsIntoQuoteBlock(params: {
+  existingQuoteBlock: string;
+  diff: ItemDiffResponse | null;
+  marginDrafts: ReadonlyArray<MarginCommentDraft>;
+  isTargetedReply: boolean;
+}): string {
+  const { existingQuoteBlock, diff, marginDrafts, isTargetedReply } = params;
+  let nextQuote = existingQuoteBlock.replace(/\r\n/g, "\n").trim();
+  for (const draft of marginDrafts) {
+    const clean = formatCleanMlDraftComment(draft.body);
+    if (!clean) {
+      continue;
+    }
+    if (containsStandaloneBlock(nextQuote, clean)) {
+      continue;
+    }
+    nextQuote = mergeMlQuoteBlockMutation({
+      existingQuoteBlock: nextQuote,
+      diff,
+      mutation: { kind: "upsert", draft },
+      isTargetedReply,
+    });
+  }
+  return nextQuote;
+}
+
 function mergeMlQuoteBlockMutation(params: {
   existingQuoteBlock: string;
   diff: ItemDiffResponse | null;

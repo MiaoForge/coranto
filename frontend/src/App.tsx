@@ -9,9 +9,12 @@ import type {
   CreateBuildRecipeRequest,
   CreateRepositoryRequest,
   CreateSubscriptionRequest,
+  ItemRole,
   SaveReplyDraftRequest,
   SubscriptionDto,
   TriageAction,
+  UpdateBuildRecipeRequest,
+  UpdateRepositoryRequest,
 } from "./generated";
 import { apiClient, CorantoApiError } from "./api/client";
 import {
@@ -459,6 +462,40 @@ export function App() {
     },
   });
 
+  const deleteWorktreeMutation = useMutation({
+    mutationFn: (worktreeId: string) => apiClient.deleteWorktree(worktreeId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
+      if (selectedItemIdRef.current) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.itemBuilds(selectedItemIdRef.current),
+        });
+      }
+      notifySuccess("已清理本地 Worktree");
+    },
+    onError: (err) => {
+      notifyError(err instanceof Error ? err.message : "清理 Worktree 失败");
+    },
+  });
+
+  const updateItemRoleMutation = useMutation({
+    mutationFn: ({ itemId, role }: { itemId: string; role: ItemRole }) =>
+      apiClient.updateItemRole(itemId, { role }),
+    onSuccess: (_data, vars) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemDetail(vars.itemId),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+      notifySuccess(
+        vars.role === "authored" ? "已切换为我提交的" : "已切换为待我评审",
+      );
+    },
+    onError: (err) => {
+      notifyError(err instanceof Error ? err.message : "切换角色失败");
+    },
+  });
+
   const startBuildMutation = useMutation({
     mutationFn: ({ itemId, recipeId }: { itemId: string; recipeId: string }) =>
       apiClient.startBuild(itemId, { recipe_id: recipeId }),
@@ -512,6 +549,20 @@ export function App() {
         queryKey: queryKeys.recipes(activeRepoId),
       });
       notifySuccess("已保存构建配方");
+    },
+    [activeRepoId, notifySuccess, queryClient],
+  );
+
+  const handleUpdateRecipe = useCallback(
+    async (recipeId: string, payload: UpdateBuildRecipeRequest) => {
+      if (!activeRepoId) {
+        return;
+      }
+      await apiClient.updateRecipe(recipeId, payload);
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.recipes(activeRepoId),
+      });
+      notifySuccess("已更新构建配方");
     },
     [activeRepoId, notifySuccess, queryClient],
   );
@@ -1029,6 +1080,17 @@ export function App() {
     notifySuccess("已添加仓库");
   };
 
+  const handleUpdateRepo = async (
+    repoId: string,
+    payload: UpdateRepositoryRequest,
+  ) => {
+    await apiClient.updateRepo(repoId, payload);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+    notifySuccess("已更新仓库配置");
+  };
+
   const handleDeleteRepo = async (repoId: string) => {
     await apiClient.deleteRepo(repoId);
     await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
@@ -1137,6 +1199,7 @@ export function App() {
           repos={repos}
           subscriptions={subscriptions}
           onCreateRepo={handleCreateRepo}
+          onUpdateRepo={handleUpdateRepo}
           onDeleteRepo={handleDeleteRepo}
           onSyncRepo={handleSyncRepo}
           onCreateSubscription={handleCreateSubscription}
@@ -1180,6 +1243,12 @@ export function App() {
             isStartingBuild={startBuildMutation.isPending}
             isCancellingBuild={cancelBuildMutation.isPending}
             isPreparingWorktree={prepareWorktreeMutation.isPending}
+            deletingWorktreeId={
+              deleteWorktreeMutation.isPending
+                ? deleteWorktreeMutation.variables ?? null
+                : null
+            }
+            isUpdatingItemRole={updateItemRoleMutation.isPending}
             discussionError={
               discussionQuery.error instanceof Error
                 ? discussionQuery.error.message
@@ -1199,6 +1268,12 @@ export function App() {
                 prepareWorktreeMutation.mutate(selectedItemId);
               }
             }}
+            onDeleteWorktree={(worktreeId) => {
+              deleteWorktreeMutation.mutate(worktreeId);
+            }}
+            onUpdateItemRole={(itemId, role) => {
+              updateItemRoleMutation.mutate({ itemId, role });
+            }}
             onStartBuild={(recipeId) => {
               if (selectedItemId) {
                 startBuildMutation.mutate({ itemId: selectedItemId, recipeId });
@@ -1210,6 +1285,7 @@ export function App() {
               }
             }}
             onCreateRecipe={handleCreateRecipe}
+            onUpdateRecipe={handleUpdateRecipe}
             onDeleteRecipe={handleDeleteRecipe}
             onAttachBuildToReply={handleAttachBuildToReply}
             isAttachingBuildToReply={attachingBuildItemId === selectedItemId}

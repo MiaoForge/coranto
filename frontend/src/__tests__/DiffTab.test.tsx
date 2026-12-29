@@ -1359,4 +1359,117 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
       expect(screen.getByLabelText("已阅进度")).toHaveTextContent("已阅 2 / 2");
     });
   });
+
+  it("supports Split view line comment creation, inline drafts, and margin discussions (#176)", async () => {
+    const user = userEvent.setup();
+    useUiStore.setState({
+      selectedItemId: "pr-diff-1",
+      activeTab: "diff",
+      diffViewMode: "split",
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-split", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-diff-1/discussion") {
+        return jsonResponse(PR_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/pr-diff-1/diff")) {
+        return jsonResponse(MULTI_FILE_DIFF);
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "pr-diff-1",
+          revision: "sha-v2",
+          comments: [
+            {
+              suggestion_id: "sug-split-1",
+              session_id: "sess-1",
+              item_id: "pr-diff-1",
+              revision: "sha-v2",
+              file_path: "crates/core/src/lib.rs",
+              side: "new",
+              line_start: 11,
+              line_end: 11,
+              severity: "high",
+              category: "correctness",
+              title: "Split margin suggestion",
+              body: "Ensure this check holds in split view too.",
+              suggested_comment: "Double-check split view anchor.",
+              provider: "codex",
+              evidence_snippet: "  new_call();",
+              status: "open",
+              created_at: 200,
+            },
+          ],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url.endsWith("/draft")) {
+        return jsonResponse({ draft: null });
+      }
+      if (url === "/api/v1/items/pr-diff-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    renderApp();
+
+    // Margin card rail is visible in Split view (not suppressed).
+    const rail = await screen.findByLabelText("行间讨论与 AI 建议");
+    expect(within(rail).getByText("Split margin suggestion")).toBeInTheDocument();
+
+    // Clicking `+` on a right/new Split view line opens the inline composer and saves an inline draft.
+    const addBtn = await screen.findByRole("button", {
+      name: "在 crates/core/src/lib.rs:11 (new) 添加评论",
+    });
+    await user.click(addBtn);
+
+    const textarea = await screen.findByLabelText("人工行间评论输入");
+    await user.type(textarea, "Split inline note");
+    await user.click(screen.getByRole("button", { name: "保存草稿" }));
+
+    expect(await screen.findByText("Split inline note")).toBeInTheDocument();
+  });
+
+  it("batches Shiki syntax highlighting per hunk and preserves multi-line block comments (#177)", async () => {
+    const shiki = await import("../utils/shiki");
+    const { createHighlighter, createJavaScriptRegexEngine } = await import("shiki");
+    shiki.clearShikiBlockCache();
+    const hl = await createHighlighter({
+      themes: ["github-light"],
+      langs: ["c"],
+      engine: createJavaScriptRegexEngine(),
+    });
+    const spy = vi.spyOn(hl, "codeToTokens");
+
+    const lines = [
+      "/* start multi-line",
+      " * still inside comment",
+      " */",
+      "int x = 1;",
+    ];
+    const first = shiki.tokenizeLinesCached(hl, "c", lines);
+    const second = shiki.tokenizeLinesCached(hl, "c", lines);
+
+    // Single batched call per hunk (and cached on subsequent reads).
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(second).toBe(first);
+    expect(first).toHaveLength(4);
+    // Line 1 (middle of block comment) shares the comment color of line 0.
+    expect(first[1]?.[0]?.color).toBeDefined();
+    expect(first[1]?.[0]?.color).toBe(first[0]?.[0]?.color);
+    // Code line 3 is not tokenized as a comment.
+    expect(first[3]?.[0]?.color).not.toBe(first[0]?.[0]?.color);
+  });
 });

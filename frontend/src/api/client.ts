@@ -68,6 +68,7 @@ import type {
   UpdateAgentSuggestionRequest,
   UpdateAgentSuggestionResponse,
   UpdateBuildRecipeRequest,
+  UpdateItemRoleRequest,
   UpdateRepositoryRequest,
   UpdateSubscriptionRequest,
   VerificationRunDto,
@@ -551,6 +552,18 @@ export class CorantoApiClient {
     );
   }
 
+  updateItemRole(
+    itemId: string,
+    payload: UpdateItemRoleRequest,
+  ): Promise<TriageMutationResponse> {
+    return this.requestJson(
+      "PATCH",
+      `/items/${encodeURIComponent(itemId)}/role`,
+      decodeTriageMutationResponse,
+      payload,
+    );
+  }
+
   listRepos(): Promise<RepositoryDto[]> {
     return this.requestJson("GET", "/repos", decodeRepositoryList);
   }
@@ -799,6 +812,13 @@ export class CorantoApiClient {
       `/items/${encodeURIComponent(itemId)}/worktree`,
       decodeWorktree,
       payload,
+    );
+  }
+
+  deleteWorktree(worktreeId: string): Promise<void> {
+    return this.requestVoid(
+      "DELETE",
+      `/worktrees/${encodeURIComponent(worktreeId)}`,
     );
   }
 

@@ -204,6 +204,7 @@ export interface MarginStoreState extends PersistedMarginState {
   ) => MarginCommentDraft;
   returnDraftToMargin: (scopeKey: string, draftId: string) => void;
   dismissSuggestion: (scopeKey: string, suggestionId: string) => void;
+  undismissSuggestion: (scopeKey: string, suggestionId: string) => void;
   startEditingDraft: (scopeKey: string, draftId: string, initialBody: string) => void;
   updateEditingDraft: (scopeKey: string, draftId: string, body: string) => void;
   cancelEditingDraft: (scopeKey: string, draftId: string) => void;
@@ -409,6 +410,30 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
           ...state.dismissedSuggestionIdsByScope,
           [scopeKey]: [...current, suggestionId],
         },
+        deletedDraftIdsByScope: state.deletedDraftIdsByScope,
+      };
+      persistMarginState(next);
+      return next;
+    });
+  },
+
+  undismissSuggestion: (scopeKey, suggestionId) => {
+    set((state) => {
+      const current = state.dismissedSuggestionIdsByScope[scopeKey];
+      if (!current || !current.includes(suggestionId)) {
+        return state;
+      }
+      const filtered = current.filter((id) => id !== suggestionId);
+      const nextDismissed = { ...state.dismissedSuggestionIdsByScope };
+      if (filtered.length > 0) {
+        nextDismissed[scopeKey] = filtered;
+      } else {
+        delete nextDismissed[scopeKey];
+      }
+      const next: PersistedMarginState = {
+        draftsByScope: state.draftsByScope,
+        adoptedSuggestionIdsByScope: state.adoptedSuggestionIdsByScope,
+        dismissedSuggestionIdsByScope: nextDismissed,
         deletedDraftIdsByScope: state.deletedDraftIdsByScope,
       };
       persistMarginState(next);

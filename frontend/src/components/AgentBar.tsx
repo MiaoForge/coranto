@@ -225,6 +225,8 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
         }
         if (res.decision === "dismiss") {
           marginStore.dismissSuggestion(scope, vars.comment.suggestion_id);
+        } else if (res.decision === "restore") {
+          marginStore.undismissSuggestion(scope, vars.comment.suggestion_id);
         }
       }
       queryClient.setQueryData(

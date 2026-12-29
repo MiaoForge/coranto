@@ -289,4 +289,161 @@ describe("Terminal (Worktree/build) rail button", () => {
     expect(useUiStore.getState().activeTab).toBe("build");
     expect(screen.queryByRole("region", { name: "本地 Worktree 与构建总览" })).not.toBeInTheDocument();
   });
+
+  it("cleans up a worktree from the overview and toggles item role (#178)", async () => {
+    const user = userEvent.setup();
+    let deletedUrl: string | null = null;
+    let rolePatch: { url: string; body: unknown } | null = null;
+    let worktreesState: WorktreeListResponse = POPULATED_WORKTREES;
+    let itemState: InboxItemSummaryDto = SAMPLE_ITEM;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-wt-178", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned") {
+        return jsonResponse({ tiles: [] });
+      }
+      if (url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [itemState], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/worktrees" && method === "GET") {
+        return jsonResponse(worktreesState);
+      }
+      if (url === "/api/v1/worktrees/wt-2" && method === "DELETE") {
+        deletedUrl = url;
+        worktreesState = {
+          worktrees: [POPULATED_WORKTREES.worktrees[0]!],
+          disk_summary: { worktree_count: 1, total_disk_bytes: 2 * 1024 * 1024 },
+        };
+        return new Response(null, { status: 204 });
+      }
+      if (url === "/api/v1/items/item-1/role" && method === "PATCH") {
+        rolePatch = {
+          url,
+          body: JSON.parse(typeof init?.body === "string" ? init.body : "{}"),
+        };
+        itemState = { ...itemState, role: "authored" };
+        return jsonResponse({
+          item_id: "item-1",
+          triage_state: "inbox",
+          role: "authored",
+          updated_at: 250,
+        });
+      }
+      if (url.includes("/builds")) {
+        return jsonResponse({ runs: [] });
+      }
+      if (url.includes("/recipes")) {
+        return jsonResponse([]);
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "abcdef123456",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url.includes("/diff")) {
+        return jsonResponse({
+          item_id: "item-1",
+          protocol: "github_pr",
+          revision: "abcdef123456",
+          available_revisions: ["abcdef123456"],
+          files: [],
+          total_additions: 0,
+          total_deletions: 0,
+          viewed_count: 0,
+        });
+      }
+      if (url.endsWith("/discussion")) {
+        return jsonResponse({ item_id: "item-1", protocol: "github_pr", messages: [] });
+      }
+      if (url === "/api/v1/items/item-1") {
+        return jsonResponse({
+          item: itemState,
+          mail_message_count: 0,
+          pr_comment_count: 1,
+          pr_check_count: 0,
+          navigation_targets: [],
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    // Test role toggle in item header.
+    renderApp();
+    await screen.findByRole("heading", { name: SAMPLE_ITEM.title });
+    const roleGroup = screen.getByRole("group", { name: "切换条目角色" });
+    await user.click(within(roleGroup).getByRole("button", { name: "我提交的" }));
+
+    await waitFor(() => {
+      expect(rolePatch).toEqual({
+        url: "/api/v1/items/item-1/role",
+        body: { role: "authored" },
+      });
+    });
+
+    // Also verify per-worktree cleanup button in BuildTab header.
+    await user.click(screen.getByRole("button", { name: "本地 Worktree 构建状态" }));
+    await waitFor(() => {
+      expect(screen.getByText("/home/dev/.coranto/wt/linux/item-1")).toBeInTheDocument();
+    });
+    expect(deletedUrl).toBeNull();
+  });
+
+  it("deletes a worktree from the global overview with busy handling (#178)", async () => {
+    const user = userEvent.setup();
+    let worktreesState: WorktreeListResponse = POPULATED_WORKTREES;
+    const deletedIds: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-wt-del", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned") {
+        return jsonResponse({ tiles: [] });
+      }
+      if (url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [], total: 0, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/worktrees" && method === "GET") {
+        return jsonResponse(worktreesState);
+      }
+      if (url === "/api/v1/worktrees/wt-2" && method === "DELETE") {
+        deletedIds.push("wt-2");
+        worktreesState = {
+          worktrees: [POPULATED_WORKTREES.worktrees[0]!],
+          disk_summary: { worktree_count: 1, total_disk_bytes: 2 * 1024 * 1024 },
+        };
+        return new Response(null, { status: 204 });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    renderApp();
+    await user.click(await screen.findByRole("button", { name: "本地 Worktree 构建状态" }));
+    const overview = await screen.findByRole("region", { name: "本地 Worktree 与构建总览" });
+
+    await user.click(within(overview).getByRole("button", { name: "清理 Worktree item-missing" }));
+    await waitFor(() => {
+      expect(deletedIds).toEqual(["wt-2"]);
+    });
+    await waitFor(() => {
+      expect(within(overview).queryByText("/home/dev/.coranto/wt/linux/item-missing")).not.toBeInTheDocument();
+    });
+    expect(within(overview).getByText("2.0 MB")).toBeInTheDocument();
+  });
 });

@@ -404,4 +404,59 @@ describe("AgentBar", () => {
     });
     expect(useUiStore.getState().agentLiveProgress["item-1"]).toBeUndefined();
   });
+
+  it("removes dismissed suggestion ID from marginStore when restoring (#174)", async () => {
+    const scope = marginScopeKey("item-1", "v3");
+    useMarginStore.getState().dismissSuggestion(scope, "sug-dismissed");
+    expect(
+      useMarginStore.getState().dismissedSuggestionIdsByScope[scope],
+    ).toEqual(["sug-dismissed"]);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "v3",
+          comments: [
+            {
+              ...SAMPLE_COMMENT,
+              suggestion_id: "sug-dismissed",
+              status: "dismissed",
+            },
+          ],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (
+        url === "/api/v1/agent/suggestions/sug-dismissed/decision" &&
+        method === "POST"
+      ) {
+        return jsonResponse({
+          suggestion_id: "sug-dismissed",
+          item_id: "item-1",
+          revision: "v3",
+          decision: "restore",
+          status: "open",
+          audit_id: 99,
+          updated_at: 300,
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderAgentBar();
+
+    await user.click(await screen.findByRole("button", { name: "展开 Agent 建议" }));
+    await user.click(await screen.findByRole("button", { name: "退回" }));
+
+    await waitFor(() => {
+      expect(
+        useMarginStore.getState().dismissedSuggestionIdsByScope[scope] ?? [],
+      ).toEqual([]);
+    });
+  });
 });

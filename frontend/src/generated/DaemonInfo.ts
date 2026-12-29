@@ -2,5 +2,9 @@
 
 /**
  * Authenticated daemon metadata returned by `GET /api/v1/info`.
+ *
+ * `git_identity` holds the local reviewer identity resolved from
+ * `git config user.name` and `git config user.email` (`Name <email>`),
+ * omitted when unset.
  */
-export type DaemonInfo = { name: string, version: string, api_version: string, bind_addr: string, static_assets_available: boolean, };
+export type DaemonInfo = { name: string, version: string, api_version: string, bind_addr: string, static_assets_available: boolean, git_identity?: string, };
