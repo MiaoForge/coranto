@@ -64,6 +64,12 @@ fn map_github_outbound_error(err: GithubOutboundError) -> HttpError {
             ApprovalError::PayloadMismatch => {
                 HttpError::conflict("payload_sha256_mismatch", approval_err.to_string())
             }
+            ApprovalError::ItemMismatch => {
+                HttpError::conflict("token_item_mismatch", approval_err.to_string())
+            }
+            ApprovalError::ActionMismatch => {
+                HttpError::conflict("token_action_mismatch", approval_err.to_string())
+            }
             ApprovalError::ValidationFailed(_) => {
                 HttpError::bad_request("pre_send_validation_failed", approval_err.to_string())
             }

@@ -631,7 +631,7 @@ exit 99
         .expect_err("wrong-item token must fail");
     assert!(matches!(
         err,
-        GithubOutboundError::Approval(ApprovalError::PayloadMismatch)
+        GithubOutboundError::Approval(ApprovalError::ItemMismatch)
     ));
 
     // Wrong-action token (mailing list reply) rejected before gh.
@@ -663,7 +663,7 @@ exit 99
         .expect_err("wrong-action token must fail");
     assert!(matches!(
         err,
-        GithubOutboundError::Approval(ApprovalError::PayloadMismatch)
+        GithubOutboundError::Approval(ApprovalError::ItemMismatch)
     ));
 
     // Replayed (already consumed) token rejected before gh.

@@ -601,7 +601,15 @@ pub struct ExportDraftDto {
     #[ts(optional)]
     pub review_decision: Option<String>,
     pub body_text: String,
+    #[serde(default)]
+    pub quote_block: String,
+    #[serde(default)]
+    pub manual_body: String,
+    #[serde(default)]
+    pub closing_note: String,
     pub inline_comments_json: String,
+    #[serde(default)]
+    pub dismissed_inline_ids: Vec<String>,
     pub trim_context: bool,
     pub trailers_json: String,
     #[ts(type = "number")]

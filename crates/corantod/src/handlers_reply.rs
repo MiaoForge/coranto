@@ -10,7 +10,7 @@ use coranto_core::{
     OutboundPayloadDto, PreSendValidationOptionsDto, ProtocolKind, ReplyDraftDto,
     SaveReplyDraftRequest, SaveReplyDraftResponse,
 };
-use coranto_db::models::{DraftRecord, ItemRecord, MailMessageRecord};
+use coranto_db::models::{DraftKind, DraftRecord, ItemRecord, MailMessageRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::error::HttpError;
@@ -108,6 +108,22 @@ fn decode_inline_comments_storage(raw: &str) -> Result<DecodedDraftExtras, HttpE
         manual_body,
         closing_note,
     })
+}
+
+/// Extracts structured reply draft sections and dismissed inline comment IDs
+/// from `drafts.inline_comments_json` for state JSON export.
+pub(crate) fn extract_reply_draft_export_extras(
+    raw: &str,
+) -> (String, String, String, Vec<String>) {
+    match decode_inline_comments_storage(raw) {
+        Ok(extras) => (
+            extras.quote_block.unwrap_or_default(),
+            extras.manual_body.unwrap_or_default(),
+            extras.closing_note.unwrap_or_default(),
+            extras.dismissed_inline_ids,
+        ),
+        Err(_) => (String::new(), String::new(), String::new(), Vec::new()),
+    }
 }
 
 fn encode_inline_comments_storage(
@@ -532,6 +548,7 @@ pub async fn put_reply_draft_handler(
         id: draft_id_for_item(&item.id),
         item_id: item.id.clone(),
         protocol: item.protocol,
+        draft_kind: DraftKind::Reply,
         target_revision,
         target_message_id,
         reply_to_addr,

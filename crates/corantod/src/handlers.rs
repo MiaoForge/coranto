@@ -1568,22 +1568,35 @@ pub async fn export_state_handler(
         .await
         .map_err(map_db_error)?
         .into_iter()
-        .map(|d| ExportDraftDto {
-            id: d.id,
-            item_id: d.item_id,
-            protocol: d.protocol,
-            target_revision: d.target_revision,
-            target_message_id: d.target_message_id,
-            reply_to_addr: d.reply_to_addr,
-            subject: d.subject,
-            to_json: d.to_json,
-            cc_json: d.cc_json,
-            review_decision: d.review_decision,
-            body_text: d.body_text,
-            inline_comments_json: d.inline_comments_json,
-            trim_context: d.trim_context,
-            trailers_json: d.trailers_json,
-            updated_at: d.updated_at,
+        .map(|d| {
+            let (quote_block, manual_body, closing_note, dismissed_inline_ids) = if d.draft_kind
+                == coranto_db::DraftKind::Reply
+            {
+                crate::handlers_reply::extract_reply_draft_export_extras(&d.inline_comments_json)
+            } else {
+                (String::new(), String::new(), String::new(), Vec::new())
+            };
+            ExportDraftDto {
+                id: d.id,
+                item_id: d.item_id,
+                protocol: d.protocol,
+                target_revision: d.target_revision,
+                target_message_id: d.target_message_id,
+                reply_to_addr: d.reply_to_addr,
+                subject: d.subject,
+                to_json: d.to_json,
+                cc_json: d.cc_json,
+                review_decision: d.review_decision,
+                body_text: d.body_text,
+                quote_block,
+                manual_body,
+                closing_note,
+                inline_comments_json: d.inline_comments_json,
+                dismissed_inline_ids,
+                trim_context: d.trim_context,
+                trailers_json: d.trailers_json,
+                updated_at: d.updated_at,
+            }
         })
         .collect();
 

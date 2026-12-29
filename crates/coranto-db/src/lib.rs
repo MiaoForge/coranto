@@ -20,10 +20,11 @@ pub mod worktree;
 pub use error::DbError;
 pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow};
 pub use models::{
-    AuditLogRecord, BuildRecipeRecord, DraftRecord, EnsembleRunRecord, FileViewedStateRecord,
-    GithubReviewSubmissionRecord, ItemRecord, MailMessageRecord, NewAuditLogEntry, PrCheckRecord,
-    PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord, RepositoryRecord, SearchHit,
-    SubscriptionRecord, VerificationRunRecord, VerificationRunStepRecord, WorktreeRecord,
+    AuditLogRecord, BuildRecipeRecord, DraftKind, DraftRecord, EnsembleRunRecord,
+    FileViewedStateRecord, GithubReviewSubmissionRecord, ItemRecord, MailMessageRecord,
+    NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
+    RepositoryRecord, SearchHit, SubscriptionRecord, VerificationRunRecord,
+    VerificationRunStepRecord, WorktreeRecord,
 };
 pub use outbound_mail::{OutboundMailDeliveryMessageRecord, OutboundMailDeliveryRecord};
 pub use search::sanitize_fts_query;
@@ -314,6 +315,14 @@ impl Database {
         store::get_latest_draft_for_item(&self.pool, item_id).await
     }
 
+    pub async fn get_latest_draft_for_item_by_kind(
+        &self,
+        item_id: &str,
+        draft_kind: DraftKind,
+    ) -> Result<Option<DraftRecord>, DbError> {
+        store::get_latest_draft_for_item_by_kind(&self.pool, item_id, draft_kind).await
+    }
+
     pub async fn delete_latest_draft_for_item_with_audit(
         &self,
         item_id: &str,
@@ -329,6 +338,32 @@ impl Database {
             audit_payload_for_draft,
         )
         .await
+    }
+
+    pub async fn delete_latest_draft_for_item_by_kind_with_audit(
+        &self,
+        item_id: &str,
+        draft_kind: DraftKind,
+        actor: &str,
+        now_unix_secs: i64,
+        audit_payload_for_draft: impl FnOnce(&str) -> String,
+    ) -> Result<(Option<String>, Option<i64>), DbError> {
+        store::delete_latest_draft_for_item_by_kind_with_audit(
+            &self.pool,
+            item_id,
+            draft_kind,
+            actor,
+            now_unix_secs,
+            audit_payload_for_draft,
+        )
+        .await
+    }
+
+    pub async fn find_latest_ai_suggestion_by_id(
+        &self,
+        suggestion_id: &str,
+    ) -> Result<Option<AuditLogRecord>, DbError> {
+        store::find_latest_ai_suggestion_by_id(&self.pool, suggestion_id).await
     }
 
     pub async fn list_file_viewed_states(

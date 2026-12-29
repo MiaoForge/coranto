@@ -1017,6 +1017,7 @@ async fn delete_reply_draft_removes_only_latest_and_preserves_older_merged_draft
             id: "draft-older".to_owned(),
             item_id: "item-ml".to_owned(),
             protocol: ProtocolKind::MailingList,
+            draft_kind: coranto_db::DraftKind::Reply,
             target_revision: Some("v2".to_owned()),
             target_message_id: Some("patch-1@example.org".to_owned()),
             reply_to_addr: Some("ada@example.org".to_owned()),
@@ -1039,6 +1040,7 @@ async fn delete_reply_draft_removes_only_latest_and_preserves_older_merged_draft
             id: "draft-newer".to_owned(),
             item_id: "item-ml".to_owned(),
             protocol: ProtocolKind::MailingList,
+            draft_kind: coranto_db::DraftKind::Reply,
             target_revision: Some("v2".to_owned()),
             target_message_id: Some("review-bob@example.org".to_owned()),
             reply_to_addr: Some("bob@example.org".to_owned()),
@@ -1143,6 +1145,267 @@ async fn delete_reply_draft_removes_only_latest_and_preserves_older_merged_draft
     assert_eq!(get3_raw.status, 200);
     let get3: GetReplyDraftResponse = serde_json::from_str(&get3_raw.body).expect("parse get3");
     assert!(get3.draft.is_none());
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn reply_cover_letter_and_author_drafts_are_isolated_and_export_preserves_structured_fields()
+{
+    use coranto_core::{
+        SaveCoverLetterRequest, SeriesChangelogEntryDto, SeriesPrepResponse, StateExportDto,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("coranto.sqlite");
+    let daemon = start_daemon(&db_path).await;
+    seed_fixtures(&daemon).await;
+    let addr = daemon.addr();
+    let (cookie, csrf, origin) = authenticate(addr, "reply-test-secret").await;
+
+    // 1. Save a structured Mailing List reply draft.
+    let ml_save = SaveReplyDraftRequest {
+        target_revision: Some("v2".to_owned()),
+        target_message_id: Some("patch-1@example.org".to_owned()),
+        reply_to_addr: Some("ada@example.org".to_owned()),
+        subject: Some("Re: [PATCH v2 1/1] riscv: guard empty tlb range".to_owned()),
+        to: vec!["ada@example.org".to_owned()],
+        cc: vec!["linux-riscv@lists.infradead.org".to_owned()],
+        review_decision: None,
+        body_text: "> old line\n\nPlease guard start == end.\n\nThanks!".to_owned(),
+        quote_block: Some("> old line".to_owned()),
+        manual_body: Some("Please guard start == end.".to_owned()),
+        closing_note: Some("Thanks!".to_owned()),
+        inline_comments: Vec::new(),
+        dismissed_inline_ids: Vec::new(),
+        trim_context: true,
+        trailers: Vec::new(),
+    };
+    let put_ml = send_http(
+        addr,
+        "PUT",
+        "/api/v1/items/item-ml/draft",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&serde_json::to_string(&ml_save).expect("ml json")),
+    )
+    .await;
+    assert_eq!(put_ml.status, 200, "{}", put_ml.body);
+
+    // 2. Save a cover letter on the SAME mailing list item.
+    let cover_req = SaveCoverLetterRequest {
+        subject: "[PATCH v3 0/1] riscv: guard empty tlb range".to_owned(),
+        version: 3,
+        body_72col: "Fix empty range handling in flush_tlb_range.".to_owned(),
+        changelog: vec![SeriesChangelogEntryDto {
+            version: "v3".to_owned(),
+            notes: "Add explicit start >= end guard".to_owned(),
+        }],
+        to: vec!["ada@example.org".to_owned()],
+        cc: Vec::new(),
+        trailers: Vec::new(),
+        base_ref: Some("v6.12".to_owned()),
+    };
+    let put_cover = send_http(
+        addr,
+        "PUT",
+        "/api/v1/items/item-ml/series/cover-letter",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&serde_json::to_string(&cover_req).expect("cover json")),
+    )
+    .await;
+    assert_eq!(put_cover.status, 200, "{}", put_cover.body);
+
+    // 3. Persist an author iteration draft on the SAME mailing list item with a newer timestamp.
+    let mut tx = daemon.db().begin_immediate().await.expect("tx");
+    coranto_db::store::upsert_draft_tx(
+        &mut tx,
+        &coranto_db::DraftRecord {
+            id: "draft-author-item-ml".to_owned(),
+            item_id: "item-ml".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            draft_kind: coranto_db::DraftKind::AuthorIteration,
+            target_revision: Some("v4".to_owned()),
+            target_message_id: None,
+            reply_to_addr: None,
+            subject: Some("[PATCH v4] riscv: guard empty tlb range".to_owned()),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            review_decision: None,
+            body_text: "Author changelog v4".to_owned(),
+            inline_comments_json: "[]".to_owned(),
+            trim_context: false,
+            trailers_json: "[]".to_owned(),
+            updated_at: 9_999_999_999,
+        },
+    )
+    .await
+    .expect("seed author draft");
+    tx.commit().await.expect("commit author draft");
+
+    // 4. Save a GitHub PR reply draft with dismissed_inline_ids for export verification.
+    let pr_save = SaveReplyDraftRequest {
+        target_revision: Some("head-sha-1".to_owned()),
+        target_message_id: None,
+        reply_to_addr: None,
+        subject: None,
+        to: Vec::new(),
+        cc: Vec::new(),
+        review_decision: Some(GithubReviewDecision::Comment),
+        body_text: "PR review body".to_owned(),
+        quote_block: None,
+        manual_body: None,
+        closing_note: None,
+        inline_comments: Vec::new(),
+        dismissed_inline_ids: vec!["thread:T-dismissed-1".to_owned()],
+        trim_context: false,
+        trailers: Vec::new(),
+    };
+    let put_pr = send_http(
+        addr,
+        "PUT",
+        "/api/v1/items/item-pr/draft",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&serde_json::to_string(&pr_save).expect("pr json")),
+    )
+    .await;
+    assert_eq!(put_pr.status, 200, "{}", put_pr.body);
+
+    // GET /draft still returns the reply draft (NOT cover letter or author draft).
+    let get_reply = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/item-ml/draft",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(get_reply.status, 200);
+    let reply_parsed: GetReplyDraftResponse =
+        serde_json::from_str(&get_reply.body).expect("reply parsed");
+    let reply_dto = reply_parsed.draft.expect("reply draft present");
+    assert_eq!(reply_dto.id, "reply-draft:item-ml");
+    assert_eq!(reply_dto.quote_block.as_deref(), Some("> old line"));
+    assert_eq!(
+        reply_dto.manual_body.as_deref(),
+        Some("Please guard start == end.")
+    );
+    assert_eq!(reply_dto.closing_note.as_deref(), Some("Thanks!"));
+
+    // GET /series/prep preserves cover letter metadata.
+    let get_prep = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/item-ml/series/prep",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(get_prep.status, 200, "{}", get_prep.body);
+    let prep: SeriesPrepResponse = serde_json::from_str(&get_prep.body).expect("prep parsed");
+    assert_eq!(prep.cover_letter.version, 3);
+    assert_eq!(prep.cover_letter.base_ref.as_deref(), Some("v6.12"));
+    assert_eq!(prep.cover_letter.changelog.len(), 1);
+    assert_eq!(
+        prep.cover_letter.changelog[0].notes,
+        "Add explicit start >= end guard"
+    );
+
+    // GET /export preserves structured reply fields and dismissed_inline_ids,
+    // without failing on cover letter's incompatible inline_comments_json.
+    let export_raw = send_http(
+        addr,
+        "GET",
+        "/api/v1/export",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(export_raw.status, 200, "{}", export_raw.body);
+    let exported: StateExportDto = serde_json::from_str(&export_raw.body).expect("export parsed");
+    let exported_ml = exported
+        .drafts
+        .iter()
+        .find(|d| d.id == "reply-draft:item-ml")
+        .expect("exported ml reply draft");
+    assert_eq!(exported_ml.quote_block, "> old line");
+    assert_eq!(exported_ml.manual_body, "Please guard start == end.");
+    assert_eq!(exported_ml.closing_note, "Thanks!");
+    assert!(exported_ml.dismissed_inline_ids.is_empty());
+
+    let exported_pr = exported
+        .drafts
+        .iter()
+        .find(|d| d.id == "reply-draft:item-pr")
+        .expect("exported pr reply draft");
+    assert_eq!(
+        exported_pr.dismissed_inline_ids,
+        vec!["thread:T-dismissed-1".to_owned()]
+    );
+
+    // DELETE /draft deletes ONLY the reply draft; cover letter and author draft survive.
+    let del = send_http(
+        addr,
+        "DELETE",
+        "/api/v1/items/item-ml/draft",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del.status, 200);
+    let del_parsed: DeleteReplyDraftResponse = serde_json::from_str(&del.body).expect("del parsed");
+    assert!(del_parsed.deleted);
+
+    let after_reply: GetReplyDraftResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "GET",
+            "/api/v1/items/item-ml/draft",
+            &[("Cookie", &cookie), ("Origin", &origin)],
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("after reply");
+    assert!(after_reply.draft.is_none());
+
+    let after_prep: SeriesPrepResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "GET",
+            "/api/v1/items/item-ml/series/prep",
+            &[("Cookie", &cookie), ("Origin", &origin)],
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("after prep");
+    assert_eq!(after_prep.cover_letter.version, 3);
+    assert_eq!(after_prep.cover_letter.base_ref.as_deref(), Some("v6.12"));
+
+    assert!(daemon
+        .db()
+        .get_draft("draft-author-item-ml")
+        .await
+        .expect("get author")
+        .is_some());
 
     daemon.shutdown().await.expect("shutdown");
 }

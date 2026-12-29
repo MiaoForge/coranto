@@ -549,3 +549,139 @@ exit 1
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn outbound_github_review_returns_409_for_token_item_and_action_mismatch() {
+    use coranto_approval::{ApprovalTokenStore, IssueTokenInput};
+    use coranto_core::OutboundActionKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gh = write_mock_gh(dir.path(), "echo unexpected >&2; exit 1");
+    let handle = start_daemon(dir.path(), gh).await;
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = login(addr, "test-gh-outbound-secret").await;
+    let payload = sample_payload();
+
+    // Seed a second item so we can issue a valid token bound to a different item.
+    let mut tx = handle.db().begin().await.expect("tx");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-pr-other".to_owned(),
+            repo_id: "repo-gh".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:8".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Other PR".to_owned(),
+            author_name: "Bob".to_owned(),
+            author_email: None,
+            latest_revision: HEAD_SHA.to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("seed other item");
+    tx.commit().await.expect("commit");
+
+    let other_payload = OutboundPayloadDto::GithubPrReview {
+        item_id: "item-pr-other".to_owned(),
+        repo_slug: "org/coranto".to_owned(),
+        pr_number: 8,
+        head_sha: HEAD_SHA.to_owned(),
+        decision: GithubReviewDecision::Comment,
+        summary: "Other review".to_owned(),
+        inline_comments: vec![],
+    };
+    let wrong_item_token = approve_payload(addr, &origin, &cookie, &csrf, &other_payload).await;
+
+    // 1. Token bound to a different item_id -> 409 token_item_mismatch.
+    let mismatch_item_body = serde_json::to_string(&SubmitGithubPrReviewRequest {
+        approval_token: wrong_item_token,
+        payload: payload.clone(),
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("json");
+    let item_mismatch_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/github/review",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&mismatch_item_body),
+    )
+    .await;
+    assert_eq!(
+        item_mismatch_resp.status, 409,
+        "{}",
+        item_mismatch_resp.body
+    );
+    let item_err: serde_json::Value = serde_json::from_str(&item_mismatch_resp.body).expect("json");
+    assert_eq!(item_err["code"], "token_item_mismatch");
+
+    // 2. Token bound to the same item_id but different action_kind -> 409 token_action_mismatch.
+    let wrong_action_payload = OutboundPayloadDto::MailingListReply {
+        item_id: "item-gh-1".to_owned(),
+        subject: "Re: test".to_owned(),
+        in_reply_to: None,
+        references: vec![],
+        to: vec!["ada@example.org".to_owned()],
+        cc: vec![],
+        body_72col: "Hello".to_owned(),
+        trailers: vec![],
+        target_revision: None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let store = ApprovalTokenStore::new(handle.db().clone());
+    let issued = store
+        .issue_token(IssueTokenInput {
+            payload: &wrong_action_payload,
+            item_id_fk: Some("item-gh-1"),
+            session_id_hash: "test-session",
+            dry_run_audit_id: None,
+            now_unix_secs: now,
+            ttl_secs: 300,
+        })
+        .await
+        .expect("issue wrong action token");
+    assert_eq!(issued.action_kind, OutboundActionKind::MailingListReply);
+
+    let mismatch_action_body = serde_json::to_string(&SubmitGithubPrReviewRequest {
+        approval_token: issued.raw_token,
+        payload,
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("json");
+    let action_mismatch_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/github/review",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&mismatch_action_body),
+    )
+    .await;
+    assert_eq!(
+        action_mismatch_resp.status, 409,
+        "{}",
+        action_mismatch_resp.body
+    );
+    let action_err: serde_json::Value =
+        serde_json::from_str(&action_mismatch_resp.body).expect("json");
+    assert_eq!(action_err["code"], "token_action_mismatch");
+
+    handle.shutdown().await.expect("shutdown");
+}

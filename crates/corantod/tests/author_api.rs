@@ -387,6 +387,7 @@ echo "Tested-by: Community Lab <lab@linux.org>"
             id: res.draft_id.clone(),
             item_id: "ml-authored-1".to_owned(),
             protocol: ProtocolKind::MailingList,
+            draft_kind: coranto_db::DraftKind::AuthorIteration,
             target_revision: Some("v4".to_owned()),
             target_message_id: Some("root@example.org".to_owned()),
             reply_to_addr: Some("list@example.org".to_owned()),

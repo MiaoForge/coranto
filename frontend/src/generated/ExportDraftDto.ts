@@ -4,4 +4,4 @@ import type { ProtocolKind } from "./ProtocolKind";
 /**
  * Draft entry in local state JSON export.
  */
-export type ExportDraftDto = { id: string, item_id: string, protocol: ProtocolKind, target_revision?: string, target_message_id?: string, reply_to_addr?: string, subject?: string, to_json: string, cc_json: string, review_decision?: string, body_text: string, inline_comments_json: string, trim_context: boolean, trailers_json: string, updated_at: number, };
+export type ExportDraftDto = { id: string, item_id: string, protocol: ProtocolKind, target_revision?: string, target_message_id?: string, reply_to_addr?: string, subject?: string, to_json: string, cc_json: string, review_decision?: string, body_text: string, quote_block: string, manual_body: string, closing_note: string, inline_comments_json: string, dismissed_inline_ids: Array<string>, trim_context: boolean, trailers_json: string, updated_at: number, };

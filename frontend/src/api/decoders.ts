@@ -833,7 +833,23 @@ function decodeExportDraft(value: unknown, label: string): ExportDraftDto {
     cc_json: reqString(obj, "cc_json", label),
     review_decision: optString(obj, "review_decision", label),
     body_text: reqString(obj, "body_text", label),
+    quote_block:
+      obj.quote_block === undefined || obj.quote_block === null
+        ? ""
+        : reqString(obj, "quote_block", label),
+    manual_body:
+      obj.manual_body === undefined || obj.manual_body === null
+        ? ""
+        : reqString(obj, "manual_body", label),
+    closing_note:
+      obj.closing_note === undefined || obj.closing_note === null
+        ? ""
+        : reqString(obj, "closing_note", label),
     inline_comments_json: reqString(obj, "inline_comments_json", label),
+    dismissed_inline_ids:
+      obj.dismissed_inline_ids === undefined || obj.dismissed_inline_ids === null
+        ? []
+        : reqStringArray(obj.dismissed_inline_ids, `${label}.dismissed_inline_ids`),
     trim_context: reqBoolean(obj, "trim_context", label),
     trailers_json: reqString(obj, "trailers_json", label),
     updated_at: reqNumber(obj, "updated_at", label),

@@ -1004,3 +1004,203 @@ async fn stdio_http_bridge_forwards_emit_review_comment_to_loopback_mcp_rpc() {
     let _ = handle.agent_coordinator().stop_run("run-bridge-1").await;
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn suggestion_decision_uses_bounded_lookup_and_preserves_reversible_audit_chain() {
+    use coranto_core::{
+        AgentReviewCommentDto, AgentSuggestionDecision, AgentSuggestionStatus,
+        AgentSuggestionsResponse, UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse,
+    };
+    use coranto_db::store::append_audit_log_tx;
+    use coranto_db::NewAuditLogEntry;
+
+    let (_dir, handle, origin, cookie, csrf, _wt_path) = setup_daemon(None, false).await;
+    let addr = handle.addr();
+
+    let mut tx = handle.db().begin_immediate().await.expect("tx");
+    // Seed an unrelated item and many historical suggestions across both items.
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-other".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "series:other".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Other series".to_owned(),
+            author_name: "Bob".to_owned(),
+            author_email: None,
+            latest_revision: "v1".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 90,
+            updated_at: 90,
+        },
+    )
+    .await
+    .expect("other item");
+
+    for i in 0..80 {
+        let item_id = if i % 2 == 0 { "item-other" } else { "item-1" };
+        let revision = if i % 2 == 0 { "v1" } else { "v3" };
+        let comment = AgentReviewCommentDto {
+            suggestion_id: format!("sug-noise-{i}"),
+            session_id: "sess-noise".to_owned(),
+            item_id: item_id.to_owned(),
+            revision: revision.to_owned(),
+            file_path: "src/noise.c".to_owned(),
+            line_start: 1,
+            line_end: 1,
+            side: coranto_core::AgentReviewSide::New,
+            severity: coranto_core::AgentReviewSeverity::Note,
+            category: "style".to_owned(),
+            title: format!("Noise {i}"),
+            body: "Unrelated historical suggestion".to_owned(),
+            suggested_comment: "nit".to_owned(),
+            provider: "codex".to_owned(),
+            evidence_snippet: "int x;".to_owned(),
+            status: AgentSuggestionStatus::Open,
+            decision_note: None,
+            created_at: 100 + i,
+        };
+        append_audit_log_tx(
+            &mut tx,
+            &NewAuditLogEntry {
+                created_at: 100 + i,
+                actor: "agent:codex".to_owned(),
+                event_type: AuditEventKind::AiSuggestion,
+                item_id: Some(item_id.to_owned()),
+                payload_json: serde_json::to_string(&comment).expect("json"),
+            },
+        )
+        .await
+        .expect("seed noise");
+    }
+
+    let target = AgentReviewCommentDto {
+        suggestion_id: "sug-target-88".to_owned(),
+        session_id: "sess-target".to_owned(),
+        item_id: "item-1".to_owned(),
+        revision: "v3".to_owned(),
+        file_path: "arch/riscv/mm/tlbflush.c".to_owned(),
+        line_start: 42,
+        line_end: 42,
+        side: coranto_core::AgentReviewSide::New,
+        severity: coranto_core::AgentReviewSeverity::High,
+        category: "locking".to_owned(),
+        title: "Missing irqsave".to_owned(),
+        body: "Use raw_spin_lock_irqsave".to_owned(),
+        suggested_comment: "Switch to irqsave?".to_owned(),
+        provider: "omp".to_owned(),
+        evidence_snippet: "raw_spin_lock(&lock);".to_owned(),
+        status: AgentSuggestionStatus::Open,
+        decision_note: None,
+        created_at: 500,
+    };
+    append_audit_log_tx(
+        &mut tx,
+        &NewAuditLogEntry {
+            created_at: 500,
+            actor: "agent:omp".to_owned(),
+            event_type: AuditEventKind::AiSuggestion,
+            item_id: Some("item-1".to_owned()),
+            payload_json: serde_json::to_string(&target).expect("json"),
+        },
+    )
+    .await
+    .expect("seed target");
+    tx.commit().await.expect("commit");
+
+    // adopt -> restore -> dismiss
+    for (decision, expected_status, note) in [
+        (
+            AgentSuggestionDecision::Adopt,
+            AgentSuggestionStatus::Adopted,
+            Some("looks right"),
+        ),
+        (
+            AgentSuggestionDecision::Restore,
+            AgentSuggestionStatus::Open,
+            Some("reconsider"),
+        ),
+        (
+            AgentSuggestionDecision::Dismiss,
+            AgentSuggestionStatus::Dismissed,
+            Some("not applicable"),
+        ),
+    ] {
+        let body = serde_json::to_string(&UpdateAgentSuggestionRequest {
+            decision,
+            note: note.map(str::to_owned),
+        })
+        .expect("req json");
+        let resp = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/suggestions/sug-target-88/decision",
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(resp.status, 200, "{}", resp.body);
+        let parsed: UpdateAgentSuggestionResponse =
+            serde_json::from_str(&resp.body).expect("resp json");
+        assert_eq!(parsed.suggestion_id, "sug-target-88");
+        assert_eq!(parsed.status, expected_status);
+
+        let list_resp = send_http(
+            addr,
+            "GET",
+            "/api/v1/items/item-1/agent/suggestions?revision=v3",
+            &[("Origin", &origin), ("Cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(list_resp.status, 200);
+        let listed: AgentSuggestionsResponse =
+            serde_json::from_str(&list_resp.body).expect("listed");
+        let found = listed
+            .comments
+            .iter()
+            .find(|c| c.suggestion_id == "sug-target-88")
+            .expect("target listed");
+        assert_eq!(found.status, expected_status);
+        assert_eq!(found.decision_note.as_deref(), note);
+    }
+
+    // All three human decision audit entries remain appended in order.
+    let logs = list_audit_logs(handle.db().pool()).await.expect("logs");
+    let decision_logs: Vec<_> = logs
+        .iter()
+        .filter(|l| {
+            l.event_type == AuditEventKind::HumanEdit.as_str()
+                && l.payload_json.contains("sug-target-88")
+        })
+        .collect();
+    assert_eq!(decision_logs.len(), 3);
+    assert!(decision_logs[0].payload_json.contains("\"adopt\""));
+    assert!(decision_logs[1].payload_json.contains("\"restore\""));
+    assert!(decision_logs[2].payload_json.contains("\"dismiss\""));
+
+    // Unknown suggestion id returns 404.
+    let missing_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/agent/suggestions/sug-missing/decision",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(r#"{"decision":"adopt"}"#),
+    )
+    .await;
+    assert_eq!(missing_resp.status, 404);
+
+    handle.shutdown().await.expect("shutdown");
+}
