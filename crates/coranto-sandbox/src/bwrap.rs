@@ -213,6 +213,7 @@ pub struct BwrapInvocation<'a> {
     pub sanitized_env: &'a SanitizedEnv,
     pub unshare_net: bool,
     pub read_only_worktree: bool,
+    pub build_layout: bool,
     pub read_only_dirs: &'a [PathBuf],
     pub extra_ro_binds: &'a [PathBuf],
     pub program: &'a OsString,
@@ -235,6 +236,7 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         read_only_worktree,
         read_only_dirs,
         extra_ro_binds,
+        build_layout,
         program,
         args,
     } = *inv;
@@ -274,7 +276,8 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
     let tmp_root = Path::new("/tmp");
     if tmp_root.is_dir() {
         let canon_tmp = std::fs::canonicalize(tmp_root).unwrap_or_else(|_| tmp_root.to_path_buf());
-        let contains_bound = paths.worktree_dir.starts_with(&canon_tmp)
+        let contains_bound = build_layout
+            || paths.worktree_dir.starts_with(&canon_tmp)
             || paths.temp_dir.starts_with(&canon_tmp)
             || read_only_dirs.iter().any(|d| d.starts_with(&canon_tmp))
             || extra_ro_binds.iter().any(|r| r.starts_with(&canon_tmp));
@@ -369,6 +372,16 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         ]);
     }
 
+    if build_layout {
+        spec.args.extend([
+            OsString::from("--ro-bind"),
+            paths.worktree_dir.as_os_str().to_owned(),
+            OsString::from("/tmp/coranto-src"),
+            OsString::from("--bind"),
+            paths.temp_dir.as_os_str().to_owned(),
+            OsString::from("/tmp/coranto-out"),
+        ]);
+    }
     for container in &deferred_remount_ro {
         spec.args.extend([
             OsString::from("--remount-ro"),
@@ -392,7 +405,11 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
 
     spec.args.extend([
         OsString::from("--chdir"),
-        paths.cwd.as_os_str().to_os_string(),
+        if build_layout {
+            OsString::from("/tmp/coranto-src")
+        } else {
+            paths.cwd.as_os_str().to_os_string()
+        },
     ]);
 
     spec.args.push(OsString::from("--"));

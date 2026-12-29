@@ -418,6 +418,7 @@ pub struct SandboxSpec {
     read_only_worktree: bool,
     read_only_dirs: Vec<PathBuf>,
     ro_binds: Vec<PathBuf>,
+    build_layout: bool,
 }
 
 impl SandboxSpec {
@@ -437,6 +438,7 @@ impl SandboxSpec {
             read_only_worktree: false,
             read_only_dirs: Vec::new(),
             ro_binds: Vec::new(),
+            build_layout: false,
         }
     }
 
@@ -467,6 +469,17 @@ impl SandboxSpec {
     /// and files are rejected fail-closed.
     pub fn ro_bind(mut self, dir: impl Into<PathBuf>) -> Self {
         self.ro_binds.push(dir.into());
+        self
+    }
+
+    /// Stable paths let compiler caches compare identical inputs across
+    /// checkouts. Source remains read-only and only the scratch area is writable.
+    pub fn isolated_build_layout(mut self) -> Self {
+        self.build_layout = true;
+        self.read_only_worktree = true;
+        self.config.unshare_net = true;
+        self.config.preference = BackendPreference::BwrapOnly;
+        self.precomputed_probe = None;
         self
     }
 
@@ -525,6 +538,14 @@ impl SandboxSpec {
             }
         };
 
+        if self.build_layout
+            && (temp_path.starts_with(&canon_wt) || canon_wt.starts_with(&temp_path))
+        {
+            return Err(SandboxError::InvalidCwd {
+                path: temp_path,
+                reason: "isolated build output overlaps the source".into(),
+            });
+        }
         let mut canon_read_only_dirs = Vec::with_capacity(self.read_only_dirs.len());
         for dir in self.read_only_dirs {
             let canon = validate_temp_dir_with_roots(&dir, roots)?;
@@ -542,7 +563,14 @@ impl SandboxSpec {
         };
 
         let mut sanitized_env = self.env.unwrap_or_else(SanitizedEnv::from_current_env);
-        sanitized_env.enforce_invariants(&temp_path);
+        // Python forkserver and similar tools create AF_UNIX sockets under
+        // TMPDIR. The host cache path alone can exceed sockaddr_un.sun_path.
+        // This alias binds the same validated scratch directory inside bwrap.
+        sanitized_env.enforce_invariants(if self.build_layout {
+            std::path::Path::new("/tmp/coranto-out")
+        } else {
+            &temp_path
+        });
 
         let program_os = program.into();
         let args_os: Vec<OsString> = args.into_iter().map(Into::into).collect();
@@ -594,6 +622,7 @@ impl SandboxSpec {
                     read_only_worktree: self.read_only_worktree,
                     read_only_dirs: &canon_read_only_dirs,
                     extra_ro_binds: &extra_ro_binds,
+                    build_layout: self.build_layout,
                     program: &program_os,
                     args: &args_os,
                 });
