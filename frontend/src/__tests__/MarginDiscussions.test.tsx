@@ -1521,4 +1521,122 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     );
     clientB.unmount();
   });
+
+  it("persists Mailing List margin drafts as a single plain-text reply without PR-only fields (#79)", async () => {
+    const user = userEvent.setup();
+    useUiStore.setState({
+      selectedItemId: "ml-margin-1",
+      activeTab: "diff",
+      diffViewMode: "unified",
+      authenticated: true,
+    });
+
+    const putPayloads: Array<{
+      body_text: string;
+      quote_block?: string;
+      manual_body?: string;
+      closing_note?: string;
+      review_decision?: string;
+      inline_comments: unknown[];
+      dismissed_inline_ids: string[];
+      subject?: string;
+      to: string[];
+      cc: string[];
+    }> = [];
+
+    let serverDraft = {
+      id: "draft-ml-1",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["author@example.org"],
+      cc: ["linux-mm@kvack.org"],
+      body_text: "Existing intro",
+      manual_body: "Existing intro",
+      closing_note: "Thanks",
+      inline_comments: [] as unknown[],
+      dismissed_inline_ids: [] as string[],
+      trim_context: false,
+      trailers: [],
+      updated_at: 400,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-ml-sync", expires_at_unix_secs: 9999999999 });
+      }
+      if (
+        url === "/api/v1/repos/pinned" ||
+        url === "/api/v1/repos" ||
+        url.startsWith("/api/v1/subscriptions")
+      ) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/ml-margin-1/draft" && method === "GET") {
+        return jsonResponse({ draft: serverDraft });
+      }
+      if (url === "/api/v1/items/ml-margin-1/draft" && method === "PUT") {
+        const parsed = JSON.parse(String(init?.body)) as (typeof putPayloads)[number];
+        putPayloads.push(parsed);
+        serverDraft = {
+          ...serverDraft,
+          body_text: parsed.body_text,
+          inline_comments: [],
+          dismissed_inline_ids: [],
+          updated_at: serverDraft.updated_at + 10,
+        };
+        return jsonResponse({ draft: serverDraft, audit_id: putPayloads.length });
+      }
+      if (url === "/api/v1/items/ml-margin-1/discussion") {
+        return jsonResponse(ML_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/ml-margin-1/diff")) {
+        return jsonResponse(ML_DIFF);
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "ml-margin-1",
+          revision: "v2",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url === "/api/v1/items/ml-margin-1") {
+        return jsonResponse(ML_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const view = renderApp();
+    await user.click(
+      await screen.findByRole("button", { name: "在 src/tlb.rs:12 (new) 添加评论" }),
+    );
+    await user.type(
+      screen.getByLabelText("人工行间评论输入"),
+      "Check overflow on len here.",
+    );
+    await user.click(screen.getByRole("button", { name: "保存草稿" }));
+
+    await waitFor(() => {
+      expect(putPayloads).toHaveLength(1);
+    });
+    expect(putPayloads[0]!.inline_comments).toEqual([]);
+    expect(putPayloads[0]!.dismissed_inline_ids).toEqual([]);
+    expect(putPayloads[0]!.review_decision).toBeUndefined();
+    expect(putPayloads[0]!.subject).toBe("Re: [PATCH v2 1/1] mm: fix tlb flush");
+    expect(putPayloads[0]!.to).toEqual(["author@example.org"]);
+    expect(putPayloads[0]!.quote_block).toContain("> +  let len = end - start;");
+    expect(putPayloads[0]!.quote_block).toContain("Check overflow on len here.");
+    expect(putPayloads[0]!.body_text).toContain("Check overflow on len here.");
+    expect(putPayloads[0]!.body_text).toContain("Existing intro");
+    expect(putPayloads[0]!.body_text).toContain("Thanks");
+    view.unmount();
+  });
 });

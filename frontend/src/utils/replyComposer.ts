@@ -662,9 +662,8 @@ export function mergePrInlineDraftMutation(params: {
   existing: ReplyDraftDto | null | undefined;
   revision: string;
   mutation: PrInlineDraftMutation;
-  protocol?: "github_pr" | "mailing_list";
 }): MergePrInlineDraftMutationResult {
-  const { existing, revision, mutation, protocol = "github_pr" } = params;
+  const { existing, revision, mutation } = params;
   if (
     existing?.target_revision &&
     existing.target_revision.length > 0 &&
@@ -703,27 +702,6 @@ export function mergePrInlineDraftMutation(params: {
     }
   }
 
-  if (protocol === "mailing_list") {
-    return {
-      payload: {
-        target_revision: existing?.target_revision ?? revision,
-        target_message_id: existing?.target_message_id,
-        reply_to_addr: existing?.reply_to_addr,
-        subject: existing?.subject,
-        to: existing?.to ?? [],
-        cc: existing?.cc ?? [],
-        body_text: existing?.body_text ?? "",
-        quote_block: existing?.quote_block,
-        manual_body: existing?.manual_body,
-        closing_note: existing?.closing_note,
-        inline_comments: nextComments,
-        dismissed_inline_ids: Array.from(dismissedSet).sort(),
-        trim_context: existing?.trim_context ?? false,
-        trailers: existing?.trailers ?? [],
-      },
-    };
-  }
-
   return {
     payload: {
       target_revision: existing?.target_revision ?? revision,
@@ -735,6 +713,61 @@ export function mergePrInlineDraftMutation(params: {
       dismissed_inline_ids: Array.from(dismissedSet).sort(),
       trim_context: false,
       trailers: [],
+    },
+  };
+}
+
+/**
+ * Builds a Mailing List-compatible `PUT /draft` payload from the current Changes
+ * margin drafts. Preserves the single 72-column plain-text reply contract
+ * (`inline_comments: []`, `dismissed_inline_ids: []`) while keeping existing
+ * headers, handwritten body, closing note, and trailers intact.
+ */
+export function buildMailingListInlineDraftSavePayload(params: {
+  existing: ReplyDraftDto | null | undefined;
+  diff: ItemDiffResponse | null;
+  revision: string;
+  marginDrafts: ReadonlyArray<MarginCommentDraft>;
+}): MergePrInlineDraftMutationResult {
+  const { existing, diff, revision, marginDrafts } = params;
+  if (
+    existing?.target_revision &&
+    existing.target_revision.length > 0 &&
+    existing.target_revision !== revision
+  ) {
+    return { skippedReason: "stale_revision" };
+  }
+
+  const trimContext = existing?.trim_context ?? false;
+  const quoteBlock = buildMailingListQuoteBlock({
+    diff,
+    marginDrafts,
+    trimContext,
+  });
+  const manualBody = existing?.manual_body ?? "";
+  const closingNote = existing?.closing_note ?? "";
+  const bodyText = composeMailingListBody({
+    quoteBlock,
+    manualBody,
+    closingNote,
+  });
+
+  return {
+    payload: {
+      target_revision: existing?.target_revision ?? revision,
+      target_message_id: existing?.target_message_id,
+      reply_to_addr: existing?.reply_to_addr,
+      subject: existing?.subject,
+      to: existing?.to ?? [],
+      cc: existing?.cc ?? [],
+      body_text: bodyText,
+      quote_block: quoteBlock,
+      manual_body: existing?.manual_body,
+      closing_note: existing?.closing_note,
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: trimContext,
+      trailers: existing?.trailers ?? [],
     },
   };
 }

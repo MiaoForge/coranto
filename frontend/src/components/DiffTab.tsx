@@ -55,6 +55,7 @@ import {
   type MarginConnectorPath,
 } from "../utils/marginLayout";
 import {
+  buildMailingListInlineDraftSavePayload,
   extractDiffLineContent,
   inlineCommentToMarginDraft,
   mergePrInlineDraftMutation,
@@ -749,15 +750,14 @@ export function DiffTab({
   const prDraftQuery = useQuery({
     queryKey: draftQueryKey,
     queryFn: () => apiClient.getReplyDraft(itemId),
-    enabled: authenticated && itemId.length > 0,
+    enabled: protocol === "github_pr" && authenticated && itemId.length > 0,
     retry: false,
   });
 
-  // Hydrate daemon-persisted inline drafts into `marginStore` across both
-  // GitHub PR and Mailing List workflows so another client immediately sees
-  // saved comments on Changes without opening Reply.
+  // Hydrate daemon-persisted PR inline drafts into `marginStore` so another
+  // client immediately sees saved comments on Changes without opening Reply.
   useEffect(() => {
-    if (revision.length === 0) {
+    if (protocol !== "github_pr" || revision.length === 0) {
       return;
     }
     const saved = prDraftQuery.data?.draft;
@@ -779,6 +779,7 @@ export function DiffTab({
     hydrateServerDrafts,
     itemId,
     prDraftQuery.data?.draft,
+    protocol,
     revision,
     scopeKey,
   ]);
@@ -788,15 +789,26 @@ export function DiffTab({
       if (!authenticated || revision.length === 0) {
         return;
       }
+      const mlDraftsSnapshot =
+        protocol === "mailing_list"
+          ? [...(useMarginStore.getState().draftsByScope[scopeKey] ?? [])]
+          : null;
       void enqueueDraftOperation(itemId, async () => {
         try {
           const current = await apiClient.getReplyDraft(itemId);
-          const merged = mergePrInlineDraftMutation({
-            existing: current.draft,
-            revision,
-            mutation,
-            protocol,
-          });
+          const merged =
+            protocol === "mailing_list"
+              ? buildMailingListInlineDraftSavePayload({
+                  existing: current.draft,
+                  diff,
+                  revision,
+                  marginDrafts: mlDraftsSnapshot ?? [],
+                })
+              : mergePrInlineDraftMutation({
+                  existing: current.draft,
+                  revision,
+                  mutation,
+                });
           if (merged.skippedReason === "stale_revision") {
             notifyWarning("草稿基于旧版本，请先在「回信」页迁移草稿后再同步行间评论。");
             return;
@@ -813,6 +825,7 @@ export function DiffTab({
     },
     [
       authenticated,
+      diff,
       draftQueryKey,
       itemId,
       notifyError,
@@ -820,6 +833,7 @@ export function DiffTab({
       protocol,
       queryClient,
       revision,
+      scopeKey,
     ],
   );
 
