@@ -175,7 +175,7 @@ async fn start_daemon(git_bin: PathBuf, b4_bin: PathBuf) -> (tempfile::TempDir, 
 async fn login(addr: SocketAddr, secret: &str) -> (String, String, String) {
     let origin = format!("http://{addr}");
     let body = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: secret.to_owned(),
+        bootstrap_secret: Some(secret.to_owned()),
     })
     .expect("serialize login");
     let resp = send_http(

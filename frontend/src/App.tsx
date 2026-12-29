@@ -71,30 +71,85 @@ export function App() {
   const clearAgentLiveProgress = useUiStore((s) => s.clearAgentLiveProgress);
 
   const [syncIsError, setSyncIsError] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
 
   const wsRef = useRef<CorantoWsClient | null>(null);
+  const reauthInFlightRef = useRef<Promise<void> | null>(null);
+  const autoReauthExhaustedRef = useRef(false);
   const selectedItemIdRef = useRef<string | null>(selectedItemId);
   useEffect(() => {
     selectedItemIdRef.current = selectedItemId;
   }, [selectedItemId]);
 
+  const beginAutoReauth = useCallback(() => {
+    if (reauthInFlightRef.current) {
+      return reauthInFlightRef.current;
+    }
+    if (autoReauthExhaustedRef.current) {
+      setAuthenticated(false);
+      return Promise.resolve();
+    }
+    autoReauthExhaustedRef.current = true;
+    // Pause authenticated queries and close the stale socket without flashing AuthGate.
+    useUiStore.setState({ authenticated: false, authPromptOpen: false });
+    const attempt = apiClient
+      .createSession()
+      .then(async () => {
+        setSessionError(null);
+        setAuthenticated(true);
+        await queryClient.invalidateQueries({
+          predicate: (query) => query.queryKey[0] !== queryKeys.session[0],
+        });
+      })
+      .catch((err: unknown) => {
+        if (err instanceof CorantoApiError && err.status === 401) {
+          setAuthenticated(false);
+        } else {
+          useUiStore.setState({ authenticated: false, authPromptOpen: false });
+          setSessionError(
+            err instanceof Error
+              ? err.message
+              : "无法连接本地 corantod 守护进程",
+          );
+        }
+      })
+      .finally(() => {
+        reauthInFlightRef.current = null;
+      });
+    reauthInFlightRef.current = attempt;
+    return attempt;
+  }, [queryClient, setAuthenticated]);
+
   useEffect(() => {
     const unsubscribe = apiClient.onUnauthorized(() => {
-      setAuthenticated(false);
+      void beginAutoReauth();
     });
     return unsubscribe;
-  }, [setAuthenticated]);
+  }, [beginAutoReauth]);
 
-  // Hydrate in-memory CSRF token from active HttpOnly cookie on reload, or
-  // open AuthGate on 401. Network/5xx errors stay distinct with a Retry UI.
+  // Hydrate in-memory CSRF token from an active HttpOnly cookie on reload.
+  // When no cookie session exists (401), automatically establish a same-origin
+  // loopback session without prompting for a bootstrap secret; open AuthGate
+  // only if the daemon explicitly requires a secret (POST returns 401).
   const sessionQuery = useQuery({
     queryKey: queryKeys.session,
-    queryFn: () => apiClient.getSession({ skipUnauthorizedEvent: true }),
+    queryFn: async () => {
+      try {
+        return await apiClient.getSession({ skipUnauthorizedEvent: true });
+      } catch (err) {
+        if (err instanceof CorantoApiError && err.status === 401) {
+          return await apiClient.createSession();
+        }
+        throw err;
+      }
+    },
     retry: false,
   });
 
   useEffect(() => {
     if (sessionQuery.isSuccess) {
+      autoReauthExhaustedRef.current = false;
+      setSessionError(null);
       setAuthenticated(true);
     } else if (
       sessionQuery.error instanceof CorantoApiError &&
@@ -102,10 +157,16 @@ export function App() {
     ) {
       setAuthenticated(false);
     }
-  }, [sessionQuery.isSuccess, sessionQuery.error, setAuthenticated]);
+  }, [
+    sessionQuery.isSuccess,
+    sessionQuery.dataUpdatedAt,
+    sessionQuery.error,
+    setAuthenticated,
+  ]);
 
   const initialConnectionError =
-    sessionQuery.isError &&
+    sessionError ??
+    (sessionQuery.isError &&
     !(
       sessionQuery.error instanceof CorantoApiError &&
       sessionQuery.error.status === 401
@@ -113,7 +174,7 @@ export function App() {
       ? sessionQuery.error instanceof Error
         ? sessionQuery.error.message
         : "无法连接本地 corantod 守护进程"
-      : null;
+      : null);
 
   useEffect(() => {
     if (!authenticated) {
@@ -124,10 +185,15 @@ export function App() {
     }
 
     const client = new CorantoWsClient({
-      onStatusChange: (connected) => setWsConnected(connected),
+      onStatusChange: (connected) => {
+        if (connected) {
+          autoReauthExhaustedRef.current = false;
+        }
+        setWsConnected(connected);
+      },
       onAuthExpired: () => {
         apiClient.setCsrfToken(null);
-        setAuthenticated(false);
+        void beginAutoReauth();
       },
       onEvent: (event, meta) => {
         invalidateQueriesForWsEvent(queryClient, event, {
@@ -172,10 +238,10 @@ export function App() {
     };
   }, [
     authenticated,
+    beginAutoReauth,
     clearAgentLiveProgress,
     queryClient,
     setAgentLiveProgress,
-    setAuthenticated,
     setSyncMessage,
     setWsConnected,
   ]);
@@ -775,6 +841,8 @@ export function App() {
 
   const handleSignIn = async (secret: string) => {
     await apiClient.createSession(secret);
+    autoReauthExhaustedRef.current = false;
+    setSessionError(null);
     setAuthenticated(true);
     setAuthPromptOpen(false);
     await queryClient.invalidateQueries();
@@ -979,7 +1047,11 @@ export function App() {
             <button
               type="button"
               className="mt-5 w-full h-[36px] rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[13px] font-medium cursor-pointer"
-              onClick={() => void sessionQuery.refetch()}
+              onClick={() => {
+                autoReauthExhaustedRef.current = false;
+                setSessionError(null);
+                void sessionQuery.refetch();
+              }}
             >
               重试连接
             </button>

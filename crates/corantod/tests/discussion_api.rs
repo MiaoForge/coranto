@@ -93,7 +93,7 @@ fn test_config(db_path: PathBuf) -> DaemonConfig {
 async fn login(handle: &DaemonHandle) -> String {
     let origin = format!("http://{}", handle.addr());
     let payload = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: "disc-secret".to_owned(),
+        bootstrap_secret: Some("disc-secret".to_owned()),
     })
     .expect("json");
     let resp = send_http(

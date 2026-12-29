@@ -104,6 +104,7 @@ pub struct AppState {
     pub static_assets_available: bool,
     pub session_ttl: Duration,
     bootstrap_secret: Arc<String>,
+    require_bootstrap_secret: bool,
     pub sessions: SessionStore,
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
@@ -135,6 +136,7 @@ pub struct DaemonHandle {
     db_path: PathBuf,
     static_assets_available: bool,
     bootstrap_secret: String,
+    require_bootstrap_secret: bool,
     shutdown: CancellationToken,
     cli_runner: CliRunner,
     pty_manager: PtyManager,
@@ -167,6 +169,11 @@ impl DaemonHandle {
     /// Callers must never expose this value in logs or unauthenticated HTTP responses.
     pub fn bootstrap_secret(&self) -> &str {
         &self.bootstrap_secret
+    }
+
+    /// Returns whether session creation enforces a matching bootstrap secret.
+    pub fn requires_bootstrap_secret(&self) -> bool {
+        self.require_bootstrap_secret
     }
 
     pub fn cli_runner(&self) -> &CliRunner {
@@ -233,6 +240,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let static_assets_available = config.static_assets_available();
     let allowed_bind_ip = config.allowed_bind_ip();
+    let require_bootstrap_secret = config.requires_bootstrap_secret();
     let (db_path, is_default_db) = match config.db_path {
         Some(path) => (path, false),
         None => (default_db_path()?, true),
@@ -336,6 +344,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         static_assets_available,
         session_ttl: config.session_ttl,
         bootstrap_secret: Arc::new(bootstrap_secret.clone()),
+        require_bootstrap_secret,
         sessions: SessionStore::new(),
         shutdown: shutdown.clone(),
         cli_runner: cli_runner.clone(),
@@ -375,6 +384,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         db_path,
         static_assets_available,
         bootstrap_secret,
+        require_bootstrap_secret,
         shutdown,
         cli_runner,
         pty_manager,
@@ -651,14 +661,22 @@ async fn create_session_handler(
 ) -> Result<Response, HttpError> {
     validate_required_origin(&headers, &state.trusted_origins)?;
 
-    if !constant_time_eq(
-        payload.bootstrap_secret.as_bytes(),
-        state.bootstrap_secret.as_bytes(),
-    ) {
-        return Err(HttpError::unauthorized(
-            "invalid_bootstrap_secret",
-            "invalid bootstrap secret",
-        ));
+    let provided_secret = payload
+        .bootstrap_secret
+        .as_deref()
+        .filter(|secret| !secret.is_empty());
+
+    // Always enforce constant-time verification when secret mode is enabled or
+    // when a caller explicitly supplies a non-empty secret. Default loopback
+    // launches allow same-origin callers to omit the secret.
+    if state.require_bootstrap_secret || provided_secret.is_some() {
+        let candidate = provided_secret.unwrap_or("");
+        if !constant_time_eq(candidate.as_bytes(), state.bootstrap_secret.as_bytes()) {
+            return Err(HttpError::unauthorized(
+                "invalid_bootstrap_secret",
+                "invalid bootstrap secret",
+            ));
+        }
     }
 
     let (session_id, info): (String, SessionInfo) = state

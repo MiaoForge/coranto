@@ -378,8 +378,11 @@ export class CorantoApiClient {
     return info;
   }
 
-  async createSession(bootstrapSecret: string): Promise<SessionInfo> {
-    const req: CreateSessionRequest = { bootstrap_secret: bootstrapSecret };
+  async createSession(bootstrapSecret?: string): Promise<SessionInfo> {
+    const trimmed = bootstrapSecret?.trim();
+    const req: CreateSessionRequest = {
+      bootstrap_secret: trimmed && trimmed.length > 0 ? trimmed : null,
+    };
     const info = await this.requestJson(
       "POST",
       "/auth/session",

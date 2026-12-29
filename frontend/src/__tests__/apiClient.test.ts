@@ -73,6 +73,7 @@ describe("CorantoApiClient", () => {
       expect.objectContaining({
         method: "POST",
         credentials: "same-origin",
+        body: JSON.stringify({ bootstrap_secret: "boot-token" }),
       }),
     );
 
@@ -90,6 +91,28 @@ describe("CorantoApiClient", () => {
       "/api/v1/inbox?view=to_review&triage=active&q=tlbflush",
     );
     expect(new Headers(getCall?.[1]?.headers).get("X-Coranto-Csrf")).toBeNull();
+  });
+
+  it("sends null bootstrap_secret when createSession is called without a secret", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        csrf_token: "auto-csrf",
+        expires_at_unix_secs: 9999999999,
+      }),
+    );
+
+    const client = new CorantoApiClient();
+    const session = await client.createSession();
+    expect(session.csrf_token).toBe("auto-csrf");
+    expect(client.getCsrfToken()).toBe("auto-csrf");
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/v1/auth/session",
+      expect.objectContaining({
+        method: "POST",
+        credentials: "same-origin",
+        body: JSON.stringify({ bootstrap_secret: null }),
+      }),
+    );
   });
 
   it("recovers CSRF token once via GET /api/v1/auth/session on 403 invalid_csrf", async () => {

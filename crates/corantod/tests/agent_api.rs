@@ -205,7 +205,7 @@ async fn setup_daemon(
 
     let origin = format!("http://{}", handle.addr());
     let auth_body = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: handle.bootstrap_secret().to_owned(),
+        bootstrap_secret: Some(handle.bootstrap_secret().to_owned()),
     })
     .expect("auth json");
     let auth_resp = send_http(

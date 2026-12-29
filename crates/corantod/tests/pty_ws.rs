@@ -141,7 +141,7 @@ async fn start_pty_test_daemon(trusted_origins: Vec<String>, session_ttl: Durati
 
 async fn create_session_cookie(addr: SocketAddr, host: &str, origin: &str) -> String {
     let payload = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: "pty-test-secret".to_owned(),
+        bootstrap_secret: Some("pty-test-secret".to_owned()),
     })
     .expect("serialize");
     let res = send_http(

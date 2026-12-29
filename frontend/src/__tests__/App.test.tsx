@@ -139,7 +139,9 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 function installFetchMock(options?: {
   startUnauthenticated?: boolean;
+  requiredSecret?: string;
   sessionStatus?: number;
+  createSessionStatus?: number;
   hasMoreFirstPage?: boolean;
   syncFailed?: boolean;
 }) {
@@ -148,6 +150,7 @@ function installFetchMock(options?: {
   const inboxCalls: string[] = [];
   const triageCalls: Array<{ url: string; csrf: string | null; body: unknown }> = [];
   const syncCalls: string[] = [];
+  const createSessionBodies: unknown[] = [];
 
   const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = typeof input === "string" ? input : input.toString();
@@ -167,6 +170,29 @@ function installFetchMock(options?: {
     }
 
     if (url === "/api/v1/auth/session" && method === "POST") {
+      const parsedBody: unknown =
+        typeof init?.body === "string" ? JSON.parse(init.body) : null;
+      createSessionBodies.push(parsedBody);
+      if (options?.createSessionStatus && options.createSessionStatus >= 500) {
+        return jsonResponse(
+          { code: "internal", message: "session backend error" },
+          options.createSessionStatus,
+        );
+      }
+      if (options?.requiredSecret) {
+        const provided =
+          parsedBody &&
+          typeof parsedBody === "object" &&
+          "bootstrap_secret" in parsedBody
+            ? (parsedBody as { bootstrap_secret?: unknown }).bootstrap_secret
+            : null;
+        if (provided !== options.requiredSecret) {
+          return jsonResponse(
+            { code: "invalid_bootstrap_secret", message: "invalid bootstrap secret" },
+            401,
+          );
+        }
+      }
       authed = true;
       activeCsrf = "test-csrf";
       return jsonResponse({
@@ -367,7 +393,7 @@ function installFetchMock(options?: {
     return jsonResponse({ code: "not_found", message: url }, 404);
   });
 
-  return { mock, inboxCalls, triageCalls, syncCalls };
+  return { mock, inboxCalls, triageCalls, syncCalls, createSessionBodies };
 }
 
 function renderApp() {
@@ -466,12 +492,29 @@ describe("Coranto frontend shell (M1.5a)", () => {
     });
   });
 
-  it("handles unauthenticated 401 by prompting for bootstrap secret and signing in", async () => {
+  it("auto-creates a passwordless session on initial 401 without showing AuthGate", async () => {
+    const { createSessionBodies } = installFetchMock({ startUnauthenticated: true });
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+    expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
+    expect(createSessionBodies).toEqual([{ bootstrap_secret: null }]);
+    expect(apiClient.getCsrfToken()).toBe("test-csrf");
+  });
+
+  it("falls back to AuthGate when auto-session creation returns 401 and signs in with secret", async () => {
     const user = userEvent.setup();
-    installFetchMock({ startUnauthenticated: true });
+    const { createSessionBodies } = installFetchMock({
+      startUnauthenticated: true,
+      requiredSecret: "my-secret-123",
+    });
     renderApp();
 
     const secretInput = await screen.findByLabelText("Bootstrap Secret");
+    expect(createSessionBodies).toEqual([{ bootstrap_secret: null }]);
+
     await user.type(secretInput, "my-secret-123");
     await user.click(screen.getByRole("button", { name: "登录工作台" }));
 
@@ -479,6 +522,10 @@ describe("Coranto frontend shell (M1.5a)", () => {
       expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
       expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
     });
+    expect(createSessionBodies).toEqual([
+      { bootstrap_secret: null },
+      { bootstrap_secret: "my-secret-123" },
+    ]);
     expect(apiClient.getCsrfToken()).toBe("test-csrf");
   });
 
@@ -491,6 +538,16 @@ describe("Coranto frontend shell (M1.5a)", () => {
     ).toBeInTheDocument();
     expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "重试连接" })).toBeInTheDocument();
+  });
+
+  it("shows connection error with retry button when auto-session POST fails with 5xx", async () => {
+    installFetchMock({ startUnauthenticated: true, createSessionStatus: 500 });
+    renderApp();
+
+    expect(
+      await screen.findByRole("alertdialog", { name: "连接守护进程失败" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
   });
 
   it("supports PRD FR-1 keyboard shortcuts, pagination, sync failures, and modal/input guards", async () => {
@@ -614,5 +671,58 @@ describe("Coranto frontend shell (M1.5a)", () => {
       expect(screen.getByText(SAMPLE_ITEMS[2]!.title)).toBeInTheDocument();
     });
     expect(screen.queryByRole("button", { name: "加载更多" })).not.toBeInTheDocument();
+  });
+
+  it("auto-recreates session once after mid-session 401 expiry without showing AuthGate", async () => {
+    const { createSessionBodies } = installFetchMock();
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+    expect(createSessionBodies).toHaveLength(0);
+
+    // Simulate a subsequent API 401 (e.g. session TTL elapsed or daemon restarted).
+    const baseFetch = globalThis.fetch;
+    let firstTriageUnauthorized = true;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/triage") && firstTriageUnauthorized) {
+        firstTriageUnauthorized = false;
+        return jsonResponse({ code: "unauthorized", message: "expired" }, 401);
+      }
+      return baseFetch(input, init);
+    });
+
+    await expect(apiClient.mutateTriage("item-1", { action: "archive" })).rejects.toThrow();
+
+    await waitFor(() => {
+      expect(createSessionBodies).toEqual([{ bootstrap_secret: null }]);
+      expect(apiClient.getCsrfToken()).toBe("test-csrf");
+    });
+    expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
+  });
+
+  it("falls back to AuthGate once when mid-session auto-reauth receives 401", async () => {
+    const { createSessionBodies } = installFetchMock({ requiredSecret: "secret-only" });
+    renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+    });
+
+    const baseFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/triage")) {
+        return jsonResponse({ code: "unauthorized", message: "expired" }, 401);
+      }
+      return baseFetch(input, init);
+    });
+
+    await expect(apiClient.mutateTriage("item-1", { action: "archive" })).rejects.toThrow();
+
+    expect(await screen.findByLabelText("Bootstrap Secret")).toBeInTheDocument();
+    expect(createSessionBodies).toEqual([{ bootstrap_secret: null }]);
   });
 });
