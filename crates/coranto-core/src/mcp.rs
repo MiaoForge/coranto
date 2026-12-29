@@ -29,6 +29,7 @@ pub enum AgentProviderChoice {
     Codex,
     Omp,
     Agy,
+    GenericAcp,
     Ensemble,
 }
 
@@ -38,9 +39,16 @@ impl AgentProviderChoice {
             Self::Codex => "codex",
             Self::Omp => "omp",
             Self::Agy => "agy",
+            Self::GenericAcp => "generic_acp",
             Self::Ensemble => "ensemble",
         }
     }
+}
+
+/// Response payload for `GET /api/v1/agent/providers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AgentProvidersResponse {
+    pub providers: Vec<crate::acp::ProviderStatusDto>,
 }
 
 /// Lifecycle state of a managed Coding Agent run.

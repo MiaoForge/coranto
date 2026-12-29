@@ -634,13 +634,18 @@ async fn agent_mcp_end_to_end_persists_audit_streams_ws_and_handles_reversible_d
 
 #[tokio::test]
 async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls_back() {
+    // Use an isolated empty override PATH so this test stays deterministic even
+    // when real `codex`/`omp`/`agy` CLIs are installed on the host machine.
+    let empty_bin_dir = tempfile::tempdir().expect("empty bin dir");
+    let empty_path = empty_bin_dir.path().to_path_buf();
+
     // 1. Without a ready worktree, POST /agent/runs returns 409 worktree_not_ready.
     let (_dir, handle, origin, cookie, csrf, _wt) = setup_daemon(None, false).await;
     let addr = handle.addr();
 
     let start_body = serde_json::to_string(&StartAgentRunRequest {
         prompt: "Review".to_owned(),
-        provider: AgentProviderChoice::Codex,
+        provider: AgentProviderChoice::GenericAcp,
         contexts: vec![AgentContextAttachment::CurrentDiff],
         revision: Some("v3".to_owned()),
     })
@@ -699,7 +704,7 @@ async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls
             "a".repeat(65)
         ),
         context_hint: None,
-        provider: Some(AgentProviderChoice::Codex),
+        provider: Some(AgentProviderChoice::GenericAcp),
     })
     .expect("tr body");
     let tr_resp = send_http(
@@ -723,8 +728,33 @@ async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls
 
     handle.shutdown().await.expect("shutdown");
 
-    // 2. With a ready worktree but no configured transport, POST /agent/runs fails closed with 503.
-    let (_dir2, handle2, origin2, cookie2, csrf2, _wt2) = setup_daemon(None, true).await;
+    // 2. With a ready worktree and an unavailable provider binary, POST /agent/runs fails closed with 503.
+    let unavail_dir = tempfile::tempdir().expect("unavail dir");
+    let wt_root = unavail_dir.path().join("wt");
+    std::fs::create_dir_all(&wt_root).expect("mkdir wt");
+    let db = coranto_db::Database::open(&unavail_dir.path().join("unavail.db"))
+        .await
+        .expect("open db");
+    let unavail_factory: Arc<dyn coranto_mcp::AgentTransportFactory> = Arc::new(
+        corantod::agent_acp::SandboxedAcpTransportFactory::new(
+            db.clone(),
+            wt_root,
+            coranto_sandbox::SandboxConfig::default(),
+            None,
+            coranto_cli::CliRunner::new(),
+        )
+        .with_override_path(empty_path)
+        .with_use_login_shell_path(false),
+    );
+    let (_dir2, handle2, origin2, cookie2, csrf2, _wt2) =
+        setup_daemon(Some(unavail_factory), true).await;
+    let codex_start_body = serde_json::to_string(&StartAgentRunRequest {
+        prompt: "Review".to_owned(),
+        provider: AgentProviderChoice::Codex,
+        contexts: vec![AgentContextAttachment::CurrentDiff],
+        revision: Some("v3".to_owned()),
+    })
+    .expect("codex body");
     let unavail = send_http(
         handle2.addr(),
         "POST",
@@ -734,11 +764,14 @@ async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls
             ("Cookie", &cookie2),
             ("X-Coranto-Csrf", &csrf2),
         ],
-        Some(&start_body),
+        Some(&codex_start_body),
     )
     .await;
-    assert_eq!(unavail.status, 503);
+    assert_eq!(unavail.status, 503, "{}", unavail.body);
+    let unavail_json: Value = serde_json::from_str(&unavail.body).expect("json");
+    assert_eq!(unavail_json["code"], "provider_unavailable");
     handle2.shutdown().await.expect("shutdown2");
+    db.close().await;
 }
 
 #[tokio::test]

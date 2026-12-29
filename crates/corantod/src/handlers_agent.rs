@@ -9,12 +9,13 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use coranto_acp::{discover_providers, DiscoveryConfig};
 use coranto_core::{
-    AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentReviewCommentDto,
-    AgentRunDto, AgentSuggestionDecision, AgentSuggestionStatus, AgentSuggestionsResponse,
-    AuditEventKind, ProtocolKind, ProviderKind, StartAgentRunRequest, TranslateDraftRequest,
-    TranslateDraftResponse, UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse,
-    WorktreeStatus, WsServerEvent, AGENT_BUILD_NOTE_SOURCE,
+    AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentProvidersResponse,
+    AgentReviewCommentDto, AgentRunDto, AgentSuggestionDecision, AgentSuggestionStatus,
+    AgentSuggestionsResponse, AuditEventKind, ProtocolKind, ProviderKind, StartAgentRunRequest,
+    TranslateDraftRequest, TranslateDraftResponse, UpdateAgentSuggestionRequest,
+    UpdateAgentSuggestionResponse, WorktreeStatus, WsServerEvent, AGENT_BUILD_NOTE_SOURCE,
 };
 use coranto_db::build::{list_verification_run_steps, list_verification_runs_for_item};
 use coranto_db::store::append_audit_log_tx;
@@ -59,6 +60,15 @@ fn map_mcp_error(err: McpError) -> HttpError {
         }
         McpError::TransportUnavailable(_) => {
             HttpError::service_unavailable("agent_transport_unavailable", err.to_string())
+        }
+        McpError::ProviderNotConfigured(msg) => {
+            HttpError::service_unavailable("provider_not_configured", msg)
+        }
+        McpError::ProviderUnavailable(msg) => {
+            HttpError::service_unavailable("provider_unavailable", msg)
+        }
+        McpError::SandboxUnavailable(msg) => {
+            HttpError::service_unavailable("sandbox_unavailable", msg)
         }
         other => HttpError::internal("mcp_error", other.to_string()),
     }
@@ -845,6 +855,13 @@ pub async fn start_agent_run_handler(
         ));
     };
 
+    if let Some(factory) = state.agent_coordinator.transport_factory() {
+        factory
+            .preflight(req.provider, Some(&worktree_path))
+            .await
+            .map_err(map_mcp_error)?;
+    }
+
     let context_contents =
         resolve_mounted_contexts(&state, &item, &revision, &worktree_path, &req.contexts).await;
 
@@ -874,6 +891,25 @@ pub async fn start_agent_run_handler(
         .map_err(map_mcp_error)?;
 
     Ok((StatusCode::ACCEPTED, Json(run)))
+}
+
+/// `GET /api/v1/agent/providers`
+///
+/// Discovers installed local ACP coding-agent CLIs concurrently using the
+/// cached login-shell `PATH` and bounded non-secret probes, including the
+/// configured `generic_acp` status.
+pub async fn list_agent_providers_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<AgentProvidersResponse>, HttpError> {
+    require_session(&state, &headers)?;
+    let cfg = DiscoveryConfig {
+        drivers: crate::agent_acp::build_discovery_drivers(state.generic_acp_bin.as_deref()),
+        runner: state.cli_runner.clone(),
+        ..DiscoveryConfig::default()
+    };
+    let providers = discover_providers(&cfg).await;
+    Ok(Json(AgentProvidersResponse { providers }))
 }
 
 /// `POST /api/v1/agent/runs/:run_id/stop`

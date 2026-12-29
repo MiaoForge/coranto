@@ -2,6 +2,7 @@ import type {
   AgentBuildNoteDto,
   AgentContextAttachment,
   AgentProviderChoice,
+  AgentProvidersResponse,
   AgentReviewCommentDto,
   AgentReviewSeverity,
   AgentReviewSide,
@@ -91,6 +92,9 @@ import type {
   PreSendIssueDto,
   PreSendIssueSeverity,
   ProtocolKind,
+  ProviderAuthState,
+  ProviderKind,
+  ProviderStatusDto,
   PtyServerFrame,
   RangeDiffEntryDto,
   RangeDiffEntryStatus,
@@ -1554,11 +1558,67 @@ function decodeAgentProviderChoice(
     value === "codex" ||
     value === "omp" ||
     value === "agy" ||
+    value === "generic_acp" ||
     value === "ensemble"
   ) {
     return value;
   }
   throw new Error(`Invalid AgentProviderChoice at ${label}`);
+}
+
+function decodeProviderKind(value: unknown, label: string): ProviderKind {
+  if (
+    value === "codex" ||
+    value === "omp" ||
+    value === "agy" ||
+    value === "generic_acp"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid ProviderKind at ${label}`);
+}
+
+function decodeProviderAuthState(
+  value: unknown,
+  label: string,
+): ProviderAuthState {
+  if (
+    value === "authenticated" ||
+    value === "unauthenticated" ||
+    value === "unknown"
+  ) {
+    return value;
+  }
+  throw new Error(`Invalid ProviderAuthState at ${label}`);
+}
+
+function decodeProviderStatus(
+  value: unknown,
+  label: string,
+): ProviderStatusDto {
+  const obj = asRecord(value, label);
+  return {
+    kind: decodeProviderKind(obj.kind, `${label}.kind`),
+    display_name: reqString(obj, "display_name", label),
+    executable: reqString(obj, "executable", label),
+    installed: reqBoolean(obj, "installed", label),
+    resolved_path: optString(obj, "resolved_path", label),
+    version: optString(obj, "version", label),
+    auth_state: decodeProviderAuthState(obj.auth_state, `${label}.auth_state`),
+    auth_hint: optString(obj, "auth_hint", label),
+    acp_capable: reqBoolean(obj, "acp_capable", label),
+    detail: optString(obj, "detail", label),
+  };
+}
+
+export function decodeAgentProvidersResponse(
+  value: unknown,
+): AgentProvidersResponse {
+  const label = "AgentProvidersResponse";
+  const obj = asRecord(value, label);
+  return {
+    providers: reqArray(obj.providers, `${label}.providers`, decodeProviderStatus),
+  };
 }
 
 function decodeAgentRunStatus(value: unknown, label: string): AgentRunStatus {

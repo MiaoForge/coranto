@@ -3,4 +3,4 @@
 /**
  * Provider selection exposed in the Coding Agent bar.
  */
-export type AgentProviderChoice = "codex" | "omp" | "agy" | "ensemble";
+export type AgentProviderChoice = "codex" | "omp" | "agy" | "generic_acp" | "ensemble";

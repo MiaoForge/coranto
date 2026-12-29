@@ -13,7 +13,9 @@ pub use client::{
 };
 pub use discovery::{
     default_drivers, discover_providers, find_executable_in_path, login_shell_path_script,
-    resolve_login_shell_path, DiscoveryConfig, DEFAULT_DISCOVERY_TIMEOUT,
+    merge_path_envs, resolve_effective_path, resolve_login_shell_path,
+    resolve_login_shell_path_cached, resolve_provider_executable, DiscoveryConfig,
+    DEFAULT_DISCOVERY_TIMEOUT,
 };
 pub use driver::{
     sanitize_diagnostic_text, AgyDriver, CodexDriver, GenericAcpDriver, OmpDriver, PermissionMode,

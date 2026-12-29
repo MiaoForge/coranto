@@ -31,16 +31,28 @@ use crate::session::unix_secs_now;
 
 /// Injectable factory supplying an ACP client for author iteration runs.
 ///
-/// The default daemon implementation fails closed with `503 Service Unavailable`
-/// rather than ever spawning an unsandboxed live agent. Offline tests and future
-/// live provider wiring supply an [`AcpClient`] bound to the item's
-/// [`AuthorPermissionGuard`] and detached worktree.
+/// The default daemon implementation uses [`crate::agent_acp::SandboxedAuthorAgentFactory`],
+/// which fails closed when OS sandbox isolation or a configured local provider
+/// executable is unavailable. Offline tests may inject a mock factory bound to
+/// the item's [`AuthorPermissionGuard`] and detached worktree.
 pub trait AuthorAgentFactory: Send + Sync {
     fn open_client(
         &self,
         worktree_path: &Path,
         guard: AuthorPermissionGuard,
     ) -> Result<AcpClient, AuthorError>;
+
+    /// Async variant used by live sandboxed provider factories that probe the
+    /// OS sandbox and spawn an ACP subprocess without blocking the runtime.
+    fn open_client_async<'a>(
+        &'a self,
+        worktree_path: &'a Path,
+        guard: AuthorPermissionGuard,
+        _cancel: &'a tokio_util::sync::CancellationToken,
+    ) -> coranto_acp::BoxFuture<'a, Result<AcpClient, AuthorError>> {
+        let wt = worktree_path.to_path_buf();
+        Box::pin(async move { self.open_client(&wt, guard) })
+    }
 }
 
 /// Fail-closed default factory used when no sandboxed author provider is configured.
@@ -423,7 +435,8 @@ pub async fn author_iterate_handler(
     let guard = AuthorPermissionGuard::new(&canon_wt_path).map_err(map_author_err)?;
     let mut client = state
         .author_agent_factory
-        .open_client(&canon_wt_path, guard.clone())
+        .open_client_async(&canon_wt_path, guard.clone(), &cancel)
+        .await
         .map_err(map_author_err)?;
 
     let sandbox = state.sandbox_config.clone();

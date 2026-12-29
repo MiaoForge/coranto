@@ -1,3 +1,4 @@
+pub mod agent_acp;
 pub mod broadcast;
 pub mod build_orchestrator;
 pub mod checklist;
