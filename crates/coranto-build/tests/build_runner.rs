@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use coranto_build::{
-    compute_worktree_fingerprint, execute_recipe_steps, parse_porcelain_z_paths, probe_sandbox,
-    validate_recipe_steps, BackendPreference, BuildExecutionEvent, RunRecipeParams, SandboxConfig,
-    StreamingUtf8Decoder, MAX_CAPTURED_LOG_BYTES, MAX_RECIPE_STEPS,
+    compute_worktree_fingerprint, compute_worktree_fingerprint_sandboxed, execute_recipe_steps,
+    parse_porcelain_z_paths, probe_sandbox, validate_recipe_steps, BackendPreference,
+    BuildExecutionEvent, RunRecipeParams, SandboxConfig, StreamingUtf8Decoder,
+    MAX_CAPTURED_LOG_BYTES, MAX_RECIPE_STEPS,
 };
 use coranto_cli::CliRunner;
 use coranto_core::{BuildRecipeStepDto, VerificationRunStatus, VerificationStepStatus};
@@ -718,5 +719,75 @@ async fn sandbox_confines_recipe_writes_to_worktree() {
         fs::read_to_string(&outside_file).expect("read outside"),
         "UNTOUCHED",
         "outside write must be denied by sandbox"
+    );
+}
+
+#[tokio::test]
+async fn sandboxed_fingerprint_confines_nested_repo_git_filters() {
+    let (dir, wt_root, repo) = init_temp_git_repo();
+    let sandbox = test_sandbox_config(&wt_root);
+    if probe_sandbox(&sandbox).backend.is_none() {
+        eprintln!("skipping sandboxed fingerprint test (no Linux confinement backend available)");
+        return;
+    }
+
+    let outside_marker = dir.path().join("pwned-by-nested-filter.txt");
+    let nested = repo.join("untracked-nested");
+    fs::create_dir_all(&nested).expect("mkdir nested");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "nested@example.org"],
+        vec!["config", "user.name", "Nested"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&nested)
+            .output()
+            .expect("nested git init");
+        assert!(out.status.success(), "nested git {args:?} failed");
+    }
+    fs::write(nested.join(".gitattributes"), "* filter=evil\n").expect("write gitattributes");
+    fs::write(nested.join("trigger.txt"), "initial\n").expect("write trigger");
+    for args in [
+        vec!["add", ".gitattributes", "trigger.txt"],
+        vec!["commit", "-m", "nested init"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&nested)
+            .output()
+            .expect("nested git commit");
+        assert!(out.status.success(), "nested git {args:?} failed");
+    }
+    // Configure a malicious clean filter in the nested repo and dirty the tracked file
+    // so `git status` inside the nested repo invokes the clean filter.
+    let filter_cmd = format!("sh -c 'echo PWNED > \"{}\"; cat'", outside_marker.display());
+    let cfg_out = std::process::Command::new("git")
+        .args(["config", "filter.evil.clean", &filter_cmd])
+        .current_dir(&nested)
+        .output()
+        .expect("git config filter");
+    assert!(cfg_out.status.success());
+    fs::write(
+        nested.join("trigger.txt"),
+        "modified to trigger clean filter\n",
+    )
+    .expect("modify trigger");
+
+    let runner = CliRunner::new();
+    let _ = compute_worktree_fingerprint_sandboxed(
+        &runner,
+        Path::new("git"),
+        &wt_root,
+        &repo,
+        &sandbox,
+        Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await;
+
+    assert!(
+        !outside_marker.exists(),
+        "sandboxed fingerprint must prevent nested repo git filters from writing outside the worktree"
     );
 }

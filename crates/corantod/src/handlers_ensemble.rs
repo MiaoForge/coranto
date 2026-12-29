@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
+use crate::revision::{
+    collect_pr_known_revisions, resolve_mail_version, select_pr_revision, validate_revision_syntax,
+};
 use crate::server::AppState;
 use crate::session::{generate_random_hex_token, unix_secs_now};
 
@@ -37,8 +40,6 @@ pub const DEFAULT_ENSEMBLE_TIMEOUT_SECS: u64 = 60;
 pub const MIN_ENSEMBLE_TIMEOUT_SECS: u64 = 1;
 /// Maximum allowed per-provider timeout (seconds).
 pub const MAX_ENSEMBLE_TIMEOUT_SECS: u64 = 300;
-/// Maximum accepted revision string length in bytes.
-pub const MAX_REVISION_LEN: usize = 128;
 /// How long `POST /cancel` waits for the active task to commit its terminal row.
 const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -204,29 +205,6 @@ fn map_db_err(err: DbError) -> HttpError {
     HttpError::internal("db_error", err.to_string())
 }
 
-fn validate_revision_syntax(raw: &str) -> Result<String, HttpError> {
-    if raw.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(HttpError::bad_request(
-            "invalid_revision",
-            "revision must not contain NUL or control characters",
-        ));
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(HttpError::bad_request(
-            "invalid_revision",
-            "revision must not be empty",
-        ));
-    }
-    if trimmed.len() > MAX_REVISION_LEN {
-        return Err(HttpError::bad_request(
-            "invalid_revision",
-            format!("revision must be at most {MAX_REVISION_LEN} bytes"),
-        ));
-    }
-    Ok(trimmed.to_owned())
-}
-
 fn validate_and_resolve_providers(
     state: &AppState,
     raw_providers: &[String],
@@ -344,70 +322,21 @@ async fn resolve_and_validate_revision(
     requested_revision: Option<&str>,
 ) -> Result<(String, String), HttpError> {
     let validated_req = requested_revision
-        .map(validate_revision_syntax)
+        .map(|raw| validate_revision_syntax(raw, true))
         .transpose()?;
 
     match item.protocol {
         ProtocolKind::GithubPr => {
-            let diff_metas = state
-                .db
-                .list_pr_diff_metas(&item.id)
-                .await
-                .map_err(map_db_err)?;
-            let commits = state
-                .db
-                .list_pr_commits(&item.id)
-                .await
-                .map_err(map_db_err)?;
-            let pr_record = state.db.get_pr_record(&item.id).await.map_err(map_db_err)?;
-
-            let mut known_shas = BTreeSet::new();
-            for meta in &diff_metas {
-                if !meta.head_sha.trim().is_empty() {
-                    known_shas.insert(meta.head_sha.trim().to_owned());
-                }
-            }
-            for commit in &commits {
-                if !commit.commit_sha.trim().is_empty() {
-                    known_shas.insert(commit.commit_sha.trim().to_owned());
-                }
-            }
-            if let Some(ref pr) = pr_record {
-                if !pr.head_sha.trim().is_empty() {
-                    known_shas.insert(pr.head_sha.trim().to_owned());
-                }
-            }
-
-            let revision = match validated_req {
-                Some(rev) => {
-                    let allowed = if known_shas.is_empty() {
-                        rev == item.latest_revision.trim()
-                    } else {
-                        known_shas.contains(&rev)
-                    };
-                    if !allowed {
-                        return Err(HttpError::not_found(
-                            "revision_not_found",
-                            format!("revision `{rev}` not found for item `{}`", item.id),
-                        ));
-                    }
-                    rev
-                }
-                None => {
-                    let latest = validate_revision_syntax(&item.latest_revision)?;
-                    if known_shas.is_empty() || known_shas.contains(&latest) {
-                        latest
-                    } else if let Some(pr) =
-                        pr_record.as_ref().filter(|p| !p.head_sha.trim().is_empty())
-                    {
-                        pr.head_sha.trim().to_owned()
-                    } else if let Some(last) = diff_metas.last() {
-                        last.head_sha.trim().to_owned()
-                    } else {
-                        latest
-                    }
-                }
-            };
+            let (known_shas, pr_record, diff_metas) =
+                collect_pr_known_revisions(&state.db, &item.id, true).await?;
+            let revision = select_pr_revision(
+                item,
+                &known_shas,
+                pr_record.as_ref(),
+                &diff_metas,
+                validated_req.as_deref(),
+                true,
+            )?;
 
             let diff = state
                 .db
@@ -422,61 +351,13 @@ async fn resolve_and_validate_revision(
                 .list_mail_messages(&item.id)
                 .await
                 .map_err(map_db_err)?;
-            let mut versions = BTreeSet::new();
-            for msg in &messages {
-                if let Some(v) = msg.series_version {
-                    versions.insert(v);
-                }
-            }
-            let available: Vec<String> = versions.iter().map(|v| format!("v{v}")).collect();
-
-            let revision = match validated_req {
-                Some(rev) => {
-                    if available.is_empty() {
-                        let latest = validate_revision_syntax(&item.latest_revision)?;
-                        if rev != latest {
-                            return Err(HttpError::not_found(
-                                "revision_not_found",
-                                format!("revision `{rev}` not found for item `{}`", item.id),
-                            ));
-                        }
-                        rev
-                    } else if available.iter().any(|v| v == &rev) {
-                        rev
-                    } else {
-                        return Err(HttpError::not_found(
-                            "revision_not_found",
-                            format!("revision `{rev}` not found for item `{}`", item.id),
-                        ));
-                    }
-                }
-                None => {
-                    let latest = validate_revision_syntax(&item.latest_revision)?;
-                    if available.is_empty() || available.iter().any(|v| v == &latest) {
-                        latest
-                    } else if let Some(last) = available.last() {
-                        last.clone()
-                    } else {
-                        latest
-                    }
-                }
-            };
-
-            let target_ver: Option<i64> = if available.is_empty() {
-                None
-            } else {
-                Some(
-                    revision
-                        .strip_prefix('v')
-                        .and_then(|d| d.parse::<i64>().ok())
-                        .ok_or_else(|| {
-                            HttpError::not_found(
-                                "revision_not_found",
-                                format!("revision `{revision}` not found for item `{}`", item.id),
-                            )
-                        })?,
-                )
-            };
+            let (revision, target_ver) = resolve_mail_version(
+                &item.id,
+                &messages,
+                &item.latest_revision,
+                validated_req.as_deref(),
+                false,
+            )?;
 
             let mut patches: Vec<&MailMessageRecord> = messages
                 .iter()
@@ -851,7 +732,7 @@ pub async fn list_ensemble_runs_handler(
     let revision_filter = query
         .revision
         .as_deref()
-        .map(validate_revision_syntax)
+        .map(|raw| validate_revision_syntax(raw, true))
         .transpose()?;
 
     let rows = state

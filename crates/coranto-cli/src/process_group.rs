@@ -229,7 +229,7 @@ impl Drop for ProcessGuard {
     }
 }
 
-pub(crate) fn configure_process_group(cmd: &mut Command) {
+pub fn configure_process_group(cmd: &mut Command) {
     #[cfg(unix)]
     {
         // Put the spawned command in its own process group (pgid == pid) so
@@ -243,7 +243,7 @@ pub(crate) fn configure_process_group(cmd: &mut Command) {
 }
 
 #[cfg(unix)]
-fn send_signal_to_group(pgid: i32, signal: i32) {
+pub fn send_signal_to_group(pgid: i32, signal: i32) {
     if pgid <= 0 {
         return;
     }
@@ -254,7 +254,7 @@ fn send_signal_to_group(pgid: i32, signal: i32) {
 }
 
 #[cfg(unix)]
-pub(crate) fn process_group_alive(pgid: i32) -> bool {
+pub fn process_group_alive(pgid: i32) -> bool {
     if pgid <= 0 {
         return false;
     }
@@ -268,7 +268,7 @@ pub(crate) fn process_group_alive(pgid: i32) -> bool {
 }
 
 #[cfg(unix)]
-async fn terminate_group_and_reap(
+pub async fn terminate_group_and_reap(
     mut child: Option<Child>,
     pgid: Option<i32>,
     kill_grace: Duration,
@@ -323,7 +323,11 @@ async fn terminate_group_and_reap(
 }
 
 #[cfg(not(unix))]
-async fn terminate_group_and_reap(child: Option<Child>, _pgid: Option<i32>, _kill_grace: Duration) {
+pub async fn terminate_group_and_reap(
+    child: Option<Child>,
+    _pgid: Option<i32>,
+    _kill_grace: Duration,
+) {
     if let Some(mut c) = child {
         let _ = c.kill().await;
         let _ = c.wait().await;

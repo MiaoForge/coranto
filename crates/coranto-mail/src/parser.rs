@@ -101,14 +101,6 @@ pub fn parse_eml(bytes: &[u8]) -> Result<ParsedMessage, MailError> {
     build_parsed_message(&msg, bytes)
 }
 
-/// Splits UTF-8 mboxrd text into individual unescaped message strings.
-pub fn split_mboxrd(input: &str) -> Vec<String> {
-    split_mboxrd_bytes(input.as_bytes())
-        .into_iter()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-        .collect()
-}
-
 /// Splits raw mbox/mboxrd bytes on authentic `From <sender> <date>` envelope
 /// lines and strips exactly one leading `>` from every `>+From ` body line.
 pub fn split_mboxrd_bytes(input: &[u8]) -> Vec<Vec<u8>> {

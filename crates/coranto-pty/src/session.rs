@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use coranto_core::Utf8StreamDecoder;
 use portable_pty::{MasterPty, PtySize};
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
@@ -814,68 +815,6 @@ impl Drop for PtySession {
     }
 }
 
-/// Incremental UTF-8 decoder that buffers trailing incomplete multi-byte
-/// sequences across arbitrary PTY `read()` chunk boundaries.
-#[derive(Default)]
-pub(crate) struct Utf8StreamDecoder {
-    pending: Vec<u8>,
-}
-
-impl Utf8StreamDecoder {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
-        let mut combined;
-        let slice: &[u8] = if self.pending.is_empty() {
-            bytes
-        } else {
-            combined = Vec::with_capacity(self.pending.len() + bytes.len());
-            combined.extend_from_slice(&self.pending);
-            combined.extend_from_slice(bytes);
-            self.pending.clear();
-            &combined
-        };
-
-        let mut out = String::new();
-        let mut remaining = slice;
-        while !remaining.is_empty() {
-            match std::str::from_utf8(remaining) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        // SAFETY: `valid_up_to` is guaranteed to lie on a UTF-8 boundary.
-                        let valid =
-                            unsafe { std::str::from_utf8_unchecked(&remaining[..valid_up_to]) };
-                        out.push_str(valid);
-                    }
-                    match err.error_len() {
-                        Some(invalid_len) => {
-                            out.push(char::REPLACEMENT_CHARACTER);
-                            remaining = &remaining[valid_up_to + invalid_len..];
-                        }
-                        None => {
-                            // Incomplete UTF-8 sequence at chunk end: hold for next read.
-                            self.pending.extend_from_slice(&remaining[valid_up_to..]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    pub(crate) fn finish(&mut self) -> Option<String> {
-        if self.pending.is_empty() {
-            return None;
-        }
-        let leftover = std::mem::take(&mut self.pending);
-        Some(String::from_utf8_lossy(&leftover).into_owned())
-    }
-}
-
 struct InputBudgetGuard<'a> {
     budget: &'a InputBudget,
     len: usize,
@@ -975,7 +914,8 @@ pub(crate) fn spawn_io_threads(
                 }
             }
 
-            if let Some(tail) = decoder.finish() {
+            let tail = decoder.finish();
+            if !tail.is_empty() {
                 let _ = reader_event_tx.try_send(PtyEvent::Output(tail));
             }
             // Drop `read_fd` before notifying so the kernel sees all master fds closed.
@@ -1358,9 +1298,7 @@ mod tests {
         for chunk in bytes.chunks(2) {
             rebuilt.push_str(&decoder.push(chunk));
         }
-        if let Some(tail) = decoder.finish() {
-            rebuilt.push_str(&tail);
-        }
+        rebuilt.push_str(&decoder.finish());
         assert_eq!(rebuilt, text);
     }
 
@@ -1369,7 +1307,7 @@ mod tests {
         let mut decoder = Utf8StreamDecoder::default();
         let out = decoder.push(&[b'a', 0xFF, b'b']);
         assert_eq!(out, "a\u{FFFD}b");
-        assert_eq!(decoder.finish(), None);
+        assert_eq!(decoder.finish(), "");
     }
 
     #[test]

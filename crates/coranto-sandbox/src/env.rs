@@ -2,81 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-/// Environment variable names unconditionally stripped from sandboxed child processes.
-pub const STRIPPED_ENV_KEYS: &[&str] = &[
-    "GH_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GH_CONFIG_DIR",
-    "GITHUB_TOKEN",
-    "GITHUB_ENTERPRISE_TOKEN",
-    "SSH_AUTH_SOCK",
-    "SSH_AGENT_PID",
-    "GPG_AGENT_INFO",
-    "GNUPGHOME",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "GIT_SEND_EMAIL_PASSWORD",
-    "GIT_CONFIG",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "NETRC",
-    "XDG_RUNTIME_DIR",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "CORANTO_SESSION_SECRET",
-    "CORANTO_BOOTSTRAP_SECRET",
-    "CORANTO_BOOTSTRAP_SECRET_FILE",
-];
-
-/// Environment variable name prefixes unconditionally stripped from sandboxed child processes.
-pub const STRIPPED_ENV_PREFIXES: &[&str] = &[
-    "SMTP_",
-    "SMTPS_",
-    "GIT_SMTP_",
-    "GIT_SEND_EMAIL_",
-    "MSMTP_",
-    "SENDEMAIL_",
-    "MAIL_",
-    "SENDMAIL_",
-    "AWS_",
-    "GIT_CONFIG_KEY_",
-    "GIT_CONFIG_VALUE_",
-];
+pub use coranto_core::{
+    is_sensitive_env_key, SCRUBBED_ENV_KEYS as STRIPPED_ENV_KEYS,
+    SCRUBBED_ENV_PREFIXES as STRIPPED_ENV_PREFIXES,
+};
 
 const PROTECTED_GIT_CONFIG_NOSYSTEM: &str = "GIT_CONFIG_NOSYSTEM";
-
-/// Returns `true` when `key` carries credentials, signing agents, mail transport
-/// configuration, or git config overrides that must never reach sandboxed agents.
-///
-/// Comparison is ASCII case-insensitive so lowercase variants such as
-/// `smtp_password` or `gh_token` cannot bypass the filter.
-pub fn is_sensitive_env_key(key: &OsStr) -> bool {
-    let bytes = key.as_encoded_bytes();
-    let upper = bytes.to_ascii_uppercase();
-
-    if STRIPPED_ENV_KEYS
-        .iter()
-        .any(|blocked| upper.as_slice() == blocked.as_bytes())
-    {
-        return true;
-    }
-
-    if STRIPPED_ENV_PREFIXES
-        .iter()
-        .any(|prefix| upper.starts_with(prefix.as_bytes()))
-    {
-        return true;
-    }
-
-    if upper.ends_with(b"ASKPASS") {
-        return true;
-    }
-
-    upper.starts_with(b"CORANTO_") && (upper.ends_with(b"_TOKEN") || upper.ends_with(b"_SECRET"))
-}
 
 fn is_protected_invariant_key(key: &OsStr) -> bool {
     key.as_encoded_bytes().to_ascii_uppercase().as_slice()

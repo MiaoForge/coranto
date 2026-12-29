@@ -199,35 +199,10 @@ pub fn resolve_confined_script(
 
 /// Validates a git ref strictly to block CLI option injection and traversal.
 pub fn validate_git_ref_strict(raw: &str) -> Result<String, SeriesError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 200 {
-        return Err(SeriesError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "must be non-empty and at most 200 bytes".to_owned(),
-        });
-    }
-    if trimmed.starts_with('-') || trimmed.starts_with('.') {
-        return Err(SeriesError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "must not start with '-' or '.'".to_owned(),
-        });
-    }
-    if trimmed.contains("..") || trimmed.contains(':') || trimmed.contains('\0') {
-        return Err(SeriesError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "contains forbidden sequence ('..', ':', or NUL)".to_owned(),
-        });
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'~' | b'^'))
-    {
-        return Err(SeriesError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "contains illegal characters".to_owned(),
-        });
-    }
-    Ok(trimmed.to_owned())
+    coranto_core::validate_git_ref(raw).map_err(|reason| SeriesError::InvalidGitRef {
+        git_ref: raw.to_owned(),
+        reason,
+    })
 }
 
 /// Validates a full or abbreviated git commit OID (7..=64 ASCII hex chars).

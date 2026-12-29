@@ -10,6 +10,7 @@ use coranto_author::{
     collect_b4_trailers, prepare_author_worktree, run_author_iteration_with_prepared, AuthorError,
     AuthorIterationInput, AuthorPermissionGuard, B4TrailersConfig, VerifyHook,
 };
+use coranto_build::validate_recipe_steps;
 use coranto_core::{
     strip_patch_subject_prefix, AuditEventKind, AuthorFeedbackSelectionDto, AuthorIterationRequest,
     AuthorIterationResultDto, B4TrailersUpdateRequest, B4TrailersUpdateResponse, ItemRole,
@@ -21,6 +22,7 @@ use coranto_db::{DbError, DraftKind, DraftRecord, MailMessageRecord, NewAuditLog
 use coranto_guardrail::redact_json_secrets;
 use serde_json::json;
 
+use crate::build_orchestrator::parse_steps_json;
 use crate::checklist::build_author_checklist;
 use crate::error::HttpError;
 use crate::handlers::{inbox_row_to_item_record, require_mutation_auth};
@@ -191,6 +193,81 @@ fn merge_changelog_into_body(existing_body: &str, next_revision: &str, changelog
     format!("{trimmed_existing}\n\n--- Author iteration ({next_revision}) ---\n{changelog}")
 }
 
+fn recipe_to_verify_hook(name: &str, steps_json: &str) -> Result<VerifyHook, HttpError> {
+    let steps = parse_steps_json(steps_json)
+        .map_err(|err| HttpError::internal("invalid_recipe_steps", err.to_string()))?;
+    validate_recipe_steps(&steps)
+        .map_err(|err| HttpError::bad_request("invalid_recipe_steps", err.to_string()))?;
+    Ok(VerifyHook::Recipe {
+        label: name.to_owned(),
+        steps,
+    })
+}
+
+async fn resolve_author_verify_hook(
+    state: &AppState,
+    repo_id: &str,
+    requested_recipe_id: Option<&str>,
+) -> Result<VerifyHook, HttpError> {
+    if let Some(raw_id) = requested_recipe_id {
+        if raw_id.contains('\0') {
+            return Err(HttpError::bad_request(
+                "invalid_recipe_id",
+                "recipe_id must not contain NUL bytes",
+            ));
+        }
+        let recipe_id = raw_id.trim();
+        if recipe_id.is_empty() {
+            return Err(HttpError::bad_request(
+                "invalid_recipe_id",
+                "recipe_id must not be empty",
+            ));
+        }
+        let recipe = state
+            .db
+            .get_build_recipe(recipe_id)
+            .await
+            .map_err(map_db_err)?
+            .ok_or_else(|| {
+                HttpError::not_found(
+                    "recipe_not_found",
+                    format!("build recipe `{recipe_id}` not found"),
+                )
+            })?;
+        if recipe.repo_id != repo_id {
+            return Err(HttpError::bad_request(
+                "recipe_repo_mismatch",
+                format!(
+                    "recipe `{}` does not belong to repository `{repo_id}`",
+                    recipe.id
+                ),
+            ));
+        }
+        if !recipe.enabled {
+            return Err(HttpError::conflict(
+                "recipe_disabled",
+                format!("build recipe `{}` is disabled", recipe.name),
+            ));
+        }
+        return recipe_to_verify_hook(&recipe.name, &recipe.steps_json);
+    }
+
+    if !matches!(state.author_verify_hook, VerifyHook::None) {
+        return Ok(state.author_verify_hook.clone());
+    }
+
+    let recipes = state
+        .db
+        .list_build_recipes_for_repo(repo_id)
+        .await
+        .map_err(map_db_err)?;
+    if let Some(default_recipe) = recipes.into_iter().find(|r| r.enabled) {
+        return recipe_to_verify_hook(&default_recipe.name, &default_recipe.steps_json);
+    }
+
+    Ok(VerifyHook::None)
+}
+
 /// `POST /api/v1/items/:item_id/author/iterate`
 ///
 /// Runs the local author iteration loop strictly inside the item's prepared
@@ -320,6 +397,9 @@ pub async fn author_iterate_handler(
         ProtocolKind::GithubPr => 1,
     };
 
+    let verify_hook =
+        resolve_author_verify_hook(&state, &item.repo_id, req.recipe_id.as_deref()).await?;
+
     let wt_path = PathBuf::from(&wt.path);
     let wt_root = state.worktrees.root().to_path_buf();
     let cancel = state.shutdown.child_token();
@@ -348,7 +428,6 @@ pub async fn author_iterate_handler(
 
     let sandbox = state.sandbox_config.clone();
 
-    let verify_hook: VerifyHook = state.author_verify_hook.clone();
     let input = AuthorIterationInput {
         item_id: item.id.clone(),
         protocol: item.protocol,

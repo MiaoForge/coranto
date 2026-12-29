@@ -316,27 +316,6 @@ pub struct IssueApprovalTokenResponse {
     pub dry_run_audit_id: Option<i64>,
 }
 
-/// Request payload for the offline fake outbound sender harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct FakeSendRequest {
-    pub approval_token: String,
-    pub payload: OutboundPayloadDto,
-}
-
-/// Response payload returned by the offline fake outbound sender harness.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-pub struct FakeSendResponse {
-    pub receipt_id: String,
-    pub token_id: String,
-    #[ts(type = "number")]
-    pub audit_id: i64,
-    pub protocol: ProtocolKind,
-    pub action_kind: OutboundActionKind,
-    pub payload_sha256: String,
-    #[ts(type = "number")]
-    pub consumed_at: i64,
-}
-
 /// Lifecycle state of a persisted GitHub PR batched review submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

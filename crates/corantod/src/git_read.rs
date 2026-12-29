@@ -5,34 +5,10 @@ use coranto_cli::{CliRunner, CliSpec};
 use coranto_core::{DiffContextLineDto, UnavailableReason};
 use tokio_util::sync::CancellationToken;
 
+pub use coranto_core::validate_git_ref;
+
 /// Hard upper bound on git blob size read into memory for context expansion (4 MiB).
 pub const MAX_CONTEXT_BLOB_BYTES: u64 = 4 * 1024 * 1024;
-
-/// Validates a single git ref / SHA / commit expression strictly to prevent
-/// CLI option injection or path traversal.
-pub fn validate_git_ref(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 200 {
-        return Err("git ref must be non-empty and at most 200 bytes".to_owned());
-    }
-    if trimmed.starts_with('-') || trimmed.starts_with('.') {
-        return Err(format!(
-            "git ref `{trimmed}` must not start with '-' or '.'"
-        ));
-    }
-    if trimmed.contains("..") || trimmed.contains(':') || trimmed.contains('\0') {
-        return Err(format!(
-            "git ref `{trimmed}` contains forbidden sequence ('..', ':', or NUL)"
-        ));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'~' | b'^'))
-    {
-        return Err(format!("git ref `{trimmed}` contains illegal characters"));
-    }
-    Ok(trimmed.to_owned())
-}
 
 /// Validates a repository-relative file path for read-only git object lookups
 /// and `Viewed` persistence. Allows valid UTF-8 characters and spaces while

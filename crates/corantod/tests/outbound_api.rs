@@ -2,10 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use coranto_approval::{
-    canonical_payload_sha256, execute_with_approval, ApprovalError, ApprovalTokenStore,
-    FakeOutboundSender,
-};
+use coranto_approval::{canonical_payload_sha256, ApprovalError, ApprovalTokenStore};
 use coranto_core::{
     AuditEventKind, CreateSessionRequest, GithubDiffSide, GithubInlineCommentDto,
     GithubReviewDecision, IssueApprovalTokenRequest, IssueApprovalTokenResponse, ItemRole,
@@ -647,34 +644,30 @@ async fn outbound_endpoints_enforce_auth_csrf_origin_human_confirmation_and_hash
     assert_eq!(stored_session_hash, sha256_hex(&raw_session_id));
     assert_ne!(stored_session_hash, raw_session_id);
 
-    // 5. Token issued by daemon works with FakeOutboundSender and cannot be replayed.
-    let sender = FakeOutboundSender::new();
+    // 5. Token issued by daemon can be consumed once via ApprovalTokenStore and cannot be replayed.
     let store = ApprovalTokenStore::new(handle.db().clone());
-    let send_res = execute_with_approval(
-        &store,
-        &issued.approval_token,
-        &payload,
-        PreSendValidationOptionsDto::default(),
-        None,
-        issued.created_at + 1,
-        "human",
-        &sender,
-    )
-    .await
-    .expect("fake send");
-    assert_eq!(send_res.receipt_id, "fake-msg-1");
-    assert!(matches!(
-        execute_with_approval(
-            &store,
+    let consumed = store
+        .consume_token_and_audit(
             &issued.approval_token,
             &payload,
-            PreSendValidationOptionsDto::default(),
-            None,
-            issued.created_at + 2,
+            issued.created_at + 1,
             "human",
-            &sender,
+            serde_json::json!({ "sender": "outbound_api_test" }),
         )
-        .await,
+        .await
+        .expect("consume approval token");
+    assert_eq!(consumed.token_id, issued.token_id);
+    assert_eq!(consumed.payload_sha256, issued.payload_sha256);
+    assert!(matches!(
+        store
+            .consume_token_and_audit(
+                &issued.approval_token,
+                &payload,
+                issued.created_at + 2,
+                "human",
+                serde_json::json!({ "sender": "outbound_api_test" }),
+            )
+            .await,
         Err(ApprovalError::AlreadyConsumed)
     ));
 

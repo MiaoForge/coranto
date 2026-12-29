@@ -5,8 +5,9 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use coranto_cli::{CliRunner, CliSpec};
+use coranto_cli::{CliOutput, CliRunner, CliSpec};
 use coranto_core::is_credential_env_key;
+use coranto_sandbox::{probe_sandbox_cached, SandboxConfig, SandboxProbe, SandboxSpec};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -23,29 +24,8 @@ pub struct WorktreeFingerprint {
 /// prefixes such as `SMTP_*`, `GIT_SEND_EMAIL_*`, `CORANTO_BOOTSTRAP_SECRET*`,
 /// `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, and `*_API_KEY`).
 pub fn strip_credentials(mut spec: CliSpec) -> CliSpec {
-    for static_key in [
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GITHUB_PAT",
-        "GL_TOKEN",
-        "GITLAB_TOKEN",
-        "SSH_AUTH_SOCK",
-        "SSH_ASKPASS",
-        "GPG_AGENT_INFO",
-        "GIT_ASKPASS",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "SMTP_USER",
-        "SMTP_PASSWORD",
-        "SMTP_PASS",
-        "SMTP_HOST",
-        "SMTP_PORT",
-        "SMTP_FROM",
-        "GIT_SEND_EMAIL_SMTP_USER",
-        "GIT_SEND_EMAIL_SMTP_PASS",
-        "CORANTO_BOOTSTRAP_SECRET",
-    ] {
-        spec = spec.env_remove(static_key);
+    for static_key in coranto_core::SCRUBBED_ENV_KEYS {
+        spec = spec.env_remove(*static_key);
     }
 
     for (key, _) in std::env::vars_os() {
@@ -96,6 +76,110 @@ fn git_spec(git_bin: &Path, cwd: &Path, timeout: Duration) -> CliSpec {
     spec
 }
 
+struct FingerprintSandboxCtx<'a> {
+    config: &'a SandboxConfig,
+    wt_root: &'a Path,
+    worktree_path: &'a Path,
+    probe: SandboxProbe,
+    ro_binds: Vec<PathBuf>,
+}
+
+/// Resolves read-only gitdir/commondir directories referenced by a detached
+/// worktree's root `.git` gitfile so `bwrap` (which hides host `/tmp`) can read
+/// git metadata without granting write access outside the sandbox temp dir.
+fn resolve_worktree_git_ro_binds(worktree_path: &Path) -> Vec<PathBuf> {
+    let dot_git = worktree_path.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(&dot_git) else {
+        return Vec::new();
+    };
+    let Some(gitdir_raw) = raw
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    let gitdir_path = if Path::new(gitdir_raw).is_absolute() {
+        PathBuf::from(gitdir_raw)
+    } else {
+        worktree_path.join(gitdir_raw)
+    };
+    let Ok(canon_gitdir) = fs::canonicalize(&gitdir_path) else {
+        return Vec::new();
+    };
+    if !canon_gitdir.is_dir() || !canon_gitdir.join("HEAD").is_file() {
+        return Vec::new();
+    }
+    let mut binds = vec![canon_gitdir.clone()];
+    let commondir_file = canon_gitdir.join("commondir");
+    if let Ok(common_meta) = fs::symlink_metadata(&commondir_file) {
+        if common_meta.file_type().is_file() {
+            if let Ok(common_raw) = fs::read_to_string(&commondir_file) {
+                let trimmed = common_raw.trim();
+                if !trimmed.is_empty() {
+                    let common_path = if Path::new(trimmed).is_absolute() {
+                        PathBuf::from(trimmed)
+                    } else {
+                        canon_gitdir.join(trimmed)
+                    };
+                    if let Ok(canon_common) = fs::canonicalize(&common_path) {
+                        if canon_common.is_dir() && canon_common.join("objects").is_dir() {
+                            if canon_gitdir.starts_with(&canon_common) {
+                                // `canon_common` already covers `canon_gitdir` (standard
+                                // `.git/worktrees/<name>` layout), so bind the parent once
+                                // instead of mounting a parent over an existing child mount.
+                                return vec![canon_common];
+                            }
+                            if !binds.iter().any(|p| p == &canon_common) {
+                                binds.push(canon_common);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    binds
+}
+
+async fn run_fingerprint_git(
+    runner: &CliRunner,
+    inner_spec: &CliSpec,
+    sandbox_ctx: Option<&FingerprintSandboxCtx<'_>>,
+    cancel: CancellationToken,
+) -> Result<CliOutput, BuildError> {
+    if let Some(ctx) = sandbox_ctx {
+        let mut builder = SandboxSpec::new(ctx.config.clone(), ctx.wt_root, ctx.worktree_path)
+            .with_probe(ctx.probe.clone())
+            .read_only_worktree(true);
+        for ro in &ctx.ro_binds {
+            builder = builder.ro_bind(ro);
+        }
+        let prepared = builder
+            .wrap_cli_spec(inner_spec)
+            .map_err(|err| BuildError::DigestFailed(format!("sandbox unavailable: {err}")))?;
+        let out = runner
+            .run_with_cancel(&prepared.cli_spec, cancel)
+            .await
+            .map_err(|err| BuildError::DigestFailed(err.to_string()))?;
+        drop(prepared);
+        Ok(out)
+    } else {
+        runner
+            .run_with_cancel(inner_spec, cancel)
+            .await
+            .map_err(|err| BuildError::DigestFailed(err.to_string()))
+    }
+}
+
 /// Computes a deterministic SHA-256 fingerprint of a detached review worktree:
 /// - `git rev-parse HEAD`
 /// - `git ls-files --stage -z` (staged index modes, blob OIDs, stage, raw path bytes)
@@ -109,6 +193,52 @@ pub async fn compute_worktree_fingerprint(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<WorktreeFingerprint, BuildError> {
+    compute_worktree_fingerprint_inner(runner, git_bin, worktree_path, timeout, None, cancel).await
+}
+
+/// Same as [`compute_worktree_fingerprint`], but confines every `git` command
+/// (including nested repository probes) inside `coranto-sandbox` with a
+/// read-only worktree mount so agent-controlled `.gitattributes` or nested
+/// `.git` filter configs cannot write or access anything outside the sandbox.
+pub async fn compute_worktree_fingerprint_sandboxed(
+    runner: &CliRunner,
+    git_bin: &Path,
+    wt_root: &Path,
+    worktree_path: &Path,
+    sandbox_config: &SandboxConfig,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<WorktreeFingerprint, BuildError> {
+    if !worktree_path.is_dir() {
+        return Err(BuildError::DigestFailed(format!(
+            "worktree directory `{}` does not exist",
+            worktree_path.display()
+        )));
+    }
+    let probe_cfg = sandbox_config.clone();
+    let probe = tokio::task::spawn_blocking(move || probe_sandbox_cached(&probe_cfg))
+        .await
+        .map_err(|err| BuildError::DigestFailed(format!("sandbox probe task failed: {err}")))?;
+    let ro_binds = resolve_worktree_git_ro_binds(worktree_path);
+    let ctx = FingerprintSandboxCtx {
+        config: sandbox_config,
+        wt_root,
+        worktree_path,
+        probe,
+        ro_binds,
+    };
+    compute_worktree_fingerprint_inner(runner, git_bin, worktree_path, timeout, Some(&ctx), cancel)
+        .await
+}
+
+async fn compute_worktree_fingerprint_inner(
+    runner: &CliRunner,
+    git_bin: &Path,
+    worktree_path: &Path,
+    timeout: Duration,
+    sandbox_ctx: Option<&FingerprintSandboxCtx<'_>>,
+    cancel: CancellationToken,
+) -> Result<WorktreeFingerprint, BuildError> {
     if !worktree_path.is_dir() {
         return Err(BuildError::DigestFailed(format!(
             "worktree directory `{}` does not exist",
@@ -117,10 +247,8 @@ pub async fn compute_worktree_fingerprint(
     }
 
     let head_spec = git_spec(git_bin, worktree_path, timeout).args(["rev-parse", "HEAD"]);
-    let head_out = runner
-        .run_with_cancel(&head_spec, cancel.child_token())
-        .await
-        .map_err(|err| BuildError::DigestFailed(err.to_string()))?;
+    let head_out =
+        run_fingerprint_git(runner, &head_spec, sandbox_ctx, cancel.child_token()).await?;
     if !head_out.success() {
         return Err(BuildError::DigestFailed(format!(
             "git rev-parse HEAD failed: {}",
@@ -130,10 +258,8 @@ pub async fn compute_worktree_fingerprint(
     let head_sha = head_out.stdout_lossy().trim().to_owned();
 
     let stage_spec = git_spec(git_bin, worktree_path, timeout).args(["ls-files", "--stage", "-z"]);
-    let stage_out = runner
-        .run_with_cancel(&stage_spec, cancel.child_token())
-        .await
-        .map_err(|err| BuildError::DigestFailed(err.to_string()))?;
+    let stage_out =
+        run_fingerprint_git(runner, &stage_spec, sandbox_ctx, cancel.child_token()).await?;
     if !stage_out.success() {
         return Err(BuildError::DigestFailed(format!(
             "git ls-files --stage failed: {}",
@@ -148,10 +274,8 @@ pub async fn compute_worktree_fingerprint(
         "--untracked-files=all",
         "--ignore-submodules=none",
     ]);
-    let status_out = runner
-        .run_with_cancel(&status_spec, cancel.child_token())
-        .await
-        .map_err(|err| BuildError::DigestFailed(err.to_string()))?;
+    let status_out =
+        run_fingerprint_git(runner, &status_spec, sandbox_ctx, cancel.child_token()).await?;
     if !status_out.success() {
         return Err(BuildError::DigestFailed(format!(
             "git status failed: {}",
@@ -197,15 +321,15 @@ pub async fn compute_worktree_fingerprint(
         update_len_prefixed(&mut hasher, b"submodule", &os_bytes(rel_sub.as_os_str()));
 
         let sub_head = git_spec(git_bin, &sub_dir, timeout).args(["rev-parse", "HEAD"]);
-        let sub_head_out = runner
-            .run_with_cancel(&sub_head, cancel.child_token())
-            .await
-            .map_err(|err| {
-                BuildError::DigestFailed(format!(
-                    "submodule `{}` git rev-parse HEAD failed: {err}",
-                    rel_sub.display()
-                ))
-            })?;
+        let sub_head_out =
+            run_fingerprint_git(runner, &sub_head, sandbox_ctx, cancel.child_token())
+                .await
+                .map_err(|err| {
+                    BuildError::DigestFailed(format!(
+                        "submodule `{}` git rev-parse HEAD failed: {err}",
+                        rel_sub.display()
+                    ))
+                })?;
         if sub_head_out.success() {
             update_len_prefixed(&mut hasher, b"sub_head", &sub_head_out.stdout);
         } else {
@@ -216,15 +340,15 @@ pub async fn compute_worktree_fingerprint(
         }
 
         let sub_stage = git_spec(git_bin, &sub_dir, timeout).args(["ls-files", "--stage", "-z"]);
-        let sub_stage_out = runner
-            .run_with_cancel(&sub_stage, cancel.child_token())
-            .await
-            .map_err(|err| {
-                BuildError::DigestFailed(format!(
-                    "submodule `{}` git ls-files --stage failed: {err}",
-                    rel_sub.display()
-                ))
-            })?;
+        let sub_stage_out =
+            run_fingerprint_git(runner, &sub_stage, sandbox_ctx, cancel.child_token())
+                .await
+                .map_err(|err| {
+                    BuildError::DigestFailed(format!(
+                        "submodule `{}` git ls-files --stage failed: {err}",
+                        rel_sub.display()
+                    ))
+                })?;
         if !sub_stage_out.success() {
             return Err(BuildError::DigestFailed(format!(
                 "submodule `{}` git ls-files --stage failed: {}",
@@ -241,15 +365,15 @@ pub async fn compute_worktree_fingerprint(
             "--untracked-files=all",
             "--ignore-submodules=none",
         ]);
-        let sub_status_out = runner
-            .run_with_cancel(&sub_status, cancel.child_token())
-            .await
-            .map_err(|err| {
-                BuildError::DigestFailed(format!(
-                    "submodule `{}` git status failed: {err}",
-                    rel_sub.display()
-                ))
-            })?;
+        let sub_status_out =
+            run_fingerprint_git(runner, &sub_status, sandbox_ctx, cancel.child_token())
+                .await
+                .map_err(|err| {
+                    BuildError::DigestFailed(format!(
+                        "submodule `{}` git status failed: {err}",
+                        rel_sub.display()
+                    ))
+                })?;
         if !sub_status_out.success() {
             return Err(BuildError::DigestFailed(format!(
                 "submodule `{}` git status failed: {}",

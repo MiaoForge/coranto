@@ -687,18 +687,11 @@ impl WorktreeManager {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
-            .env_remove("SSH_AUTH_SOCK")
-            .env_remove("GPG_AGENT_INFO")
-            .env_remove("GIT_ASKPASS")
-            .env_remove("SSH_ASKPASS")
-            .env_remove("SMTP_USER")
-            .env_remove("SMTP_PASSWORD")
-            .env_remove("SMTP_PASS")
-            .env_remove("GIT_SEND_EMAIL_SMTP_USER")
-            .env_remove("GIT_SEND_EMAIL_SMTP_PASS")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for key in coranto_core::SCRUBBED_ENV_KEYS {
+            spec = spec.env_remove(*key);
+        }
+        spec = spec
             .env_remove("GIT_PAGER")
             .env_remove("PAGER")
             .env_remove("CLICOLOR_FORCE")
@@ -708,17 +701,14 @@ impl WorktreeManager {
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-            .env_remove("GIT_CONFIG")
-            .env_remove("GIT_CONFIG_PARAMETERS")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env_remove("GIT_CONFIG_COUNT")
             .timeout(self.config.timeout);
 
         for (key, _) in std::env::vars_os() {
             let upper = key.as_encoded_bytes().to_ascii_uppercase();
             if upper != b"GIT_CONFIG_NOSYSTEM"
-                && (upper == b"GIT_CONFIG" || upper.starts_with(b"GIT_CONFIG_"))
+                && (coranto_core::is_sensitive_env_key(&key)
+                    || upper == b"GIT_CONFIG"
+                    || upper.starts_with(b"GIT_CONFIG_"))
             {
                 spec = spec.env_remove(key);
             }

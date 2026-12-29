@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 coranto-cli = { path = "../coranto-cli" }
+coranto-core = { path = "../coranto-core" }
 hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

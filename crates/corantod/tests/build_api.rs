@@ -196,18 +196,22 @@ fn new_var_tmp_dir() -> tempfile::TempDir {
 }
 
 fn sandbox_available_for_dir(dir: &Path) -> bool {
+    let coranto_home = dir.join(".coranto");
+    let _ = fs::create_dir_all(&coranto_home);
     let cfg = SandboxConfig {
-        coranto_home: Some(dir.to_path_buf()),
+        coranto_home: Some(coranto_home),
         ..SandboxConfig::default()
     };
     probe_sandbox(&cfg).backend.is_some()
 }
 
 async fn start_test_daemon(dir: &Path) -> DaemonHandle {
+    let coranto_home = dir.join(".coranto");
+    fs::create_dir_all(&coranto_home).expect("create coranto home");
     let config = DaemonConfig {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
-        db_path: Some(dir.join("coranto.db")),
-        worktree_root: Some(dir.join("wt")),
+        db_path: Some(coranto_home.join("coranto.db")),
+        worktree_root: Some(coranto_home.join("wt")),
         cli_timeout: Duration::from_secs(15),
         ..DaemonConfig::default()
     };

@@ -5,12 +5,15 @@ pub mod build;
 pub mod diff;
 pub mod domain;
 pub mod ensemble;
+pub mod env;
+pub mod git_ref;
 pub mod inbox;
 pub mod mcp;
 pub mod outbound;
 pub mod reply;
 pub mod sandbox;
 pub mod series;
+pub mod utf8;
 pub mod worktree;
 pub mod ws;
 
@@ -53,6 +56,10 @@ pub use ensemble::{
     EnsembleRunListResponse, EnsembleRunRecordDto, EnsembleRunResultDto, EnsembleRunStatus,
     EnsembleStance, EnsembleStanceGroupDto, StartEnsembleRunRequest,
 };
+pub use env::{
+    is_sensitive_env_key, is_sensitive_env_key_str, SCRUBBED_ENV_KEYS, SCRUBBED_ENV_PREFIXES,
+};
+pub use git_ref::{validate_git_ref, validate_git_ref_strict, MAX_GIT_REF_LEN};
 pub use inbox::{
     AuthorChecklistEntryDto, AuthorFeedbackChecklistDto, AuthorFeedbackKind,
     CreateRepositoryRequest, CreateSubscriptionRequest, DiscussionMessageDto, ExportBuildRecipeDto,
@@ -73,15 +80,14 @@ pub use mcp::{
 };
 pub use outbound::{
     has_header_control_chars, is_valid_commit_sha_40, split_optional_cover_subject,
-    strip_patch_subject_prefix, FakeSendRequest, FakeSendResponse, GithubDiffSide,
-    GithubHeadFreshnessDto, GithubInlineCommentDto, GithubReviewDecision,
-    GithubReviewSubmissionDto, GithubReviewSubmissionStatus, IssueApprovalTokenRequest,
-    IssueApprovalTokenResponse, MailingListPatchDto, OutboundActionKind, OutboundMailDeliveryDto,
-    OutboundMailDeliveryStatus, OutboundMailMessageRecordDto, OutboundMailMessageStatus,
-    OutboundMailTransport, OutboundPayloadDto, PreSendCheckRequest, PreSendCheckResponse,
-    PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto, ResumeOutboundMailRequest,
-    SendOutboundMailRequest, SendOutboundMailResponse, SubmitGithubPrReviewRequest,
-    SubmitGithubPrReviewResponse, COMMIT_SHA_HEX_LEN,
+    strip_patch_subject_prefix, GithubDiffSide, GithubHeadFreshnessDto, GithubInlineCommentDto,
+    GithubReviewDecision, GithubReviewSubmissionDto, GithubReviewSubmissionStatus,
+    IssueApprovalTokenRequest, IssueApprovalTokenResponse, MailingListPatchDto, OutboundActionKind,
+    OutboundMailDeliveryDto, OutboundMailDeliveryStatus, OutboundMailMessageRecordDto,
+    OutboundMailMessageStatus, OutboundMailTransport, OutboundPayloadDto, PreSendCheckRequest,
+    PreSendCheckResponse, PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto,
+    ResumeOutboundMailRequest, SendOutboundMailRequest, SendOutboundMailResponse,
+    SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse, COMMIT_SHA_HEX_LEN,
 };
 pub use reply::{
     DeleteReplyDraftResponse, DraftDryRunRequest, DraftDryRunResponse, DraftInlineCommentDto,
@@ -95,23 +101,9 @@ pub use series::{
     SeriesPreflightRequest, SeriesPreflightResponse, SeriesPrepResponse, SeriesRecipientDto,
     SeriesReorderRequest, SeriesReorderResponse, SeriesToolAvailabilityDto, SeriesToolStatusDto,
 };
+pub use utf8::{utf8_safe_prefix_len, Utf8StreamDecoder};
 pub use worktree::{
     PrepareWorktreeRequest, WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse,
     WorktreeStatus,
 };
 pub use ws::{PtyClientFrame, PtyServerFrame, WsClientMessage, WsServerEvent};
-
-/// Core domain error shared across Coranto crates.
-#[derive(Debug, thiserror::Error)]
-pub enum CoreError {
-    #[error("invalid configuration: {0}")]
-    InvalidConfig(String),
-    #[error("unauthorized: {0}")]
-    Unauthorized(String),
-    #[error("forbidden: {0}")]
-    Forbidden(String),
-    #[error("not found: {0}")]
-    NotFound(String),
-    #[error("internal error: {0}")]
-    Internal(String),
-}

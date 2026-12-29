@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 coranto-acp = { path = "../coranto-acp" }
+coranto-build = { path = "../coranto-build" }
 coranto-cli = { path = "../coranto-cli" }
 coranto-core = { path = "../coranto-core" }
 coranto-guardrail = { path = "../coranto-guardrail" }

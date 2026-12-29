@@ -275,44 +275,6 @@ pub async fn get_item_tx(
     row.map(item_from_row).transpose()
 }
 
-/// Resolves existing `(message_id -> item_id)` mappings inside `repo_id` for a
-/// batch of candidate Message-IDs so incremental syncs attach to the persisted item.
-pub async fn find_items_by_message_ids_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    repo_id: &str,
-    message_ids: &[String],
-) -> Result<HashMap<String, String>, DbError> {
-    const CHUNK_SIZE: usize = 500;
-    let mut mapping = HashMap::new();
-    for chunk in message_ids.chunks(CHUNK_SIZE) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            r#"
-            SELECT m.message_id, m.item_id
-            FROM mail_messages m
-            INNER JOIN items i ON i.id = m.item_id
-            WHERE i.repo_id = ? AND m.message_id IN ({placeholders})
-            "#
-        );
-        let mut query = sqlx::query(&sql).bind(repo_id);
-        for msg_id in chunk {
-            query = query.bind(msg_id);
-        }
-        let rows = query.fetch_all(&mut **tx).await?;
-        for row in rows {
-            let message_id: String = row.try_get("message_id")?;
-            let item_id: String = row.try_get("item_id")?;
-            mapping.entry(message_id).or_insert(item_id);
-        }
-    }
-    Ok(mapping)
-}
-
 /// Resolves all persisted items inside `repo_id` connected to any ID in
 /// `message_ids` via forward (`m.message_id`), reverse (`m.in_reply_to`,
 /// `m.references_json`), or shared-ancestor matching.
@@ -1627,51 +1589,6 @@ pub async fn get_repository_tx(
     }
 }
 
-/// Sync-safe GitHub PR item upsert keyed by `(repo_id, external_id)`.
-///
-/// Preserves existing local user state (`id`, `role`, `triage_state`,
-/// `snooze_until`, `created_at`) on conflict and returns the persisted item ID.
-pub async fn upsert_synced_pr_item_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    item: &ItemRecord,
-) -> Result<String, DbError> {
-    let persisted_id: String = sqlx::query_scalar(
-        r#"
-        INSERT INTO items (
-          id, repo_id, protocol, external_id, role, title, author_name, author_email,
-          latest_revision, status, triage_state, snooze_until, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-        ON CONFLICT(repo_id, external_id) DO UPDATE SET
-          protocol = excluded.protocol,
-          synced_role = excluded.role,
-          title = excluded.title,
-          author_name = excluded.author_name,
-          author_email = excluded.author_email,
-          latest_revision = excluded.latest_revision,
-          status = excluded.status,
-          updated_at = excluded.updated_at
-        RETURNING id
-        "#,
-    )
-    .bind(&item.id)
-    .bind(&item.repo_id)
-    .bind(item.protocol.as_str())
-    .bind(&item.external_id)
-    .bind(item.role.as_str())
-    .bind(&item.title)
-    .bind(&item.author_name)
-    .bind(&item.author_email)
-    .bind(&item.latest_revision)
-    .bind(&item.status)
-    .bind(item.triage_state.as_str())
-    .bind(item.snooze_until)
-    .bind(item.created_at)
-    .bind(item.updated_at)
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(persisted_id)
-}
-
 /// Sync-safe GitHub PR comment upsert keyed by `(item_id, external_comment_id)`.
 /// Edits, thread resolution, and outdated flags update in place without duplicates.
 pub async fn upsert_synced_pr_comment_tx(
@@ -1913,28 +1830,6 @@ pub async fn get_pr_diff(
         })),
         None => Ok(None),
     }
-}
-
-/// Updates `subscriptions.last_synced_at` scoped to `repo_id` for GitHub PR syncs.
-pub async fn mark_github_subscription_synced_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    repo_id: &str,
-    subscription_id: &str,
-    synced_at: i64,
-) -> Result<u64, DbError> {
-    let res = sqlx::query(
-        r#"
-        UPDATE subscriptions
-        SET last_synced_at = ?1, updated_at = ?1
-        WHERE id = ?2 AND repo_id = ?3
-        "#,
-    )
-    .bind(synced_at)
-    .bind(subscription_id)
-    .bind(repo_id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(res.rows_affected())
 }
 
 fn item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ItemRecord, DbError> {

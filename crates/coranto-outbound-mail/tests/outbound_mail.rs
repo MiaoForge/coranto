@@ -12,11 +12,10 @@ use coranto_core::{
 use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
 use coranto_db::{Database, ItemRecord, RepositoryRecord};
 use coranto_outbound_mail::{
-    build_git_identity_query_spec, build_git_send_email_spec, build_transport_spec,
-    format_mailing_list_messages, parse_format_patch_envelope, parse_git_identity,
-    resume_unsent_payload, sanitize_transport_output, verify_b4_generated_series,
-    OutboundMailConfig, OutboundMailError, OutboundMailSender, SendOutboundMailInput,
-    DEFAULT_MESSAGE_ID_DOMAIN,
+    build_git_identity_query_spec, build_git_send_email_spec, format_mailing_list_messages,
+    parse_format_patch_envelope, parse_git_identity, resume_unsent_payload,
+    sanitize_transport_output, verify_b4_generated_series, OutboundMailConfig, OutboundMailError,
+    OutboundMailSender, SendOutboundMailInput, DEFAULT_MESSAGE_ID_DOMAIN,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -174,11 +173,11 @@ fn transport_spec_emits_full_git_config_isolation_and_no_cc_when_empty() {
     }
     let msgs = format_mailing_list_messages(&payload, "dlv-iso").expect("format");
     let config = OutboundMailConfig::default();
-    let spec = build_transport_spec(
+    let spec = build_git_send_email_spec(
         &config,
-        OutboundMailTransport::GitSendEmail,
         &msgs[0],
         Path::new("/tmp/coranto-mail-test/0000.eml"),
+        None,
     )
     .expect("build spec");
 
