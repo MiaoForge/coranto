@@ -115,11 +115,45 @@ pub struct StartAgentSessionInput {
     pub worktree_path: Option<PathBuf>,
     pub provider: AgentProviderChoice,
     pub contexts: Vec<AgentContextAttachment>,
+    /// Resolved bounded payloads corresponding to `contexts`.
+    pub context_contents: Vec<MountedContextSection>,
     pub prompt: String,
     pub started_at: i64,
     /// Optional RAII guard (e.g. `WorktreeLease`) kept alive until after the
     /// agent ACP client has completely shut down.
     pub resource_guard: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+/// Default per-context byte limit embedded into single-agent prompts.
+pub const MAX_MOUNTED_CONTEXT_BYTES: usize = 32_768;
+
+/// Bounded content payload attached to a single [`AgentContextAttachment`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedContextSection {
+    pub attachment: AgentContextAttachment,
+    pub content: Option<String>,
+    pub note: Option<String>,
+    pub truncated: bool,
+    pub total_bytes: usize,
+}
+
+/// Truncates `text` to at most `max_bytes` on a UTF-8 char boundary, preferring
+/// the last newline within the bounded window when present.
+pub fn truncate_utf8_bounded(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    if let Some(nl) = slice.rfind('\n') {
+        if nl >= max_bytes / 2 {
+            return (text[..nl].to_owned(), true);
+        }
+    }
+    (slice.to_owned(), true)
 }
 
 /// Maximum number of completed/cancelled/failed runs retained in memory.
@@ -163,18 +197,77 @@ pub fn compose_agent_prompt(
     contexts: &[AgentContextAttachment],
     user_prompt: &str,
 ) -> String {
-    let ctx_labels: Vec<&str> = if contexts.is_empty() {
-        vec!["current_diff"]
+    compose_agent_prompt_with_contexts(item_id, revision, provider, contexts, &[], user_prompt)
+}
+
+/// Builds a structured prompt embedding bounded resolved content for each
+/// mounted [`AgentContextAttachment`], with explicit notes when a source is
+/// empty, unavailable, or truncated.
+pub fn compose_agent_prompt_with_contexts(
+    item_id: &str,
+    revision: &str,
+    provider: AgentProviderChoice,
+    contexts: &[AgentContextAttachment],
+    context_contents: &[MountedContextSection],
+    user_prompt: &str,
+) -> String {
+    let effective_contexts: Vec<AgentContextAttachment> = if contexts.is_empty() {
+        vec![AgentContextAttachment::CurrentDiff]
     } else {
-        contexts.iter().map(|c| c.as_str()).collect()
+        contexts.to_vec()
     };
+    let ctx_labels: Vec<&str> = effective_contexts.iter().map(|c| c.as_str()).collect();
+    let mut sections_text = String::new();
+    for attachment in &effective_contexts {
+        let label = attachment.as_str();
+        let entry = context_contents
+            .iter()
+            .find(|s| s.attachment == *attachment);
+        sections_text.push_str(&format!("\n### Mounted context: {label}\n"));
+        match entry {
+            Some(section) => {
+                if let Some(content) = section.content.as_deref().filter(|c| !c.trim().is_empty()) {
+                    let (bounded, extra_trunc) =
+                        truncate_utf8_bounded(content, MAX_MOUNTED_CONTEXT_BYTES);
+                    let was_truncated = section.truncated || extra_trunc;
+                    let total_bytes = section.total_bytes.max(content.len());
+                    if was_truncated {
+                        sections_text.push_str(&format!(
+                            "[truncated: included {} of {} bytes]\n",
+                            bounded.len(),
+                            total_bytes
+                        ));
+                    }
+                    if let Some(note) = section.note.as_deref().filter(|n| !n.trim().is_empty()) {
+                        sections_text.push_str(&format!("[note: {note}]\n"));
+                    }
+                    sections_text.push_str(&bounded);
+                    if !bounded.ends_with('\n') {
+                        sections_text.push('\n');
+                    }
+                } else {
+                    let note = section
+                        .note
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or("context source is empty or unavailable");
+                    sections_text.push_str(&format!("(unavailable: {note})\n"));
+                }
+            }
+            None => {
+                sections_text.push_str("(unavailable: context content was not attached)\n");
+            }
+        }
+    }
+
     format!(
         "Coranto Review Session (item_id={item_id}, revision={revision}, provider={provider})\n\
          Mounted contexts: {contexts_joined}\n\
          Instructions:\n\
          - Use emit_review_comment for structured code review suggestions.\n\
          - Use report_build_result for untrusted AI build/test observations (never claim Tested-by).\n\
-         - Never output Signed-off-by: or Tested-by: trailers.\n\n\
+         - Never output Signed-off-by: or Tested-by: trailers.\n\
+         {sections_text}\n\
          User request:\n{user_prompt}",
         provider = provider.as_str(),
         contexts_joined = ctx_labels.join(", "),
@@ -308,6 +401,7 @@ impl AgentSessionCoordinator {
             revision: input.revision.clone(),
             provider: input.provider,
             worktree_path: Some(worktree_path.clone()),
+            ensemble_scope: None,
         };
 
         let bridge_config = self.mcp_bridge();
@@ -441,11 +535,12 @@ impl AgentSessionCoordinator {
                             model: None,
                         })
                         .await?;
-                    let prompt_text = compose_agent_prompt(
+                    let prompt_text = compose_agent_prompt_with_contexts(
                         &input.item_id,
                         &input.revision,
                         input.provider,
                         &input.contexts,
+                        &input.context_contents,
                         &input.prompt,
                     );
                     let prompt_res = connected

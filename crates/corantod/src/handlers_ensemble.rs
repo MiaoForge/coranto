@@ -328,7 +328,7 @@ async fn resolve_and_validate_revision(
     match item.protocol {
         ProtocolKind::GithubPr => {
             let (known_shas, pr_record, diff_metas) =
-                collect_pr_known_revisions(&state.db, &item.id, true).await?;
+                collect_pr_known_revisions(&state.db, &item.id, false).await?;
             let revision = select_pr_revision(
                 item,
                 &known_shas,
@@ -343,7 +343,19 @@ async fn resolve_and_validate_revision(
                 .get_pr_diff(&item.id, &revision)
                 .await
                 .map_err(map_db_err)?;
-            Ok((revision, diff.map(|d| d.raw_diff).unwrap_or_default()))
+            let raw_diff = diff
+                .map(|d| d.raw_diff)
+                .filter(|raw| !raw.trim().is_empty())
+                .ok_or_else(|| {
+                    HttpError::not_found(
+                        "revision_not_found",
+                        format!(
+                            "revision `{revision}` has no stored diff for item `{}`",
+                            item.id
+                        ),
+                    )
+                })?;
+            Ok((revision, raw_diff))
         }
         ProtocolKind::MailingList => {
             let messages = state
@@ -861,6 +873,7 @@ pub async fn cancel_ensemble_run_handler(
         low_signal_noise_count: 0,
         raw_finding_count: 0,
         cluster_count: 0,
+        diff_truncation: None,
     };
     let summary_json = serde_json::to_string(&orphan_summary)
         .map_err(|err| HttpError::internal("serialize_error", err.to_string()))?;

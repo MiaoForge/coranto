@@ -46,6 +46,7 @@ import type {
   EnsembleClusterDecisionResponse,
   EnsembleClusterDto,
   EnsembleClusterKind,
+  EnsembleDiffTruncationDto,
   EnsembleFindingCategory,
   EnsembleFindingDto,
   EnsembleFindingSeverity,
@@ -1361,11 +1362,29 @@ function decodeEnsembleProviderOutcome(
   };
 }
 
+function decodeEnsembleDiffTruncation(
+  value: unknown,
+  label: string,
+): EnsembleDiffTruncationDto {
+  const obj = asRecord(value, label);
+  return {
+    truncated: reqBoolean(obj, "truncated", label),
+    included_bytes: reqNumber(obj, "included_bytes", label),
+    total_bytes: reqNumber(obj, "total_bytes", label),
+    omitted_file_count: reqNumber(obj, "omitted_file_count", label),
+    omitted_files:
+      obj.omitted_files === undefined || obj.omitted_files === null
+        ? []
+        : reqArray(obj.omitted_files, `${label}.omitted_files`, decodeStringItem),
+  };
+}
+
 function decodeEnsembleRunResult(
   value: unknown,
   label: string,
 ): EnsembleRunResultDto {
   const obj = asRecord(value, label);
+  const diffTruncationRaw = obj.diff_truncation;
   return {
     run_id: reqString(obj, "run_id", label),
     item_id: reqString(obj, "item_id", label),
@@ -1382,6 +1401,13 @@ function decodeEnsembleRunResult(
     single_provider_count: reqNumber(obj, "single_provider_count", label),
     low_signal_noise_count: reqNumber(obj, "low_signal_noise_count", label),
     raw_finding_count: reqNumber(obj, "raw_finding_count", label),
+    diff_truncation:
+      diffTruncationRaw === undefined || diffTruncationRaw === null
+        ? undefined
+        : decodeEnsembleDiffTruncation(
+            diffTruncationRaw,
+            `${label}.diff_truncation`,
+          ),
   };
 }
 

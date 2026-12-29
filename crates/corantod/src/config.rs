@@ -59,12 +59,18 @@ impl EnsembleProviderRegistry {
         worktree_root: PathBuf,
         worktree_leases: coranto_worktree::ActiveWorktreeLeases,
         sandbox_config: coranto_sandbox::SandboxConfig,
+        generic_acp_bin: Option<PathBuf>,
+        mcp_bridge: Option<coranto_mcp::McpBridgeConfig>,
+        ensemble_mcp: Arc<crate::ensemble_acp::EnsembleMcpRegistry>,
     ) -> Self {
         Self::from_providers(crate::ensemble_acp::default_acp_ensemble_providers(
             db,
             worktree_root,
             worktree_leases,
             sandbox_config,
+            generic_acp_bin,
+            mcp_bridge,
+            ensemble_mcp,
         ))
     }
 }
@@ -121,6 +127,8 @@ pub struct DaemonConfig {
     pub gh_bin: PathBuf,
     /// Injectable `git` binary path for read-only context expansion and range-diff.
     pub git_bin: PathBuf,
+    /// Optional executable path or binary name for the `generic_acp` provider adapter.
+    pub generic_acp_bin: Option<PathBuf>,
     /// Per-command timeout for read-only sync CLI invocations.
     pub cli_timeout: Duration,
     /// Optional GitHub logins treated as the local user so synced PRs default to `Authored`.
@@ -177,6 +185,7 @@ impl std::fmt::Debug for DaemonConfig {
             .field("b4_bin", &self.b4_bin)
             .field("gh_bin", &self.gh_bin)
             .field("git_bin", &self.git_bin)
+            .field("generic_acp_bin", &self.generic_acp_bin)
             .field("cli_timeout", &self.cli_timeout)
             .field("github_logins", &self.github_logins)
             .field("mail_addresses", &self.mail_addresses)
@@ -215,6 +224,7 @@ impl Clone for DaemonConfig {
             b4_bin: self.b4_bin.clone(),
             gh_bin: self.gh_bin.clone(),
             git_bin: self.git_bin.clone(),
+            generic_acp_bin: self.generic_acp_bin.clone(),
             cli_timeout: self.cli_timeout,
             github_logins: self.github_logins.clone(),
             mail_addresses: self.mail_addresses.clone(),
@@ -247,6 +257,7 @@ impl Default for DaemonConfig {
             b4_bin: PathBuf::from("b4"),
             gh_bin: PathBuf::from("gh"),
             git_bin: PathBuf::from("git"),
+            generic_acp_bin: None,
             cli_timeout: DEFAULT_CLI_TIMEOUT,
             github_logins: Vec::new(),
             mail_addresses: Vec::new(),

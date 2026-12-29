@@ -5,33 +5,259 @@ use std::time::Duration;
 
 use coranto_acp::{
     default_drivers, find_executable_in_path, AcpClient, AcpClientConfig, AcpError,
-    GenericAcpDriver, LiveExecutionGate, PermissionHandler, PermissionMode, PermissionPolicyHook,
-    PermissionRequest, ProviderDriver, ProviderLaunchRequest, SandboxBackend as AcpSandboxBackend,
-    SandboxProof, SandboxWrapper, SandboxedCommand, SessionNewParams, SessionPromptParams,
-    WorktreeIsolation,
+    GenericAcpDriver, LiveExecutionGate, McpEnvVar, McpServerSpec, PermissionHandler,
+    PermissionMode, PermissionPolicyHook, PermissionRequest, ProviderDriver, ProviderLaunchRequest,
+    SandboxBackend as AcpSandboxBackend, SandboxProof, SandboxWrapper, SandboxedCommand,
+    SessionNewParams, SessionPromptParams, WorktreeIsolation,
 };
 use coranto_core::{
-    AcpPermissionDecision, AcpSessionEvent, EnsembleStance, ProviderKind, SandboxBackendKind,
-    WorktreeStatus,
+    AcpPermissionDecision, AcpSessionEvent, AgentProviderChoice, EnsembleStance, ProviderKind,
+    SandboxBackendKind, WorktreeStatus,
 };
 use coranto_db::Database;
 use coranto_ensemble::{
-    validate_raw_finding, BoxFuture, EnsembleProvider, EnsembleProviderError,
-    EnsembleReviewRequest, RawEnsembleFinding,
+    prepare_bounded_ensemble_diff, validate_raw_finding, BoxFuture, EnsembleProvider,
+    EnsembleProviderError, EnsembleReviewRequest, RawEnsembleFinding, MAX_DIFF_PROMPT_BYTES,
 };
 use coranto_guardrail::{
     decode_acp_raw_input, resolve_acp_command_fields, AuditActor, AuditRecorder,
     GuardrailViolation, WorktreePolicy,
+};
+use coranto_mcp::{
+    McpBridgeConfig, McpEnsembleFinding, McpEnsembleScope, McpError, McpSessionBinding,
 };
 use coranto_sandbox::{
     probe_sandbox_cached, PreparedSandbox, SandboxConfig, SandboxProbe, SandboxSpec,
 };
 use coranto_worktree::ActiveWorktreeLeases;
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tempfile::TempDir;
 
+use crate::session::{constant_time_eq, generate_random_hex_token};
+
 const DEFAULT_ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(240);
-const MAX_DIFF_PROMPT_CHARS: usize = 64_000;
+/// Maximum number of structured findings buffered via MCP for a single ensemble provider run.
+pub const MAX_ENSEMBLE_MCP_FINDINGS_PER_PROVIDER: usize = 512;
+
+struct EnsembleMcpEntry {
+    token: String,
+    active: bool,
+    binding: McpSessionBinding,
+    findings: Vec<RawEnsembleFinding>,
+}
+
+/// Thread-safe registry managing short-lived, per-`(run_id, provider)` bearer
+/// tokens and collected structured findings for live Ensemble MCP sessions.
+///
+/// Findings are strictly scoped to one active `(run_id, provider)` session so
+/// they never mutate individual-agent `audit_log` suggestion state, and tokens
+/// are revoked deterministically on completion, timeout, failure, or cancellation.
+#[derive(Default)]
+pub struct EnsembleMcpRegistry {
+    sessions: Mutex<HashMap<String, EnsembleMcpEntry>>,
+}
+
+impl EnsembleMcpRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a new scoped MCP session for `(run_id, provider_kind)` and
+    /// returns `(bearer_token, raII_guard)`.
+    pub fn register_session(
+        self: &Arc<Self>,
+        run_id: &str,
+        item_id: &str,
+        revision: &str,
+        provider_kind: ProviderKind,
+        worktree_path: PathBuf,
+    ) -> Result<(String, EnsembleMcpSessionGuard), EnsembleProviderError> {
+        let token = generate_random_hex_token().map_err(|err| {
+            EnsembleProviderError::ExecutionFailed(format!(
+                "failed to generate ensemble MCP session token: {err}"
+            ))
+        })?;
+        let key = format!("{run_id}:{}", provider_kind.as_str());
+        let session_id = format!("ensmcp-{run_id}-{}", provider_kind.as_str());
+        let binding = McpSessionBinding {
+            session_id,
+            item_id: item_id.to_owned(),
+            revision: revision.to_owned(),
+            provider: AgentProviderChoice::Ensemble,
+            worktree_path: Some(worktree_path),
+            ensemble_scope: Some(McpEnsembleScope {
+                run_id: run_id.to_owned(),
+                provider: provider_kind.as_str().to_owned(),
+            }),
+        };
+
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            key.clone(),
+            EnsembleMcpEntry {
+                token: token.clone(),
+                active: true,
+                binding,
+                findings: Vec::new(),
+            },
+        );
+        Ok((
+            token,
+            EnsembleMcpSessionGuard {
+                registry: Arc::clone(self),
+                key,
+                disarmed: false,
+            },
+        ))
+    }
+
+    /// Constant-time lookup verifying a bearer token against active ensemble sessions.
+    pub fn verify_session_token(&self, bearer_token: &str) -> Result<McpSessionBinding, McpError> {
+        if bearer_token.trim().is_empty() {
+            return Err(McpError::Unauthorized);
+        }
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in guard.values() {
+            if entry.active && constant_time_eq(entry.token.as_bytes(), bearer_token.as_bytes()) {
+                return Ok(entry.binding.clone());
+            }
+        }
+        Err(McpError::Unauthorized)
+    }
+
+    /// Records a validated MCP ensemble finding for its active `(run_id, provider)`.
+    pub fn record_finding(&self, finding: &McpEnsembleFinding) -> Result<(), McpError> {
+        let key = format!("{}:{}", finding.run_id, finding.provider);
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = guard.get_mut(&key) else {
+            return Err(McpError::Unauthorized);
+        };
+        if !entry.active {
+            return Err(McpError::Unauthorized);
+        }
+        if entry.binding.item_id != finding.item_id {
+            return Err(McpError::ItemMismatch {
+                expected: entry.binding.item_id.clone(),
+                actual: finding.item_id.clone(),
+            });
+        }
+        if entry.binding.revision != finding.revision {
+            return Err(McpError::RevisionMismatch {
+                expected: entry.binding.revision.clone(),
+                actual: finding.revision.clone(),
+            });
+        }
+        if entry.findings.len() >= MAX_ENSEMBLE_MCP_FINDINGS_PER_PROVIDER {
+            return Err(McpError::InvalidArgument {
+                field: "findings",
+                reason: format!(
+                    "ensemble finding limit ({MAX_ENSEMBLE_MCP_FINDINGS_PER_PROVIDER}) exceeded for provider `{}`",
+                    finding.provider
+                ),
+            });
+        }
+
+        let raw = RawEnsembleFinding {
+            id: finding.id.clone(),
+            provider: finding.provider.clone(),
+            file_path: finding.file_path.clone(),
+            hunk_index: finding.hunk_index,
+            start_line: finding.start_line,
+            end_line: finding.end_line,
+            category: finding.category.clone(),
+            severity: finding.severity.clone(),
+            stance: finding.stance,
+            title: finding.title.clone(),
+            rationale: finding.rationale.clone(),
+            evidence_snippet: finding.evidence_snippet.clone(),
+            evidence_symbol: finding.evidence_symbol.clone(),
+            suggested_patch: finding.suggested_patch.clone(),
+        };
+        validate_raw_finding(&raw).map_err(|err| McpError::InvalidArgument {
+            field: "finding",
+            reason: err.to_string(),
+        })?;
+        entry.findings.push(raw);
+        Ok(())
+    }
+}
+
+/// RAII guard revoking an ensemble provider's MCP bearer token and clearing
+/// buffered findings whenever the session exits (completion, error, timeout, or cancel).
+pub struct EnsembleMcpSessionGuard {
+    registry: Arc<EnsembleMcpRegistry>,
+    key: String,
+    disarmed: bool,
+}
+
+impl EnsembleMcpSessionGuard {
+    /// Revokes the token and returns all findings collected during this session.
+    pub fn finish(mut self) -> Vec<RawEnsembleFinding> {
+        self.disarmed = true;
+        let mut guard = self
+            .registry
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .remove(&self.key)
+            .map(|entry| entry.findings)
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for EnsembleMcpSessionGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut guard = self
+            .registry
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut entry) = guard.remove(&self.key) {
+            entry.active = false;
+            entry.token.clear();
+        }
+    }
+}
+
+fn resolve_provider_executable(executable: &str, path_env: &OsStr) -> Option<PathBuf> {
+    if executable.trim().is_empty() {
+        return None;
+    }
+    let path = Path::new(executable);
+    if path.is_absolute() {
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        return Some(path.to_path_buf());
+    }
+    find_executable_in_path(executable, path_env)
+}
 
 /// Read-only permission policy attached to every live Ensemble ACP review.
 ///
@@ -794,6 +1020,8 @@ pub struct AcpEnsembleProvider {
     worktree_leases: ActiveWorktreeLeases,
     sandbox_config: SandboxConfig,
     client_config: AcpClientConfig,
+    mcp_bridge: Option<McpBridgeConfig>,
+    ensemble_mcp: Option<Arc<EnsembleMcpRegistry>>,
 }
 
 impl AcpEnsembleProvider {
@@ -815,7 +1043,19 @@ impl AcpEnsembleProvider {
             worktree_leases,
             sandbox_config,
             client_config,
+            mcp_bridge: None,
+            ensemble_mcp: None,
         }
+    }
+
+    pub fn with_mcp_bridge(
+        mut self,
+        mcp_bridge: Option<McpBridgeConfig>,
+        ensemble_mcp: Arc<EnsembleMcpRegistry>,
+    ) -> Self {
+        self.mcp_bridge = mcp_bridge;
+        self.ensemble_mcp = Some(ensemble_mcp);
+        self
     }
 
     pub fn with_client_config(mut self, client_config: AcpClientConfig) -> Self {
@@ -832,6 +1072,14 @@ impl AcpEnsembleProvider {
         &self,
         request: &EnsembleReviewRequest,
     ) -> Result<Vec<RawEnsembleFinding>, EnsembleProviderError> {
+        if self.driver.kind() == ProviderKind::GenericAcp
+            && self.driver.executable().trim().is_empty()
+        {
+            return Err(EnsembleProviderError::Unavailable(
+                "generic_acp executable is not configured; set --generic-acp-bin <path> or CORANTO_GENERIC_ACP_BIN".to_owned(),
+            ));
+        }
+
         let wt_record = self
             .db
             .get_worktree_by_item(&request.item_id)
@@ -914,12 +1162,19 @@ impl AcpEnsembleProvider {
         }
 
         let path_env = std::env::var_os("PATH").unwrap_or_default();
-        let resolved_bin = find_executable_in_path(self.driver.executable(), &path_env)
+        let resolved_bin = resolve_provider_executable(self.driver.executable(), &path_env)
             .ok_or_else(|| {
-                EnsembleProviderError::Unavailable(format!(
-                    "provider executable `{}` is not installed on PATH",
-                    self.driver.executable()
-                ))
+                if self.driver.kind() == ProviderKind::GenericAcp {
+                    EnsembleProviderError::Unavailable(format!(
+                        "configured generic_acp executable `{}` was not found or is not executable; check --generic-acp-bin or CORANTO_GENERIC_ACP_BIN",
+                        self.driver.executable()
+                    ))
+                } else {
+                    EnsembleProviderError::Unavailable(format!(
+                        "provider executable `{}` is not installed on PATH",
+                        self.driver.executable()
+                    ))
+                }
             })?;
         let sandbox_wrapper = Arc::new(
             CorantoSandboxWrapper::try_new_async(
@@ -963,11 +1218,36 @@ impl AcpEnsembleProvider {
         // owner of both the prepared sandbox (RO mask file) and its temp dir.
         drop(sandbox_wrapper);
 
-        let session_result = execute_review_session(
+        let (mcp_servers, mcp_guard) = match (&self.mcp_bridge, &self.ensemble_mcp) {
+            (Some(cfg), Some(registry)) => {
+                let (token, guard) = registry.register_session(
+                    &request.run_id,
+                    &request.item_id,
+                    &request.revision,
+                    self.driver.kind(),
+                    wt_isolation.worktree_path().to_path_buf(),
+                )?;
+                let spec = McpServerSpec {
+                    name: "coranto".to_owned(),
+                    command: cfg.command.clone(),
+                    args: cfg.args.clone(),
+                    env: vec![
+                        McpEnvVar::new("CORANTO_MCP_URL", cfg.mcp_url.clone()),
+                        McpEnvVar::new("CORANTO_MCP_TOKEN", token),
+                    ],
+                };
+                (vec![spec], Some(guard))
+            }
+            _ => (Vec::new(), None),
+        };
+
+        let session_result = execute_review_session_with_mcp(
             &mut client,
             self.driver.kind(),
             wt_isolation.worktree_path(),
             request,
+            mcp_servers,
+            mcp_guard,
         )
         .await;
         client.shutdown().await;
@@ -995,11 +1275,22 @@ pub fn default_acp_ensemble_providers(
     worktree_root: PathBuf,
     worktree_leases: ActiveWorktreeLeases,
     sandbox_config: SandboxConfig,
+    generic_acp_bin: Option<PathBuf>,
+    mcp_bridge: Option<McpBridgeConfig>,
+    ensemble_mcp: Arc<EnsembleMcpRegistry>,
 ) -> Vec<Arc<dyn EnsembleProvider>> {
-    build_default_acp_providers(db, worktree_root, worktree_leases, sandbox_config)
-        .into_iter()
-        .map(|provider| provider as Arc<dyn EnsembleProvider>)
-        .collect()
+    build_default_acp_providers(
+        db,
+        worktree_root,
+        worktree_leases,
+        sandbox_config,
+        generic_acp_bin,
+        mcp_bridge,
+        ensemble_mcp,
+    )
+    .into_iter()
+    .map(|provider| provider as Arc<dyn EnsembleProvider>)
+    .collect()
 }
 
 pub(crate) fn build_default_acp_providers(
@@ -1007,30 +1298,42 @@ pub(crate) fn build_default_acp_providers(
     worktree_root: PathBuf,
     worktree_leases: ActiveWorktreeLeases,
     sandbox_config: SandboxConfig,
+    generic_acp_bin: Option<PathBuf>,
+    mcp_bridge: Option<McpBridgeConfig>,
+    ensemble_mcp: Arc<EnsembleMcpRegistry>,
 ) -> Vec<Arc<AcpEnsembleProvider>> {
     let mut providers: Vec<Arc<AcpEnsembleProvider>> = default_drivers()
         .into_iter()
         .map(|driver| {
-            Arc::new(AcpEnsembleProvider::new(
-                driver,
-                db.clone(),
-                worktree_root.clone(),
-                worktree_leases.clone(),
-                sandbox_config.clone(),
-            ))
+            Arc::new(
+                AcpEnsembleProvider::new(
+                    driver,
+                    db.clone(),
+                    worktree_root.clone(),
+                    worktree_leases.clone(),
+                    sandbox_config.clone(),
+                )
+                .with_mcp_bridge(mcp_bridge.clone(), Arc::clone(&ensemble_mcp)),
+            )
         })
         .collect();
 
-    // Also register `generic_acp` so all four `ProviderKind` values offered by
-    // the daemon API have a registered adapter (failing closed if uninstalled).
-    let generic_driver = Arc::new(GenericAcpDriver::new("Generic ACP", "acp-agent"));
-    providers.push(Arc::new(AcpEnsembleProvider::new(
-        generic_driver,
-        db,
-        worktree_root,
-        worktree_leases,
-        sandbox_config,
-    )));
+    // Register `generic_acp` without hardcoding a phantom binary name; when
+    // unconfigured, `run_live` fails closed with actionable configuration guidance.
+    let generic_executable = generic_acp_bin
+        .map(|p| p.to_string_lossy().trim().to_owned())
+        .unwrap_or_default();
+    let generic_driver = Arc::new(GenericAcpDriver::new("Generic ACP", generic_executable));
+    providers.push(Arc::new(
+        AcpEnsembleProvider::new(
+            generic_driver,
+            db,
+            worktree_root,
+            worktree_leases,
+            sandbox_config,
+        )
+        .with_mcp_bridge(mcp_bridge, ensemble_mcp),
+    ));
     providers
 }
 
@@ -1043,6 +1346,23 @@ pub async fn execute_review_session(
     cwd: &Path,
     request: &EnsembleReviewRequest,
 ) -> Result<Vec<RawEnsembleFinding>, EnsembleProviderError> {
+    execute_review_session_with_mcp(client, provider_kind, cwd, request, Vec::new(), None).await
+}
+
+/// Runs a single Ensemble review session with optional Coranto MCP stdio bridge
+/// mounting. If the provider emits validated findings through MCP
+/// (`emit_ensemble_finding`), those findings are returned directly even when the
+/// final response text contains explanatory prose; otherwise falls back to
+/// structured JSON extraction from the response text.
+pub async fn execute_review_session_with_mcp(
+    client: &mut AcpClient,
+    provider_kind: ProviderKind,
+    cwd: &Path,
+    request: &EnsembleReviewRequest,
+    mcp_servers: Vec<McpServerSpec>,
+    mcp_guard: Option<EnsembleMcpSessionGuard>,
+) -> Result<Vec<RawEnsembleFinding>, EnsembleProviderError> {
+    let has_mcp = !mcp_servers.is_empty();
     let mut event_rx = client.take_event_receiver();
     let collector = tokio::spawn(async move {
         let mut text = String::new();
@@ -1071,7 +1391,7 @@ pub async fn execute_review_session(
     let session = client
         .session_new(SessionNewParams {
             cwd: cwd.display().to_string(),
-            mcp_servers: Vec::new(),
+            mcp_servers,
             model: None,
         })
         .await
@@ -1079,7 +1399,7 @@ pub async fn execute_review_session(
             EnsembleProviderError::ExecutionFailed(format!("session/new failed: {err}"))
         })?;
 
-    let prompt = build_review_prompt(request);
+    let prompt = build_review_prompt_with_mcp(request, has_mcp);
     client
         .session_prompt(SessionPromptParams::text(session.session_id, prompt))
         .await
@@ -1089,30 +1409,48 @@ pub async fn execute_review_session(
 
     client.shutdown().await;
     let collected = collector.await.unwrap_or_default();
+
+    let mcp_findings = mcp_guard
+        .map(EnsembleMcpSessionGuard::finish)
+        .unwrap_or_default();
+    if !mcp_findings.is_empty() {
+        return Ok(mcp_findings);
+    }
+
     parse_findings_from_response(provider_kind.as_str(), &collected)
 }
 
 pub fn build_review_prompt(request: &EnsembleReviewRequest) -> String {
-    let truncated_diff = if request.diff_text.len() > MAX_DIFF_PROMPT_CHARS {
-        let mut end = MAX_DIFF_PROMPT_CHARS;
-        while end > 0 && !request.diff_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &request.diff_text[..end]
+    build_review_prompt_with_mcp(request, false)
+}
+
+pub fn build_review_prompt_with_mcp(request: &EnsembleReviewRequest, mcp_enabled: bool) -> String {
+    let bounded = prepare_bounded_ensemble_diff(&request.diff_text, MAX_DIFF_PROMPT_BYTES);
+    let disclosure_block = bounded
+        .prompt_disclosure()
+        .map(|d| format!("{d}\n\n"))
+        .unwrap_or_default();
+    let mcp_note = if mcp_enabled {
+        "Prefer calling the Coranto MCP tool `emit_ensemble_finding` for each structured finding \
+         (setting `item_id`, `revision`, `provider`, `file_path`, `hunk_index`, `start_line`, `end_line`, \
+         `category`, `severity`, `stance`, `title`, `rationale`, and optional evidence fields). \
+         If you do not call `emit_ensemble_finding`, respond with a JSON object:\n"
     } else {
-        request.diff_text.as_str()
+        "Respond ONLY with a JSON object of the form:\n"
     };
 
     format!(
         "Perform a strict read-only code review of item `{item_id}` revision `{revision}`.\n\
 Do not modify files, do not run git commit/push/send-email, and do not write Signed-off-by or Tested-by.\n\
-Respond ONLY with a JSON object of the form:\n\
+{disclosure_block}\
+{mcp_note}\
 {{\"findings\":[{{\"id\":\"f-1\",\"file_path\":\"path/to/file.c\",\"hunk_index\":0,\"start_line\":1,\"end_line\":1,\"category\":\"correctness\",\"severity\":\"high\",\"stance\":\"defect\",\"title\":\"short title\",\"rationale\":\"grounded explanation\",\"evidence_snippet\":null,\"evidence_symbol\":null,\"suggested_patch\":null}}]}}\n\
 Allowed `stance` values: `defect`, `intentional`, `safe`, `needs_human_verification`, `style_suggestion`.\n\
 If there are no findings, respond with {{\"findings\":[]}}.\n\n\
-Diff:\n```diff\n{truncated_diff}\n```",
+Diff:\n```diff\n{included_diff}\n```",
         item_id = request.item_id,
         revision = request.revision,
+        included_diff = bounded.included_diff,
     )
 }
 
@@ -1160,14 +1498,15 @@ fn default_stance() -> EnsembleStance {
     EnsembleStance::Defect
 }
 
-/// Parses structured JSON findings emitted by an ACP provider (tolerating an
-/// optional Markdown code fence around the JSON payload).
+/// Parses structured JSON findings emitted by an ACP provider.
+///
+/// Accepts raw JSON, a Markdown code fence anywhere inside explanatory prose,
+/// or a balanced JSON object/array embedded alongside prose.
 pub fn parse_findings_from_response(
     provider_name: &str,
     raw_text: &str,
 ) -> Result<Vec<RawEnsembleFinding>, EnsembleProviderError> {
-    let json_slice = extract_json_payload(raw_text);
-    let parsed: StructuredFindingsEnvelope = serde_json::from_str(json_slice).map_err(|err| {
+    let parsed = extract_findings_envelope(raw_text).map_err(|err| {
         EnsembleProviderError::InvalidOutput(format!(
             "provider `{provider_name}` returned non-JSON findings output: {err}"
         ))
@@ -1202,19 +1541,96 @@ pub fn parse_findings_from_response(
     Ok(validated)
 }
 
-fn extract_json_payload(raw: &str) -> &str {
+fn extract_findings_envelope(raw: &str) -> Result<StructuredFindingsEnvelope, serde_json::Error> {
     let trimmed = raw.trim();
-    if let Some(after_fence) = trimmed.strip_prefix("```") {
-        let content = after_fence
-            .strip_prefix("json")
-            .or_else(|| after_fence.strip_prefix("JSON"))
-            .unwrap_or(after_fence);
-        if let Some(idx) = content.rfind("```") {
-            return content[..idx].trim();
-        }
-        return content.trim();
+    // 1. Direct parse for pure JSON payloads.
+    if let Ok(parsed) = serde_json::from_str::<StructuredFindingsEnvelope>(trimmed) {
+        return Ok(parsed);
     }
-    trimmed
+
+    // 2. Scan Markdown fenced code blocks anywhere in the response (preferring last valid).
+    let mut last_fenced: Option<StructuredFindingsEnvelope> = None;
+    let mut search = trimmed;
+    while let Some(open_idx) = search.find("```") {
+        let after_open = &search[open_idx + 3..];
+        let Some(nl_idx) = after_open.find('\n') else {
+            break;
+        };
+        let lang = after_open[..nl_idx].trim();
+        let body_start = &after_open[nl_idx + 1..];
+        let Some(close_idx) = body_start.find("```") else {
+            break;
+        };
+        if lang.is_empty() || lang.eq_ignore_ascii_case("json") {
+            let block = body_start[..close_idx].trim();
+            if let Ok(parsed) = serde_json::from_str::<StructuredFindingsEnvelope>(block) {
+                last_fenced = Some(parsed);
+            }
+        }
+        search = &body_start[close_idx + 3..];
+    }
+    if let Some(parsed) = last_fenced {
+        return Ok(parsed);
+    }
+
+    // 3. Scan balanced JSON object/array slices embedded inside explanatory prose.
+    let mut last_embedded: Option<StructuredFindingsEnvelope> = None;
+    for candidate in scan_balanced_json_slices(trimmed) {
+        if let Ok(parsed) = serde_json::from_str::<StructuredFindingsEnvelope>(candidate) {
+            last_embedded = Some(parsed);
+        }
+    }
+    if let Some(parsed) = last_embedded {
+        return Ok(parsed);
+    }
+
+    serde_json::from_str::<StructuredFindingsEnvelope>(trimmed)
+}
+
+fn scan_balanced_json_slices(input: &str) -> Vec<&str> {
+    let mut slices = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let open = bytes[i];
+        if open != b'{' && open != b'[' {
+            i += 1;
+            continue;
+        }
+        let close = if open == b'{' { b'}' } else { b']' };
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut j = i;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else if b == b'"' {
+                in_string = true;
+            } else if b == open {
+                depth += 1;
+            } else if b == close {
+                depth -= 1;
+                if depth == 0 {
+                    slices.push(&input[i..=j]);
+                    i = j + 1;
+                    break;
+                }
+            }
+            j += 1;
+        }
+        if depth != 0 {
+            i += 1;
+        }
+    }
+    slices
 }
 
 #[cfg(test)]
@@ -1963,5 +2379,171 @@ mod tests {
             1,
             "bwrap probe must run exactly once across try_new_async, wrap, and repeated wrappers"
         );
+    }
+
+    #[tokio::test]
+    async fn execute_review_session_prefers_mcp_findings_over_prose_response() {
+        let registry = Arc::new(EnsembleMcpRegistry::new());
+        let (_token, guard) = registry
+            .register_session(
+                "ens-mcp-1",
+                "item-1",
+                "v2",
+                ProviderKind::GenericAcp,
+                PathBuf::from("/tmp/wt"),
+            )
+            .expect("register session");
+
+        registry
+            .record_finding(&McpEnsembleFinding {
+                run_id: "ens-mcp-1".to_owned(),
+                item_id: "item-1".to_owned(),
+                revision: "v2".to_owned(),
+                id: "f-mcp-1".to_owned(),
+                provider: "generic_acp".to_owned(),
+                file_path: "src/lib.rs".to_owned(),
+                hunk_index: 0,
+                start_line: 12,
+                end_line: 14,
+                category: "correctness".to_owned(),
+                severity: "high".to_owned(),
+                stance: EnsembleStance::Defect,
+                title: "MCP finding".to_owned(),
+                rationale: "Found via structured Coranto MCP tool call.".to_owned(),
+                evidence_snippet: Some("unwrap()".to_owned()),
+                evidence_symbol: None,
+                suggested_patch: None,
+            })
+            .expect("record mcp finding");
+
+        let transport =
+            MockAcpTransport::new("sess-ens-mcp").with_steps(vec![MockPromptStep::TextChunk {
+                text: "I reviewed the diff and emitted all findings through MCP.".to_owned(),
+                is_thought: false,
+            }]);
+        let (mut client, _handle) = AcpClient::from_mock(
+            transport,
+            Arc::new(ReadOnlyReviewPermissionHandler::new("/tmp/wt")),
+            AcpClientConfig::default(),
+        );
+        let req = EnsembleReviewRequest {
+            run_id: "ens-mcp-1".to_owned(),
+            item_id: "item-1".to_owned(),
+            revision: "v2".to_owned(),
+            diff_text: "+ x.unwrap();\n".to_owned(),
+        };
+        let findings = execute_review_session_with_mcp(
+            &mut client,
+            ProviderKind::GenericAcp,
+            Path::new("/tmp/wt"),
+            &req,
+            vec![McpServerSpec {
+                name: "coranto".to_owned(),
+                command: "coranto-mcp-stdio".to_owned(),
+                args: Vec::new(),
+                env: Vec::new(),
+            }],
+            Some(guard),
+        )
+        .await
+        .expect("mcp findings returned despite prose final message");
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "f-mcp-1");
+        assert_eq!(findings[0].provider, "generic_acp");
+    }
+
+    #[test]
+    fn parse_findings_from_response_extracts_json_from_prose() {
+        let fenced_in_prose = "Here is my analysis.\n\n```json\n{\"findings\":[{\"id\":\"f-1\",\"file_path\":\"src/a.rs\",\"start_line\":3,\"title\":\"Bug\",\"rationale\":\"Null deref\"}]}\n```\n\nHope that helps!";
+        let parsed = parse_findings_from_response("codex", fenced_in_prose)
+            .expect("extract fenced json from prose");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].file_path, "src/a.rs");
+
+        let bare_in_prose = "Summary: {\"findings\":[{\"id\":\"f-2\",\"file_path\":\"src/b.rs\",\"start_line\":9,\"title\":\"Race\",\"rationale\":\"Missing lock {here}\"}]} done.";
+        let parsed_bare = parse_findings_from_response("omp", bare_in_prose)
+            .expect("extract bare json object from prose");
+        assert_eq!(parsed_bare.len(), 1);
+        assert_eq!(parsed_bare[0].file_path, "src/b.rs");
+    }
+
+    #[test]
+    fn build_review_prompt_discloses_partial_diff_and_omitted_files() {
+        let diff = format!(
+            "diff --git a/first.c b/first.c\n@@ -1,1 +1,1 @@\n+{}\n\
+             diff --git a/omitted.c b/omitted.c\n@@ -1,1 +1,1 @@\n+{}\n",
+            "x".repeat(MAX_DIFF_PROMPT_BYTES / 2),
+            "y".repeat(MAX_DIFF_PROMPT_BYTES),
+        );
+        let req = EnsembleReviewRequest {
+            run_id: "ens-p".to_owned(),
+            item_id: "item-p".to_owned(),
+            revision: "v1".to_owned(),
+            diff_text: diff,
+        };
+        let prompt = build_review_prompt(&req);
+        assert!(prompt.contains("WARNING: PARTIAL DIFF"));
+        assert!(prompt.contains("omitted.c"));
+        assert!(prompt.contains("Do NOT claim full-diff coverage"));
+    }
+
+    #[tokio::test]
+    async fn generic_acp_unconfigured_fails_closed_with_actionable_guidance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("gen.db"))
+            .await
+            .expect("open db");
+        let providers = build_default_acp_providers(
+            db.clone(),
+            dir.path().join("wt"),
+            ActiveWorktreeLeases::new(),
+            SandboxConfig::default(),
+            None,
+            None,
+            Arc::new(EnsembleMcpRegistry::new()),
+        );
+        let generic = providers
+            .iter()
+            .find(|p| p.name() == "generic_acp")
+            .expect("generic_acp registered");
+        assert!(
+            generic.driver.executable().is_empty(),
+            "must not hardcode phantom binary `acp-agent`"
+        );
+        let err = generic
+            .run_live(&EnsembleReviewRequest {
+                run_id: "ens-gen".to_owned(),
+                item_id: "item-1".to_owned(),
+                revision: "v1".to_owned(),
+                diff_text: String::new(),
+            })
+            .await
+            .expect_err("unconfigured generic_acp must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("--generic-acp-bin"), "msg: {msg}");
+        assert!(msg.contains("CORANTO_GENERIC_ACP_BIN"), "msg: {msg}");
+        db.close().await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_provider_executable_supports_absolute_path_and_rejects_relative() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("custom-acp");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write bin");
+        let mut perms = std::fs::metadata(&bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).expect("chmod");
+
+        assert_eq!(
+            resolve_provider_executable(&bin.display().to_string(), OsStr::new("")),
+            Some(bin)
+        );
+        assert!(resolve_provider_executable("./custom-acp", OsStr::new("")).is_none());
+        assert!(resolve_provider_executable("../custom-acp", OsStr::new("")).is_none());
+        assert!(resolve_provider_executable("", OsStr::new("")).is_none());
     }
 }

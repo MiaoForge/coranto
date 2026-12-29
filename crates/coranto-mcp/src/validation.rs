@@ -9,7 +9,7 @@ pub const MAILING_LIST_WRAP_COLS: usize = 72;
 ///
 /// Rejects control chars/whitespace/empty values, forbids spoofing `"human"` or
 /// another provider on single-provider sessions, and restricts `Ensemble` sessions
-/// strictly to canonical known providers (`codex`, `omp`, `agy`).
+/// strictly to canonical known providers (`codex`, `omp`, `agy`, `generic_acp`).
 pub fn validate_provider_for_binding(
     raw: &str,
     bound: AgentProviderChoice,
@@ -24,7 +24,7 @@ pub fn validate_provider_for_binding(
         AgentProviderChoice::Codex => raw == "codex",
         AgentProviderChoice::Omp => raw == "omp",
         AgentProviderChoice::Agy => raw == "agy",
-        AgentProviderChoice::Ensemble => matches!(raw, "codex" | "omp" | "agy"),
+        AgentProviderChoice::Ensemble => matches!(raw, "codex" | "omp" | "agy" | "generic_acp"),
     };
     if !allowed {
         return Err(McpError::InvalidArgument {
