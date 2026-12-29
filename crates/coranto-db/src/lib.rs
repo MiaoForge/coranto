@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,10 +70,10 @@ impl Database {
     }
 
     async fn open_internal(path: &Path, enforce_parent_0700: bool) -> Result<Self, DbError> {
-        prepare_parent_dir(path, enforce_parent_0700)?;
+        let resolved_path = prepare_parent_dir(path, enforce_parent_0700)?;
 
         let options = SqliteConnectOptions::new()
-            .filename(path)
+            .filename(&resolved_path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
@@ -448,102 +449,206 @@ impl Database {
 
 /// Tightens an existing private directory to mode `0700` on Unix after verifying
 /// it is not a symlink and is owned by the current effective user.
+///
+/// Upstream symlink ancestors (such as macOS `/tmp -> /private/tmp`,
+/// `/var -> /private/var`, or Linux `/home -> /var/home`) are canonicalized,
+/// while a symlink at `dir` itself is always rejected.
 pub fn ensure_private_dir_owned(dir: &Path) -> Result<(), DbError> {
-    reject_symlink_ancestors(dir)?;
-    if let Ok(meta) = fs::symlink_metadata(dir) {
+    let _ = ensure_dir_inner(dir, true)?;
+    Ok(())
+}
+
+fn ensure_dir_inner(dir: &Path, enforce_0700: bool) -> Result<PathBuf, DbError> {
+    let (base, missing) = split_existing_parent(dir, enforce_0700)?;
+    let existed = missing.is_empty();
+    let mut current = base;
+
+    for segment in missing {
+        current.push(segment);
+        fs::create_dir(&current)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&current, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    if enforce_0700 || !existed {
+        let meta = fs::symlink_metadata(&current)?;
         if meta.file_type().is_symlink() {
             return Err(DbError::InvalidConfig(format!(
                 "refusing to use symlink database directory `{}`",
-                dir.display()
+                current.display()
             )));
         }
         if !meta.is_dir() {
             return Err(DbError::InvalidConfig(format!(
                 "database directory path `{}` is not a directory",
-                dir.display()
+                current.display()
             )));
         }
-    } else {
-        fs::create_dir_all(dir)?;
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-        let meta = fs::symlink_metadata(dir)?;
-        // SAFETY: `geteuid` has no preconditions and cannot fail.
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
-            return Err(DbError::InvalidConfig(format!(
-                "refusing to use database directory `{}` owned by uid {} (expected {})",
-                dir.display(),
-                meta.uid(),
-                euid
-            )));
-        }
-        if meta.permissions().mode() & 0o077 != 0 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    Ok(())
-}
-
-fn prepare_parent_dir(path: &Path, enforce_parent_0700: bool) -> Result<(), DbError> {
-    reject_symlink_ancestors(path)?;
-
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    if enforce_parent_0700 {
-        return ensure_private_dir_owned(parent);
-    }
-
-    if fs::symlink_metadata(parent).is_ok() {
-        return Ok(());
-    }
-
-    // Create only missing directory components and set 0700 on newly created dirs
-    // without altering permissions on pre-existing shared directories like `/tmp`.
-    let mut missing = Vec::new();
-    let mut cursor = parent;
-    while !cursor.as_os_str().is_empty() && fs::symlink_metadata(cursor).is_err() {
-        missing.push(cursor.to_path_buf());
-        match cursor.parent() {
-            Some(p) => cursor = p,
-            None => break,
-        }
-    }
-    for dir in missing.into_iter().rev() {
-        fs::create_dir(&dir)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        if enforce_0700 {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            // SAFETY: `geteuid` has no preconditions and cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            if meta.uid() != euid {
+                return Err(DbError::InvalidConfig(format!(
+                    "refusing to use database directory `{}` owned by uid {} (expected {})",
+                    current.display(),
+                    meta.uid(),
+                    euid
+                )));
+            }
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o700))?;
+            }
         }
     }
-    Ok(())
+
+    Ok(current)
 }
 
-fn reject_symlink_ancestors(path: &Path) -> Result<(), DbError> {
-    for ancestor in path.ancestors() {
-        if ancestor.as_os_str().is_empty() || ancestor == Path::new("/") {
+fn prepare_parent_dir(path: &Path, enforce_parent_0700: bool) -> Result<PathBuf, DbError> {
+    let Some(file_name) = path.file_name() else {
+        return Err(DbError::InvalidConfig(format!(
+            "database path `{}` must reference a file",
+            path.display()
+        )));
+    };
+
+    let resolved_path = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => {
+            let resolved_parent = ensure_dir_inner(parent, enforce_parent_0700)?;
+            resolved_parent.join(file_name)
+        }
+        None => path.to_path_buf(),
+    };
+
+    reject_symlink_db_files(&resolved_path)?;
+    Ok(resolved_path)
+}
+
+/// Standard OS-level compatibility symlinks (macOS `/tmp -> /private/tmp`,
+/// `/var -> /private/var`, Linux FHS `/var/run`, `/var/lock`) that may appear
+/// as the direct parent of an explicit `--db-path` when `0700` ownership is
+/// not being enforced on that shared directory.
+fn is_os_compat_symlink_dir(dir: &Path) -> bool {
+    matches!(
+        dir.to_str(),
+        Some("/tmp" | "/var" | "/var/run" | "/var/lock")
+    )
+}
+
+/// Resolves upstream symlinks (e.g. macOS `/tmp -> /private/tmp`,
+/// `/var -> /private/var`, Linux `/home -> /var/home`, or a symlinked home
+/// directory) while strictly rejecting a symlink at the Coranto-owned target
+/// directory `dir` itself.
+fn split_existing_parent(
+    dir: &Path,
+    enforce_0700: bool,
+) -> Result<(PathBuf, Vec<OsString>), DbError> {
+    // `components().as_path()` strips trailing separators so `symlink_metadata`
+    // does not dereference a trailing `/` on a symlinked directory.
+    let dir = dir.components().as_path();
+
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() && (enforce_0700 || !is_os_compat_symlink_dir(dir)) {
+                return Err(DbError::InvalidConfig(format!(
+                    "refusing to use symlink database directory `{}`",
+                    dir.display()
+                )));
+            }
+            if !meta.file_type().is_symlink() && !meta.is_dir() {
+                return Err(DbError::InvalidConfig(format!(
+                    "database directory path `{}` is not a directory",
+                    dir.display()
+                )));
+            }
+            let canonical = fs::canonicalize(dir).map_err(|err| {
+                DbError::InvalidConfig(format!(
+                    "failed to resolve database directory `{}`: {err}",
+                    dir.display()
+                ))
+            })?;
+            if !canonical.is_dir() {
+                return Err(DbError::InvalidConfig(format!(
+                    "database directory path `{}` is not a directory",
+                    dir.display()
+                )));
+            }
+            return Ok((canonical, Vec::new()));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(DbError::Io(err)),
+    }
+
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    while let Some(name) = cursor.file_name() {
+        let Some(next_parent) = cursor.parent() else {
             break;
+        };
+        missing.push(name.to_os_string());
+        if next_parent.as_os_str().is_empty() {
+            let cwd = std::env::current_dir()?;
+            missing.reverse();
+            return Ok((cwd, missing));
         }
-        // Tolerate standard Linux FHS compatibility symlinks while rejecting
-        // user-created symlinks anywhere along the database path.
-        if ancestor == Path::new("/var/run") || ancestor == Path::new("/var/lock") {
-            continue;
+        match fs::symlink_metadata(next_parent) {
+            Ok(meta) => {
+                if !meta.file_type().is_symlink() && !meta.is_dir() {
+                    return Err(DbError::InvalidConfig(format!(
+                        "database ancestor path `{}` is not a directory",
+                        next_parent.display()
+                    )));
+                }
+                let canonical = fs::canonicalize(next_parent).map_err(|err| {
+                    DbError::InvalidConfig(format!(
+                        "failed to resolve database ancestor `{}`: {err}",
+                        next_parent.display()
+                    ))
+                })?;
+                if !canonical.is_dir() {
+                    return Err(DbError::InvalidConfig(format!(
+                        "resolved database ancestor `{}` is not a directory",
+                        canonical.display()
+                    )));
+                }
+                missing.reverse();
+                return Ok((canonical, missing));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cursor = next_parent;
+            }
+            Err(err) => return Err(DbError::Io(err)),
         }
-        match fs::symlink_metadata(ancestor) {
+    }
+
+    Err(DbError::InvalidConfig(format!(
+        "cannot resolve parent directory for `{}`",
+        dir.display()
+    )))
+}
+
+fn reject_symlink_db_files(db_path: &Path) -> Result<(), DbError> {
+    let mut candidates = vec![db_path.to_path_buf()];
+    if let Some(file_name) = db_path.file_name() {
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = file_name.to_os_string();
+            sidecar.push(suffix);
+            candidates.push(db_path.with_file_name(sidecar));
+        }
+    }
+
+    for candidate in candidates {
+        match fs::symlink_metadata(&candidate) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(DbError::InvalidConfig(format!(
-                    "refusing to use symlink path component `{}` for database `{}`",
-                    ancestor.display(),
-                    path.display()
+                    "refusing to use symlink database file `{}`",
+                    candidate.display()
                 )));
             }
             Ok(_) => {}

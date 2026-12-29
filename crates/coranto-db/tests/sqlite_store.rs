@@ -91,15 +91,111 @@ async fn opens_with_wal_foreign_keys_and_private_parent_dir() {
             .expect_err("symlink db path must be refused");
         assert!(matches!(err, DbError::InvalidConfig(_)));
 
-        // Multi-level symlink ancestor must be rejected.
-        let real_ancestor = dir.path().join("real-ancestor");
-        std::fs::create_dir_all(&real_ancestor).expect("real ancestor");
-        let symlink_ancestor = dir.path().join("link-ancestor");
-        std::os::unix::fs::symlink(&real_ancestor, &symlink_ancestor).expect("link ancestor");
-        let nested_under_symlink = symlink_ancestor.join("nested").join("coranto.db");
-        let err = Database::open(&nested_under_symlink)
+        // Direct symlinked database parent directory must be refused.
+        let real_parent = dir.path().join("real-parent");
+        std::fs::create_dir_all(&real_parent).expect("real parent");
+        let symlink_parent = dir.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &symlink_parent).expect("link parent");
+        let err = Database::open(&symlink_parent.join("coranto.db"))
             .await
-            .expect_err("symlink ancestor must be refused");
+            .expect_err("symlink direct parent must be refused");
+        assert!(matches!(err, DbError::InvalidConfig(_)));
+        let err = Database::open_private(&symlink_parent.join("coranto.db"))
+            .await
+            .expect_err("open_private must refuse symlink direct parent");
+        assert!(matches!(err, DbError::InvalidConfig(_)));
+
+        // Symlinked WAL/SHM sidecar files must be refused.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar_dir = dir.path().join(format!("sidecar{suffix}"));
+            std::fs::create_dir_all(&sidecar_dir).expect("sidecar dir");
+            let sidecar_db = sidecar_dir.join("coranto.db");
+            let target = dir.path().join(format!("target{suffix}"));
+            std::fs::write(&target, b"").expect("write target");
+            std::os::unix::fs::symlink(&target, sidecar_dir.join(format!("coranto.db{suffix}")))
+                .expect("symlink sidecar");
+            let err = Database::open(&sidecar_db)
+                .await
+                .expect_err("symlink sidecar must be refused");
+            assert!(
+                matches!(err, DbError::InvalidConfig(_)),
+                "expected InvalidConfig for {suffix} symlink, got {err:?}"
+            );
+        }
+
+        // Upstream OS/home symlink ancestors (e.g. macOS `/tmp -> /private/tmp`
+        // or Linux `/home -> /var/home`) must be allowed for both open and open_private.
+        let real_home = dir.path().join("var-home").join("user");
+        std::fs::create_dir_all(&real_home).expect("real home");
+        let symlink_home = dir.path().join("home-link");
+        std::os::unix::fs::symlink(&real_home, &symlink_home).expect("symlink home");
+
+        let nested_under_symlink = symlink_home.join("state").join("coranto.db");
+        let db = Database::open(&nested_under_symlink)
+            .await
+            .expect("open must allow upstream symlink ancestor");
+        assert_eq!(db.journal_mode().await.expect("journal_mode"), "wal");
+        assert_eq!(
+            std::fs::metadata(real_home.join("state"))
+                .expect("state meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        db.close().await;
+
+        let private_under_symlink = symlink_home.join(".coranto").join("coranto.db");
+        let db = Database::open_private(&private_under_symlink)
+            .await
+            .expect("open_private must allow upstream symlink ancestor");
+        assert_eq!(
+            std::fs::metadata(real_home.join(".coranto"))
+                .expect("private meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        db.close().await;
+
+        // Re-opening when Coranto's dir already exists with 0755 under a symlinked
+        // home must still tighten permissions to 0700.
+        std::fs::set_permissions(
+            real_home.join(".coranto"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod 0755");
+        let db = Database::open_private(&private_under_symlink)
+            .await
+            .expect("reopen open_private under symlink home");
+        assert_eq!(
+            std::fs::metadata(real_home.join(".coranto"))
+                .expect("tightened private meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        db.close().await;
+
+        // A symlinked `.coranto` inside a symlinked home must still be rejected.
+        let evil_dir = dir.path().join("evil-dir");
+        std::fs::create_dir_all(&evil_dir).expect("evil dir");
+        std::os::unix::fs::symlink(&evil_dir, real_home.join(".coranto-link"))
+            .expect("symlink .coranto-link");
+        let err = Database::open_private(&symlink_home.join(".coranto-link").join("coranto.db"))
+            .await
+            .expect_err("symlinked state dir under symlink home must be refused");
+        assert!(matches!(err, DbError::InvalidConfig(_)));
+
+        // Dangling upstream symlink ancestor must be rejected.
+        let dangling_home = dir.path().join("dangling-home");
+        std::os::unix::fs::symlink(dir.path().join("does-not-exist"), &dangling_home)
+            .expect("dangling symlink");
+        let err = Database::open(&dangling_home.join(".coranto").join("coranto.db"))
+            .await
+            .expect_err("dangling upstream symlink must be refused");
         assert!(matches!(err, DbError::InvalidConfig(_)));
 
         // Default private directory with pre-existing 0755 permissions must be tightened to 0700.
