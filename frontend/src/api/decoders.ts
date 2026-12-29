@@ -514,6 +514,7 @@ export function decodeItemDetailResponse(value: unknown): ItemDetailResponse {
   const checklistRaw = obj.author_checklist;
   return {
     item: decodeInboxItemSummary(obj.item, "ItemDetailResponse.item"),
+    pr_author_login: optString(obj, "pr_author_login", "ItemDetailResponse"),
     pr_body_markdown: optString(obj, "pr_body_markdown", "ItemDetailResponse"),
     base_ref: optString(obj, "base_ref", "ItemDetailResponse"),
     base_sha: optString(obj, "base_sha", "ItemDetailResponse"),
@@ -544,6 +545,8 @@ function decodeDiscussionMessage(
 ): DiscussionMessageDto {
   const obj = asRecord(value, label);
   return {
+    review_id: optString(obj,"review_id",label),
+    diff_hunk: optString(obj,"diff_hunk",label),
     id: reqString(obj, "id", label),
     message_id: optString(obj, "message_id", label),
     parent_id: optString(obj, "parent_id", label),

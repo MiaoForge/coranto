@@ -155,6 +155,10 @@ pub struct FetchedReviewThread {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedReviewComment {
+    pub review_url: Option<String>,
+    pub comment_url: Option<String>,
+    pub review_id: Option<String>,
+    pub diff_hunk: Option<String>,
     pub id: String,
     pub reply_to_id: Option<String>,
     pub author_login: String,

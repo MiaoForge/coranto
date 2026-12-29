@@ -1796,6 +1796,8 @@ async fn ingests_top_level_reviews_outdated_anchors_and_skips_null_nodes() {
                     "nodes": [
                       {
                         "id": "PRRC_live",
+                        "url": "https://github.com/org/repo/pull/77#discussion_r123",
+                        "pullRequestReview": {"id":"PRR_live","url":"https://github.com/org/repo/pull/77#pullrequestreview-42"},
                         "body": "Live anchor comment",
                         "createdAt": "2026-12-28T01:42:00Z",
                         "updatedAt": "2026-12-28T01:42:00Z",
@@ -1899,6 +1901,14 @@ async fn ingests_top_level_reviews_outdated_anchors_and_skips_null_nodes() {
         "must not mix originalStartLine with live line"
     );
     assert_eq!(live_thread.line, Some(10));
+    assert_eq!(
+        live_thread.comments[0].comment_url.as_deref(),
+        Some("https://github.com/org/repo/pull/77#discussion_r123")
+    );
+    assert_eq!(
+        live_thread.comments[0].review_url.as_deref(),
+        Some("https://github.com/org/repo/pull/77#pullrequestreview-42")
+    );
 
     let sum = GithubIngestor::ingest_pull_request(
         &db,

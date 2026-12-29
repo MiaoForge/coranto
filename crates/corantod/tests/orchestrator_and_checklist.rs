@@ -198,6 +198,29 @@ async fn build_author_checklist_works_directly_without_http_for_pr_and_mail() {
     )
     .await
     .expect("c-self");
+    // Connector status post must be excluded.
+    upsert_pr_comment_tx(
+        &mut tx,
+        &PrCommentRecord {
+            id: "c-status".to_owned(),
+            item_id: pr_item.id.clone(),
+            external_comment_id: "ec-status".to_owned(),
+            author_login: "chatgpt-codex-connector".to_owned(),
+            thread_id: None,
+            in_reply_to_id: None,
+            file_path: None,
+            diff_side: None,
+            start_line: None,
+            end_line: None,
+            body_markdown: "<!-- codex-pull-request-review-summary --> Running".to_owned(),
+            is_resolved: false,
+            is_outdated: false,
+            created_at: 31,
+            updated_at: 31,
+        },
+    )
+    .await
+    .expect("c-status");
     // Unresolved reviewer comment must be included.
     upsert_pr_comment_tx(
         &mut tx,
