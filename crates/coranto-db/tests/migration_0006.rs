@@ -361,3 +361,206 @@ async fn forward_migration_0001_to_0006_preserves_state_and_enforces_build_const
     assert!(db2.list_repositories().await.expect("repos").len() == 1);
     db2.close().await;
 }
+
+#[tokio::test]
+async fn list_passing_verification_runs_filters_strictly_by_item_revision_status_and_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&dir.path().join("verify.db"))
+        .await
+        .expect("open db");
+
+    let mut tx = db.begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-1".to_owned(),
+            slug: "org/repo".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            display_name: "Repo".to_owned(),
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+    )
+    .await
+    .expect("repo");
+    for item_id in ["item-1", "item-2"] {
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: item_id.to_owned(),
+                repo_id: "repo-1".to_owned(),
+                protocol: ProtocolKind::MailingList,
+                external_id: format!("ext-{item_id}"),
+                title: item_id.to_owned(),
+                role: ItemRole::ToReview,
+                author_name: "Alice".to_owned(),
+                author_email: Some("alice@example.org".to_owned()),
+                latest_revision: "v2".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+        )
+        .await
+        .expect("item");
+    }
+
+    let base_run = |id: &str,
+                    item_id: &str,
+                    revision: &str,
+                    status: VerificationRunStatus,
+                    source: VerificationSource,
+                    mutated: bool,
+                    digest: &str,
+                    started_at: i64| VerificationRunRecord {
+        id: id.to_owned(),
+        item_id: item_id.to_owned(),
+        repo_id: "repo-1".to_owned(),
+        recipe_id: None,
+        recipe_name: "build".to_owned(),
+        worktree_id: None,
+        worktree_path: "/tmp/wt".to_owned(),
+        revision: revision.to_owned(),
+        git_head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+        worktree_tree_digest: digest.to_owned(),
+        post_tree_digest: Some(digest.to_owned()),
+        worktree_mutated_during_run: mutated,
+        status,
+        source,
+        started_at,
+        completed_at: Some(started_at + 1),
+        summary_text: "ok".to_owned(),
+        failure_attribution: None,
+    };
+
+    for run in [
+        base_run(
+            "run-pass-old",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-1",
+            10,
+        ),
+        base_run(
+            "run-pass-new",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-2",
+            20,
+        ),
+        base_run(
+            "run-failed",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Failed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-3",
+            30,
+        ),
+        base_run(
+            "run-running",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Running,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-4",
+            40,
+        ),
+        base_run(
+            "run-cancelled",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Cancelled,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-5",
+            50,
+        ),
+        base_run(
+            "run-error",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Error,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-6",
+            60,
+        ),
+        base_run(
+            "run-agent",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::AgentMcpNote,
+            false,
+            "dig-7",
+            70,
+        ),
+        base_run(
+            "run-mutated",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            true,
+            "dig-8",
+            80,
+        ),
+        base_run(
+            "run-empty-digest",
+            "item-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "",
+            90,
+        ),
+        base_run(
+            "run-wrong-rev",
+            "item-1",
+            "v1",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-9",
+            100,
+        ),
+        base_run(
+            "run-wrong-item",
+            "item-2",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+            "dig-10",
+            110,
+        ),
+    ] {
+        insert_verification_run_tx(&mut tx, &run)
+            .await
+            .expect("insert run");
+    }
+    tx.commit().await.expect("commit");
+
+    let matches = db
+        .list_passing_verification_runs_for_item_and_revision("item-1", "v2")
+        .await
+        .expect("query passing runs");
+    let ids: Vec<&str> = matches.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["run-pass-new", "run-pass-old"]);
+
+    db.close().await;
+}

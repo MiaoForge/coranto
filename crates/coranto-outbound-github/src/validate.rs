@@ -1,12 +1,13 @@
 use coranto_core::{
-    GithubDiffSide, GithubInlineCommentDto, GithubReviewDecision, OutboundPayloadDto,
+    has_header_control_chars, is_valid_commit_sha_40, GithubDiffSide, GithubInlineCommentDto,
+    GithubReviewDecision, OutboundPayloadDto,
 };
 use coranto_github::GithubRepoSlug;
 use serde::Serialize;
 
 use crate::error::GithubOutboundError;
 
-pub const COMMIT_SHA_HEX_LEN: usize = 40;
+pub use coranto_core::COMMIT_SHA_HEX_LEN;
 
 /// Validated fields extracted from an [`OutboundPayloadDto::GithubPrReview`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +52,7 @@ pub struct GithubReviewApiComment {
 /// Strictly validates a 40-character hexadecimal Git commit SHA and returns its
 /// lowercase canonical form.
 pub fn validate_commit_sha_40(raw: &str) -> Result<String, GithubOutboundError> {
-    if raw.len() != COMMIT_SHA_HEX_LEN || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_valid_commit_sha_40(raw) {
         return Err(GithubOutboundError::InvalidInput(
             "head_sha must be a 40-character hexadecimal commit SHA".to_owned(),
         ));
@@ -77,20 +78,13 @@ pub fn validate_github_review_input(
         return Err(GithubOutboundError::WrongActionKind);
     };
 
-    if item_id.trim().is_empty()
-        || item_id
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b < 0x20 || b == 0x7f)
-    {
+    if item_id.trim().is_empty() || has_header_control_chars(item_id) {
         return Err(GithubOutboundError::InvalidInput(
             "item_id must be non-empty without control characters".to_owned(),
         ));
     }
 
-    if repo_slug
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
-    {
+    if repo_slug.bytes().any(|b| b.is_ascii_whitespace()) || has_header_control_chars(repo_slug) {
         return Err(GithubOutboundError::InvalidInput(
             "repo_slug must not contain whitespace or control characters".to_owned(),
         ));
@@ -196,11 +190,7 @@ const fn diff_side_str(side: GithubDiffSide) -> &'static str {
 }
 
 fn validate_safe_repo_path(idx: usize, path: &str) -> Result<(), GithubOutboundError> {
-    if path.trim().is_empty()
-        || path
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b < 0x20 || b == 0x7f)
-    {
+    if path.trim().is_empty() || has_header_control_chars(path) {
         return Err(GithubOutboundError::InvalidInput(format!(
             "inline_comments[{idx}].file_path must be non-empty without control characters"
         )));

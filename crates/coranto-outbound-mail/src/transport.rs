@@ -228,15 +228,7 @@ pub fn build_b4_output_spec(
 }
 
 fn ensure_safe_cli_recipient(field: &str, addr: &str) -> Result<(), OutboundMailError> {
-    if addr.is_empty()
-        || addr.starts_with('-')
-        || addr
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b < 0x20 || b == 0x7f)
-        || addr
-            .chars()
-            .any(|c| matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
-    {
+    if addr.is_empty() || addr.starts_with('-') || coranto_core::has_header_control_chars(addr) {
         return Err(OutboundMailError::FlagInjection {
             field: field.to_owned(),
             reason: "recipient rejected before building transport CLI args".to_owned(),

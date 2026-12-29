@@ -17,6 +17,7 @@ use coranto_core::{
 use coranto_db::inbox::get_inbox_item_summary_tx;
 use coranto_db::store::{append_audit_log_tx, get_draft_tx, upsert_draft_tx};
 use coranto_db::{DbError, DraftKind, DraftRecord, MailMessageRecord, NewAuditLogEntry};
+use coranto_guardrail::redact_json_secrets;
 use serde_json::json;
 
 use crate::error::HttpError;
@@ -153,12 +154,13 @@ async fn audit_author_block(state: &AppState, item_id: &str, err: &AuthorError) 
         _ => return,
     };
 
-    let payload = json!({
+    let mut payload = json!({
         "kind": reason_kind,
         "item_id": item_id,
         "outcome": "blocked",
         "detail": detail,
     });
+    redact_json_secrets(&mut payload);
     if let Ok(mut tx) = state.db.begin_immediate().await {
         let _ = append_audit_log_tx(
             &mut tx,
@@ -368,7 +370,7 @@ pub async fn author_iterate_handler(
         )),
     };
 
-    let ai_payload = json!({
+    let mut ai_payload = json!({
         "kind": "author_iteration_ai_suggestion",
         "item_id": item.id,
         "protocol": item.protocol,
@@ -379,7 +381,8 @@ pub async fn author_iterate_handler(
         "changelog_text": output.changelog_text,
         "never_pushed_or_sent": true,
     });
-    let run_payload = json!({
+    redact_json_secrets(&mut ai_payload);
+    let mut run_payload = json!({
         "kind": "author_iteration_draft_prefill",
         "draft_id": draft_id,
         "item_id": item.id,
@@ -388,6 +391,7 @@ pub async fn author_iterate_handler(
         "outcome": "succeeded",
         "never_pushed_or_sent": true,
     });
+    redact_json_secrets(&mut run_payload);
 
     // Non-destructive draft merge inside a single SQLite transaction.
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
@@ -592,7 +596,7 @@ pub async fn b4_trailers_update_handler(
     .unwrap_or(u32::MAX);
 
     let now = now_i64();
-    let audit_payload = json!({
+    let mut audit_payload = json!({
         "kind": "b4_trailers_update",
         "item_id": item.id,
         "worktree_path": collection.worktree_path.display().to_string(),
@@ -603,6 +607,7 @@ pub async fn b4_trailers_update_handler(
         "local_verified_count": local_verified_count,
         "human_manual_count": human_manual_count,
     });
+    redact_json_secrets(&mut audit_payload);
 
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let audit_id = append_audit_log_tx(

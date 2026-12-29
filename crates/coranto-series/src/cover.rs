@@ -1,4 +1,6 @@
-use coranto_core::{CoverLetterDraftDto, PreSendIssueDto, PreSendIssueSeverity};
+use coranto_core::{
+    has_header_control_chars, CoverLetterDraftDto, PreSendIssueDto, PreSendIssueSeverity,
+};
 
 use crate::error::SeriesError;
 use crate::path::validate_git_ref_strict;
@@ -8,13 +10,7 @@ pub const COVER_LETTER_WRAP_COLS: usize = 72;
 /// Rejects header-injection control bytes (`\r`, `\n`, `\0`, C0, DEL) and
 /// Unicode line separators (`U+0085`, `U+2028`, `U+2029`) in a single-line header.
 pub fn validate_single_line_header(field: &str, value: &str) -> Result<(), SeriesError> {
-    if value
-        .bytes()
-        .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b < 0x20 || b == 0x7f)
-        || value
-            .chars()
-            .any(|c| matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
-    {
+    if has_header_control_chars(value) {
         return Err(SeriesError::HeaderInjection {
             source_name: field.to_owned(),
             reason: "contains CRLF, NUL, control characters, or Unicode line separators".to_owned(),

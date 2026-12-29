@@ -330,6 +330,7 @@ fn redact_argv_elements(items: &mut [Value]) {
                             | "set-cookie"
                             | "x-api-key"
                             | "x-auth-token"
+                            | "x-coranto-csrf"
                             | "token"
                     ) {
                         *hdr = format!("{name}: {REDACTED}");
@@ -430,6 +431,7 @@ fn is_sensitive_key(key: &str) -> bool {
 
 fn redact_string_secrets(input: &str) -> String {
     let mut out = redact_pem_blocks(input);
+    out = redact_inline_header_secrets(&out);
     for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-"] {
         out = redact_after_token_boundary_prefix(&out, prefix);
     }
@@ -440,6 +442,73 @@ fn redact_string_secrets(input: &str) -> String {
     out = redact_cli_flag_secrets(&out);
     out = redact_url_userinfo(&out);
     out
+}
+
+/// Redacts sensitive HTTP header values embedded inside log lines or error
+/// strings (for example `Authorization: ...` or `X-Coranto-Csrf: ...`).
+fn redact_inline_header_secrets(input: &str) -> String {
+    const HEADERS: &[&str] = &[
+        "proxy-authorization:",
+        "authorization:",
+        "x-coranto-csrf:",
+        "x-api-key:",
+        "x-auth-token:",
+        "set-cookie:",
+        "cookie:",
+    ];
+    let mut result = String::with_capacity(input.len());
+    let mut remaining = input;
+    while !remaining.is_empty() {
+        let lower = remaining.to_ascii_lowercase();
+        let mut earliest: Option<(usize, &str)> = None;
+        for hdr in HEADERS {
+            let mut search_from = 0usize;
+            while let Some(rel) = lower[search_from..].find(hdr) {
+                let pos = search_from + rel;
+                let prev_ok = if pos == 0 {
+                    true
+                } else {
+                    remaining[..pos]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                };
+                if prev_ok {
+                    if earliest.is_none_or(|(best_pos, best_hdr)| {
+                        pos < best_pos || (pos == best_pos && hdr.len() > best_hdr.len())
+                    }) {
+                        earliest = Some((pos, hdr));
+                    }
+                    break;
+                }
+                search_from = pos + hdr.len();
+            }
+        }
+        let Some((pos, hdr)) = earliest else {
+            break;
+        };
+        let after_colon_idx = pos + hdr.len();
+        let after_colon = &remaining[after_colon_idx..];
+        let ws_len = after_colon
+            .bytes()
+            .take_while(|b| matches!(*b, b' ' | b'\t'))
+            .count();
+        let val_start = &after_colon[ws_len..];
+        let val_len = val_start
+            .find(['\r', '\n', '"', '\''])
+            .unwrap_or(val_start.len());
+        let val_trimmed = val_start[..val_len].trim_end();
+        result.push_str(&remaining[..after_colon_idx + ws_len]);
+        if !val_trimmed.is_empty() {
+            result.push_str(REDACTED);
+            result.push_str(&val_start[val_trimmed.len()..val_len]);
+        } else {
+            result.push_str(&val_start[..val_len]);
+        }
+        remaining = &val_start[val_len..];
+    }
+    result.push_str(remaining);
+    result
 }
 
 /// Redacts PEM-encoded private key blocks completely between BEGIN and END markers.
@@ -495,9 +564,7 @@ fn redact_after_token_boundary_prefix(input: &str, prefix: &str) -> String {
         }
         result.push_str(&remaining[..pos + prefix.len()]);
         let after = &remaining[pos + prefix.len()..];
-        let token_len = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']'))
-            .unwrap_or(after.len());
+        let token_len = find_unquoted_secret_end(after, false);
         if token_len > 0 {
             result.push_str(REDACTED);
         }
@@ -535,11 +602,7 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
 
         if prev_ok && ws_len > 0 {
             let value_start = &after[ws_len..];
-            let token_len = value_start
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']')
-                })
-                .unwrap_or(value_start.len());
+            let token_len = find_unquoted_secret_end(value_start, false);
             if token_len > 0 {
                 result.push_str(&remaining[..after_pos + ws_len]);
                 result.push_str(REDACTED);
@@ -552,6 +615,21 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
     }
     result.push_str(remaining);
     result
+}
+
+/// Finds the end byte offset of an unquoted secret value without splitting
+/// the closing bracket of an already-emitted `[REDACTED]` marker.
+fn find_unquoted_secret_end(body: &str, stop_on_shell_ops: bool) -> usize {
+    body.char_indices()
+        .find_map(|(idx, ch)| {
+            let delimiter = ch.is_whitespace()
+                || matches!(ch, ',' | ';' | ')')
+                || (!stop_on_shell_ops && matches!(ch, '"' | '\''))
+                || (stop_on_shell_ops && matches!(ch, '&' | '|'))
+                || (ch == ']' && !body[..=idx].ends_with(REDACTED));
+            delimiter.then_some(idx)
+        })
+        .unwrap_or(body.len())
 }
 
 /// Redacts inline `KEY=VALUE` credential assignments embedded inside logs or command strings.
@@ -568,6 +646,8 @@ fn redact_inline_kv_secrets(input: &str) -> String {
         "SECRET_KEY",
         "PASSPHRASE",
         "GPG_PASSPHRASE",
+        "X_CORANTO_CSRF",
+        "CSRF_TOKEN",
         "PASSWORD",
         "TOKEN",
         "SECRET",
@@ -601,15 +681,7 @@ fn redact_inline_kv_secrets(input: &str) -> String {
             } else {
                 // Earlier passes may have replaced a token suffix. Its
                 // closing bracket belongs to the marker, not the surrounding text.
-                val_body
-                    .char_indices()
-                    .find_map(|(idx, ch)| {
-                        let delimiter = ch.is_whitespace()
-                            || matches!(ch, ',' | ';' | ')' | '&' | '|')
-                            || (ch == ']' && !val_body[..=idx].ends_with(REDACTED));
-                        delimiter.then_some(idx)
-                    })
-                    .unwrap_or(val_body.len())
+                find_unquoted_secret_end(val_body, true)
             };
             result.push_str(&remaining[..eq_pos + 1]);
             result.push_str(quote_prefix);
@@ -690,8 +762,7 @@ fn redact_cli_flag_secrets(input: &str) -> String {
             let val_len = if !q.is_empty() {
                 body.find(q).unwrap_or(body.len())
             } else {
-                body.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
-                    .unwrap_or(body.len())
+                find_unquoted_secret_end(body, false)
             };
             result.push_str(q);
             if val_len > 0 {
@@ -725,8 +796,7 @@ fn redact_cli_flag_secrets(input: &str) -> String {
                 let val_len = if !q.is_empty() {
                     body.find(q).unwrap_or(body.len())
                 } else {
-                    body.find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']'))
-                        .unwrap_or(body.len())
+                    find_unquoted_secret_end(body, false)
                 };
                 result.push_str(&remaining[..after_flag_idx + ws_len]);
                 result.push_str(q);

@@ -2,7 +2,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use coranto_core::{MailTrailer, OutboundActionKind, OutboundPayloadDto};
+use coranto_core::{
+    has_header_control_chars, split_optional_cover_subject, MailTrailer, OutboundActionKind,
+    OutboundPayloadDto,
+};
 use tempfile::TempDir;
 
 use crate::error::OutboundMailError;
@@ -954,13 +957,6 @@ fn validate_trailer_values(trailers: &[MailTrailer]) -> Result<(), OutboundMailE
     Ok(())
 }
 
-fn has_header_control_chars(value: &str) -> bool {
-    value.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || value
-            .chars()
-            .any(|c| matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
-}
-
 fn extract_addr_spec(trimmed: &str) -> &str {
     if let (Some(start), Some(end)) = (trimmed.find('<'), trimmed.rfind('>')) {
         if start < end {
@@ -989,21 +985,6 @@ fn make_message_id(delivery_id: &str, sequence_index: u32) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
     format!("<{safe_id}.{sequence_index}@{DEFAULT_MESSAGE_ID_DOMAIN}>")
-}
-
-fn split_optional_cover_subject(cover: &str) -> Option<(&str, &str)> {
-    let normalized_first_line = if let Some((first, rest)) = cover.split_once('\n') {
-        (first.trim_end_matches('\r'), rest)
-    } else {
-        (cover.trim_end_matches('\r'), "")
-    };
-    let subject = normalized_first_line.0.strip_prefix("Subject:")?;
-    let body = normalized_first_line
-        .1
-        .strip_prefix("\r\n")
-        .or_else(|| normalized_first_line.1.strip_prefix('\n'))
-        .unwrap_or(normalized_first_line.1);
-    Some((subject.trim(), body))
 }
 
 fn ensure_rfc5322_line_len(line: &str, header_name: &str) -> Result<(), OutboundMailError> {

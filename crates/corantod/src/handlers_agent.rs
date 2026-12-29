@@ -17,6 +17,7 @@ use coranto_core::{
 };
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::{Database, ItemRecord, NewAuditLogEntry};
+use coranto_guardrail::redact_json_secrets;
 use coranto_mcp::{
     translate_draft, AgentRunObserver, McpError, McpEventSink, StartAgentSessionInput,
 };
@@ -83,6 +84,12 @@ impl SqliteMcpEventSink {
     }
 }
 
+fn serialize_redacted_json<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    let mut json = serde_json::to_value(value)?;
+    redact_json_secrets(&mut json);
+    serde_json::to_string(&json)
+}
+
 impl McpEventSink for SqliteMcpEventSink {
     fn on_review_comment<'a>(
         &'a self,
@@ -90,7 +97,7 @@ impl McpEventSink for SqliteMcpEventSink {
     ) -> Pin<Box<dyn Future<Output = Result<(), McpError>> + Send + 'a>> {
         Box::pin(async move {
             let actor = canonical_agent_actor(&comment.provider)?;
-            let payload_json = serde_json::to_string(comment)?;
+            let payload_json = serialize_redacted_json(comment)?;
             let mut tx = self
                 .db
                 .begin_immediate()
@@ -131,7 +138,7 @@ impl McpEventSink for SqliteMcpEventSink {
             persisted.source = AGENT_BUILD_NOTE_SOURCE.to_owned();
             persisted.tested_by_eligible = false;
 
-            let payload_json = serde_json::to_string(&persisted)?;
+            let payload_json = serialize_redacted_json(&persisted)?;
             let mut tx = self
                 .db
                 .begin_immediate()
@@ -601,7 +608,7 @@ pub async fn update_agent_suggestion_decision_handler(
         status,
         note: req.note,
     };
-    let payload_json = serde_json::to_string(&decision_record)
+    let payload_json = serialize_redacted_json(&decision_record)
         .map_err(|err| HttpError::internal("json_error", err.to_string()))?;
 
     let mut tx = state

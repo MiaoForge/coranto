@@ -72,6 +72,7 @@ pub use mcp::{
     UpdateAgentSuggestionResponse, AGENT_BUILD_NOTE_SOURCE,
 };
 pub use outbound::{
+    has_header_control_chars, is_valid_commit_sha_40, split_optional_cover_subject,
     FakeSendRequest, FakeSendResponse, GithubDiffSide, GithubHeadFreshnessDto,
     GithubInlineCommentDto, GithubReviewDecision, GithubReviewSubmissionDto,
     GithubReviewSubmissionStatus, IssueApprovalTokenRequest, IssueApprovalTokenResponse,
@@ -80,6 +81,7 @@ pub use outbound::{
     OutboundPayloadDto, PreSendCheckRequest, PreSendCheckResponse, PreSendIssueDto,
     PreSendIssueSeverity, PreSendValidationOptionsDto, SendOutboundMailRequest,
     SendOutboundMailResponse, SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse,
+    COMMIT_SHA_HEX_LEN,
 };
 pub use reply::{
     DeleteReplyDraftResponse, DraftDryRunRequest, DraftDryRunResponse, DraftInlineCommentDto,

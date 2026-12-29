@@ -1133,3 +1133,148 @@ fn normalize_finding_rejects_gate2_trailers_and_invalid_file_paths() {
     .expect("valid finding accepted");
     assert_eq!(ok.file_path, "src/ok.rs");
 }
+
+#[tokio::test]
+async fn ensemble_audit_redacts_secrets_in_summary_votes_and_decisions() {
+    let dir = TempDir::new().expect("tempdir");
+    let db = Database::open(&dir.path().join("ensemble-redact.db"))
+        .await
+        .expect("open db");
+    let mut tx_seed = db.begin().await.expect("seed tx");
+    upsert_repository_tx(
+        &mut tx_seed,
+        &RepositoryRecord {
+            id: "repo-1".to_owned(),
+            slug: "org/repo".to_owned(),
+            display_name: "Repo".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    )
+    .await
+    .expect("repo");
+    upsert_item_tx(
+        &mut tx_seed,
+        &ItemRecord {
+            id: "item-1".to_owned(),
+            repo_id: "repo-1".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:1".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Test".to_owned(),
+            author_name: "Alice".to_owned(),
+            author_email: None,
+            latest_revision: "v1".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    )
+    .await
+    .expect("item");
+    tx_seed.commit().await.expect("seed commit");
+
+    let mut result = coranto_core::EnsembleRunResultDto {
+        run_id: "ens-redact-1".to_owned(),
+        item_id: "item-1".to_owned(),
+        revision: "v1".to_owned(),
+        partial_degradation: true,
+        provider_outcomes: vec![coranto_core::EnsembleProviderOutcomeDto {
+            provider: "codex".to_owned(),
+            status: EnsembleProviderStatus::Failed,
+            duration_ms: 12,
+            finding_count: 0,
+            error: Some(
+                "failed with ghp_ensSecret111 github_pat_ensPat222 https://user:ensPass333@host/repo SMTP_PASSWORD=ensSmtp444 X-Coranto-Csrf: ensCsrf555 Authorization: Bearer ensBearer666".to_owned(),
+            ),
+        }],
+        clusters: Vec::new(),
+        consensus_count: 0,
+        disagreement_count: 0,
+        single_provider_count: 1,
+        low_signal_noise_count: 0,
+        raw_finding_count: 1,
+    };
+    let cluster = EnsembleClusterDto {
+        cluster_id: "cl-1".to_owned(),
+        file_path: "src/lib.rs".to_owned(),
+        hunk_index: 0,
+        start_line: 10,
+        end_line: 12,
+        kind: EnsembleClusterKind::SingleProvider,
+        category: EnsembleFindingCategory::Correctness,
+        severity: EnsembleFindingSeverity::High,
+        dominant_stance: Some(EnsembleStance::Defect),
+        agreeing_providers: vec!["codex".to_owned()],
+        opposing_stances: Vec::new(),
+        attributions: Vec::new(),
+        findings: Vec::new(),
+        priority_rank: 1,
+        confidence_bps: 8000,
+        is_low_signal_noise: false,
+        adjudication_summary: "leaked Bearer clusterTok777 and ghp_clusterGh888".to_owned(),
+        adjudicator: "heuristic".to_owned(),
+    };
+    result.clusters = vec![cluster];
+
+    let decision = EnsembleClusterDecisionPayload {
+        run_id: "ens-redact-1".to_owned(),
+        item_id: "item-1".to_owned(),
+        revision: "v1".to_owned(),
+        cluster_id: "cl-1".to_owned(),
+        file_path: "src/lib.rs".to_owned(),
+        start_line: 10,
+        end_line: 12,
+        note: Some(
+            "note with https://bot:decisionPw999@example.org and X-Coranto-Csrf: decCsrf000"
+                .to_owned(),
+        ),
+    };
+
+    let mut tx = db.begin_immediate().await.expect("begin tx");
+    record_ensemble_audit_tx(&mut tx, 1001, "ensemble", &result)
+        .await
+        .expect("record audit");
+    record_ensemble_adoption_tx(&mut tx, 1002, "human", &decision)
+        .await
+        .expect("record adopt");
+    record_ensemble_return_tx(&mut tx, 1003, "human", &decision)
+        .await
+        .expect("record return");
+    tx.commit().await.expect("commit");
+
+    let logs = db.list_audit_logs().await.expect("list logs");
+    let combined: String = logs
+        .iter()
+        .map(|l| l.payload_json.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for secret in [
+        "ensSecret111",
+        "ensPat222",
+        "ensPass333",
+        "ensSmtp444",
+        "ensCsrf555",
+        "ensBearer666",
+        "clusterTok777",
+        "clusterGh888",
+        "decisionPw999",
+        "decCsrf000",
+    ] {
+        assert!(
+            !combined.contains(secret),
+            "secret `{secret}` leaked in ensemble audit_log: {combined}"
+        );
+    }
+    for row in &logs {
+        assert_eq!(
+            row.payload_sha256,
+            coranto_db::sha256_hex(&row.payload_json)
+        );
+    }
+}

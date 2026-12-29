@@ -1157,3 +1157,151 @@ fn hardening_checks_cover_repo_slug_msgid_paths_headers_trailers_and_pr_controls
         long_gh_rep.errors
     );
 }
+
+#[test]
+fn validation_aligns_unicode_headers_head_sha_40_and_cover_letter_subject() {
+    let opts = PreSendValidationOptionsDto::default();
+
+    // 1. Unicode line separators rejected in all mail header fields.
+    for sep in ['\u{0085}', '\u{2028}', '\u{2029}'] {
+        let mut p_subj = sample_ml_reply();
+        if let OutboundPayloadDto::MailingListReply { subject, .. } = &mut p_subj {
+            *subject = format!("Re: patch{sep}Bcc: evil@example.org");
+        }
+        let r_subj = validate_outbound_payload(&p_subj, opts, None);
+        assert!(
+            r_subj.errors.iter().any(|e| e.code == "header_injection"),
+            "subject must reject U+{:04X}",
+            sep as u32
+        );
+
+        let mut p_rev = sample_ml_reply();
+        if let OutboundPayloadDto::MailingListReply {
+            target_revision, ..
+        } = &mut p_rev
+        {
+            *target_revision = Some(format!("v1{sep}extra"));
+        }
+        let r_rev = validate_outbound_payload(&p_rev, opts, None);
+        assert!(r_rev.errors.iter().any(|e| e.code == "header_injection"));
+
+        let mut p_mid = sample_ml_reply();
+        if let OutboundPayloadDto::MailingListReply { in_reply_to, .. } = &mut p_mid {
+            *in_reply_to = Some(format!("<a{sep}@example.org>"));
+        }
+        assert!(validate_outbound_payload(&p_mid, opts, None)
+            .errors
+            .iter()
+            .any(|e| e.code == "header_injection"));
+
+        let mut p_to = sample_ml_reply();
+        if let OutboundPayloadDto::MailingListReply { to, .. } = &mut p_to {
+            to[0] = format!("Alice{sep} <alice@example.org>");
+        }
+        assert!(validate_outbound_payload(&p_to, opts, None)
+            .errors
+            .iter()
+            .any(|e| e.code == "header_injection"));
+
+        let mut p_trailer = sample_ml_reply();
+        if let OutboundPayloadDto::MailingListReply { trailers, .. } = &mut p_trailer {
+            trailers[0].value = format!("Alice <a@example.org>{sep}Extra: 1");
+        }
+        assert!(validate_outbound_payload(&p_trailer, opts, None)
+            .errors
+            .iter()
+            .any(|e| e.code == "invalid_trailer_value"));
+
+        let mut p_cover_subj = sample_ml_series();
+        if let OutboundPayloadDto::MailingListSeries { cover_letter, .. } = &mut p_cover_subj {
+            *cover_letter = Some(format!(
+                "Subject: [PATCH 0/1] foo{sep}Bcc: evil@example.org\n\nBody."
+            ));
+        }
+        assert!(validate_outbound_payload(&p_cover_subj, opts, None)
+            .errors
+            .iter()
+            .any(|e| e.code == "header_injection"));
+    }
+
+    // 2. GitHub PR review head_sha requires exact 40-character hex SHA-1.
+    for bad_sha in [
+        "0123456",
+        "0123456789abcdef0123456789abcdef0123456",
+        "0123456789abcdef0123456789abcdef012345678",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ] {
+        let mut gh = sample_gh_review();
+        if let OutboundPayloadDto::GithubPrReview { head_sha, .. } = &mut gh {
+            *head_sha = bad_sha.to_owned();
+        }
+        let report = validate_outbound_payload(&gh, opts, None);
+        assert!(
+            !report.ok,
+            "bad head_sha `{bad_sha}` (len {}) must fail",
+            bad_sha.len()
+        );
+        assert!(report.errors.iter().any(|e| e.code == "invalid_head_sha"));
+    }
+
+    let mut gh_ok = sample_gh_review();
+    if let OutboundPayloadDto::GithubPrReview { head_sha, .. } = &mut gh_ok {
+        *head_sha = "0123456789ABCDEF0123456789abcdef01234567".to_owned();
+    }
+    assert!(validate_outbound_payload(&gh_ok, opts, None).ok);
+
+    // 3. Cover letter leading Subject: line is stripped before body emptiness,
+    //    72-col warning, and trailer scanning.
+    let mut long_subj_series = sample_ml_series();
+    if let OutboundPayloadDto::MailingListSeries { cover_letter, .. } = &mut long_subj_series {
+        *cover_letter = Some(format!(
+            "Subject: [PATCH v2 0/1] {}\n\nShort cover body.\n",
+            "x".repeat(80)
+        ));
+    }
+    let long_subj_rep = validate_outbound_payload(&long_subj_series, opts, None);
+    assert!(long_subj_rep.ok, "errors: {:?}", long_subj_rep.errors);
+    assert!(
+        long_subj_rep.warnings.is_empty(),
+        "long leading Subject: must not emit 72-col warning, got {:?}",
+        long_subj_rep.warnings
+    );
+
+    for empty_after_subj in [
+        "Subject: [PATCH 0/1] Title only",
+        "Subject: [PATCH 0/1] Title only\n",
+        "Subject: [PATCH 0/1] Title only\n\n",
+        "Subject: [PATCH 0/1] Title only\n\n   \n",
+    ] {
+        let mut s = sample_ml_series();
+        if let OutboundPayloadDto::MailingListSeries { cover_letter, .. } = &mut s {
+            *cover_letter = Some(empty_after_subj.to_owned());
+        }
+        let rep = validate_outbound_payload(&s, opts, None);
+        assert!(!rep.ok, "`{empty_after_subj}` must fail empty_body");
+        assert!(rep.errors.iter().any(|e| e.code == "empty_body"));
+    }
+
+    let mut empty_subj_series = sample_ml_series();
+    if let OutboundPayloadDto::MailingListSeries { cover_letter, .. } = &mut empty_subj_series {
+        *cover_letter = Some("Subject:   \n\nNon-empty body.\n".to_owned());
+    }
+    let empty_subj_rep = validate_outbound_payload(&empty_subj_series, opts, None);
+    assert!(!empty_subj_rep.ok);
+    assert!(empty_subj_rep
+        .errors
+        .iter()
+        .any(|e| e.code == "missing_header" && e.field == "cover_letter.subject"));
+
+    let mut trailer_after_subj = sample_ml_series();
+    if let OutboundPayloadDto::MailingListSeries { cover_letter, .. } = &mut trailer_after_subj {
+        *cover_letter = Some(
+            "Subject: [PATCH 0/1] Title\n\nSigned-off-by: Agent <agent@example.org>\n".to_owned(),
+        );
+    }
+    let trailer_rep = validate_outbound_payload(&trailer_after_subj, opts, None);
+    assert!(trailer_rep
+        .errors
+        .iter()
+        .any(|e| e.code == "forbidden_trailer_signed_off_by"));
+}

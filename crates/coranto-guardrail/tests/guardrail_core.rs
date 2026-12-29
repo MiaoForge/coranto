@@ -573,7 +573,10 @@ fn gate4_redacts_adversarial_secret_patterns_without_false_positives() {
         "auth_tab": "Bearer\tsecret456",
         "auth_upper": "BEARER secret789",
         "auth_basic": "Authorization: Basic dXNlcjpwYXNz",
+        "auth_custom": "Authorization: CustomScheme custom_auth_secret",
         "auth_token_scheme": "Token tok_scheme_999",
+        "csrf_header": "X-Coranto-Csrf: inline_csrf_hdr_secret",
+        "csrf_kv": "X_CORANTO_CSRF=inline_csrf_kv_secret",
         "inline_kv": "GH_TOKEN=gh_kv_secret SMTP_PASSWORD=\"smtp_kv_secret\" API_KEY='api_kv_secret'",
         "cli_flags": "git send-email --smtp-pass=flag_secret1 --smtp-password=flag_pw_eq --smtp-password flag_pw_sp --password flag_secret2 --token=flag_secret3",
         "url_no_colon": "https://raw_oauth_token@github.com/org/repo.git",
@@ -588,13 +591,19 @@ fn gate4_redacts_adversarial_secret_patterns_without_false_positives() {
         "safe_words": "task-123 and disk-info.c",
     });
     redact_json_secrets(&mut sample);
+    let once = sample.clone();
+    redact_json_secrets(&mut sample);
+    assert_eq!(sample, once, "redaction must be idempotent");
     let dumped = sample.to_string();
     for secret in [
         "secret123",
         "secret456",
         "secret789",
         "dXNlcjpwYXNz",
+        "custom_auth_secret",
         "tok_scheme_999",
+        "inline_csrf_hdr_secret",
+        "inline_csrf_kv_secret",
         "gh_kv_secret",
         "smtp_kv_secret",
         "api_kv_secret",
