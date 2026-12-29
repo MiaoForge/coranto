@@ -44,7 +44,10 @@ import {
   type VirtualDiffRow,
 } from "../utils/diffLayout";
 import { diffLineKey, normalizeRepoPath, resolveDiffAnchor } from "../utils/discussion";
-import { enqueueDraftOperation } from "../utils/draftQueue";
+import {
+  enqueueDraftOperation,
+  reconcileSavedDraftSnapshot,
+} from "../utils/draftQueue";
 import {
   agentCommentToMarginSuggestion,
   buildBezierConnectorPaths,
@@ -815,6 +818,7 @@ export function DiffTab({
             return;
           }
           const saved = await apiClient.saveReplyDraft(itemId, merged.payload);
+          reconcileSavedDraftSnapshot(itemId, merged.payload);
           queryClient.setQueryData(draftQueryKey, { draft: saved.draft });
           void queryClient.invalidateQueries({ queryKey: draftQueryKey });
         } catch (err) {

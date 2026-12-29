@@ -144,6 +144,36 @@ export function clearQueueSnapshot(itemId: string): void {
 }
 
 /**
+ * Updates the queued hydration snapshot after a serialized out-of-band save
+ * (such as a Changes margin mutation saved inside `enqueueDraftOperation`)
+ * without overwriting any newer uncommitted editor edits, pending debounced
+ * saves, or in-flight deletes.
+ */
+export function reconcileSavedDraftSnapshot(
+  itemId: string,
+  snapshot: SaveReplyDraftRequest,
+): void {
+  const st = stateByItem.get(itemId);
+  if (
+    !st ||
+    st.hasUncommittedEdit ||
+    st.deleteInFlight ||
+    st.pendingTimer !== null
+  ) {
+    return;
+  }
+  st.latestCleared = false;
+  st.lastDeleteError = null;
+  if (
+    st.latestSnapshot !== null ||
+    st.idleWaiterCount > 0 ||
+    st.inFlightCount > 0
+  ) {
+    st.latestSnapshot = snapshot;
+  }
+}
+
+/**
  * Confirms a DELETE request succeeded on the server for `gen`.
  */
 export function confirmDraftDeleted(itemId: string, gen: number): boolean {

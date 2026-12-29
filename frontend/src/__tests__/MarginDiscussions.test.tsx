@@ -20,6 +20,15 @@ import {
   clusterMarginCards,
   computeNonCrossingMarginLayout,
 } from "../utils/marginLayout";
+import {
+  enqueueDraftOperation,
+  getQueuedDraftState,
+  markDraftSaved,
+  reconcileSavedDraftSnapshot,
+  recordDraftEdit,
+  resetDraftQueueForTests,
+  waitForDraftQueueIdle,
+} from "../utils/draftQueue";
 import { buildMailingListInlineDraftSavePayload } from "../utils/replyComposer";
 
 function evalCubicBezierY(y1: number, y2: number, t: number): number {
@@ -1814,5 +1823,67 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
       expect(mergedLegacy.payload.body_text).toContain("Regards, Reviewer");
       expect(mergedLegacy.payload.body_text).toContain("Browser B comment on len.");
     }
+  });
+
+  it("reconciles draftQueue.latestSnapshot after Changes margin save without overwriting newer uncommitted edits (#79)", async () => {
+    resetDraftQueueForTests();
+    const itemId = "ml-queue-reconcile";
+    const initialReplyPayload = {
+      target_revision: "v2",
+      to: ["author@example.org"],
+      cc: [],
+      body_text: "Initial reply body",
+      quote_block: "> old quote",
+      manual_body: "Initial reply body",
+      closing_note: "",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+    };
+    const mergedChangesPayload = {
+      ...initialReplyPayload,
+      quote_block: "> old quote\n\nNew margin comment from Changes.",
+      body_text: "> old quote\n\nNew margin comment from Changes.\n\nInitial reply body",
+    };
+
+    // 1. Reply has an in-flight PUT when user leaves Reply -> Changes -> returns to Reply.
+    let releaseReplyPut!: () => void;
+    const replyPutGate = new Promise<void>((resolve) => {
+      releaseReplyPut = resolve;
+    });
+    const gen = recordDraftEdit(itemId, initialReplyPayload);
+    const replyOp = enqueueDraftOperation(itemId, async () => {
+      await replyPutGate;
+      markDraftSaved(itemId, gen);
+    });
+
+    // 2. Changes queues its merged margin save right behind Reply's in-flight PUT.
+    const changesOp = enqueueDraftOperation(itemId, async () => {
+      reconcileSavedDraftSnapshot(itemId, mergedChangesPayload);
+    });
+
+    // 3. Reply remounts and waits for queue idle before hydrating from latestSnapshot.
+    const idleWait = waitForDraftQueueIdle(itemId);
+    releaseReplyPut();
+    await Promise.all([replyOp, changesOp, idleWait]);
+
+    const afterReconcile = getQueuedDraftState(itemId);
+    expect(afterReconcile.latestSnapshot?.quote_block).toContain(
+      "New margin comment from Changes.",
+    );
+    expect(afterReconcile.hasUncommittedEdit).toBe(false);
+
+    // 4. Newer uncommitted edit must NEVER be overwritten by an out-of-band reconcile.
+    const newerEdit = {
+      ...mergedChangesPayload,
+      manual_body: "Newer uncommitted typing",
+    };
+    recordDraftEdit(itemId, newerEdit);
+    reconcileSavedDraftSnapshot(itemId, initialReplyPayload);
+    expect(getQueuedDraftState(itemId).latestSnapshot?.manual_body).toBe(
+      "Newer uncommitted typing",
+    );
+    resetDraftQueueForTests();
   });
 });
