@@ -187,6 +187,7 @@ function removeToastByDedupeKey(
  * Canonical code location anchor shared across Discussion, Diff, and Reply.
  */
 export interface CodeAnchor {
+  suggestionId?: string;
   itemId: string;
   revision: string;
   sourceRevision?: string;
@@ -409,6 +410,7 @@ export interface UiState {
   wsConnected: boolean;
   authenticated: boolean;
   authPromptOpen: boolean;
+  agentSelections: Record<string, string | null | undefined>;
   agentLiveProgress: Record<
     string,
     { runId: string; revision: string; stage: string; message: string }
@@ -518,6 +520,7 @@ export const useUiStore = create<UiState>((set) => ({
   wsConnected: false,
   authenticated: false,
   authPromptOpen: false,
+  agentSelections: {},
   agentLiveProgress: {},
 
   setSelectedView: (view) =>

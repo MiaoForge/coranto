@@ -1,3 +1,4 @@
+import { useAgentConversation } from "../store/useAgentConversation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -281,6 +282,7 @@ function HighlightedCode({
 
 function FileTreeBranch({
   nodes,
+  currentFile,
   depth,
   collapsedDirs,
   onToggleDir,
@@ -288,6 +290,7 @@ function FileTreeBranch({
   onToggleViewed,
 }: {
   nodes: ReadonlyArray<DiffTreeNode>;
+  currentFile: number;
   depth: number;
   collapsedDirs: ReadonlySet<string>;
   onToggleDir: (path: string) => void;
@@ -304,7 +307,7 @@ function FileTreeBranch({
               <button
                 type="button"
                 aria-expanded={!isCollapsed}
-                style={{ paddingLeft: `${8 + depth * 12}px` }}
+                style={{ paddingLeft: `${4 + Math.min(depth, 6) * 8}px` }}
                 className="w-full py-1 pr-2 rounded-[6px] flex items-center gap-1.5 text-[12px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"
                 onClick={() => onToggleDir(node.path)}
               >
@@ -323,6 +326,7 @@ function FileTreeBranch({
               {!isCollapsed && (
                 <FileTreeBranch
                   nodes={node.children}
+                  currentFile={currentFile}
                   depth={depth + 1}
                   collapsedDirs={collapsedDirs}
                   onToggleDir={onToggleDir}
@@ -335,11 +339,16 @@ function FileTreeBranch({
         }
 
         const badge = fileStatusBadge(node.file.status);
+        // Keep the distinguishing suffix visible when sibling names share a prefix.
+        const name = Array.from(node.name);
+        const suffix = name.length > 14 ? name.splice(-7).join("") : "";
         return (
           <li
             key={`file:${node.path}:${node.fileIndex}`}
-            style={{ paddingLeft: `${8 + depth * 12}px` }}
-            className="py-1 pr-2 rounded-[6px] flex items-center gap-1.5 text-[12px] hover:bg-black/[0.04]"
+            style={{ paddingLeft: `${4 + Math.min(depth, 6) * 8}px` }}
+            className={`py-1 pr-1 rounded-[6px] flex items-center gap-1 text-ui-meta ${
+              currentFile === node.fileIndex ? "bg-[#0071E3]/10 font-medium" : "hover:bg-black/[0.04]"
+            }`}
           >
             <input
               type="checkbox"
@@ -350,19 +359,23 @@ function FileTreeBranch({
             />
             <button
               type="button"
-              className="flex-1 min-w-0 flex items-center justify-between gap-1.5 text-left cursor-pointer"
+              className="flex-1 min-w-0 flex items-center justify-between gap-1 text-left cursor-pointer"
+              aria-current={currentFile === node.fileIndex ? "true" : undefined}
+              title={node.file.display_path}
+              aria-label={`${node.name} +${node.file.additions} -${node.file.deletions}`}
               onClick={() => onSelectFile(node.fileIndex)}
             >
-              <span className="flex items-center gap-1.5 min-w-0">
+              <span className="flex items-center gap-1 min-w-0">
                 <span className={`font-mono-code text-[10.5px] font-semibold shrink-0 ${badge.className}`}>
                   {badge.label}
                 </span>
                 <span
-                  className={`truncate font-mono-code text-[11.5px] ${
+                  className={`flex min-w-0 font-mono-code text-ui-meta ${
                     node.file.viewed ? "text-[#86868B] line-through" : "text-[#1D1D1F]"
                   }`}
                 >
-                  {node.name}
+                  <span className="truncate">{name.join("")}</span>
+                  {suffix && <span className="shrink-0">{suffix}</span>}
                 </span>
               </span>
               <span className="font-mono-code text-[10.5px] shrink-0 flex items-center gap-1">
@@ -428,37 +441,45 @@ function RangeDiffView({
     <div className="p-4 space-y-4">
       <div className="flex flex-wrap items-center gap-2 text-[12px]">
         <GitCompare className="w-4 h-4 text-[#6E6E73]" />
-        <label className="text-[#6E6E73]">
-          旧版本
-          <select
-            aria-label="range-diff 旧版本"
-            value={fromRevision}
-            onChange={(e) => setFromRevision(e.target.value)}
-            className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
-          >
-            {availableRevisions.map((rev) => (
-              <option key={rev} value={rev}>
-                {rev}
-              </option>
-            ))}
-          </select>
-        </label>
-        <span className="text-[#86868B]">→</span>
-        <label className="text-[#6E6E73]">
-          新版本
-          <select
-            aria-label="range-diff 新版本"
-            value={toRevision}
-            onChange={(e) => setToRevision(e.target.value)}
-            className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
-          >
-            {availableRevisions.map((rev) => (
-              <option key={rev} value={rev}>
-                {rev}
-              </option>
-            ))}
-          </select>
-        </label>
+        {availableRevisions.length === 1 ? (
+          <span className="min-w-0 break-all">
+            当前版本 <code className="font-mono-code">{defaultTo}</code>
+          </span>
+        ) : availableRevisions.length > 1 && (
+          <>
+            <label className="text-[#6E6E73]">
+              旧版本
+              <select
+                aria-label="range-diff 旧版本"
+                value={fromRevision}
+                onChange={(e) => setFromRevision(e.target.value)}
+                className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
+              >
+                {availableRevisions.map((rev) => (
+                  <option key={rev} value={rev}>
+                    {rev}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <span className="text-[#86868B]">→</span>
+            <label className="text-[#6E6E73]">
+              新版本
+              <select
+                aria-label="range-diff 新版本"
+                value={toRevision}
+                onChange={(e) => setToRevision(e.target.value)}
+                className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
+              >
+                {availableRevisions.map((rev) => (
+                  <option key={rev} value={rev}>
+                    {rev}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </>
+        )}
       </div>
 
       <details className="text-[11.5px] text-[#6E6E73]">
@@ -497,9 +518,17 @@ function RangeDiffView({
         </div>
       </details>
 
+      {queryEnabled && fromRevision === toRevision && !fromBase && !fromHead && !toBase && !toHead && (
+        <p className="text-[12px] text-[#606067]">
+          {availableRevisions.length === 1
+            ? "目前仅有一个版本。可指定基线与提交进行比较，或等待新版本。"
+            : "新旧版本相同。请选择不同版本或指定基线与提交进行比较。"}
+        </p>
+      )}
+
       {!queryEnabled && (
         <div className="px-4 py-6 rounded-[8px] bg-white border border-black/[0.06] text-center text-[12.5px] text-[#6E6E73]">
-          需要至少一个可用版本才能计算 `git range-diff`。
+          需要至少一个可用版本才能计算 git range-diff。
         </div>
       )}
 
@@ -527,7 +556,9 @@ function RangeDiffView({
           <div className="font-medium">
             {formatUnavailableReason(rangeQuery.data.unavailable_reason)}
           </div>
-          {rangeQuery.data.unavailable_message && (
+          {rangeQuery.data.unavailable_reason === "local_repo_unset" ? (
+            <p className="mt-1">请在「设置 → 仓库接入」中填写本地 Git 仓库路径。</p>
+          ) : rangeQuery.data.unavailable_message && (
             <p className="mt-1 text-[12px] opacity-90">
               {rangeQuery.data.unavailable_message}
             </p>
@@ -577,7 +608,7 @@ function RangeDiffView({
                     )}
                   </button>
                   {isOpen && entry.raw_diff && (
-                    <pre className="px-4 py-3 border-t border-black/[0.06] bg-[#FAFAFC] font-mono-code text-[11.5px] text-[#24292F] overflow-x-auto whitespace-pre">
+                    <pre className="px-4 py-3 border-t border-black/[0.06] bg-[#FAFAFC] font-mono-code text-code text-[#24292F] overflow-x-auto whitespace-pre">
                       {entry.raw_diff}
                     </pre>
                   )}
@@ -628,6 +659,51 @@ export function DiffTab({
 
   const queryClient = useQueryClient();
   const [ensembleOpen, setEnsembleOpen] = useState(false);
+  // Observe the whole pane, not the code column whose width our toggles change.
+  const paneRef = useRef<HTMLElement>(null);
+  const [paneWidth, setPaneWidth] = useState(Infinity);
+  const [treeOverlay, setTreeOverlay] = useState(false);
+  const [railOverride, setRailOverride] = useState<boolean | null>(null);
+  useEffect(() => {
+    const pane = paneRef.current;
+    if (!pane || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry && entry.contentRect.width > 0) setPaneWidth(entry.contentRect.width);
+    });
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, []);
+  // Keep two readable code columns. A manual reopen is respected until the
+  // viewport crosses the breakpoint or the user leaves Split.
+  useEffect(() => {
+    if (diffViewMode !== "split" || !window.matchMedia) return;
+    const narrow = window.matchMedia("(width < 1200px)");
+    let autoCollapsed = false;
+    const update = () => {
+      const store = useUiStore.getState();
+      if (narrow.matches && !store.drawerCollapsed) {
+        autoCollapsed = true;
+        store.setDrawerCollapsed(true);
+      } else if (!narrow.matches && autoCollapsed) {
+        autoCollapsed = false;
+        store.setDrawerCollapsed(false);
+      }
+    };
+    update();
+    narrow.addEventListener("change", update);
+    return () => {
+      narrow.removeEventListener("change", update);
+      if (autoCollapsed) useUiStore.getState().setDrawerCollapsed(false);
+    };
+  }, [diffViewMode]);
+
+  const [customTreeWidth, setCustomTreeWidth] = useState<number | null>(null);
+  const preferredTreeWidth = paneWidth >= 1800 ? 320 : paneWidth >= 1350 ? 280 : 248;
+  const railWidth = paneWidth >= 1800 ? 380 : paneWidth >= 1350 ? 340 : 300;
+  const minCodeWidth = diffViewMode === "split" ? 900 : 520;
+  const minWithRail = diffViewMode === "split" ? 680 : 540;
+  const compactRail = paneWidth < minWithRail + railWidth;
+
   const [wrapLines, setWrapLines] = useState(true);
   const [ensembleActionError, setEnsembleActionError] = useState<string | null>(
     null,
@@ -724,6 +800,9 @@ export function DiffTab({
 
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
   const diffStageRef = useRef<HTMLDivElement | null>(null);
+  const treeRef = useRef<HTMLElement>(null);
+  const treeButtonRef = useRef<HTMLButtonElement>(null);
+  const railButtonRef = useRef<HTMLButtonElement>(null);
   const marginRailRef = useRef<HTMLElement | null>(null);
   const marginCardElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const lineRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -738,6 +817,24 @@ export function DiffTab({
   const [activeMarginCardId, setActiveMarginCardId] = useState<string | null>(null);
   const [cardTops, setCardTops] = useState<Record<string, number>>({});
   const [connectorPaths, setConnectorPaths] = useState<MarginConnectorPath[]>([]);
+  const hasVisibleCards = Object.keys(cardTops).length > 0;
+  const railVisible = railOverride ?? (!compactRail && hasVisibleCards);
+  // Give the visible discussion priority over a docked tree. Do not mutate
+  // the user's explicit collapse setting when borrowing that space.
+  const dockedRail = railVisible && !compactRail;
+  const treeBudget = paneWidth - (dockedRail ? minWithRail + railWidth : minCodeWidth);
+  const compactTree = treeBudget < 224;
+  const maxTreeWidth = Math.max(224, Math.min(480, treeBudget));
+  const treeWidth = compactTree ? preferredTreeWidth
+    : Math.min(customTreeWidth ?? preferredTreeWidth, maxTreeWidth);
+  const treeVisible = compactTree ? treeOverlay : !fileTreeCollapsed;
+  useEffect(() => {
+    setTreeOverlay(false);
+    setRailOverride(null);
+  }, [compactRail, diffViewMode]);
+  useEffect(() => {
+    if (!compactTree) setTreeOverlay(false);
+  }, [compactTree]);
   const [railMinHeight, setRailMinHeight] = useState<number>(260);
 
   const drafts = useMarginStore((s) => s.draftsByScope[scopeKey] ?? EMPTY_DRAFTS);
@@ -858,6 +955,7 @@ export function DiffTab({
   const contextReqGenRef = useRef<Map<string, number>>(new Map());
   const lastExpandedJumpNonceRef = useRef<number | null>(null);
   const lastScrolledJumpNonceRef = useRef<number | null>(null);
+  const visibleJumpRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -871,6 +969,7 @@ export function DiffTab({
     contextReqGenRef.current.clear();
     lastExpandedJumpNonceRef.current = null;
     lastScrolledJumpNonceRef.current = null;
+    visibleJumpRef.current = null;
     setPendingTreeScroll(null);
     setManualCollapse({});
     setExpandedByHunk({});
@@ -975,6 +1074,7 @@ export function DiffTab({
       lastExpandedJumpNonceRef.current !== activeJump.nonce
     ) {
       lastExpandedJumpNonceRef.current = activeJump.nonce;
+      if (activeJump.anchor.suggestionId) setRailOverride(true);
       setManualCollapse((prev) =>
         prev[jumpResolution.fileIndex] === false
           ? prev
@@ -1063,12 +1163,13 @@ export function DiffTab({
 
   // Render only real pending findings returned by the daemon review API — never
   // inject simulated local fixtures before a review has actually run.
+  const { inSession } = useAgentConversation(itemId, revision, agentSuggestionsQuery.data?.active_runs);
   const aiSuggestions = useMemo(() => {
     const comments = agentSuggestionsQuery.data?.comments ?? [];
     return comments
-      .filter((comment) => comment.status === "open")
+      .filter((comment) => comment.status === "open" && inSession(comment))
       .map(agentCommentToMarginSuggestion);
-  }, [agentSuggestionsQuery.data?.comments]);
+  }, [agentSuggestionsQuery.data?.comments, inSession]);
   const adoptedIdSet = useMemo(() => new Set(adoptedIds), [adoptedIds]);
   const dismissedIdSet = useMemo(() => new Set(dismissedIds), [dismissedIds]);
 
@@ -1094,6 +1195,23 @@ export function DiffTab({
     flattened,
   ]);
 
+  const overlayVisible = treeOverlay || (compactRail && railVisible && marginCards.length > 0);
+  const closeOverlay = useCallback(() => {
+    (treeOverlay ? treeButtonRef : railButtonRef).current?.focus({ preventScroll: true });
+    setTreeOverlay(false);
+    if (!treeOverlay) setRailOverride(false);
+  }, [treeOverlay]);
+  useEffect(() => {
+    if (!overlayVisible) return;
+    const panel = (treeOverlay ? treeRef : marginRailRef).current;
+    panel?.focus({ preventScroll: true });
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) closeOverlay();
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [overlayVisible, closeOverlay, treeOverlay]);
+
   const marginCardByLineKey = useMemo(() => {
     const map = new Map<string, (typeof marginCards)[number]>();
     for (const card of marginCards) {
@@ -1104,6 +1222,9 @@ export function DiffTab({
 
   const virtualizer = useVirtualizer({
     count: flattened.rows.length,
+    // Let the last line scroll above the compact composer without resizing
+    // the code viewport when the transcript opens or closes.
+    paddingEnd: 76,
     getScrollElement: () => scrollParentRef.current,
     estimateSize: (index) => {
       const row = flattened.rows[index];
@@ -1140,9 +1261,22 @@ export function DiffTab({
     initialRect: { width: 1000, height: 800 },
   });
 
+  const trackVisibleJump = () => {
+    if (!activeJump || jumpResolution?.status !== "matched") return;
+    const line = lineRefs.current.get(jumpResolution.primaryLineKey)?.getBoundingClientRect();
+    const code = scrollParentRef.current?.getBoundingClientRect();
+    visibleJumpRef.current =
+      line && code && line.bottom >= code.top && line.top <= code.bottom ? activeJump.nonce : null;
+  };
+
+  // Rewrapping and pairing rows change the offset of a visible anchor. Preserve
+  // it during a layout change, but never pull the reader back after scrolling away.
   useEffect(() => {
+    if (visibleJumpRef.current === lastScrolledJumpNonceRef.current) {
+      lastScrolledJumpNonceRef.current = null;
+    }
     virtualizer.measure();
-  }, [virtualizer, wrapLines, diffViewMode, fileTreeCollapsed]);
+  }, [virtualizer, wrapLines, diffViewMode, treeVisible, treeWidth, railVisible, paneWidth]);
 
   // Scroll the virtualizer ONCE per deep-link jump nonce after the target row
   // is present in `flattened` (post auto-expand), so later collapse/viewed
@@ -1161,12 +1295,55 @@ export function DiffTab({
       return;
     }
     lastScrolledJumpNonceRef.current = activeJump.nonce;
+    visibleJumpRef.current = activeJump.nonce;
     virtualizer.scrollToIndex(rowIdx, { align: "center" });
     const el = lineRefs.current.get(jumpResolution.primaryLineKey);
     if (el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ block: "center" });
     }
-  }, [activeJump, diffViewMode, flattened.lineKeyToRowIndex, jumpResolution, virtualizer]);
+  }, [
+    activeJump, diffViewMode, flattened.lineKeyToRowIndex, jumpResolution,
+    virtualizer, wrapLines, treeVisible, treeWidth, railVisible, paneWidth,
+  ]);
+
+  // The code viewport and the discussion rail scroll independently. A long
+  // thread can push a finding below the fold even if its line is centered.
+  const revealedSuggestion = useRef<{ nonce: number; until: number } | null>(null);
+  useEffect(() => {
+    const rail = marginRailRef.current;
+    if (!rail || !railVisible || !activeJump?.anchor.suggestionId ||
+        jumpResolution?.status !== "matched") return;
+    // Measurements settle across several renders as threads and virtual rows
+    // load. Allow a brief correction without pinning subsequent manual scrolls.
+    const revealed = revealedSuggestion.current;
+    if (revealed?.nonce === activeJump.nonce && performance.now() > revealed.until) return;
+    const frame = requestAnimationFrame(() => {
+      const code = scrollParentRef.current;
+      const line = lineRefs.current.get(jumpResolution.primaryLineKey)?.getBoundingClientRect();
+      if (!code || !line || !line.height) return;
+      if (revealed?.nonce !== activeJump.nonce) {
+        revealedSuggestion.current = { nonce: activeJump.nonce, until: performance.now() + 500 };
+      }
+      // Wrapped rows can shift the anchor outside the virtual viewport before
+      // the rail even mounts its card. Correct using the measured line.
+      const viewport = code.getBoundingClientRect();
+      if (line.bottom < viewport.top || line.top > viewport.bottom) {
+        code.scrollTop += line.top - viewport.top - (viewport.height - line.height) / 2;
+        return;
+      }
+      const target = Array.from(rail.querySelectorAll<HTMLElement>("[data-ai-suggestion-id]"))
+        .find(el => el.dataset.aiSuggestionId === activeJump.anchor.suggestionId);
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      const bounds = rail.getBoundingClientRect();
+      if (!rect.height || !bounds.height) return;
+      if (rect.top >= bounds.top && rect.bottom <= bounds.bottom) {
+        return;
+      }
+      rail.scrollTop += rect.top - bounds.top - Math.max(8, (bounds.height - rect.height) / 2);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeJump, jumpResolution, railVisible, cardTops, railMinHeight]);
 
   // Consume one-shot explicit `[` / `]` navigation requests: auto-expand if
   // collapsed (keeping the request until the expanded render commits), then
@@ -1274,6 +1451,7 @@ export function DiffTab({
   };
 
   const handleSelectFile = (fileIndex: number) => {
+    setPickedFile(fileIndex);
     clearPendingExplicitNav();
     clearPendingCodeJump();
     setCodeJumpNotice(null);
@@ -1609,7 +1787,10 @@ export function DiffTab({
       ro?.disconnect();
     };
   }, [
-    fileTreeCollapsed,
+    treeVisible,
+    treeWidth,
+    railVisible,
+    paneWidth,
     flattened.rows.length,
     marginCards.length,
     recomputeMarginLayout,
@@ -1760,7 +1941,7 @@ export function DiffTab({
       endLine: composer.endLine,
       patchIndex: composer.patchIndex,
       messageId: composer.messageId,
-      body: trimmed,
+      body: protocol === "github_pr" ? composerBody : trimmed,
       origin: "manual",
       anchorLineContent,
       updatedAt: Math.floor(Date.now() / 1000),
@@ -1769,7 +1950,7 @@ export function DiffTab({
     persistPrDraftMutation({ kind: "upsert", draft: nextDraft });
     setComposer(null);
     setComposerBody("");
-  }, [composer, composerBody, diff, itemId, persistPrDraftMutation, saveDraft]);
+  }, [composer, composerBody, diff, itemId, persistPrDraftMutation, protocol, saveDraft]);
 
   const handleUpdateDraftBody = useCallback(
     (draft: MarginCommentDraft, nextBody: string) => {
@@ -1900,6 +2081,41 @@ export function DiffTab({
   const activeTarget =
     clampedTargetIdx >= 0 ? navigationTargets[clampedTargetIdx] ?? null : null;
 
+  const [pickedFile, setPickedFile] = useState<number | null>(null);
+  const currentFile = useMemo(() => {
+    if (jumpResolution?.status === "matched" || jumpResolution?.status === "missing_line") {
+      return jumpResolution.fileIndex;
+    }
+    // Several files may belong to one mailing-list patch.
+    if (pickedFile !== null && files[pickedFile] &&
+        matchNavIndexForFile(navigationTargets, files[pickedFile]) === clampedTargetIdx) {
+      return pickedFile;
+    }
+    return activeTarget ? matchFileIndexForTarget(files, activeTarget) : -1;
+  }, [activeTarget, clampedTargetIdx, files, jumpResolution, navigationTargets, pickedFile]);
+  const currentPath = files[currentFile]?.display_path;
+  useEffect(() => {
+    if (!treeVisible || !currentPath) return;
+    setCollapsedDirs((previous) => {
+      const next = new Set(previous);
+      for (const dir of previous) {
+        if (currentPath.startsWith(dir + "/")) next.delete(dir);
+      }
+      return next.size === previous.size ? previous : next;
+    });
+  }, [currentPath, treeVisible, activeJump?.nonce, pendingExplicitNav?.nonce]);
+  useEffect(() => {
+    if (!treeVisible) return;
+    const tree = treeRef.current;
+    const row = tree?.querySelector<HTMLElement>('[aria-current="true"]');
+    if (!tree || !row) return;
+    const bounds = tree.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    if (rect.top < bounds.top || rect.bottom > bounds.bottom) {
+      tree.scrollTop += rect.top - bounds.top - (tree.clientHeight - rect.height) / 2;
+    }
+  }, [currentFile, treeVisible, collapsedDirs, activeJump?.nonce, diffViewMode]);
+
   const viewedCount = files.filter((f) => f.viewed).length;
   const viewedPct = files.length > 0 ? Math.round((viewedCount / files.length) * 100) : 0;
 
@@ -2026,8 +2242,8 @@ export function DiffTab({
           `ctx-${row.contextGroup}:${ctxKey}`,
         )?.[row.contextLineIndex];
         return (
-          <div className="grid grid-cols-[48px_18px_1fr] pr-4 font-mono-code text-[12px] leading-[1.62] bg-[#FAFBFD] text-[#4E5969]">
-            <span className="text-right pr-2.5 select-none text-[11px] text-[#A1A1AA]">
+          <div className="grid grid-cols-[48px_18px_1fr] pr-4 font-mono-code text-code leading-[1.62] bg-[#FAFBFD] text-[#4E5969]">
+            <span className="text-right pr-2.5 select-none text-line-number text-[#71717A]">
               {row.line.line_number}
             </span>
             <span className="text-center select-none"> </span>
@@ -2050,7 +2266,7 @@ export function DiffTab({
           : isDel
             ? "bg-[#FFF3F2] text-[#7C1D24]"
             : "bg-white text-[#24292F]";
-        const lnColor = isDel ? "text-[#CF222E]/80" : "text-[#A1A1AA]";
+        const lnColor = isDel ? "text-[#CF222E]/80" : "text-[#71717A]";
         const anchoredCard = marginCardByLineKey.get(row.lineKey);
         const isAnchoredActive = Boolean(
           anchoredCard && activeMarginCardId === anchoredCard.id,
@@ -2089,10 +2305,11 @@ export function DiffTab({
                 e.preventDefault();
                 handleOpenOrExtendComment(row, true);
               } else if (anchoredCard) {
+                setRailOverride(true);
                 setActiveMarginCardId(anchoredCard.id);
               }
             }}
-            className={`group grid grid-cols-[20px_44px_18px_1fr] pr-4 font-mono-code text-[12px] leading-[1.62] ${rowBg} ${
+            className={`group grid grid-cols-[20px_calc(5ch+6px)_18px_minmax(0,1fr)] pr-4 font-mono-code text-code leading-[1.62] ${rowBg} ${
               isFlashing ? "diff-line-flash" : ""
             } ${
               anchoredCard
@@ -2120,7 +2337,7 @@ export function DiffTab({
                 </button>
               )}
             </div>
-            <span className={`text-right pr-2 select-none text-[11px] ${lnColor}`}>
+            <span className={`text-right pr-2 select-none text-line-number ${lnColor}`}>
               {displayLineNo ?? ""}
             </span>
             <span className="text-center select-none font-semibold">{sign}</span>
@@ -2140,6 +2357,7 @@ export function DiffTab({
       case "inline_draft":
         return (
           <InlineDraftCard
+            protocol={protocol}
             draft={row.draft}
             editingBody={editingDrafts[row.draft.id]}
             onStartEdit={(d) => startEditingDraft(scopeKey, d.id, d.body)}
@@ -2156,6 +2374,7 @@ export function DiffTab({
       case "inline_composer":
         return composer ? (
           <InlineCommentComposer
+            protocol={protocol}
             filePath={composer.filePath}
             side={composer.side}
             startLine={composer.startLine}
@@ -2235,7 +2454,7 @@ export function DiffTab({
 
         return (
           <div
-            className={`grid grid-cols-2 font-mono-code text-[12px] leading-[1.6] border-b border-black/[0.025] ${
+            className={`grid grid-cols-2 font-mono-code text-code leading-[1.6] border-b border-black/[0.025] ${
               wrapLines ? "w-full" : "min-w-[1120px]"
             }`}
           >
@@ -2273,10 +2492,11 @@ export function DiffTab({
                     true,
                   );
                 } else if (leftCard) {
+                  setRailOverride(true);
                   setActiveMarginCardId(leftCard.id);
                 }
               }}
-              className={`group grid grid-cols-[40px_12px_minmax(0,1fr)] pr-2 border-r border-black/[0.06] min-w-0 overflow-x-auto ${leftBg} ${
+              className={`group grid grid-cols-[calc(22px+5ch)_12px_minmax(0,1fr)] pr-2 border-r border-black/[0.06] min-w-0 overflow-x-auto ${leftBg} ${
                 leftFlash ? "diff-line-flash" : ""
               } ${
                 leftCard
@@ -2288,13 +2508,13 @@ export function DiffTab({
                   : ""
               } ${leftInRange ? "diff-line-in-range" : ""}`}
             >
-              <div className="relative flex items-start justify-end pr-1.5 select-none">
+              <div className="grid grid-cols-[18px_1fr] items-start pr-1 select-none">
                 {left && leftLineNo !== undefined && (
                   <button
                     type="button"
                     aria-label={`在 ${row.filePath}:${leftLineNo} (old) 添加评论`}
                     title="点击添加评论（Shift+Click 可选择多行范围）"
-                    className="absolute left-0.5 top-[2px] w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                    className="mt-[2px] justify-self-center w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleOpenOrExtendLineComment(
@@ -2311,7 +2531,7 @@ export function DiffTab({
                     <Plus className="w-2.5 h-2.5" />
                   </button>
                 )}
-                <span className={`tabular-nums text-[11px] ${left?.line.kind === "deletion" ? "text-[#CF222E]/80" : "text-[#A1A1AA]"}`}>
+                <span className={`col-start-2 text-right tabular-nums text-line-number ${left?.line.kind === "deletion" ? "text-[#CF222E]/80" : "text-[#71717A]"}`}>
                   {leftLineNo ?? ""}
                 </span>
               </div>
@@ -2362,10 +2582,11 @@ export function DiffTab({
                     true,
                   );
                 } else if (rightCard) {
+                  setRailOverride(true);
                   setActiveMarginCardId(rightCard.id);
                 }
               }}
-              className={`group grid grid-cols-[40px_12px_minmax(0,1fr)] pr-2 min-w-0 overflow-x-auto ${rightBg} ${
+              className={`group grid grid-cols-[calc(22px+5ch)_12px_minmax(0,1fr)] pr-2 min-w-0 overflow-x-auto ${rightBg} ${
                 rightFlash ? "diff-line-flash" : ""
               } ${
                 rightCard
@@ -2377,13 +2598,13 @@ export function DiffTab({
                   : ""
               } ${rightInRange ? "diff-line-in-range" : ""}`}
             >
-              <div className="relative flex items-start justify-end pr-1.5 select-none">
+              <div className="grid grid-cols-[18px_1fr] items-start pr-1 select-none">
                 {right && rightLineNo !== undefined && (
                   <button
                     type="button"
                     aria-label={`在 ${row.filePath}:${rightLineNo} (new) 添加评论`}
                     title="点击添加评论（Shift+Click 可选择多行范围）"
-                    className="absolute left-0.5 top-[2px] w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                    className="mt-[2px] justify-self-center w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
                       handleOpenOrExtendLineComment(
@@ -2400,7 +2621,7 @@ export function DiffTab({
                     <Plus className="w-2.5 h-2.5" />
                   </button>
                 )}
-                <span className="tabular-nums text-[11px] text-[#A1A1AA]">
+                <span className="col-start-2 text-right tabular-nums text-line-number text-[#71717A]">
                   {rightLineNo ?? ""}
                 </span>
               </div>
@@ -2424,15 +2645,23 @@ export function DiffTab({
   };
 
   return (
-    <section className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] overflow-hidden">
-      <div className="px-4 py-2.5 hairline-b bg-white/85 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+    <section ref={paneRef} className="flex flex-col flex-auto min-h-fit rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] overflow-hidden">
+      <div className="shrink-0 px-3 py-2 hairline-b bg-white/85 flex flex-wrap items-center gap-2">
+        <div className="contents whitespace-nowrap">
           {diffViewMode !== "range-diff" && (
             <button
               type="button"
+              ref={treeButtonRef}
               aria-label="收起或展开文件树"
               className="p-1 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
-              onClick={toggleFileTree}
+              aria-expanded={treeVisible}
+              title={treeVisible ? "收起文件树" : "展开文件树"}
+              onClick={() => {
+                if (compactTree) {
+                  setTreeOverlay(!treeOverlay);
+                  if (compactRail) setRailOverride(false);
+                } else toggleFileTree();
+              }}
             >
               <PanelLeft className="w-3.5 h-3.5" />
             </button>
@@ -2455,7 +2684,7 @@ export function DiffTab({
               <span aria-label="已阅进度">
                 已阅 {viewedCount} / {files.length}
               </span>
-              <div className="w-16 h-1.5 rounded-full bg-black/[0.07] overflow-hidden">
+              <div className="hidden xl:block w-16 h-1.5 rounded-full bg-black/[0.07] overflow-hidden">
                 <div
                   className="h-full bg-[#34C759] transition-all"
                   style={{ width: `${viewedPct}%` }}
@@ -2478,6 +2707,27 @@ export function DiffTab({
             >
               <WrapText className="w-3.5 h-3.5" />
               <span>换行</span>
+            </button>
+          )}
+          {diffViewMode !== "range-diff" && marginCards.length > 0 && (
+            <button
+              type="button"
+              ref={railButtonRef}
+              aria-expanded={railVisible}
+              title={railVisible ? "收起行间批注" : "定位并展开行间批注"}
+              onClick={() => {
+                setTreeOverlay(false);
+                setRailOverride(!railVisible);
+                if (railVisible) return;
+                const target = marginCards.find((card) => card.id in cardTops) ?? marginCards[0];
+                if (!target) return;
+                setActiveMarginCardId(target.id);
+                if (marginRailRef.current) marginRailRef.current.scrollTop = 0;
+                jumpToCodeAnchor(target.anchor);
+              }}
+              className="rounded-[6px] border border-black/10 px-2 py-1 text-[12px] text-[#424245] aria-expanded:bg-[#0071E3]/10 aria-expanded:text-[#0058B3] cursor-pointer"
+            >
+              批注 {marginCards.length}
             </button>
           )}
           <button
@@ -2503,30 +2753,31 @@ export function DiffTab({
         {activeTarget && (
           <div
             aria-label="当前导航目标"
-            className="flex items-center gap-2 text-[12px] text-[#6E6E73] bg-white px-2.5 py-0.5 rounded-[6px] border border-black/[0.06] max-w-[45%]"
+            title={activeTarget.label}
+            className="ml-auto flex items-center gap-2 text-[12px] text-[#6E6E73] bg-white px-2.5 py-0.5 rounded-[6px] border border-black/[0.06] max-w-[45%]"
           >
-            <span className="truncate font-medium text-[#1D1D1F]">
+            <span className={protocol === "github_pr" ? "sr-only" : "truncate font-medium text-[#1D1D1F]"}>
               {activeTarget.label}
             </span>
             {activeTarget.subtitle && (
-              <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
+              <span className="hidden xl:inline font-mono-code text-[11px] text-[#606067] shrink-0">
                 {activeTarget.subtitle}
               </span>
             )}
-            <span className="font-mono-code text-[11px] text-[#86868B] shrink-0 tabular-nums">
+            <span className="font-mono-code text-[11px] text-[#606067] shrink-0 tabular-nums">
               {clampedTargetIdx + 1} / {navigationTargets.length}
             </span>
           </div>
         )}
       </div>
 
-      {activeJump && jumpResolution?.status === "matched" && (
+      {diffViewMode !== "range-diff" && activeJump && jumpResolution?.status === "matched" && (
         <div
           key={activeJump.nonce}
           aria-label="代码定位高亮"
           className="px-4 py-2 hairline-b bg-[#0071E3]/[0.06] flex items-center justify-between gap-2 text-[12px]"
         >
-          <span className="font-mono-code text-[#0058B3]">
+          <span className="font-mono-code text-[#0058B3] [overflow-wrap:anywhere]">
             已定位：{formatJumpLocation(activeJump.anchor)}
           </span>
           <button
@@ -2563,23 +2814,68 @@ export function DiffTab({
       )}
 
       {!isLoading && !errorMessage && diffViewMode !== "range-diff" && (
-        <div className="flex min-h-[360px] max-h-[calc(100vh-220px)]">
-          {!fileTreeCollapsed && files.length > 0 && (
+        <div className="relative flex flex-1 basis-0 min-h-[260px]">
+          {overlayVisible && (
+            <button
+              type="button"
+              aria-label="返回代码"
+              className="absolute inset-0 z-10 bg-black/10"
+              onClick={closeOverlay}
+            />
+          )}
+          {treeVisible && files.length > 0 && (
             <aside
+              ref={treeRef}
+              tabIndex={-1}
               aria-label="改动文件树"
-              className="w-[216px] shrink-0 border-r border-black/[0.06] bg-[#FAFAFC] p-2 overflow-y-auto"
+              style={{ width: treeWidth }}
+              className={`max-w-[85%] shrink-0 border-r border-black/[0.06] bg-[#FAFAFC] p-1.5 overflow-y-auto ${compactTree ? "absolute inset-y-0 left-0 z-20 shadow-lg" : ""}`}
             >
               <FileTreeBranch
                 nodes={treeNodes}
+                currentFile={currentFile}
                 depth={0}
                 collapsedDirs={collapsedDirs}
                 onToggleDir={handleToggleDir}
-                onSelectFile={handleSelectFile}
+                onSelectFile={(index) => {
+                  if (treeOverlay) closeOverlay();
+                  handleSelectFile(index);
+                }}
                 onToggleViewed={(path, viewed) =>
                   onToggleViewed(revision, path, viewed)
                 }
               />
             </aside>
+          )}
+
+          {treeVisible && !compactTree && files.length > 0 && (
+            <div
+              role="separator"
+              aria-label="文件树宽度"
+              aria-orientation="vertical"
+              aria-valuemin={224}
+              aria-valuemax={maxTreeWidth}
+              aria-valuenow={Math.round(treeWidth)}
+              tabIndex={0}
+              title="拖动调整文件树宽度，双击恢复默认"
+              className="relative z-10 -mx-1 w-2 shrink-0 touch-none cursor-col-resize hover:bg-[#0071E3]/30 focus-visible:bg-[#0071E3]/40"
+              onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
+              onPointerMove={(event) => {
+                if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                const left = treeRef.current?.getBoundingClientRect().left;
+                if (left !== undefined) {
+                  setCustomTreeWidth(Math.max(224, Math.min(maxTreeWidth, event.clientX - left)));
+                }
+              }}
+              onDoubleClick={() => setCustomTreeWidth(null)}
+              onKeyDown={(event) => {
+                if (event.key === "Home") setCustomTreeWidth(null);
+                else if (event.key === "ArrowLeft") setCustomTreeWidth(Math.max(224, treeWidth - 16));
+                else if (event.key === "ArrowRight") setCustomTreeWidth(Math.min(maxTreeWidth, treeWidth + 16));
+                else return;
+                event.preventDefault();
+              }}
+            />
           )}
 
           <div
@@ -2588,6 +2884,8 @@ export function DiffTab({
           >
             <div
               ref={scrollParentRef}
+              onScroll={trackVisibleJump}
+              inert={overlayVisible}
               aria-label="Diff 代码区"
               className="flex-1 min-w-0 overflow-auto bg-white"
             >
@@ -2596,7 +2894,7 @@ export function DiffTab({
                   当前版本暂无可显示的 Diff 内容。
                 </div>
               ) : useFallbackRender ? (
-                <div>
+                <div className="pb-[76px]">
                   {rowsToRender.map(({ row }) => (
                     <div key={row.key}>{renderRow(row)}</div>
                   ))}
@@ -2633,6 +2931,7 @@ export function DiffTab({
               <>
                 <svg
                   aria-label="批注连线"
+                  style={{ display: railVisible && !compactRail ? undefined : "none" }}
                   className="pointer-events-none absolute inset-0 w-full h-full overflow-visible z-10"
                 >
                   {connectorPaths.map((p) => {
@@ -2675,13 +2974,19 @@ export function DiffTab({
 
                 <aside
                   ref={marginRailRef}
+                  tabIndex={-1}
                   aria-label="行间讨论与 AI 建议"
-                  className="w-[272px] xl:w-[300px] shrink-0 border-l border-black/[0.06] bg-[#F7F7F9]/75 overflow-y-auto relative"
+                  aria-hidden={!railVisible}
+                  style={{ width: railWidth }}
+                  className={`max-w-[85%] shrink-0 border-l border-black/[0.06] bg-[#F7F7F9] overflow-y-auto ${compactRail || !railVisible ? "absolute inset-y-0 right-0 z-20" : "relative"} ${railVisible ? "" : "invisible"}`}
                 >
                   <div
                     className="relative w-full"
                     style={{ minHeight: `${railMinHeight}px` }}
                   >
+                    {railVisible && !hasVisibleCards && (
+                      <p className="p-4 text-[12px] text-[#606067]">当前代码区域暂无批注。滚动到带标记的行查看讨论。</p>
+                    )}
                     {marginCards
                       .filter((card) => card.id in cardTops)
                       .map((card) => (
@@ -2692,6 +2997,7 @@ export function DiffTab({
                           itemId={itemId}
                           latestRevision={latestRevision}
                           top={cardTops[card.id]!}
+                          targetSuggestionId={activeJump?.anchor.suggestionId}
                           isActive={activeMarginCardId === card.id}
                           onActivate={setActiveMarginCardId}
                           onDeactivate={() => setActiveMarginCardId(null)}

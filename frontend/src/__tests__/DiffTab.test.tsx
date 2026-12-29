@@ -375,6 +375,14 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     expect(within(tree).getByText("lib.rs")).toBeInTheDocument();
     expect(screen.getByLabelText("已阅进度")).toHaveTextContent("已阅 1 / 2");
 
+    const divider = screen.getByRole("separator", { name: "文件树宽度" });
+    const initialWidth = Number(divider.getAttribute("aria-valuenow"));
+    divider.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(divider).toHaveAttribute("aria-valuenow", String(initialWidth + 16));
+    await user.keyboard("{Home}");
+    expect(divider).toHaveAttribute("aria-valuenow", String(initialWidth));
+
     // Viewed file `docs/notes.md` starts collapsed; `lib.rs` is expanded.
     expect(screen.queryByText("New note")).not.toBeInTheDocument();
     expect(screen.getByText("old_call();")).toBeInTheDocument();
@@ -386,11 +394,17 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     await user.click(screen.getByRole("button", { name: "向下展开 20 行" }));
     expect(await screen.findByRole("status")).toHaveTextContent("未配置本地 Git 仓库路径");
 
-    // Switch to Split mode and back to Unified.
+    // A narrow Split workspace borrows the queue width only until we leave Split.
+    const media = new EventTarget();
+    vi.stubGlobal("matchMedia", () => Object.assign(media, { matches: true }));
+    expect(screen.getByLabelText("队列抽屉")).toBeInTheDocument();
     const modeGroup = screen.getByRole("group", { name: "Diff 视图模式" });
     await user.click(within(modeGroup).getByRole("button", { name: "Split" }));
     expect(screen.getByText("extra_call();")).toBeInTheDocument();
+    expect(screen.queryByLabelText("队列抽屉")).not.toBeInTheDocument();
     await user.click(within(modeGroup).getByRole("button", { name: "Unified" }));
+
+    expect(screen.getByLabelText("队列抽屉")).toBeInTheDocument();
 
     // Deletion-before-addition ordering in Unified.
     const kinds = Array.from(document.querySelectorAll("[data-line-kind]")).map((el) =>
@@ -550,10 +564,16 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     await screen.findByLabelText("改动文件树");
     expect(screen.queryByText("New note")).not.toBeInTheDocument();
 
+    const files = within(screen.getByLabelText("改动文件树"));
+    await user.click(files.getByRole("button", { name: "docs" }));
+    expect(files.queryByText("notes.md")).not.toBeInTheDocument();
+
     // Pressing `]` moves to target 2/2 (`docs/notes.md`) and auto-expands it.
     await user.keyboard("]");
     expect(await screen.findByText("New note")).toBeInTheDocument();
     expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("2 / 2");
+
+    expect(files.getByRole("button", { name: /notes\.md/ })).toHaveAttribute("aria-current", "true");
 
     // Set a deep-link jump to `docs/notes.md:5`, then click `lib.rs` in the tree.
     act(() => {
@@ -1429,6 +1449,36 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     const rail = await screen.findByLabelText("行间讨论与 AI 建议");
     expect(within(rail).getByText("Split margin suggestion")).toBeInTheDocument();
 
+    const panel = screen.getByRole("region", { name: "Agent 悬浮窗" });
+    await user.click(within(panel).getByRole("button", { name: "继续输入 Agent 指令" }));
+    const input = within(panel).getByRole("textbox", { name: "Coding Agent 指令输入" });
+    expect(input).toHaveAttribute("rows", "1");
+    await user.type(input, "Check{Shift>}{Enter}{/Shift}regression");
+    await user.click(within(panel).getByRole("button", { name: "展开 Agent 建议" }));
+    expect(within(panel).getByText("Split margin suggestion")).toBeVisible();
+    expect(panel).toHaveClass("absolute");
+    expect(within(panel).getByLabelText("Coding Agent 建议与构建观察")).toHaveClass("overflow-y-auto");
+    await user.click(screen.getByLabelText("已阅进度"));
+    expect(within(panel).queryByText("Split margin suggestion")).toBeNull();
+    expect(input).not.toBeInTheDocument();
+    await user.click(within(panel).getByRole("button", { name: "继续输入 Agent 指令" }));
+    expect(within(panel).getByRole("textbox", {name:"Coding Agent 指令输入"})).toHaveValue("Check\nregression");
+
+    const tree = within(screen.getByLabelText("改动文件树"));
+    await user.click(tree.getByRole("button", { name: "crates" }));
+    expect(tree.queryByText("lib.rs")).not.toBeInTheDocument();
+    const toggle = screen.getByRole("button", { name: /^批注 \d+$/ });
+    await user.click(toggle);
+    expect(rail).toHaveAttribute("aria-hidden", "true");
+    await user.click(toggle);
+    expect(rail).toHaveAttribute("aria-hidden", "false");
+    expect(within(rail).getByText("Split margin suggestion")).toBeInTheDocument();
+
+    expect(await screen.findByLabelText("代码定位高亮")).toBeInTheDocument();
+    expect(document.querySelector('[data-anchored-card][data-flashing="true"]')).not.toBeNull();
+
+    expect(tree.getByRole("button", { name: /lib\.rs/ })).toHaveAttribute("aria-current", "true");
+
     // Clicking `+` on a right/new Split view line opens the inline composer and saves an inline draft.
     const addBtn = await screen.findByRole("button", {
       name: "在 crates/core/src/lib.rs:11 (new) 添加评论",
@@ -1436,6 +1486,7 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     await user.click(addBtn);
 
     const textarea = await screen.findByLabelText("人工行间评论输入");
+    expect(textarea).toHaveFocus();
     await user.type(textarea, "Split inline note");
     await user.click(screen.getByRole("button", { name: "保存草稿" }));
 

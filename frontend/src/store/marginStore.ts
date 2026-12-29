@@ -344,7 +344,7 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
       endLine: suggestion.endLine,
       patchIndex: suggestion.patchIndex,
       messageId: suggestion.messageId,
-      body: `${suggestion.title}\n${suggestion.detail}`,
+      body: suggestion.draftText ?? `${suggestion.title}\n${suggestion.detail}`,
       origin: "ai",
       sourceSuggestionId: suggestion.id,
       sourceLabel: suggestion.sourceLabel,
