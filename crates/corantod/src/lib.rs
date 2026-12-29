@@ -14,6 +14,7 @@ pub mod handlers_build;
 pub mod handlers_diff;
 pub mod handlers_discussion;
 pub mod handlers_ensemble;
+pub mod handlers_onboarding;
 pub mod handlers_outbound;
 pub mod handlers_outbound_github;
 pub mod handlers_outbound_mail;

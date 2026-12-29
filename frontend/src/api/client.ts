@@ -19,9 +19,11 @@ import type {
   DeleteReplyDraftResponse,
   DiffContextResponse,
   DiffContextSide,
+  DiscoveredMailingListsResponse,
   DraftDryRunRequest,
   DraftDryRunResponse,
   GetReplyDraftResponse,
+  GithubRepoSearchResponse,
   EnsembleClusterDecisionRequest,
   EnsembleClusterDecisionResponse,
   EnsembleRunListResponse,
@@ -29,6 +31,8 @@ import type {
   InboxListResponse,
   InboxTriageFilter,
   InboxView,
+  InspectLocalRepoRequest,
+  InspectLocalRepoResponse,
   ItemDetailResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
@@ -85,12 +89,15 @@ import {
   decodeDaemonInfo,
   decodeDeleteReplyDraftResponse,
   decodeDiffContextResponse,
+  decodeDiscoveredMailingListsResponse,
   decodeDraftDryRunResponse,
   decodeGetReplyDraftResponse,
+  decodeGithubRepoSearchResponse,
   decodeEnsembleClusterDecisionResponse,
   decodeEnsembleRunListResponse,
   decodeEnsembleRunRecord,
   decodeInboxListResponse,
+  decodeInspectLocalRepoResponse,
   decodeItemDetailResponse,
   decodeItemDiffResponse,
   decodeItemDiscussionResponse,
@@ -915,6 +922,49 @@ export class CorantoApiClient {
       `/ensemble/runs/${encodeURIComponent(runId)}/clusters/${encodeURIComponent(clusterId)}/decision`,
       decodeEnsembleClusterDecisionResponse,
       payload,
+    );
+  }
+
+  searchGithubRepos(query: string): Promise<GithubRepoSearchResponse> {
+    const encoded = buildQuery([["q", query.trim()]]);
+    return this.requestJson(
+      "GET",
+      `/onboarding/github-repos${encoded}`,
+      decodeGithubRepoSearchResponse,
+    );
+  }
+
+  inspectLocalRepo(
+    payload: InspectLocalRepoRequest,
+  ): Promise<InspectLocalRepoResponse> {
+    return this.requestJson(
+      "POST",
+      "/onboarding/inspect-local-repo",
+      decodeInspectLocalRepoResponse,
+      payload,
+    );
+  }
+
+  listOnboardingMailingLists(params: {
+    slug?: string;
+    localGitPath?: string;
+  }): Promise<DiscoveredMailingListsResponse> {
+    const query = buildQuery([
+      ["slug", params.slug?.trim() || undefined],
+      ["local_git_path", params.localGitPath?.trim() || undefined],
+    ]);
+    return this.requestJson(
+      "GET",
+      `/onboarding/mailing-lists${query}`,
+      decodeDiscoveredMailingListsResponse,
+    );
+  }
+
+  listRepoMailingLists(repoId: string): Promise<DiscoveredMailingListsResponse> {
+    return this.requestJson(
+      "GET",
+      `/repos/${encodeURIComponent(repoId)}/mailing-lists`,
+      decodeDiscoveredMailingListsResponse,
     );
   }
 }

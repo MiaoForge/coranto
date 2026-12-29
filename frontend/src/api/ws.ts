@@ -13,6 +13,8 @@ export const queryKeys = {
   inbox: ["inbox"] as const,
   pinnedRepos: ["repos", "pinned"] as const,
   repos: ["repos", "list"] as const,
+  discoveredMailingLists: (repoId: string) =>
+    ["repos", repoId, "mailing-lists"] as const,
   subscriptions: ["subscriptions"] as const,
   worktrees: ["worktrees"] as const,
   recipes: (repoId: string) => ["recipes", repoId] as const,
