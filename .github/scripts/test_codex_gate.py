@@ -246,7 +246,8 @@ class SeverityFilterTest(unittest.TestCase):
     @patch.dict(gate.os.environ, GITHUB_REPOSITORY="org/repo")
     @patch("codex_gate.api")
     @patch("codex_gate.pages")
-    def test_refresh_publishes_only_changes_without_resolving_reopened_threads(self, pages, api):
+    @patch("codex_gate.protected_heads", return_value={56: "main"})
+    def test_refresh_publishes_only_changes_without_resolving_reopened_threads(self, heads, pages, api):
         pr = dict(headRefOid="head", state="OPEN", baseRefName="main")
         thread = finding_thread("P1", "orange", orig="old", resolved=True)
         self.review.update(has_any_findings=False, has_unresolved_findings=False)
@@ -257,7 +258,8 @@ class SeverityFilterTest(unittest.TestCase):
         api.side_effect = [current, dict(statuses=[previous]), {}]
         gate.main(56, refresh=True)
         self.assertIn("state=success", api.call_args.args)
-        previous.update(state="success", description=api.call_args.args[-1].split("=", 1)[1])
+        previous.update(state="success", target_url="https://github.com/org/repo/pull/56?base=main",
+                        description=api.call_args.args[-1].split("=", 1)[1])
         api.reset_mock()
         api.side_effect = [current, dict(statuses=[previous])]
         gate.main(56, refresh=True)
@@ -270,22 +272,88 @@ class SeverityFilterTest(unittest.TestCase):
     @patch.dict(gate.os.environ, GITHUB_REPOSITORY="org/repo")
     @patch("codex_gate.api")
     @patch("codex_gate.pages")
-    def test_stack_review_uses_own_context_and_rechecks_base(self, pages, api):
+    @patch("codex_gate.protected_heads", return_value={42: "pr/previous"})
+    def test_stack_review_uses_required_context_and_rechecks_base(self, heads, pages, api):
         base = "pr/previous"
         current = dict(state="open", base=dict(ref=base), head=dict(sha="head"))
         self.review.update(has_any_findings=False, has_unresolved_findings=False)
         snapshot = dict(headRefOid="head", state="OPEN", baseRefName=base,
                         comments=dict(nodes=[self.summary()]), reviewThreads=dict(nodes=[]))
         pages.return_value = [snapshot]
-        api.side_effect = [current, {}, {}]
+        api.side_effect = [current, dict(statuses=[]), {}]
         gate.main(42)
-        self.assertIn("context=Codex Review Gate (PR #42)", api.call_args.args)
+        self.assertIn("context=Codex Review Gate", api.call_args.args)
         self.assertIn("state=success", api.call_args.args)
         snapshot["baseRefName"] = "main"
         api.side_effect = [current, dict(statuses=[]), {}]
         gate.main(42, refresh=True)
         self.assertIn("state=pending", api.call_args.args)
-        self.assertIn("context=Codex Review Gate (PR #42)", api.call_args.args)
+        self.assertIn("context=Codex Review Gate", api.call_args.args)
+
+    @patch("codex_gate.api")
+    def test_native_stack_trunk_and_same_sha_across_pages(self, api):
+        def page(*nodes):
+            return dict(data=dict(repository=dict(pullRequests=dict(nodes=nodes))))
+
+        pr = dict(number=42, headRefOid="head", baseRefName="feature", stack=None)
+        api.return_value = [
+            page(pr, dict(pr, number=43, stack=dict(baseRefName="release"))),
+            page(dict(pr, number=44, stack=dict(baseRefName="main")),
+                 dict(pr, number=45, baseRefName="main"),
+                 dict(pr, number=46, baseRefName="main", headRefOid="other")),
+        ]
+        self.assertEqual(gate.protected_heads("org/repo", "head"), {44: "feature", 45: "main"})
+
+    @patch.dict(gate.os.environ, GITHUB_REPOSITORY="org/repo", GITHUB_SERVER_URL="https://github.com")
+    @patch("codex_gate.protected_heads")
+    @patch("codex_gate.api")
+    @patch("codex_gate.pages")
+    def test_repeat_review_preserves_only_the_same_pass_and_checks_live_blockers(self, pages, api, heads):
+        heads.return_value = {42: "main"}
+        current = dict(state="open", base=dict(ref="main"), head=dict(sha="head"))
+        previous = dict(context=gate.GATE, state="success", description="passed",
+                        target_url="https://github.com/org/repo/pull/42?base=main")
+        self.review.update(status="running", has_any_findings=None, has_unresolved_findings=None)
+        threads = []
+        snapshot = dict(headRefOid="head", state="OPEN", baseRefName="main",
+                        reviewThreads=dict(nodes=threads))
+        pages.return_value = [snapshot]
+
+        def run(prior, refresh=False):
+            snapshot["comments"] = dict(nodes=[self.summary()])
+            api.reset_mock()
+            api.side_effect = [current, dict(statuses=[prior] if prior else []), {}]
+            gate.main(42, refresh=refresh)
+            self.assertIn("repos/org/repo/commits/head/status?per_page=100", api.call_args_list[1].args)
+            self.assertLessEqual(api.call_count, 3)
+            return api.call_args.args if api.call_count > 2 else ()
+
+        for refresh in (True, False):
+            self.assertEqual(run(previous, refresh), ())
+            self.assertIn("state=pending", run(None, refresh))
+            self.assertIn("state=pending", run(dict(previous, target_url="another PR"), refresh))
+            self.assertIn("state=pending", run(dict(previous, state="failure"), refresh))
+            threads.append(finding_thread("P1", "orange"))
+            self.assertIn("state=failure", run(previous, refresh))
+            threads.clear()
+        self.review.update(has_unresolved_findings=True)
+        self.assertIn("state=pending", run(previous))
+        self.review.update(commit_sha="old", has_unresolved_findings=None)
+        self.assertIn("state=pending", run(previous))
+        self.review.update(commit_sha="head", status="failed")
+        self.assertIn("state=failure", run(previous))
+        self.review.update(status="running")
+        self.security = self.review.copy()
+        self.assertIn("state=failure", run(previous))
+        self.security = dict.fromkeys(self.review)
+        self.review.update(status="completed", has_any_findings=False, has_unresolved_findings=False)
+        previous["description"] = gate.evaluate_findings([], "head", False)[1]
+        self.assertEqual(run(previous), ())
+        heads.return_value = {42: "main", 43: "other"}
+        self.assertIn("state=pending", run(previous))
+        heads.return_value = {43: "main"}
+        current["base"]["ref"] = snapshot["baseRefName"] = "feature"
+        self.assertIn("context=Codex Review Gate (PR #42)", run(previous))
 
     def test_two_current_p2_threads_and_unchanged_summary(self):
         threads = dict(first=finding_thread(), second=finding_thread())

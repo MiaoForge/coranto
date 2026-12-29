@@ -5,7 +5,10 @@ import os
 import re
 import subprocess
 import sys
+from urllib.parse import quote
 
+GATE = "Codex Review Gate"
+RUNNING = ("pending", "Waiting for Codex to complete review")
 BOT_ID = 199175422
 HEADER = "<!-- codex-pull-request-review-summary -->"
 PREFIX = "<!-- codex-review-state:v1 "
@@ -78,8 +81,13 @@ def summary_state(comments, sha):
 
     if isinstance(review, dict) and review.get("commit_sha") != sha:
         return "pending", "Waiting for Codex to review this commit", "stop"
+    inactive = dict(commit_sha=None, status=None, has_any_findings=None, has_unresolved_findings=None)
+    if security != inactive and not clean(security, sha):
+        return "failure", "Security review incomplete or findings reported", "stop"
     if isinstance(review, dict) and review.get("status") in ("queued", "running", "in_progress", "pending"):
-        return "pending", "Waiting for Codex to complete review", "stop"
+        if review.get("has_unresolved_findings") or review.get("has_any_findings"):
+            return "pending", "Waiting for updated Codex findings", "stop"
+        return (*RUNNING, "running")
     review_done = (
         isinstance(review, dict)
         and review.get("commit_sha") == sha
@@ -89,9 +97,6 @@ def summary_state(comments, sha):
     )
     if not review_done:
         return "failure", "Code review incomplete or findings reported", "stop"
-    inactive = dict(commit_sha=None, status=None, has_any_findings=None, has_unresolved_findings=None)
-    if security != inactive and not clean(security, sha):
-        return "failure", "Security review incomplete or findings reported", "stop"
     if not review["has_any_findings"] and not review["has_unresolved_findings"]:
         return "success", "Codex completed review without findings", "clean"
     mode = "check_unresolved" if review["has_unresolved_findings"] else "check_resolved"
@@ -289,10 +294,14 @@ def review_status(repo, number, sha, base="main"):
     if not all(current(pr, sha, base) for pr in finding_snapshots):
         return "pending", "Pull request changed during review", None
     threads = [t for pr in finding_snapshots for t in pr["reviewThreads"]["nodes"]]
-    status, description = evaluate_findings(
+    result = evaluate_findings(
         threads, sha, unresolved_reported=(mode == "check_unresolved")
     )
-    return status, description, "clean" if mode == "clean" else "minor"
+    if mode == "running":
+        # A second pass must still notice newly opened blockers, but cannot
+        # authorize thread resolution or grant a new approval.
+        return (*result, None) if result[0] == "failure" else (*RUNNING, None)
+    return (*result, "clean" if mode == "clean" else "minor")
 
 
 def reconcile(repo, number, sha, base="main"):
@@ -329,6 +338,30 @@ def reconcile(repo, number, sha, base="main"):
     return status, description
 
 
+OPEN_PRS = """
+query($owner: String!, $repo: String!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: OPEN, first: 100, after: $endCursor) {
+      nodes { number headRefOid baseRefName stack { baseRefName } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+
+def protected_heads(repo, sha):
+    # A commit status belongs to a SHA, not a PR. Check every open PR
+    # targeting main (including native stacks) before sharing its context.
+    owner, name = repo.split("/")
+    result = api("graphql", "--paginate", "--slurp", "-f", f"query={OPEN_PRS}",
+                 "-f", f"owner={owner}", "-f", f"repo={name}")
+    return {pr["number"]: pr["baseRefName"]
+            for page in result for pr in page["data"]["repository"]["pullRequests"]["nodes"]
+            if pr["headRefOid"] == sha
+            and (pr["baseRefName"] == "main" or (pr["stack"] or {}).get("baseRefName") == "main")}
+
+
 def main(number, *, refresh=False):
     repo = os.environ["GITHUB_REPOSITORY"]
     pr = api(f"repos/{repo}/pulls/{number}")
@@ -336,27 +369,36 @@ def main(number, *, refresh=False):
         return
     sha = pr["head"]["sha"]
     base = pr["base"]["ref"]
-    # Commit statuses are shared across PRs with the same SHA. A stack
-    # review must never satisfy the protected main branch check.
-    context = "Codex Review Gate" if base == "main" else f"Codex Review Gate (PR #{number})"
-
-    def publish(status, description):
-        print(sha, status, description)
-        api(f"repos/{repo}/statuses/{sha}", "-f", f"context={context}",
-            "-f", f"state={status}", "-f", f"description={description}")
-
     if refresh:
-        # A human may have reopened a previously resolved thread. Do not
-        # repeat automatic resolutions or churn unchanged commit statuses.
+        # Refresh must not automatically resolve reopened threads.
         status, description, _ = review_status(repo, number, sha, base)
-        combined = api(f"repos/{repo}/commits/{sha}/status?per_page=100")
-        previous = next((s for s in combined["statuses"] if s["context"] == context), None)
-        if not previous or (previous["state"], previous["description"]) != (status, description):
-            publish(status, description)
-        return
+    else:
+        status, description = reconcile(repo, number, sha, base)
 
-    publish("pending", "Checking Codex review summary")
-    publish(*reconcile(repo, number, sha, base))
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    target = f"{server}/{repo}/pull/{number}?base={quote(base, safe='')}"
+    heads = protected_heads(repo, sha)
+    context = f"{GATE} (PR #{number})"
+    if number in heads:
+        context = GATE
+        if len(heads) > 1:
+            target = f"{server}/{repo}/commit/{sha}"
+            status, description = "pending", "Multiple PRs targeting main share this commit"
+        elif heads[number] != base:
+            status, description = "pending", "Pull request changed during review"
+
+    combined = api(f"repos/{repo}/commits/{sha}/status?per_page=100")
+    previous = next((s for s in combined["statuses"] if s["context"] == context), None)
+    if previous and previous.get("target_url") == target:
+        if (previous["state"], previous["description"]) == (status, description):
+            return
+        if previous["state"] == "success" and (status, description) == RUNNING:
+            print(sha, "Keeping completed review during a repeat run")
+            return
+
+    print(sha, status, description)
+    api(f"repos/{repo}/statuses/{sha}", "-f", f"context={context}",
+        "-f", f"state={status}", "-f", f"target_url={target}", "-f", f"description={description}")
 
 
 if __name__ == "__main__":
