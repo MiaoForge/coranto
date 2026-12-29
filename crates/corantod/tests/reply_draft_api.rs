@@ -114,7 +114,7 @@ async fn start_daemon(db_path: &Path) -> DaemonHandle {
 async fn authenticate(addr: SocketAddr, secret: &str) -> (String, String, String) {
     let origin = format!("http://{addr}");
     let body = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: secret.to_owned(),
+        bootstrap_secret: Some(secret.to_owned()),
     })
     .expect("serialize session req");
     let resp = send_http(

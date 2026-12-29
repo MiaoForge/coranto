@@ -111,7 +111,7 @@ async fn login(handle: &DaemonHandle) -> (String, String, String) {
     let addr = handle.addr();
     let origin = format!("http://{addr}");
     let body = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: handle.bootstrap_secret().to_owned(),
+        bootstrap_secret: Some(handle.bootstrap_secret().to_owned()),
     })
     .expect("serialize login");
     let resp = send_http(

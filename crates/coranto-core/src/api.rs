@@ -28,10 +28,17 @@ pub struct ApiErrorBody {
     pub message: String,
 }
 
-/// Request payload for exchanging a bootstrap secret for a local session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Request payload for establishing a local session.
+///
+/// On default loopback daemons without an explicit bootstrap secret or
+/// `--require-bootstrap-secret`, `bootstrap_secret` may be omitted.
+/// When the daemon requires a bootstrap secret (non-loopback bind, explicit
+/// `--bootstrap-secret`, or `--require-bootstrap-secret`), callers must
+/// supply the matching token.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CreateSessionRequest {
-    pub bootstrap_secret: String,
+    #[serde(default)]
+    pub bootstrap_secret: Option<String>,
 }
 
 /// Session metadata returned after a successful `POST /api/v1/auth/session`.

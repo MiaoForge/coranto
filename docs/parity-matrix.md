@@ -31,7 +31,8 @@ modes. Business logic, SQLite WAL/FTS5 state, CLI orchestration (`git`, `lei`,
 | `Host` header validation (`127.0.0.1`, `localhost`, `[::1]`) | Yes | Yes | Yes | `crates/corantod/src/security.rs` |
 | `Origin` matches `Host` + effective port (cookie port isolation) | Yes (navigates to `http://127.0.0.1:<port>/`) | Yes | Yes (matches forwarded local port) | `crates/corantod/src/security.rs` |
 | `--trusted-origin` allowlisting | Passes `tauri://localhost` and `http://tauri.localhost` | Empty by default | Empty by default (tunnel preserves matching `Host`/`Origin`) | `src-tauri/tests/daemon_lifecycle.rs`, `crates/corantod/src/security.rs` |
-| Bootstrap secret file (`0700` dir, `0600` file, never logged) | Passed via `--bootstrap-secret-file` in private `0700` dir | Auto-generated in private runtime dir or `--bootstrap-secret-file` | Same as direct local browser | `src-tauri/src/daemon.rs`, `crates/corantod/src/secret_file.rs` |
+| Session bootstrap & optional secret | Automatic same-origin `POST /api/v1/auth/session` (no secret required on default loopback); falls back to `AuthGate` only when `--require-bootstrap-secret`, `--bootstrap-secret`, or `--allow-non-loopback` is set | Same automatic same-origin session; `0600` secret file written only when explicitly configured or required without `--bootstrap-secret` | Same as direct local browser over forwarded loopback HTTP | `crates/corantod/src/server.rs`, `crates/corantod/src/main.rs`, `frontend/src/App.tsx` |
+| Bootstrap secret file (`0700` dir, `0600` file, never logged) | Passed via `--bootstrap-secret-file` in private `0700` dir (kept compatible while WebView auto-connects) | Written only when `--bootstrap-secret-file` is passed or secret mode is enabled without `--bootstrap-secret` | Same as direct local browser | `src-tauri/src/daemon.rs`, `crates/corantod/src/secret_file.rs` |
 | Session cookie (`HttpOnly; SameSite=Strict`, no `Secure`) | Yes (plain loopback HTTP) | Yes (plain loopback HTTP) | Yes (plain forwarded loopback HTTP) | `crates/corantod/src/session.rs` |
 | In-memory CSRF header (`X-Coranto-Csrf`) on mutations | Yes | Yes | Yes | `frontend/src/api/client.ts` |
 | WebSocket session expiry enforcement (close code `1008`) | Yes | Yes | Yes | `crates/corantod/src/ws.rs`, `frontend/src/api/ws.ts` |
@@ -86,7 +87,10 @@ modes. Business logic, SQLite WAL/FTS5 state, CLI orchestration (`git`, `lei`,
 - Real `cargo tauri build` installer artifacts (`.deb` / `.AppImage` / `.dmg` /
   `.msi`) were not produced in this environment because `cargo-tauri` is not
   installed and macOS/Windows targets require their native runners.
-- Desktop webview automatic bootstrap-secret exchange is intentionally not
-  implemented inside `src-tauri/` IPC to avoid exposing credentials or adding
-  custom bridge surface; users paste the `0600` bootstrap secret file token into
-  `AuthGate` (matching browser direct-connect and SSH port-forward parity).
+- On default loopback launches (Tauri desktop, direct local browser, and SSH
+  port-forward browser), users enter the workspace immediately without pasting a
+  bootstrap secret; strict `Host`/`Origin` validation, `HttpOnly; SameSite=Strict`
+  cookies, `X-Coranto-Csrf` headers, and WebSocket `1008` expiry enforcement
+  remain active. When `--allow-non-loopback`, `--bootstrap-secret`, or
+  `--require-bootstrap-secret` is enabled, `corantod` rejects secretless session
+  requests with `401` and the UI falls back to `AuthGate`.

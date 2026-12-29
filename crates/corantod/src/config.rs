@@ -98,6 +98,9 @@ pub struct DaemonConfig {
     pub allow_non_loopback: bool,
     pub static_dir: PathBuf,
     pub bootstrap_secret: Option<String>,
+    /// Explicitly require a matching bootstrap secret when creating a session,
+    /// even on loopback binds.
+    pub require_bootstrap_secret: bool,
     pub session_ttl: Duration,
     pub shutdown_grace: Duration,
     /// Optional SQLite database path. When `None`, defaults to `~/.coranto/coranto.db`.
@@ -164,6 +167,7 @@ impl std::fmt::Debug for DaemonConfig {
                 "bootstrap_secret",
                 &self.bootstrap_secret.as_ref().map(|_| "<redacted>"),
             )
+            .field("require_bootstrap_secret", &self.require_bootstrap_secret)
             .field("session_ttl", &self.session_ttl)
             .field("shutdown_grace", &self.shutdown_grace)
             .field("db_path", &self.db_path)
@@ -201,6 +205,7 @@ impl Clone for DaemonConfig {
             allow_non_loopback: self.allow_non_loopback,
             static_dir: self.static_dir.clone(),
             bootstrap_secret: self.bootstrap_secret.clone(),
+            require_bootstrap_secret: self.require_bootstrap_secret,
             session_ttl: self.session_ttl,
             shutdown_grace: self.shutdown_grace,
             db_path: self.db_path.clone(),
@@ -232,6 +237,7 @@ impl Default for DaemonConfig {
             allow_non_loopback: false,
             static_dir: PathBuf::from(DEFAULT_STATIC_DIR),
             bootstrap_secret: None,
+            require_bootstrap_secret: false,
             session_ttl: DEFAULT_SESSION_TTL,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             db_path: None,
@@ -304,6 +310,18 @@ impl DaemonConfig {
         } else {
             None
         }
+    }
+
+    /// Returns whether `POST /api/v1/auth/session` must enforce a matching
+    /// bootstrap secret.
+    ///
+    /// Default loopback-only launches (`!allow_non_loopback`, no explicit
+    /// `bootstrap_secret`, and `!require_bootstrap_secret`) allow same-origin
+    /// browsers and the Tauri webview to establish a session automatically
+    /// while preserving strict `Host`/`Origin` validation, `HttpOnly; SameSite=Strict`
+    /// cookies, and `X-Coranto-Csrf` checks.
+    pub fn requires_bootstrap_secret(&self) -> bool {
+        self.allow_non_loopback || self.bootstrap_secret.is_some() || self.require_bootstrap_secret
     }
 
     /// Runtime check for whether static frontend assets exist on disk.

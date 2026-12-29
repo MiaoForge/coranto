@@ -133,7 +133,7 @@ async fn authenticate(handle: &DaemonHandle) -> (String, String) {
     let addr = handle.addr();
     let origin = format!("http://127.0.0.1:{}", addr.port());
     let body = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: handle.bootstrap_secret().to_owned(),
+        bootstrap_secret: Some(handle.bootstrap_secret().to_owned()),
     })
     .expect("json");
     let (status, resp_body, headers) = send_http(

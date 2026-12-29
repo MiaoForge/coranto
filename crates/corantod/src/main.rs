@@ -25,12 +25,23 @@ struct CliArgs {
     static_dir: PathBuf,
 
     /// Optional bootstrap secret used to exchange for a local session cookie.
-    /// When omitted, a CSPRNG secret is generated and stored in a 0600 file.
+    /// When set, session creation requires this token even on loopback binds.
     #[arg(long, env = "CORANTO_BOOTSTRAP_SECRET", hide_env_values = true)]
     bootstrap_secret: Option<String>,
 
+    /// Explicitly require a bootstrap secret when creating a session, even on
+    /// loopback binds. Enabled automatically when --allow-non-loopback or
+    /// --bootstrap-secret is set.
+    #[arg(
+        long,
+        env = "CORANTO_REQUIRE_BOOTSTRAP_SECRET",
+        default_value_t = false
+    )]
+    require_bootstrap_secret: bool,
+
     /// Optional file path where the active bootstrap secret is written (mode 0600 on Unix).
-    /// When both this and --bootstrap-secret are omitted, defaults to a private runtime path.
+    /// When omitted, a private runtime file is written only when secret auth is required
+    /// without an explicit --bootstrap-secret.
     #[arg(long, env = "CORANTO_BOOTSTRAP_SECRET_FILE")]
     bootstrap_secret_file: Option<PathBuf>,
 
@@ -114,6 +125,7 @@ async fn run() -> Result<(), DaemonError> {
         allow_non_loopback: args.allow_non_loopback,
         static_dir: args.static_dir,
         bootstrap_secret: args.bootstrap_secret,
+        require_bootstrap_secret: args.require_bootstrap_secret,
         db_path: args.db_path,
         worktree_root: args.worktree_root,
         trusted_origins: args.trusted_origins,
@@ -131,7 +143,7 @@ async fn run() -> Result<(), DaemonError> {
     let handle = start_server(config).await?;
     let secret_file_path = match args.bootstrap_secret_file {
         Some(path) => Some(path),
-        None if !secret_was_explicit => {
+        None if handle.requires_bootstrap_secret() && !secret_was_explicit => {
             let path = default_bootstrap_secret_path()?;
             if let Some(parent) = path.parent() {
                 ensure_private_dir(parent)?;
@@ -153,6 +165,7 @@ async fn run() -> Result<(), DaemonError> {
         listen_addr = %handle.addr(),
         db_path = %handle.db_path().display(),
         static_assets_available = handle.static_assets_available(),
+        require_bootstrap_secret = handle.requires_bootstrap_secret(),
         "corantod listening"
     );
     if !handle.static_assets_available() {

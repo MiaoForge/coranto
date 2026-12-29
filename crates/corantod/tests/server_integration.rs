@@ -152,7 +152,7 @@ async fn start_test_daemon_with(
 
 async fn create_session(addr: SocketAddr, host: &str, origin: &str) -> (String, SessionInfo) {
     let payload = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: "test-bootstrap-secret".to_owned(),
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
     })
     .expect("serialize");
     let res = send_http(
@@ -432,7 +432,7 @@ async fn rejects_invalid_host_origin_and_missing_origin_on_sensitive_routes() {
 
     // Missing Origin on bootstrap endpoint.
     let payload = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: "test-bootstrap-secret".to_owned(),
+        bootstrap_secret: Some("test-bootstrap-secret".to_owned()),
     })
     .expect("serialize");
     let res = send_http(addr, "POST", "/api/v1/auth/session", &[], Some(&payload)).await;
@@ -522,7 +522,7 @@ async fn auth_flow_session_cookie_and_csrf_guards() {
 
     // Wrong bootstrap secret rejected.
     let bad_payload = serde_json::to_string(&CreateSessionRequest {
-        bootstrap_secret: "wrong-secret".to_owned(),
+        bootstrap_secret: Some("wrong-secret".to_owned()),
     })
     .expect("serialize");
     let res = send_http(
@@ -1099,4 +1099,212 @@ async fn handle_db_closed_check(db_path: &std::path::Path) -> bool {
     let ok = db.list_repositories().await.is_ok();
     db.close().await;
     ok
+}
+
+#[tokio::test]
+async fn default_loopback_allows_same_origin_passwordless_session_and_keeps_guards() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        static_dir: temp.path().join("missing-dist"),
+        db_path: Some(temp.path().join("coranto-auto.db")),
+        session_ttl: Duration::from_secs(60),
+        ..DaemonConfig::default()
+    };
+    assert!(!config.requires_bootstrap_secret());
+
+    let handle = start_server(config).await.expect("start loopback daemon");
+    assert!(!handle.requires_bootstrap_secret());
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+
+    // Missing Origin is still rejected even in passwordless loopback mode.
+    let res = send_http(addr, "POST", "/api/v1/auth/session", &[], Some("{}")).await;
+    assert_eq!(res.status, 403);
+    let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+    assert_eq!(err.code, "origin_required");
+
+    // Cross-port Origin is still rejected.
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Host", &host), ("Origin", "http://127.0.0.1:9999")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(res.status, 403);
+    let err: ApiErrorBody = serde_json::from_str(&res.body).expect("error json");
+    assert_eq!(err.code, "invalid_origin");
+
+    // Explicitly supplying a wrong non-empty secret is still rejected with 401.
+    let wrong_secret = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: Some("wrong-secret".to_owned()),
+    })
+    .expect("serialize");
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Host", &host), ("Origin", &origin)],
+        Some(&wrong_secret),
+    )
+    .await;
+    assert_eq!(res.status, 401);
+
+    // Whitespace-only non-empty secret is also treated as invalid.
+    let ws_secret = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: Some("   ".to_owned()),
+    })
+    .expect("serialize");
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Host", &host), ("Origin", &origin)],
+        Some(&ws_secret),
+    )
+    .await;
+    assert_eq!(res.status, 401);
+
+    // Same-origin empty object, null secret, and empty string all establish a session.
+    for body in [
+        "{}",
+        r#"{"bootstrap_secret":null}"#,
+        r#"{"bootstrap_secret":""}"#,
+    ] {
+        let res = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/session",
+            &[("Host", &host), ("Origin", &origin)],
+            Some(body),
+        )
+        .await;
+        assert_eq!(res.status, 200, "body={body} failed: {}", res.body);
+        let set_cookie = res.first_header("set-cookie").expect("Set-Cookie header");
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+        let cookie = res.cookie_pair().expect("cookie pair");
+        let session: SessionInfo = serde_json::from_str(&res.body).expect("SessionInfo json");
+
+        // CSRF guard remains enforced on write endpoints.
+        let no_csrf = send_http(
+            addr,
+            "POST",
+            "/api/v1/confirm/check",
+            &[("Host", &host), ("Origin", &origin), ("Cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(no_csrf.status, 403);
+
+        let ok = send_http(
+            addr,
+            "POST",
+            "/api/v1/confirm/check",
+            &[
+                ("Host", &host),
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &session.csrf_token),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(ok.status, 200);
+    }
+
+    // SSH port-forward simulated matching Host + Origin also works without a secret.
+    let res = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[
+            ("Host", "localhost:13737"),
+            ("Origin", "http://localhost:13737"),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+
+    handle.shutdown().await.expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn secret_is_enforced_when_explicitly_required_or_non_loopback_enabled() {
+    let cases = [
+        ("require_bootstrap_secret", false, None, true),
+        (
+            "explicit_bootstrap_secret",
+            false,
+            Some("explicit-secret".to_owned()),
+            false,
+        ),
+        ("allow_non_loopback", true, None, false),
+    ];
+
+    for (label, allow_non_loopback, bootstrap_secret, require_bootstrap_secret) in cases {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            allow_non_loopback,
+            static_dir: temp.path().join("missing-dist"),
+            bootstrap_secret,
+            require_bootstrap_secret,
+            db_path: Some(temp.path().join(format!("{label}.db"))),
+            session_ttl: Duration::from_secs(60),
+            ..DaemonConfig::default()
+        };
+        assert!(
+            config.requires_bootstrap_secret(),
+            "{label} must require bootstrap secret"
+        );
+
+        let handle = start_server(config).await.expect("start server");
+        assert!(handle.requires_bootstrap_secret());
+        let addr = handle.addr();
+        let host = addr.to_string();
+        let origin = format!("http://{host}");
+
+        for body in [
+            "{}",
+            r#"{"bootstrap_secret":null}"#,
+            r#"{"bootstrap_secret":""}"#,
+        ] {
+            let res = send_http(
+                addr,
+                "POST",
+                "/api/v1/auth/session",
+                &[("Host", &host), ("Origin", &origin)],
+                Some(body),
+            )
+            .await;
+            assert_eq!(
+                res.status, 401,
+                "{label} must reject omitted/empty secret for body={body}"
+            );
+        }
+
+        let valid_payload = serde_json::to_string(&CreateSessionRequest {
+            bootstrap_secret: Some(handle.bootstrap_secret().to_owned()),
+        })
+        .expect("serialize");
+        let res = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/session",
+            &[("Host", &host), ("Origin", &origin)],
+            Some(&valid_payload),
+        )
+        .await;
+        assert_eq!(
+            res.status, 200,
+            "{label} must accept valid bootstrap secret: {}",
+            res.body
+        );
+
+        handle.shutdown().await.expect("clean shutdown");
+    }
 }
