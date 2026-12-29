@@ -213,6 +213,9 @@ impl WorktreeManager {
             }
         }
 
+        if guard.reuse_only {
+            return Err(WorktreeError::Pinned);
+        }
         self.remove_existing_unlocked(&canon_root, Some(&req.repo_path), &target_path, &cancel)
             .await?;
         if let Some(parent) = target_path.parent() {
@@ -326,6 +329,9 @@ impl WorktreeManager {
             }
         }
 
+        if guard.reuse_only {
+            return Err(WorktreeError::Pinned);
+        }
         self.remove_existing_unlocked(&canon_root, Some(&req.repo_path), &target_path, &cancel)
             .await?;
         if let Some(parent) = target_path.parent() {

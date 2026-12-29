@@ -650,6 +650,20 @@ async fn inbox_interleaves_protocols_filters_searches_and_aggregates_author_chec
     .expect("fts punct");
     assert_eq!(fts_punct.total, 0);
 
+    let storage = send_http(addr, "GET", "/api/v1/storage", &auth, None).await;
+    assert_eq!(storage.status, 200, "{}", storage.body);
+    let usage: Vec<coranto_core::inbox::ProjectStorageDto> =
+        serde_json::from_str(&storage.body).unwrap();
+    assert_eq!(usage.len(), 2);
+    assert!(usage
+        .iter()
+        .all(|r| r.metadata_bytes > 0 && r.git_bytes == 0 && r.measured_at > 0));
+    assert_eq!(
+        storage.body,
+        send_http(addr, "GET", "/api/v1/storage", &auth, None)
+            .await
+            .body
+    );
     // 2. Pinned repo tiles summary
     let tiles_resp = send_http(addr, "GET", "/api/v1/repos/pinned", &auth, None).await;
     assert_eq!(tiles_resp.status, 200, "{}", tiles_resp.body);
@@ -1394,6 +1408,7 @@ async fn new_endpoints_enforce_auth_origin_and_csrf() {
     // Unauthenticated reads return 401.
     for path in [
         "/api/v1/inbox",
+        "/api/v1/storage",
         "/api/v1/repos",
         "/api/v1/repos/pinned",
         "/api/v1/subscriptions",

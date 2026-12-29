@@ -24,6 +24,7 @@ export type SettingsSection =
   | "repositories"
   | "subscriptions"
   | "data"
+  | "storage"
   | "system"
   | "logs"
   | "shortcuts";

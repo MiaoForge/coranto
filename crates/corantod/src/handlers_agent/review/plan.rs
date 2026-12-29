@@ -139,6 +139,7 @@ impl Review {
             .await
             .ok()??;
         let store = crate::managed_git::managed_path(&repo)?;
+        let _cache_use = self.state.storage.1.read().await;
         let cache = store.parent()?.join("python-cache-v1");
         crate::secret_file::ensure_private_dir(&cache).ok()?;
         if fs::symlink_metadata(cache.join("objects")).is_ok_and(|m| !m.is_dir()) {

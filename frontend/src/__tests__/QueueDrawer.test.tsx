@@ -198,8 +198,33 @@ describe("QueueDrawer rich PR inbox UX", () => {
       writable: true,
     });
     resetStore();
+    vi.spyOn(apiClient, "storage").mockResolvedValue(REPOS.map((repo, i) => ({
+      repo_id: repo.id, git_bytes: 1_000_000_000, cache_bytes: 250_000_000,
+      artifact_bytes: 100_000_000, worktree_bytes: 400_000_000, metadata_bytes: 500_000, worktree_count: i + 1,
+      measured_at: 1000, partial: false,
+    })));
     vi.spyOn(apiClient,"loadPrPage").mockResolvedValue({count:20,next:"next",total:35,cached:false,limited:false});
     vi.spyOn(apiClient,"prLabels").mockResolvedValue([{name:"clang:frontend",color:"3388dd"}]);
+  });
+
+  it("scopes the storage estimate and dismisses details without moving the queue", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const bar = await screen.findByRole("button", { name: /项目存储 · 全部仓库 · 3.5 GB/ });
+    await user.click(bar);
+    expect(screen.getByLabelText("存储明细")).toHaveTextContent("3 个");
+    expect(screen.getByLabelText("存储明细")).toHaveTextContent("构建产物");
+    expect(screen.getByLabelText("存储明细")).toHaveTextContent("200 MB");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByLabelText("存储明细")).toBeNull();
+    expect(bar).toHaveFocus();
+    await user.selectOptions(screen.getByLabelText("仓库范围"), "repo-coranto");
+    await user.click(await screen.findByRole("button", {name:/项目存储 · acme\/coranto · 1.75 GB/}));
+    expect(screen.getByLabelText("存储明细")).toHaveTextContent("500 KB");
+    expect(screen.getByLabelText("存储明细")).toHaveTextContent("<0.1%");
+    await user.click(screen.getByLabelText("仓库范围"));
+    expect(screen.queryByLabelText("存储明细")).toBeNull();
+    expect(apiClient.storage).toHaveBeenCalledTimes(1);
   });
 
   afterEach(() => {

@@ -1,4 +1,4 @@
-mod review;
+pub(crate) mod review;
 mod submitted;
 use std::collections::HashMap;
 use std::future::Future;

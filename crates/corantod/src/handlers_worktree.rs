@@ -68,6 +68,7 @@ fn map_worktree_err(err: WorktreeError) -> HttpError {
         WorktreeError::PathEscape { reason, .. } => {
             HttpError::bad_request("worktree_path_escape", reason)
         }
+        WorktreeError::Pinned => HttpError::conflict("pinned", "工作树已固定，无法替换"),
         WorktreeError::WorktreeBusy {
             worktree_id,
             active_leases,
@@ -446,6 +447,9 @@ pub(crate) async fn prepare_worktree(
         }
     }
 
+    if existing.is_some() && crate::storage::manage::pinned(state, &worktree_id).await? {
+        guard.restrict_to_reuse();
+    }
     let prepared = match item.protocol {
         ProtocolKind::GithubPr => {
             let pr_record = state.db.get_pr_record(&item.id).await.map_err(map_db_err)?;
@@ -579,6 +583,7 @@ pub(crate) async fn prepare_worktree(
         .map_err(|err| map_db_err(DbError::from(err)))?;
     // Explicitly keep `guard` alive until after the SQLite commit completes.
     drop(guard);
+    state.storage.invalidate().await;
 
     Ok(record_to_dto(state, persisted))
 }
@@ -651,26 +656,38 @@ pub async fn delete_worktree_handler(
             )
         })?;
 
-    let repo_path = repo
-        .and_then(|r| r.local_git_path)
-        .map(|raw| raw.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    if crate::storage::manage::pinned(&state, &worktree_id).await? {
+        return Err(HttpError::conflict("pinned", "工作树已固定"));
+    }
+    if let Some(managed) = repo
+        .as_ref()
+        .filter(|r| crate::managed_git::managed_path(r).is_some())
+    {
+        if still_exists.path != existing.path || still_exists.repo_id != existing.repo_id {
+            return Err(HttpError::conflict("worktree_changed", "工作树已变化"));
+        }
+        crate::storage::manage::remove(&state, managed, &still_exists).await?;
+    } else {
+        let repo_path = repo
+            .and_then(|r| r.local_git_path)
+            .map(|raw| raw.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
 
-    state
-        .worktrees
-        .remove_worktree_with_guard(
-            &guard,
-            RemoveWorktreeRequest {
-                worktree_id: still_exists.id,
-                repo_path,
-                worktree_path: verified_target,
-            },
-            state.shutdown.child_token(),
-        )
-        .await
-        .map_err(map_worktree_err)?;
-
+        state
+            .worktrees
+            .remove_worktree_with_guard(
+                &guard,
+                RemoveWorktreeRequest {
+                    worktree_id: still_exists.id,
+                    repo_path,
+                    worktree_path: verified_target,
+                },
+                state.shutdown.child_token(),
+            )
+            .await
+            .map_err(map_worktree_err)?;
+    }
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let Some(_) = get_worktree_tx(&mut tx, &worktree_id)
         .await
@@ -695,6 +712,7 @@ pub async fn delete_worktree_handler(
         .map_err(|err| map_db_err(DbError::from(err)))?;
     // Keep `guard` alive until after the SQLite commit completes.
     drop(guard);
+    state.storage.invalidate().await;
 
     Ok(StatusCode::NO_CONTENT)
 }

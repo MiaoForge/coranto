@@ -5,6 +5,8 @@ use coranto_cli::CliError;
 /// Typed errors emitted by `coranto-worktree`.
 #[derive(Debug, thiserror::Error)]
 pub enum WorktreeError {
+    #[error("worktree is pinned")]
+    Pinned,
     #[error("invalid worktree configuration: {0}")]
     InvalidConfig(String),
     #[error("invalid git ref `{git_ref}`: {reason}")]

@@ -732,6 +732,60 @@ async fn worktree_routes_enforce_auth_csrf_origin_and_safe_lifecycle() {
 
     // 9. Releasing lease permits safe DELETE (204) and prunes metadata.
     drop(lease);
+    let headers = [
+        ("Cookie", cookie.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let storage = "/api/v1/storage/repo-gh";
+    let pin = |pinned: bool| {
+        serde_json::json!({"action":"pin","id":pr_wt.id,"pinned":pinned}).to_string()
+    };
+    assert_eq!(
+        send_http(addr, "POST", storage, &headers[..2], Some(&pin(true)))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        send_http(addr, "POST", storage, &headers, Some(&pin(true)))
+            .await
+            .status,
+        200
+    );
+    let details = send_http(addr, "GET", storage, &headers, None).await;
+    let info: coranto_core::inbox::StorageDetailsDto = serde_json::from_str(&details.body).unwrap();
+    assert!(info.trees[0].pinned);
+    assert_eq!(
+        send_http(
+            addr,
+            "DELETE",
+            &format!("/api/v1/worktrees/{}", pr_wt.id),
+            &headers,
+            None
+        )
+        .await
+        .status,
+        409
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/v1/items/item-pr/worktree",
+            &headers,
+            Some(r#"{"recreate":true}"#)
+        )
+        .await
+        .status,
+        409
+    );
+    assert_eq!(
+        send_http(addr, "POST", storage, &headers, Some(&pin(false)))
+            .await
+            .status,
+        200
+    );
     let del_ok = send_http(
         addr,
         "DELETE",

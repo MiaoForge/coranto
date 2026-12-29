@@ -33,7 +33,7 @@ fn words(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
 }
 
-fn configure(llvm: bool) -> Vec<String> {
+pub(crate) fn configure(llvm: bool) -> Vec<String> {
     let mut args = vec![
         "-S".into(),
         if llvm { "llvm" } else { "." }.into(),
@@ -105,31 +105,87 @@ fn key(base: &str, llvm: bool, targets: &[String]) -> Result<String, String> {
 fn err(e: std::io::Error) -> String {
     e.to_string()
 }
-fn stats(log: &str) -> String {
+pub(crate) fn counts(log: &str) -> Option<(u32, u32, u32)> {
     let count = |key: &str| {
         log.lines().find_map(|line| {
             let mut w = line.split_whitespace();
             (w.next()? == key)
-                .then(|| w.next()?.parse::<u64>().ok())
+                .then(|| w.next()?.parse::<u32>().ok())
                 .flatten()
         })
     };
-    match (
-        count("direct_cache_hit"),
-        count("preprocessed_cache_hit"),
-        count("cache_miss"),
-    ) {
-        (Some(a), Some(b), Some(c)) => format!(
-            "编译命中 {} · 未命中 {c} · 共享存储读取命中 {} · 预编译头跳过 {}",
-            a + b,
-            count("remote_storage_hit").unwrap_or_default(),
-            count("could_not_use_precompiled_header").unwrap_or_default()
+    Some((
+        count("direct_cache_hit")?.checked_add(count("preprocessed_cache_hit")?)?,
+        count("cache_miss")?,
+        count("remote_storage_hit").unwrap_or_default(),
+    ))
+}
+fn stats(log: &str) -> String {
+    match counts(log) {
+        Some((hits, misses, reads)) => format!(
+            "编译命中 {hits} · 未命中 {misses} · 共享存储读取命中 {reads} · 预编译头跳过 {}",
+            log.lines()
+                .filter_map(|line| line.strip_prefix("could_not_use_precompiled_header"))
+                .find_map(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or_default()
         ),
-        _ => "无可用编译缓存统计".into(),
+        None => "无可用编译缓存统计".into(),
     }
 }
 
-pub(super) fn environment(seed: Option<&Path>) -> BTreeMap<String, String> {
+// ccache 4.14 can expose the private cache of a completed baseline as a
+// read-only file backend. This includes both freshly compiled objects and
+// hits fetched from the preceding generation, without copying its cold data.
+pub(crate) async fn supports_local_layout(state: &AppState, cancel: &CancellationToken) -> bool {
+    let spec = coranto_cli::CliSpec::new("/usr/bin/ccache")
+        .env_clear()
+        .arg("--version")
+        .timeout(std::time::Duration::from_secs(3));
+    state
+        .cli_runner
+        .run_checked_with_cancel(&spec, cancel.child_token())
+        .await
+        .is_ok_and(|out| {
+            out.stdout_lossy()
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("ccache version 4."))
+                .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+                .is_some_and(|minor| minor >= 14)
+        })
+}
+fn previous(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if name.len() != 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return None;
+            }
+            let m = entry.metadata().ok()?;
+            if !m.is_dir() {
+                return None;
+            }
+            Some((m.modified().ok()?, entry.path()))
+        })
+        .max()
+        .map(|(_, p)| p)
+}
+pub(crate) fn mark_local(dir: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("invalid ccache layout"));
+    }
+    fs::File::create_new(dir.join(".coranto-local-layout"))?;
+    Ok(())
+}
+
+pub(crate) fn environment(seed: Option<&Path>) -> BTreeMap<String, String> {
     [
         ("PATH", "/usr/bin:/bin".into()),
         ("HOME", OUT.into()),
@@ -142,7 +198,23 @@ pub(super) fn environment(seed: Option<&Path>) -> BTreeMap<String, String> {
             "CCACHE_REMOTE_STORAGE",
             seed.map_or_else(
                 || format!("file://{OUT}/objects"),
-                |s| format!("file://{}|read-only", s.display()),
+                |s| {
+                    let layout = if fs::symlink_metadata(s.join(".coranto-local-layout"))
+                        .is_ok_and(|m| m.is_file())
+                    {
+                        "|layout=local"
+                    } else {
+                        ""
+                    };
+                    let url = s
+                        .to_string_lossy()
+                        .replace('%', "%25")
+                        .replace(' ', "%20")
+                        .replace('|', "%7C")
+                        .replace('#', "%23")
+                        .replace('?', "%3F");
+                    format!("file://{url}{layout}|read-only")
+                },
             ),
         ),
     ]
@@ -319,6 +391,7 @@ impl Review {
         plan.targets.sort();
         plan.targets.dedup();
         let git = crate::managed_git::managed_path(&repo).ok_or("Managed repositories only")?;
+        let _cache_use = self.state.storage.1.read().await;
         let dir = git
             .parent()
             .ok_or("Missing managed directory")?
@@ -362,14 +435,26 @@ impl Review {
             progress("review_test", format!("{label} · 准备预编译"));
             let checkout = self.checkout(base, cancel).await?;
             let out = scratch()?;
-            let objects = out.path().join("objects");
+            let fallback = if supports_local_layout(&self.state, cancel).await {
+                previous(&dir)
+            } else {
+                None
+            };
+            let inherited = fallback.is_some();
+            let objects = out.path().join(if inherited { "local" } else { "objects" });
             fs::create_dir(&objects).map_err(err)?;
-            let baseline = stage(label, checkout.path().join("source"), &out, None);
+            if inherited {
+                progress("review_cache", format!("{label} · 尝试复用上一代基线对象"));
+            }
+            let baseline = stage(label, checkout.path().join("source"), &out, fallback);
             summary.push_str(&format!("\n{}", baseline.build(&plan, llvm).await?));
             if !fs::symlink_metadata(&objects).map_err(err)?.is_dir()
                 || fs::read_dir(&objects).map_err(err)?.next().is_none()
             {
                 return Err("基线未生成可共享缓存".into());
+            }
+            if inherited {
+                mark_local(&objects).map_err(err)?;
             }
             // Concurrent publishers race only at the atomic rename of a nonempty directory.
             if let Err(e) = fs::rename(&objects, &seed) {
@@ -436,6 +521,20 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cmake_reuses_only_published_generations() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join("build-scratch")).unwrap();
+        assert_eq!(previous(d.path()), None);
+        let seed = d.path().join("f".repeat(64));
+        fs::create_dir(&seed).unwrap();
+        assert_eq!(previous(d.path()).as_ref(), Some(&seed));
+        assert!(!environment(Some(&seed))["CCACHE_REMOTE_STORAGE"].contains("layout=local"));
+        mark_local(&seed).unwrap();
+        assert!(
+            environment(Some(&seed))["CCACHE_REMOTE_STORAGE"].ends_with("|layout=local|read-only")
+        );
+    }
     #[test]
     fn cmake_prewarm_serializes_only_the_same_cache() {
         let tasks = crate::build_orchestrator::BuildTaskTracker::new();
