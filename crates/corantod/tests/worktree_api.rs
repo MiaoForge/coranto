@@ -1234,3 +1234,194 @@ async fn worktree_api_rejects_incomplete_or_duplicate_numbered_series_until_comp
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn merged_item_retains_both_worktrees_and_allows_independent_prepare_and_delete() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    let db_path = tmp.path().join("coranto.db");
+    let (_base_sha, _pr_sha) = init_test_repo(&repo_dir);
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path),
+        worktree_root: Some(wt_root),
+        static_dir: tmp.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    let make_patch_body = |filename: &str, content: &str| {
+        format!(
+            concat!(
+                "Add {file}.\n",
+                "---\n",
+                " {file} | 1 +\n",
+                " 1 file changed, 1 insertion(+)\n",
+                " create mode 100644 {file}\n",
+                "\n",
+                "diff --git a/{file} b/{file}\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/{file}\n",
+                "@@ -0,0 +1 @@\n",
+                "+{content}\n",
+                "-- \n",
+                "2.45.0\n",
+            ),
+            file = filename,
+            content = content
+        )
+    };
+    let mut tx = handle.db().begin_immediate().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo");
+    for (id, msg_id, file, rev_num, created_at) in [
+        ("item-sec", "<sec@example.org>", "sec.txt", 1i64, 200),
+        ("item-pri", "<pri@example.org>", "pri.txt", 2i64, 100),
+    ] {
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: id.to_owned(),
+                repo_id: "repo-ml".to_owned(),
+                protocol: ProtocolKind::MailingList,
+                external_id: format!("ext:{id}"),
+                role: ItemRole::ToReview,
+                title: id.to_owned(),
+                author_name: "Ada".to_owned(),
+                author_email: Some("ada@example.org".to_owned()),
+                latest_revision: format!("v{rev_num}"),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at,
+                updated_at: created_at,
+            },
+        )
+        .await
+        .expect("item");
+        upsert_mail_message_tx(
+            &mut tx,
+            &MailMessageRecord {
+                id: format!("msg-{id}"),
+                item_id: id.to_owned(),
+                message_id: msg_id.to_owned(),
+                in_reply_to: None,
+                references_json: "[]".to_owned(),
+                series_version: Some(rev_num),
+                patch_index: Some(1),
+                patch_total: Some(1),
+                from_name: "Ada".to_owned(),
+                from_addr: "ada@example.org".to_owned(),
+                to_json: "[]".to_owned(),
+                cc_json: "[]".to_owned(),
+                subject: format!("[PATCH v{rev_num} 1/1] add file"),
+                body_text: make_patch_body(file, id),
+                raw_headers_json:
+                    r#"{"is_reply":false,"is_cover_letter":false,"has_diff_hunk":true}"#.to_owned(),
+                sent_at: created_at,
+                created_at,
+            },
+        )
+        .await
+        .expect("msg");
+    }
+    tx.commit().await.expect("commit");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+
+    // 1. Prepare a worktree on `item-sec` before merge.
+    let wt_sec_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-sec/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(wt_sec_resp.status, 200, "{}", wt_sec_resp.body);
+    let wt_sec: WorktreeDto = serde_json::from_str(&wt_sec_resp.body).expect("wt_sec");
+    assert!(Path::new(&wt_sec.path).exists());
+
+    // 2. Merge `item-sec` into `item-pri`; `wt_sec` is reparented to `item-pri`.
+    let mut merge_tx = handle.db().begin_immediate().await.expect("begin merge");
+    coranto_db::store::merge_items_tx(&mut merge_tx, "item-pri", "item-sec", 300)
+        .await
+        .expect("merge");
+    merge_tx.commit().await.expect("commit merge");
+
+    // 3. Preparing a worktree on `item-pri` MUST create its own leaf path instead
+    //    of hijacking and orphaning `wt_sec`'s directory.
+    let wt_pri_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pri/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(wt_pri_resp.status, 200, "{}", wt_pri_resp.body);
+    let wt_pri: WorktreeDto = serde_json::from_str(&wt_pri_resp.body).expect("wt_pri");
+    assert_ne!(wt_pri.id, wt_sec.id);
+    assert_ne!(wt_pri.path, wt_sec.path);
+    assert!(Path::new(&wt_sec.path).exists());
+    assert!(Path::new(&wt_pri.path).exists());
+
+    // 4. Deleting the reparented `wt_sec` succeeds using `origin_item_id`,
+    //    leaving `wt_pri` untouched.
+    let del_sec = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt_sec.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_sec.status, 204, "{}", del_sec.body);
+    assert!(!Path::new(&wt_sec.path).exists());
+    assert!(Path::new(&wt_pri.path).exists());
+
+    let list_resp = send_http(
+        addr,
+        "GET",
+        "/api/v1/worktrees",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200);
+    let list: WorktreeListResponse = serde_json::from_str(&list_resp.body).expect("list");
+    assert_eq!(list.worktrees.len(), 1);
+    assert_eq!(list.worktrees[0].id, wt_pri.id);
+
+    handle.shutdown().await.expect("shutdown");
+}

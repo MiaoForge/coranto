@@ -130,6 +130,14 @@ impl MailIngestor {
         let existing_items_by_ext_id =
             find_items_by_external_ids_tx(&mut tx, &req.repo_id, &candidate_anchor_ext_ids).await?;
 
+        let mut items_touched = 0usize;
+        let mut messages_inserted = 0usize;
+        let mut messages_skipped = 0usize;
+        // Track every item deletion redirect across both component merges and
+        // later external_id promotions so subsequent components never reference
+        // an item row that was already merged away earlier in this batch.
+        let mut merged_into: HashMap<String, String> = HashMap::new();
+
         // Build disjoint components using ONLY strong identity.
         let components = build_strong_components(&ordered_msgs, &related_items_by_msgid);
 
@@ -138,21 +146,31 @@ impl MailIngestor {
             if comp_msgs.is_empty() {
                 continue;
             }
-            let strong_matched = collect_strong_matched_items(&comp_msgs, &related_items_by_msgid);
+            let raw_strong_matched =
+                collect_strong_matched_items(&comp_msgs, &related_items_by_msgid);
+            let strong_matched: BTreeSet<String> = raw_strong_matched
+                .into_iter()
+                .map(|id| resolve_merged_id(&merged_into, &id))
+                .collect();
             let target = if !strong_matched.is_empty() {
                 let primary_id =
                     merge_matched_items_tx(&mut tx, &strong_matched, req.synced_at).await?;
+                for id in &strong_matched {
+                    if id != &primary_id {
+                        merged_into.insert(id.clone(), primary_id.clone());
+                    }
+                }
                 GroupTarget::ExistingItem(primary_id)
             } else {
-                resolve_new_component_target(&comp_msgs, &existing_items_by_ext_id)
+                match resolve_new_component_target(&comp_msgs, &existing_items_by_ext_id) {
+                    GroupTarget::ExistingItem(raw_id) => {
+                        GroupTarget::ExistingItem(resolve_merged_id(&merged_into, &raw_id))
+                    }
+                    other => other,
+                }
             };
             groups.entry(target).or_default().extend(comp_msgs);
         }
-
-        let mut items_touched = 0usize;
-        let mut messages_inserted = 0usize;
-        let mut messages_skipped = 0usize;
-        let mut merged_into: HashMap<String, String> = HashMap::new();
 
         for (target, mut group_msgs) in groups {
             group_msgs.sort_by(|a, b| {

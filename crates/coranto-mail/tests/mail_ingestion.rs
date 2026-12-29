@@ -2187,3 +2187,122 @@ async fn external_id_conflict_merge_retargets_queued_group_and_preserves_higher_
         .any(|m| m.message_id == "b-v5-reply@example.org"));
     db.close().await;
 }
+
+#[tokio::test]
+async fn strong_component_merge_redirects_later_weak_anchor_component_without_fk_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&dir.path().join("coranto.db"))
+        .await
+        .expect("open db");
+
+    // Seed two separate items:
+    // - Item A (earlier): `<sib-a-1@example.org>`
+    // - Item B (later): `<sib-b-1@example.org>` with canonical series anchor key for `sib-series`.
+    let batch_a = concat!(
+        "From ada@example.org Mon Dec 28 01:00:00 2026\n",
+        "Message-ID: <sib-a-1@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 01:00:00 +0000\n",
+        "Subject: [PATCH v1 1/1] alpha-only\n",
+        "\n",
+        "Alpha patch.\n",
+    );
+    let batch_b = concat!(
+        "From ada@example.org Mon Dec 28 01:10:00 2026\n",
+        "Message-ID: <sib-b-1@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 01:10:00 +0000\n",
+        "Subject: [PATCH v1 0/1] sib-series\n",
+        "\n",
+        "Beta cover.\n",
+    );
+
+    let mut tx = db.begin_immediate().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "linux-riscv".to_owned(),
+            display_name: "Linux".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo");
+    tx.commit().await.expect("commit");
+
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-ml".to_owned(),
+            subscription_id: None,
+            synced_at: 100,
+        },
+        &parse_mbox(batch_a.as_bytes()).expect("parse a"),
+    )
+    .await
+    .expect("ingest a");
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-ml".to_owned(),
+            subscription_id: None,
+            synced_at: 110,
+        },
+        &parse_mbox(batch_b.as_bytes()).expect("parse b"),
+    )
+    .await
+    .expect("ingest b");
+    assert_eq!(db.list_items(None).await.expect("items").len(), 2);
+
+    // Same batch contains:
+    // 1. A bridge message referencing both `<sib-a-1>` and `<sib-b-1>` (merges Item B into Item A, deleting Item B).
+    // 2. An unlinked v2 cover letter matching Item B's weak anchor key (`sib-series`).
+    // Before #132 fix, component 2 failed with FOREIGN KEY constraint failed referencing deleted Item B.
+    let combined = concat!(
+        "From bob@example.org Mon Dec 28 02:00:00 2026\n",
+        "Message-ID: <bridge@example.org>\n",
+        "In-Reply-To: <sib-a-1@example.org>\n",
+        "References: <sib-a-1@example.org> <sib-b-1@example.org>\n",
+        "From: Bob <bob@example.org>\n",
+        "Date: Mon, 28 Dec 2026 02:00:00 +0000\n",
+        "Subject: Re: [PATCH v1 1/1] alpha-only\n",
+        "\n",
+        "Merging A and B.\n",
+        "\n",
+        "From ada@example.org Mon Dec 28 02:05:00 2026\n",
+        "Message-ID: <sib-b-v2-0@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 02:05:00 +0000\n",
+        "Subject: [PATCH v2 0/1] sib-series\n",
+        "\n",
+        "Unlinked v2 cover for sibling B.\n",
+    );
+
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-ml".to_owned(),
+            subscription_id: None,
+            synced_at: 200,
+        },
+        &parse_mbox(combined.as_bytes()).expect("parse combined"),
+    )
+    .await
+    .expect("weak anchor component must redirect to surviving merged primary without FK failure");
+
+    let items = db.list_items(None).await.expect("final items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].latest_revision, "v2");
+    let msgs = db.list_mail_messages(&items[0].id).await.expect("msgs");
+    assert_eq!(msgs.len(), 4);
+    assert!(msgs
+        .iter()
+        .any(|m| m.message_id == "sib-b-v2-0@example.org"));
+    assert!(msgs.iter().any(|m| m.message_id == "bridge@example.org"));
+    db.close().await;
+}

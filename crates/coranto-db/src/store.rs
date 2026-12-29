@@ -370,6 +370,8 @@ pub async fn find_related_items_by_message_ids_tx(
 /// Merges `secondary_item_id` into `primary_item_id` inside an active transaction:
 /// - deduplicates and migrates `mail_messages`,
 /// - migrates `drafts`,
+/// - migrates `outbound_mail_deliveries`, `approval_tokens`, `verification_runs`,
+///   `ensemble_runs`, and `worktrees` (preserving all history and local state),
 /// - merges `file_viewed_states` (preserving `viewed = 1` on conflict),
 /// - preserves non-default local `triage_state`/`snooze_until`/`role` and maximum `vN` revision,
 /// - deletes the empty `secondary_item_id` shell row (allowing `audit_log` FK `ON DELETE SET NULL`).
@@ -437,6 +439,35 @@ pub async fn merge_items_tx(
     // Preserve outbound mailing list delivery history across thread/series merges
     // before deleting the secondary item (FK is ON DELETE RESTRICT).
     sqlx::query("UPDATE outbound_mail_deliveries SET item_id = ?1 WHERE item_id = ?2")
+        .bind(primary_item_id)
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    // Preserve approval token item bindings instead of letting ON DELETE SET NULL clear them.
+    sqlx::query("UPDATE approval_tokens SET item_id = ?1 WHERE item_id = ?2")
+        .bind(primary_item_id)
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    // Preserve completed/in-flight verification runs (FK is ON DELETE CASCADE).
+    sqlx::query("UPDATE verification_runs SET item_id = ?1 WHERE item_id = ?2")
+        .bind(primary_item_id)
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    // Preserve Ensemble review runs across merges (FK is ON DELETE CASCADE).
+    sqlx::query("UPDATE ensemble_runs SET item_id = ?1 WHERE item_id = ?2")
+        .bind(primary_item_id)
+        .bind(secondary_item_id)
+        .execute(&mut **tx)
+        .await?;
+
+    // Preserve worktrees from both items across merges (UNIQUE(item_id) was dropped in 0010,
+    // while `origin_item_id` retains the original leaf path binding for safe deletion).
+    sqlx::query("UPDATE worktrees SET item_id = ?1 WHERE item_id = ?2")
         .bind(primary_item_id)
         .bind(secondary_item_id)
         .execute(&mut **tx)
@@ -1434,39 +1465,61 @@ pub async fn get_latest_draft_for_item(
     }
 }
 
-/// Atomically deletes all drafts for `item_id` and records a `human_draft_edit`
-/// entry in `audit_log` when at least one row was deleted.
-pub async fn delete_drafts_for_item_with_audit(
+/// Atomically deletes only the currently displayed/latest draft for `item_id`
+/// (matching `get_latest_draft_for_item` ordering) and records a
+/// `human_draft_edit` entry in `audit_log` when a row was deleted.
+///
+/// Any older merged draft rows for `item_id` remain intact and surface on the
+/// next `get_latest_draft_for_item` read.
+pub async fn delete_latest_draft_for_item_with_audit(
     pool: &SqlitePool,
     item_id: &str,
     actor: &str,
     now_unix_secs: i64,
-    payload_json: &str,
-) -> Result<(u64, Option<i64>), DbError> {
+    audit_payload_for_draft: impl FnOnce(&str) -> String,
+) -> Result<(Option<String>, Option<i64>), DbError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    let res = sqlx::query("DELETE FROM drafts WHERE item_id = ?1")
-        .bind(item_id)
-        .execute(&mut *tx)
-        .await?;
-    let deleted = res.rows_affected();
-    let audit_id = if deleted > 0 {
-        let id = append_audit_log_tx(
-            &mut tx,
-            &NewAuditLogEntry {
-                created_at: now_unix_secs,
-                actor: actor.to_owned(),
-                event_type: AuditEventKind::HumanDraftEdit,
-                item_id: Some(item_id.to_owned()),
-                payload_json: payload_json.to_owned(),
-            },
-        )
-        .await?;
-        Some(id)
-    } else {
-        None
+    let target_id: Option<String> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM drafts
+        WHERE item_id = ?1
+        ORDER BY updated_at DESC, id ASC
+        LIMIT 1
+        "#,
+    )
+    .bind(item_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let (deleted_id, audit_id) = match target_id {
+        Some(draft_id) => {
+            let res = sqlx::query("DELETE FROM drafts WHERE id = ?1")
+                .bind(&draft_id)
+                .execute(&mut *tx)
+                .await?;
+            if res.rows_affected() > 0 {
+                let payload_json = audit_payload_for_draft(&draft_id);
+                let id = append_audit_log_tx(
+                    &mut tx,
+                    &NewAuditLogEntry {
+                        created_at: now_unix_secs,
+                        actor: actor.to_owned(),
+                        event_type: AuditEventKind::HumanDraftEdit,
+                        item_id: Some(item_id.to_owned()),
+                        payload_json,
+                    },
+                )
+                .await?;
+                (Some(draft_id), Some(id))
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
     };
     tx.commit().await?;
-    Ok((deleted, audit_id))
+    Ok((deleted_id, audit_id))
 }
 
 /// Atomically upserts a draft and records a paired `human_draft_edit` entry in `audit_log`.

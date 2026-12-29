@@ -240,7 +240,7 @@ pub async fn finalize_verification_run_tx(
             completed_at = ?4,
             summary_text = ?5,
             failure_attribution = ?6
-        WHERE id = ?7
+        WHERE id = ?7 AND status = 'running'
         "#,
     )
     .bind(update.status.as_str())

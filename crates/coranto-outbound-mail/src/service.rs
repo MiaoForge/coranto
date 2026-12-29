@@ -947,7 +947,7 @@ impl OutboundMailSender {
         delivery_record.error_summary = error_summary.clone();
         delivery_record.updated_at = finished_at;
 
-        finalize_delivery(
+        let _updated = finalize_delivery(
             self.db.pool(),
             &delivery_id,
             final_status,

@@ -202,8 +202,8 @@ pub async fn finalize_delivery(
     failed_count: u32,
     error_summary: Option<&str>,
     updated_at: i64,
-) -> Result<(), DbError> {
-    sqlx::query(
+) -> Result<u64, DbError> {
+    let res = sqlx::query(
         r#"
         UPDATE outbound_mail_deliveries
         SET status = ?1,
@@ -211,7 +211,7 @@ pub async fn finalize_delivery(
             failed_count = ?3,
             error_summary = ?4,
             updated_at = ?5
-        WHERE id = ?6
+        WHERE id = ?6 AND status = 'in_progress'
         "#,
     )
     .bind(status.as_str())
@@ -222,7 +222,7 @@ pub async fn finalize_delivery(
     .bind(delivery_id)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(res.rows_affected())
 }
 
 pub async fn list_delivery_messages_tx(

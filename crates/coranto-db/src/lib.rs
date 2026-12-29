@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Connection, Sqlite, SqlitePool, Transaction};
 
 pub mod build;
 pub mod ensemble;
@@ -93,8 +93,39 @@ impl Database {
     }
 
     /// Runs embedded forward migrations idempotently without dropping existing data.
+    ///
+    /// Executes migrations on a dedicated connection with `PRAGMA foreign_keys = OFF`
+    /// outside SQLx's per-migration transaction so table-rebuild migrations (such as
+    /// `0010`) preserve referencing FK values (e.g. `verification_runs.worktree_id`),
+    /// then unconditionally restores `PRAGMA foreign_keys = ON` and verifies
+    /// `PRAGMA foreign_key_check` is clean.
     pub async fn run_migrations(&self) -> Result<(), DbError> {
-        sqlx::migrate!("./migrations").run(&self.pool).await?;
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&mut *conn)
+            .await?;
+
+        let migrate_res = sqlx::migrate!("./migrations").run(&mut *conn).await;
+
+        let restore_res = sqlx::query("PRAGMA foreign_keys = ON")
+            .execute(&mut *conn)
+            .await;
+        if let Err(err) = restore_res {
+            // Never return a connection with `foreign_keys = OFF` to the pool.
+            let _ = conn.detach().close().await;
+            return Err(err.into());
+        }
+        migrate_res?;
+
+        let fk_violations: Vec<(String, i64, String, i64)> =
+            sqlx::query_as("PRAGMA foreign_key_check")
+                .fetch_all(&mut *conn)
+                .await?;
+        if !fk_violations.is_empty() {
+            return Err(DbError::InvalidData(format!(
+                "foreign key check failed after migrations: {fk_violations:?}"
+            )));
+        }
         Ok(())
     }
 
@@ -283,19 +314,19 @@ impl Database {
         store::get_latest_draft_for_item(&self.pool, item_id).await
     }
 
-    pub async fn delete_drafts_for_item_with_audit(
+    pub async fn delete_latest_draft_for_item_with_audit(
         &self,
         item_id: &str,
         actor: &str,
         now_unix_secs: i64,
-        payload_json: &str,
-    ) -> Result<(u64, Option<i64>), DbError> {
-        store::delete_drafts_for_item_with_audit(
+        audit_payload_for_draft: impl FnOnce(&str) -> String,
+    ) -> Result<(Option<String>, Option<i64>), DbError> {
+        store::delete_latest_draft_for_item_with_audit(
             &self.pool,
             item_id,
             actor,
             now_unix_secs,
-            payload_json,
+            audit_payload_for_draft,
         )
         .await
     }
@@ -338,6 +369,20 @@ impl Database {
         item_id: &str,
     ) -> Result<Option<WorktreeRecord>, DbError> {
         worktree::get_worktree_by_item(&self.pool, item_id).await
+    }
+
+    pub async fn list_worktrees_by_item(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<WorktreeRecord>, DbError> {
+        worktree::list_worktrees_by_item(&self.pool, item_id).await
+    }
+
+    pub async fn get_worktree_origin_item_id(
+        &self,
+        worktree_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        worktree::get_worktree_origin_item_id(&self.pool, worktree_id).await
     }
 
     pub async fn get_build_recipe(
