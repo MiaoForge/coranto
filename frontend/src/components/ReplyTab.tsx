@@ -19,11 +19,12 @@ import type {
   ItemDiscussionResponse,
   MailTrailer,
   SaveReplyDraftRequest,
+  VerificationRunDto,
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import { useMarginStore } from "../store/marginStore";
-import { type ReplyTarget } from "../store/uiStore";
+import { type ReplyTarget, useUiStore } from "../store/uiStore";
 import {
   beginDraftDelete,
   cancelPendingDraftSave,
@@ -53,19 +54,23 @@ import {
   composeMailingListBody,
   ensureReSubject,
   findDefaultMlRootMessage,
+  mergeMissingMarginDraftsIntoQuoteBlock,
   migratePrInlineComments,
   splitPersistedMlSections,
   splitRecipientList,
   syncPrInlineComments,
-  wrap72,
   type PrCommentLocationNotice,
 } from "../utils/replyComposer";
 
 const EMPTY_MARGIN_DRAFTS: MarginCommentDraft[] = [];
 const EMPTY_ID_LIST: string[] = [];
 const EMPTY_MESSAGES: DiscussionMessageDto[] = [];
+const EMPTY_BUILD_RUNS: VerificationRunDto[] = [];
 const AUTOSAVE_DELAY_MS = 350;
-const CLOSING_SENTINEL = "\n\n-- \n";
+
+function marginDraftSeenKey(draft: MarginCommentDraft): string {
+  return `${draft.id}:${draft.updatedAt}:${draft.body}`;
+}
 
 function replyTargetTokenKey(target: ReplyTarget): string {
   return target.nonce !== undefined
@@ -87,6 +92,7 @@ export interface ReplyTabProps {
   activeRevision: string;
   diff: ItemDiffResponse | null;
   discussion: ItemDiscussionResponse | null;
+  buildRuns?: ReadonlyArray<VerificationRunDto>;
   replyTarget: ReplyTarget | null;
   onClearReplyTarget: () => void;
 }
@@ -127,16 +133,46 @@ export function ReplyTab({
   activeRevision,
   diff,
   discussion,
+  buildRuns: buildRunsProp,
   replyTarget,
   onClearReplyTarget,
 }: ReplyTabProps) {
   const queryClient = useQueryClient();
+  const authenticated = useUiStore((s) => s.authenticated);
   const isML = item.protocol === "mailing_list";
   const allMessages = discussion?.messages ?? EMPTY_MESSAGES;
   const rootMlMessage = useMemo(
     () => (isML ? findDefaultMlRootMessage(allMessages, activeRevision) : null),
     [activeRevision, allMessages, isML],
   );
+
+  const infoQuery = useQuery({
+    queryKey: queryKeys.info,
+    queryFn: () => apiClient.getInfo(),
+    enabled: isML && authenticated,
+    retry: false,
+    staleTime: 60_000,
+  });
+
+  const buildsQuery = useQuery({
+    queryKey: queryKeys.itemBuilds(item.id),
+    queryFn: () => apiClient.listItemBuilds(item.id),
+    enabled: isML && authenticated && buildRunsProp === undefined,
+    retry: false,
+  });
+
+  const buildRuns = buildRunsProp ?? buildsQuery.data?.runs ?? EMPTY_BUILD_RUNS;
+  const verifiedPassingBuild = useMemo(
+    () =>
+      buildRuns.find(
+        (run) =>
+          run.status === "passed" &&
+          run.tested_by_eligible === true &&
+          run.revision === activeRevision,
+      ) ?? null,
+    [activeRevision, buildRuns],
+  );
+  const hasVerifiedBuild = verifiedPassingBuild !== null;
 
   const scope = marginScopeKey(item.id, activeRevision);
   const marginDrafts = useMarginStore(
@@ -183,9 +219,8 @@ export function ReplyTab({
     useState<GithubReviewDecision>("comment");
   const [includeReviewedBy, setIncludeReviewedBy] = useState(false);
   const [includeAckedBy, setIncludeAckedBy] = useState(false);
-  const [trailerIdentity, setTrailerIdentity] = useState(
-    "Reviewer <reviewer@example.org>",
-  );
+  const [includeTestedBy, setIncludeTestedBy] = useState(false);
+  const [trailerIdentity, setTrailerIdentity] = useState("");
   const [prInlineComments, setPrInlineComments] = useState<
     DraftInlineCommentDto[]
   >([]);
@@ -223,6 +258,8 @@ export function ReplyTab({
   const skipNextAutosaveRef = useRef(true);
   const mlHeadersTouchedRef = useRef(false);
   const mlQuoteTouchedRef = useRef(false);
+  const trailerIdentityTouchedRef = useRef(false);
+  const seenMarginDraftKeysRef = useRef<Set<string>>(new Set());
   const dryRunReqIdRef = useRef(0);
   const latestPayloadRef = useRef<SaveReplyDraftRequest | null>(null);
   const isDirtyRef = useRef(false);
@@ -297,12 +334,27 @@ export function ReplyTab({
         setTrimContext(saved.trim_context);
         // Restore structured 3-section ML boundaries reversibly when present;
         // fall back cleanly for legacy SQLite rows without duplicating quotes.
+        const isTargetedSaved = Boolean(
+          saved.target_message_id &&
+            rootFallback?.message_id &&
+            saved.target_message_id !== rootFallback.message_id,
+        );
         if (
           saved.quote_block !== undefined ||
           saved.manual_body !== undefined ||
           saved.closing_note !== undefined
         ) {
-          setMlQuoteBlock(saved.quote_block ?? "");
+          const restoredQuote = saved.quote_block ?? "";
+          const mergedQuote =
+            saved.quote_block !== undefined && marginDrafts.length > 0
+              ? mergeMissingMarginDraftsIntoQuoteBlock({
+                  existingQuoteBlock: restoredQuote,
+                  diff,
+                  marginDrafts,
+                  isTargetedReply: isTargetedSaved,
+                })
+              : restoredQuote;
+          setMlQuoteBlock(mergedQuote);
           setMlManualBody(saved.manual_body ?? "");
           setClosingNote(saved.closing_note ?? "");
           mlQuoteTouchedRef.current = saved.quote_block !== undefined;
@@ -312,6 +364,9 @@ export function ReplyTab({
           setClosingNote(sections.closingNote);
           setMlQuoteBlock("");
         }
+        seenMarginDraftKeysRef.current = new Set(
+          marginDrafts.map(marginDraftSeenKey),
+        );
         mlHeadersTouchedRef.current = Boolean(saved.target_message_id);
         setIncludeReviewedBy(
           saved.trailers.some((t) => t.key.toLowerCase() === "reviewed-by"),
@@ -319,12 +374,17 @@ export function ReplyTab({
         setIncludeAckedBy(
           saved.trailers.some((t) => t.key.toLowerCase() === "acked-by"),
         );
+        setIncludeTestedBy(
+          saved.trailers.some((t) => t.key.toLowerCase() === "tested-by"),
+        );
         const firstTrailer = saved.trailers.find(
           (t) =>
             t.key.toLowerCase() === "reviewed-by" ||
-            t.key.toLowerCase() === "acked-by",
+            t.key.toLowerCase() === "acked-by" ||
+            t.key.toLowerCase() === "tested-by",
         );
         if (firstTrailer?.value) {
+          trailerIdentityTouchedRef.current = true;
           setTrailerIdentity(firstTrailer.value);
         }
       } else {
@@ -359,6 +419,7 @@ export function ReplyTab({
     [
       activeRevision,
       allMessages,
+      diff,
       isML,
       item.author_email,
       item.id,
@@ -440,6 +501,9 @@ export function ReplyTab({
           trimContext: true,
           targetMessage: targetMsg,
         }),
+      );
+      seenMarginDraftKeysRef.current = new Set(
+        marginDrafts.map(marginDraftSeenKey),
       );
     } else {
       setDraftRevision(activeRevision);
@@ -574,6 +638,9 @@ export function ReplyTab({
           targetMessage: targetMsg,
         }),
       );
+      seenMarginDraftKeysRef.current = new Set(
+        marginDrafts.map(marginDraftSeenKey),
+      );
     } else if (
       activeTarget.authorLogin &&
       activeTarget.filePath &&
@@ -610,6 +677,61 @@ export function ReplyTab({
     marginDrafts,
     prInlineComments,
     trimContext,
+  ]);
+
+  // Populate trailer identity from local daemon git config once available
+  // without overwriting user input or restored draft trailers.
+  useEffect(() => {
+    if (!isML || trailerIdentityTouchedRef.current || trailerIdentity.trim()) {
+      return;
+    }
+    const resolved = infoQuery.data?.git_identity?.trim();
+    if (!resolved) {
+      return;
+    }
+    trailerIdentityTouchedRef.current = true;
+    setTrailerIdentity(resolved);
+    if (!isDirtyRef.current) {
+      skipNextAutosaveRef.current = true;
+    }
+  }, [infoQuery.data?.git_identity, isML, trailerIdentity]);
+
+  // Merge newly added Changes margin drafts into an already-restored ML quote
+  // block without clobbering existing inline edits or targeted participant quotes.
+  useEffect(() => {
+    if (!hydrated || !isML || isStaleDraft || marginDrafts.length === 0) {
+      return;
+    }
+    const newDrafts = marginDrafts.filter(
+      (d) => !seenMarginDraftKeysRef.current.has(marginDraftSeenKey(d)),
+    );
+    if (newDrafts.length === 0) {
+      return;
+    }
+    for (const d of newDrafts) {
+      seenMarginDraftKeysRef.current.add(marginDraftSeenKey(d));
+    }
+    const isTargetedReply = Boolean(
+      (inReplyTo && rootMlMessage && inReplyTo !== rootMlMessage.message_id) ||
+        activeTarget?.targetMessageId,
+    );
+    setMlQuoteBlock((prev) =>
+      mergeMissingMarginDraftsIntoQuoteBlock({
+        existingQuoteBlock: prev,
+        diff,
+        marginDrafts: newDrafts,
+        isTargetedReply,
+      }),
+    );
+  }, [
+    activeTarget?.targetMessageId,
+    diff,
+    hydrated,
+    inReplyTo,
+    isML,
+    isStaleDraft,
+    marginDrafts,
+    rootMlMessage,
   ]);
 
   // Incrementally sync PR inline comments when M1.6c marginDrafts or local
@@ -656,23 +778,32 @@ export function ReplyTab({
     if (includeAckedBy) {
       list.push({ key: "Acked-by", value: id });
     }
+    if (includeTestedBy && hasVerifiedBuild) {
+      list.push({ key: "Tested-by", value: id });
+    }
     return list;
-  }, [includeAckedBy, includeReviewedBy, isML, trailerIdentity]);
+  }, [
+    hasVerifiedBuild,
+    includeAckedBy,
+    includeReviewedBy,
+    includeTestedBy,
+    isML,
+    trailerIdentity,
+  ]);
+
+  const anyTrailerChecked =
+    includeReviewedBy || includeAckedBy || includeTestedBy;
+  const missingTrailerIdentity = anyTrailerChecked && !trailerIdentity.trim();
 
   const composedMlBody = useMemo(() => {
     if (!isML) {
       return "";
     }
-    const bodyCore = composeMailingListBody({
+    return composeMailingListBody({
       quoteBlock: mlQuoteBlock,
       manualBody: mlManualBody,
-      closingNote: "",
+      closingNote,
     });
-    const wrappedClosing = wrap72(closingNote.trim());
-    if (!wrappedClosing) {
-      return bodyCore;
-    }
-    return `${bodyCore}${CLOSING_SENTINEL}${wrappedClosing}`;
   }, [closingNote, isML, mlManualBody, mlQuoteBlock]);
 
   const dismissedInlineIdList = useMemo(
@@ -916,6 +1047,10 @@ export function ReplyTab({
         setRelocatedLocations({});
         setIncludeReviewedBy(false);
         setIncludeAckedBy(false);
+        setIncludeTestedBy(false);
+        seenMarginDraftKeysRef.current = new Set(
+          marginSnapshot.map(marginDraftSeenKey),
+        );
         setReviewDecision("comment");
         setSaveState("idle");
         skipNextAutosaveRef.current = true;
@@ -957,7 +1092,7 @@ export function ReplyTab({
         const dr = await apiClient.dryRunReplyDraft(item.id, {
           options: {
             allow_human_signed_off_by: false,
-            allow_human_tested_by: false,
+            allow_human_tested_by: includeTestedBy,
           },
           draft: snapshot,
         });
@@ -1166,14 +1301,27 @@ export function ReplyTab({
               </div>
             </div>
 
-            {mlQuoteBlock && (
-              <pre
-                aria-label="引用区预览"
-                className="mail-preview px-5 py-3 border-b border-black/[0.05] font-mono-code text-[12px] text-[#4E5969] leading-[1.65] overflow-x-auto whitespace-pre max-h-[260px]"
+            <div className="px-5 py-3 border-b border-black/[0.05] space-y-1.5 bg-[#FAFAFB]/50">
+              <label
+                htmlFor="ml-quote-block"
+                className="text-[11px] font-medium text-[#6E6E73]"
               >
-                {mlQuoteBlock}
-              </pre>
-            )}
+                原位引述区（可直接在 &gt; 引用行下编辑）
+              </label>
+              <textarea
+                id="ml-quote-block"
+                aria-label="引用区（可直接编辑）"
+                value={mlQuoteBlock}
+                onChange={(e) => {
+                  mlQuoteTouchedRef.current = true;
+                  setMlQuoteBlock(e.target.value);
+                }}
+                spellCheck={false}
+                rows={Math.min(14, Math.max(4, mlQuoteBlock.split("\n").length + 1))}
+                placeholder="> diff --git / 参与者引用内容（可在此直接删除无关行或原位回复）…"
+                className="mail-preview w-full rounded-[8px] border border-black/[0.07] bg-white px-3 py-2 font-mono-code text-[12px] text-[#4E5969] leading-[1.65] outline-none focus:border-[#0071E3] resize-y"
+              />
+            </div>
 
             <textarea
               aria-label="Mailing List 72 列回信正文"
@@ -1277,9 +1425,18 @@ export function ReplyTab({
                   aria-label="Trailer 署名"
                   type="text"
                   value={trailerIdentity}
-                  onChange={(e) => setTrailerIdentity(e.target.value)}
+                  placeholder="Name <email@example.org>"
+                  onChange={(e) => {
+                    trailerIdentityTouchedRef.current = true;
+                    setTrailerIdentity(e.target.value);
+                  }}
                   className="w-full rounded-[6px] border border-black/[0.1] bg-white px-2.5 py-1 font-mono-code text-[11.5px] text-[#1D1D1F] outline-none focus:border-[#0071E3]"
                 />
+                {missingTrailerIdentity && (
+                  <p role="alert" className="text-[11px] text-[#CF222E]">
+                    请填写署名身份（Name &lt;email&gt;），否则不会生成所选 Trailer。
+                  </p>
+                )}
                 <label className="flex items-center gap-2 text-[12px] text-[#1D1D1F] cursor-pointer">
                   <input
                     type="checkbox"
@@ -1304,12 +1461,38 @@ export function ReplyTab({
                   <span className="font-mono-code">Signed-off-by:</span>
                   <span className="font-sans text-[10.5px]">(规范锁定)</span>
                 </label>
-                <label className="flex items-center gap-2 text-[12px] text-[#A1A1AA] cursor-not-allowed">
-                  <input type="checkbox" disabled className="accent-[#0071E3]" />
-                  <Lock className="w-3 h-3 shrink-0" />
+                <label
+                  title={
+                    hasVerifiedBuild
+                      ? `已通过守护进程实测验证：${verifiedPassingBuild.recipe_name}`
+                      : "需要当前版本存在守护进程实测通过且工作树未被修改的构建记录后才可启用 Tested-by:"
+                  }
+                  className={`flex items-center gap-2 text-[12px] ${
+                    hasVerifiedBuild
+                      ? "text-[#1D1D1F] cursor-pointer"
+                      : "text-[#A1A1AA] cursor-not-allowed"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={includeTestedBy}
+                    disabled={!hasVerifiedBuild}
+                    onChange={(e) => setIncludeTestedBy(e.target.checked)}
+                    className="accent-[#0071E3]"
+                  />
+                  {!hasVerifiedBuild && <Lock className="w-3 h-3 shrink-0" />}
                   <span className="font-mono-code">Tested-by:</span>
-                  <span className="font-sans text-[10.5px]">(需本地验证记录)</span>
+                  <span className="font-sans text-[10.5px]">
+                    {hasVerifiedBuild
+                      ? `(已验证 · ${verifiedPassingBuild.recipe_name})`
+                      : "(需本地验证记录)"}
+                  </span>
                 </label>
+                {includeTestedBy && !hasVerifiedBuild && (
+                  <p role="alert" className="text-[11px] text-[#8A4B00]">
+                    当前版本暂无有效的守护进程验证记录，Tested-by: 不会写入草稿；请重新运行构建验证。
+                  </p>
+                )}
               </div>
             </div>
 

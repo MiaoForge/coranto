@@ -11,6 +11,7 @@ import {
   Loader2,
   Lock,
   Mail,
+  Pencil,
   Plus,
   Radio,
   RefreshCw,
@@ -30,6 +31,7 @@ import type {
   RepositoryDto,
   SubscriptionDto,
   SubscriptionKind,
+  UpdateRepositoryRequest,
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
@@ -55,6 +57,10 @@ interface SettingsPageProps {
   repos: ReadonlyArray<RepositoryDto>;
   subscriptions: ReadonlyArray<SubscriptionDto>;
   onCreateRepo: (payload: CreateRepositoryRequest) => Promise<void>;
+  onUpdateRepo?: (
+    repoId: string,
+    payload: UpdateRepositoryRequest,
+  ) => Promise<void>;
   onDeleteRepo: (repoId: string) => Promise<void>;
   onSyncRepo: (repoId: string) => Promise<void>;
   onCreateSubscription: (payload: CreateSubscriptionRequest) => Promise<void>;
@@ -112,6 +118,7 @@ export function SettingsPage({
   repos,
   subscriptions,
   onCreateRepo,
+  onUpdateRepo,
   onDeleteRepo,
   onSyncRepo,
   onCreateSubscription,
@@ -132,6 +139,12 @@ export function SettingsPage({
   const [repoProtocol, setRepoProtocol] = useState<ProtocolKind>("github_pr");
   const [repoLocalPath, setRepoLocalPath] = useState("");
   const [repoSlot, setRepoSlot] = useState<string>("");
+
+  const [editingRepoId, setEditingRepoId] = useState<string | null>(null);
+  const [editRepoName, setEditRepoName] = useState("");
+  const [editRepoLocalPath, setEditRepoLocalPath] = useState("");
+  const [editRepoSlot, setEditRepoSlot] = useState<string>("");
+  const [isSavingRepoEdit, setIsSavingRepoEdit] = useState(false);
 
   const [ghSearchQuery, setGhSearchQuery] = useState("");
   const [ghSearching, setGhSearching] = useState(false);
@@ -278,6 +291,63 @@ export function SettingsPage({
     }, "添加仓库失败");
   };
 
+  const handleStartEditRepo = (repo: RepositoryDto) => {
+    setEditingRepoId(repo.id);
+    setEditRepoName(repo.display_name);
+    setEditRepoLocalPath(repo.local_git_path ?? "");
+    setEditRepoSlot(
+      repo.pinned_slot !== undefined ? String(repo.pinned_slot) : "",
+    );
+  };
+
+  const handleCancelEditRepo = () => {
+    setEditingRepoId(null);
+    setEditRepoName("");
+    setEditRepoLocalPath("");
+    setEditRepoSlot("");
+  };
+
+  const handleSaveEditRepo = async (
+    e: FormEvent<HTMLFormElement>,
+    repo: RepositoryDto,
+  ) => {
+    e.preventDefault();
+    if (!onUpdateRepo) {
+      return;
+    }
+    const trimmedName = editRepoName.trim();
+    if (!trimmedName) {
+      notifyError("显示名称不能为空");
+      return;
+    }
+    const trimmedPath = editRepoLocalPath.trim();
+    const clearLocalGitPath =
+      trimmedPath.length === 0 && Boolean(repo.local_git_path);
+    const parsedSlot =
+      editRepoSlot === "" ? undefined : Number.parseInt(editRepoSlot, 10);
+    const clearPinnedSlot =
+      editRepoSlot === "" && repo.pinned_slot !== undefined;
+
+    setIsSavingRepoEdit(true);
+    try {
+      await onUpdateRepo(repo.id, {
+        display_name: trimmedName,
+        local_git_path: trimmedPath.length > 0 ? trimmedPath : undefined,
+        clear_local_git_path: clearLocalGitPath,
+        pinned_slot:
+          parsedSlot !== undefined && !Number.isNaN(parsedSlot)
+            ? parsedSlot
+            : undefined,
+        clear_pinned_slot: clearPinnedSlot,
+      });
+      handleCancelEditRepo();
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : "更新仓库失败");
+    } finally {
+      setIsSavingRepoEdit(false);
+    }
+  };
+
   const handleToggleDiscoveredList = async (
     item: DiscoveredMailingListDto,
     checked: boolean,
@@ -420,62 +490,146 @@ export function SettingsPage({
                       暂无仓库配置，请在下方表单添加 GitHub PR 或邮件列表仓库。
                     </p>
                   )}
-                  {repos.map((repo) => (
-                    <div
-                      key={repo.id}
-                      className="px-4 py-3 rounded-[10px] bg-white border border-black/[0.075] shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex items-center justify-between gap-3 text-[12.5px]"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="font-medium text-[#1D1D1F] truncate">
-                            {repo.display_name}
-                          </span>
-                          <span className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
-                            {repo.slug}
-                          </span>
-                        </div>
-                        <div className="text-[11.5px] text-[#86868B] flex flex-wrap items-center gap-x-2">
-                          <span>
-                            {repo.protocol === "github_pr"
-                              ? "GitHub PR"
-                              : "Mailing List"}
-                          </span>
-                          {repo.pinned_slot !== undefined && (
-                            <span>· 固定槽位 {repo.pinned_slot + 1}</span>
-                          )}
-                          {repo.local_git_path && (
-                            <span className="font-mono-code truncate">
-                              · {repo.local_git_path}
+                  {repos.map((repo) => {
+                    const isEditing = editingRepoId === repo.id;
+                    if (isEditing) {
+                      return (
+                        <form
+                          key={repo.id}
+                          aria-label={`编辑仓库 ${repo.display_name}`}
+                          onSubmit={(e) => void handleSaveEditRepo(e, repo)}
+                          className="px-4 py-3 rounded-[10px] bg-[#FAFAFC] border border-[#0071E3]/35 shadow-[0_1px_2px_rgba(15,23,42,0.04)] space-y-2.5 text-[12.5px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
+                              {repo.slug}
                             </span>
+                            <span className="text-[11px] text-[#86868B] shrink-0">
+                              {repo.protocol === "github_pr"
+                                ? "GitHub PR"
+                                : "Mailing List"}
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              aria-label="编辑显示名称"
+                              placeholder="显示名称"
+                              value={editRepoName}
+                              onChange={(e) => setEditRepoName(e.target.value)}
+                              className="h-[32px] px-2.5 rounded-[6px] bg-white border border-black/[0.12] text-[12.5px] outline-none focus:border-[#0071E3]"
+                            />
+                            <select
+                              aria-label="编辑固定槽位"
+                              value={editRepoSlot}
+                              onChange={(e) => setEditRepoSlot(e.target.value)}
+                              className="h-[32px] px-2 rounded-[6px] bg-white border border-black/[0.12] text-[12.5px] outline-none"
+                            >
+                              <option value="">不固定</option>
+                              <option value="0">槽位 1</option>
+                              <option value="1">槽位 2</option>
+                              <option value="2">槽位 3</option>
+                              <option value="3">槽位 4</option>
+                            </select>
+                            <input
+                              type="text"
+                              aria-label="编辑本地 Git 路径"
+                              placeholder="可选本地 Git 路径（留空则清除）"
+                              value={editRepoLocalPath}
+                              onChange={(e) =>
+                                setEditRepoLocalPath(e.target.value)
+                              }
+                              className="sm:col-span-2 h-[32px] px-2.5 rounded-[6px] bg-white border border-black/[0.12] text-[12px] font-mono-code outline-none focus:border-[#0071E3]"
+                            />
+                          </div>
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              disabled={isSavingRepoEdit}
+                              onClick={handleCancelEditRepo}
+                              className="h-[28px] px-3 rounded-[6px] bg-white border border-black/[0.1] text-[12px] text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="submit"
+                              disabled={isSavingRepoEdit}
+                              className="h-[28px] px-3 rounded-[6px] bg-[#1D1D1F] hover:bg-[#0071E3] text-white text-[12px] font-medium cursor-pointer disabled:opacity-60"
+                            >
+                              {isSavingRepoEdit ? "保存中…" : "保存修改"}
+                            </button>
+                          </div>
+                        </form>
+                      );
+                    }
+                    return (
+                      <div
+                        key={repo.id}
+                        className="px-4 py-3 rounded-[10px] bg-white border border-black/[0.075] shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex items-center justify-between gap-3 text-[12.5px]"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-medium text-[#1D1D1F] truncate">
+                              {repo.display_name}
+                            </span>
+                            <span className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
+                              {repo.slug}
+                            </span>
+                          </div>
+                          <div className="text-[11.5px] text-[#86868B] flex flex-wrap items-center gap-x-2">
+                            <span>
+                              {repo.protocol === "github_pr"
+                                ? "GitHub PR"
+                                : "Mailing List"}
+                            </span>
+                            {repo.pinned_slot !== undefined && (
+                              <span>· 固定槽位 {repo.pinned_slot + 1}</span>
+                            )}
+                            {repo.local_git_path && (
+                              <span className="font-mono-code truncate">
+                                · {repo.local_git_path}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {onUpdateRepo && (
+                            <button
+                              type="button"
+                              className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
+                              title="编辑仓库"
+                              aria-label={`编辑 ${repo.display_name}`}
+                              onClick={() => handleStartEditRepo(repo)}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
                           )}
+                          <button
+                            type="button"
+                            className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
+                            title="手动只读同步"
+                            aria-label={`同步 ${repo.display_name}`}
+                            onClick={() =>
+                              void runAction(() => onSyncRepo(repo.id), "同步仓库失败")
+                            }
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
+                            title="删除仓库"
+                            aria-label={`删除 ${repo.display_name}`}
+                            onClick={() =>
+                              void runAction(() => onDeleteRepo(repo.id), "删除仓库失败")
+                            }
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
-                          title="手动只读同步"
-                          aria-label={`同步 ${repo.display_name}`}
-                          onClick={() =>
-                            void runAction(() => onSyncRepo(repo.id), "同步仓库失败")
-                          }
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
-                          title="删除仓库"
-                          aria-label={`删除 ${repo.display_name}`}
-                          onClick={() =>
-                            void runAction(() => onDeleteRepo(repo.id), "删除仓库失败")
-                          }
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 <div className="p-4 rounded-[10px] bg-[#FAFAFC] border border-black/[0.06] space-y-3">

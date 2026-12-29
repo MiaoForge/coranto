@@ -13,7 +13,7 @@ use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use coranto_approval::ApprovalTokenStore;
 use coranto_build::ActiveBuildRegistry;
-use coranto_cli::CliRunner;
+use coranto_cli::{CliRunner, CliSpec};
 use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
@@ -928,11 +928,39 @@ async fn create_session_handler(
     Ok(response)
 }
 
+async fn read_git_config_value(state: &AppState, key: &str) -> Option<String> {
+    let spec = CliSpec::new(&state.git_bin)
+        .args(["config", "--get", key])
+        .timeout(state.cli_timeout.min(Duration::from_secs(3)))
+        .max_output_bytes(1024);
+    let output = state.cli_runner.run(&spec).await.ok()?;
+    if !output.success() {
+        return None;
+    }
+    let text = output.stdout_lossy().trim().to_owned();
+    if text.is_empty() || text.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(text)
+}
+
+async fn resolve_local_git_identity(state: &AppState) -> Option<String> {
+    let (name, email) = tokio::join!(
+        read_git_config_value(state, "user.name"),
+        read_git_config_value(state, "user.email"),
+    );
+    match (name, email) {
+        (Some(name), Some(email)) => Some(format!("{name} <{email}>")),
+        _ => None,
+    }
+}
+
 async fn info_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<DaemonInfo>, HttpError> {
     require_session(&state, &headers)?;
+    let git_identity = resolve_local_git_identity(&state).await;
 
     Ok(Json(DaemonInfo {
         name: "corantod".to_owned(),
@@ -940,6 +968,7 @@ async fn info_handler(
         api_version: API_VERSION.to_owned(),
         bind_addr: state.bind_addr.to_string(),
         static_assets_available: state.static_assets_available,
+        git_identity,
     }))
 }
 

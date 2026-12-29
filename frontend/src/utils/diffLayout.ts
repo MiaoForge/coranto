@@ -236,6 +236,8 @@ export type VirtualDiffRow =
       key: string;
       fileIndex: number;
       hunkIndex: number;
+      contextGroup: "top" | "bottom";
+      contextLineIndex: number;
       filePath: string;
       line: DiffContextLineDto;
     }
@@ -385,12 +387,15 @@ export function flattenDiffRows(
       }
 
       if (ctx?.topLines) {
-        for (const cLine of ctx.topLines) {
+        for (let cIdx = 0; cIdx < ctx.topLines.length; cIdx += 1) {
+          const cLine = ctx.topLines[cIdx]!;
           rows.push({
             kind: "context_line",
             key: `ctx-top:${fIdx}:${hIdx}:${cLine.line_number}`,
             fileIndex: fIdx,
             hunkIndex: hIdx,
+            contextGroup: "top",
+            contextLineIndex: cIdx,
             filePath: file.display_path,
             line: cLine,
           });
@@ -464,16 +469,60 @@ export function flattenDiffRows(
             filePath: file.display_path,
             pair,
           });
+          if (inlineByLineKey) {
+            const seenDraftIds = new Set<string>();
+            const seenComposerKeys = new Set<string>();
+            const sideKeys: string[] = [];
+            if (leftLk) {
+              sideKeys.push(leftLk);
+            }
+            if (rightLk && rightLk !== leftLk) {
+              sideKeys.push(rightLk);
+            }
+            for (const lk of sideKeys) {
+              const slot = inlineByLineKey.get(lk);
+              if (!slot) {
+                continue;
+              }
+              for (const draft of slot.drafts) {
+                if (seenDraftIds.has(draft.id)) {
+                  continue;
+                }
+                seenDraftIds.add(draft.id);
+                rows.push({
+                  kind: "inline_draft",
+                  key: `draft:${draft.id}`,
+                  lineKey: lk,
+                  fileIndex: fIdx,
+                  hunkIndex: hIdx,
+                  draft,
+                });
+              }
+              if (slot.hasComposer && !seenComposerKeys.has(lk)) {
+                seenComposerKeys.add(lk);
+                rows.push({
+                  kind: "inline_composer",
+                  key: `composer:${lk}`,
+                  lineKey: lk,
+                  fileIndex: fIdx,
+                  hunkIndex: hIdx,
+                });
+              }
+            }
+          }
         }
       }
 
       if (ctx?.bottomLines) {
-        for (const cLine of ctx.bottomLines) {
+        for (let cIdx = 0; cIdx < ctx.bottomLines.length; cIdx += 1) {
+          const cLine = ctx.bottomLines[cIdx]!;
           rows.push({
             kind: "context_line",
             key: `ctx-bot:${fIdx}:${hIdx}:${cLine.line_number}`,
             fileIndex: fIdx,
             hunkIndex: hIdx,
+            contextGroup: "bottom",
+            contextLineIndex: cIdx,
             filePath: file.display_path,
             line: cLine,
           });

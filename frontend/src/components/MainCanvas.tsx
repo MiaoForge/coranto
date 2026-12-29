@@ -6,6 +6,7 @@ import {
   PanelLeft,
   RefreshCw,
   Terminal,
+  Trash2,
 } from "lucide-react";
 import type {
   BuildRecipeDto,
@@ -14,7 +15,9 @@ import type {
   ItemDetailResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
+  ItemRole,
   NavigationTargetDto,
+  UpdateBuildRecipeRequest,
   VerificationRunDto,
   WorktreeDto,
   WorktreeListResponse,
@@ -53,6 +56,8 @@ interface MainCanvasProps {
   isStartingBuild: boolean;
   isCancellingBuild: boolean;
   isPreparingWorktree: boolean;
+  deletingWorktreeId?: string | null;
+  isUpdatingItemRole?: boolean;
   discussionError: string | null;
   diffError: string | null;
   buildError: string | null;
@@ -62,9 +67,15 @@ interface MainCanvasProps {
   onReplyToFloor: (target: ReplyTarget) => void;
   onToggleViewed: (revision: string, filePath: string, viewed: boolean) => void;
   onPrepareWorktree: () => void;
+  onDeleteWorktree?: (worktreeId: string) => void;
+  onUpdateItemRole?: (itemId: string, role: ItemRole) => void;
   onStartBuild: (recipeId: string) => void;
   onCancelBuild: (runId: string) => void;
   onCreateRecipe: (payload: CreateBuildRecipeRequest) => Promise<void>;
+  onUpdateRecipe?: (
+    recipeId: string,
+    payload: UpdateBuildRecipeRequest,
+  ) => Promise<void>;
   onDeleteRecipe: (recipeId: string) => Promise<void>;
   onAttachBuildToReply: (text: string, label: string) => Promise<void>;
   isAttachingBuildToReply?: boolean;
@@ -154,6 +165,8 @@ export function MainCanvas({
   isStartingBuild,
   isCancellingBuild,
   isPreparingWorktree,
+  deletingWorktreeId = null,
+  isUpdatingItemRole = false,
   discussionError,
   diffError,
   buildError,
@@ -163,9 +176,12 @@ export function MainCanvas({
   onReplyToFloor,
   onToggleViewed,
   onPrepareWorktree,
+  onDeleteWorktree,
+  onUpdateItemRole,
   onStartBuild,
   onCancelBuild,
   onCreateRecipe,
+  onUpdateRecipe,
   onDeleteRecipe,
   onAttachBuildToReply,
   isAttachingBuildToReply = false,
@@ -336,55 +352,73 @@ export function MainCanvas({
                   {worktreeList!.worktrees.map((wt) => {
                     const matchedItem = availableItems.find((i) => i.id === wt.item_id);
                     const badge = worktreeStatusMeta(wt.status);
-                    const content = (
-                      <>
-                        <div className="min-w-0 space-y-1 text-left">
-                          <div className="flex flex-wrap items-center gap-2 min-w-0">
-                            <span
-                              className={`px-2 py-0.5 rounded-[5px] text-[11px] font-medium shrink-0 ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                            <span className="font-medium text-[13px] text-[#1D1D1F] truncate">
-                              {matchedItem ? matchedItem.title : wt.item_id}
-                            </span>
-                            {matchedItem && (
-                              <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
-                                {wt.item_id}
-                              </span>
-                            )}
-                          </div>
-                          <div className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
-                            {wt.path}
-                          </div>
-                          <div className="text-[11px] text-[#86868B] flex flex-wrap items-center gap-x-2">
-                            <span>版本 {wt.applied_revision.slice(0, 12)}</span>
-                            <span>· {formatBytes(wt.disk_bytes)}</span>
-                            {wt.active_leases > 0 && (
-                              <span>· 活跃租约 {wt.active_leases}</span>
-                            )}
-                          </div>
-                        </div>
-                        {matchedItem && (
-                          <span className="text-[11.5px] font-medium text-[#0071E3] shrink-0">
-                            打开构建 →
+                    const isDeleting = deletingWorktreeId === wt.id;
+                    const cleanupBtn = onDeleteWorktree ? (
+                      <button
+                        type="button"
+                        disabled={isDeleting || wt.status === "removing"}
+                        aria-label={`清理 Worktree ${matchedItem ? matchedItem.title : wt.item_id}`}
+                        title="删除并清理此本地 Worktree"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteWorktree(wt.id);
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-[6px] text-[11.5px] font-medium text-[#CF222E] hover:bg-[#FFF3F2] disabled:opacity-50 transition-colors cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>{isDeleting ? "清理中…" : "清理"}</span>
+                      </button>
+                    ) : null;
+                    const info = (
+                      <div className="min-w-0 space-y-1 text-left">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span
+                            className={`px-2 py-0.5 rounded-[5px] text-[11px] font-medium shrink-0 ${badge.className}`}
+                          >
+                            {badge.label}
                           </span>
-                        )}
-                      </>
+                          <span className="font-medium text-[13px] text-[#1D1D1F] truncate">
+                            {matchedItem ? matchedItem.title : wt.item_id}
+                          </span>
+                          {matchedItem && (
+                            <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
+                              {wt.item_id}
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
+                          {wt.path}
+                        </div>
+                        <div className="text-[11px] text-[#86868B] flex flex-wrap items-center gap-x-2">
+                          <span>版本 {wt.applied_revision.slice(0, 12)}</span>
+                          <span>· {formatBytes(wt.disk_bytes)}</span>
+                          {wt.active_leases > 0 && (
+                            <span>· 活跃租约 {wt.active_leases}</span>
+                          )}
+                        </div>
+                      </div>
                     );
                     if (matchedItem) {
                       return (
-                        <button
+                        <div
                           key={wt.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedItemId(wt.item_id);
-                            setActiveTab("build");
-                          }}
-                          className="w-full px-4 py-3 rounded-[10px] bg-white border border-black/[0.075] hover:border-[#0071E3]/40 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex items-center justify-between gap-4 transition-colors cursor-pointer"
+                          className="w-full px-4 py-3 rounded-[10px] bg-white border border-black/[0.075] hover:border-[#0071E3]/40 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex items-center justify-between gap-4 transition-colors"
                         >
-                          {content}
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedItemId(wt.item_id);
+                              setActiveTab("build");
+                            }}
+                            className="flex-1 min-w-0 flex items-center justify-between gap-4 cursor-pointer"
+                          >
+                            {info}
+                            <span className="text-[11.5px] font-medium text-[#0071E3] shrink-0">
+                              打开构建 →
+                            </span>
+                          </button>
+                          {cleanupBtn}
+                        </div>
                       );
                     }
                     return (
@@ -392,7 +426,8 @@ export function MainCanvas({
                         key={wt.id}
                         className="w-full px-4 py-3 rounded-[10px] bg-white border border-black/[0.06] flex items-center justify-between gap-4"
                       >
-                        {content}
+                        {info}
+                        {cleanupBtn}
                       </div>
                     );
                   })}
@@ -442,7 +477,50 @@ export function MainCanvas({
                     </span>
                   )}
                   <span className="text-[#C7C7CC]">·</span>
-                  <span>{roleLabel(selectedItem.role)}</span>
+                  {onUpdateItemRole ? (
+                    <div
+                      role="group"
+                      aria-label="切换条目角色"
+                      className="inline-flex items-center rounded-[6px] bg-black/[0.045] p-0.5 text-[11.5px]"
+                    >
+                      <button
+                        type="button"
+                        disabled={isUpdatingItemRole}
+                        aria-pressed={selectedItem.role === "to_review"}
+                        onClick={() => {
+                          if (selectedItem.role !== "to_review") {
+                            onUpdateItemRole(selectedItem.id, "to_review");
+                          }
+                        }}
+                        className={`px-2 py-0.5 rounded-[5px] transition-colors cursor-pointer disabled:opacity-60 ${
+                          selectedItem.role === "to_review"
+                            ? "bg-white text-[#1D1D1F] font-medium shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+                            : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                        }`}
+                      >
+                        待我评审
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isUpdatingItemRole}
+                        aria-pressed={selectedItem.role === "authored"}
+                        onClick={() => {
+                          if (selectedItem.role !== "authored") {
+                            onUpdateItemRole(selectedItem.id, "authored");
+                          }
+                        }}
+                        className={`px-2 py-0.5 rounded-[5px] transition-colors cursor-pointer disabled:opacity-60 ${
+                          selectedItem.role === "authored"
+                            ? "bg-white text-[#1D1D1F] font-medium shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+                            : "text-[#6E6E73] hover:text-[#1D1D1F]"
+                        }`}
+                      >
+                        我提交的
+                      </button>
+                    </div>
+                  ) : (
+                    <span>{roleLabel(selectedItem.role)}</span>
+                  )}
                   <span className="text-[#C7C7CC]">·</span>
                   <span className="font-mono-code text-[11.5px]">
                     {selectedItem.repo_slug}
@@ -507,6 +585,7 @@ export function MainCanvas({
                   activeRevision={activeRevision ?? selectedItem.latest_revision}
                   diff={diff}
                   discussion={discussion}
+                  buildRuns={buildRuns}
                   replyTarget={replyTarget}
                   onClearReplyTarget={clearReplyTarget}
                 />
@@ -525,13 +604,16 @@ export function MainCanvas({
                     isStarting={isStartingBuild}
                     isCancelling={isCancellingBuild}
                     isPreparingWorktree={isPreparingWorktree}
+                    deletingWorktreeId={deletingWorktreeId}
                     isAttachingToReplyDraft={isAttachingBuildToReply}
                     errorMessage={buildError}
                     onClearPendingJump={clearPendingBuildStepJump}
                     onPrepareWorktree={onPrepareWorktree}
+                    onDeleteWorktree={onDeleteWorktree}
                     onStartBuild={onStartBuild}
                     onCancelBuild={onCancelBuild}
                     onCreateRecipe={onCreateRecipe}
+                    onUpdateRecipe={onUpdateRecipe}
                     onDeleteRecipe={onDeleteRecipe}
                     onAttachToReplyDraft={onAttachBuildToReply}
                   />

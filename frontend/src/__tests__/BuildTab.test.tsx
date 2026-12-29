@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -678,5 +678,180 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(cached?.runs[0]?.steps[1]?.stdout.length).toBeLessThanOrEqual(
       MAX_LIVE_LOG_CHARS,
     );
+  });
+
+  it("edits an existing multi-step recipe with env vars, reordering, timeout, and continue_on_error (#178)", async () => {
+    const user = userEvent.setup();
+    const onUpdateRecipe = vi.fn().mockResolvedValue(undefined);
+    const existingRecipe: BuildRecipeDto = {
+      id: "recipe-multi",
+      repo_id: "repo-1",
+      name: "Full CI",
+      kind: "build" as const,
+      enabled: true,
+      steps: [
+        {
+          id: "s1",
+          name: "Configure",
+          program: "cmake",
+          args: ["-B", "build"],
+          env: { CC: "clang" },
+          timeout_secs: 120,
+          continue_on_error: false,
+        },
+        {
+          id: "s2",
+          name: "Test",
+          program: "ctest",
+          args: ["--test-dir", "build"],
+          env: {},
+          timeout_secs: 300,
+          continue_on_error: false,
+        },
+      ],
+      created_at: 100,
+      updated_at: 100,
+    };
+
+    const { BuildTab } = await import("../components/BuildTab");
+    render(
+      <BuildTab
+        itemId="pr-1"
+        repoId="repo-1"
+        recipes={[existingRecipe]}
+        runs={[]}
+        worktree={null}
+        pendingJump={null}
+        isLoading={false}
+        isStarting={false}
+        isCancelling={false}
+        isPreparingWorktree={false}
+        errorMessage={null}
+        onClearPendingJump={vi.fn()}
+        onPrepareWorktree={vi.fn()}
+        onStartBuild={vi.fn()}
+        onCancelBuild={vi.fn()}
+        onCreateRecipe={vi.fn().mockResolvedValue(undefined)}
+        onUpdateRecipe={onUpdateRecipe}
+        onDeleteRecipe={vi.fn().mockResolvedValue(undefined)}
+        onAttachToReplyDraft={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "配置配方" }));
+    await user.click(screen.getByRole("button", { name: "编辑配方 Full CI" }));
+
+    // Reorder step 2 above step 1.
+    await user.click(screen.getByRole("button", { name: "上移步骤 2" }));
+    // Add a third step.
+    await user.click(screen.getByRole("button", { name: "添加步骤" }));
+    await user.type(screen.getByLabelText("步骤 3 程序"), "echo");
+    await user.type(screen.getByLabelText("步骤 3 参数"), "done");
+    await user.type(screen.getByLabelText("步骤 3 环境变量"), "FOO=bar");
+    await user.clear(screen.getByLabelText("步骤 3 超时（秒）"));
+    await user.type(screen.getByLabelText("步骤 3 超时（秒）"), "45");
+
+    const step3 = screen.getByTestId("recipe-step-editor-2");
+    await user.click(within(step3).getByRole("checkbox", { name: /continue_on_error/ }));
+
+    await user.click(screen.getByRole("button", { name: "更新配方" }));
+    await waitFor(() => {
+      expect(onUpdateRecipe).toHaveBeenCalledTimes(1);
+    });
+    const [calledId, payload] = onUpdateRecipe.mock.calls[0]!;
+    expect(calledId).toBe("recipe-multi");
+    expect(payload.steps.map((s: { name: string }) => s.name)).toEqual([
+      "Test",
+      "Configure",
+      "Step 3",
+    ]);
+    expect(payload.steps[1].env).toEqual({ CC: "clang" });
+    expect(payload.steps[2].env).toEqual({ FOO: "bar" });
+    expect(payload.steps[2].timeout_secs).toBe(45);
+    expect(payload.steps[2].continue_on_error).toBe(true);
+  });
+
+  it("preserves argument boundaries with whitespace, quotes, escapes, and empty args when editing recipes (#178)", async () => {
+    const user = userEvent.setup();
+    const onUpdateRecipe = vi.fn().mockResolvedValue(undefined);
+    const { BuildTab } = await import("../components/BuildTab");
+    const { formatRecipeArgs, parseRecipeArgs } = await import(
+      "../utils/recipeArgs"
+    );
+
+    const trickyArgs = [
+      "-c",
+      'true && false && echo "hello world" && printf \'a\\tb\n\'',
+      "",
+      "plain-flag",
+      "path\\with\\backslash",
+    ];
+    expect(parseRecipeArgs(formatRecipeArgs(trickyArgs))).toEqual({
+      args: trickyArgs,
+    });
+    expect(parseRecipeArgs('-c "unterminated')).toEqual({
+      error: "参数中存在未闭合的双引号",
+    });
+
+    const shellRecipe: BuildRecipeDto = {
+      id: "recipe-shell",
+      repo_id: "repo-1",
+      name: "Shell Check",
+      kind: "test" as const,
+      enabled: true,
+      steps: [
+        {
+          id: "s-bash",
+          name: "Bash Guard",
+          program: "bash",
+          args: ["-c", "true && false"],
+          env: {},
+          timeout_secs: 60,
+          continue_on_error: false,
+        },
+      ],
+      created_at: 100,
+      updated_at: 100,
+    };
+
+    render(
+      <BuildTab
+        itemId="pr-1"
+        repoId="repo-1"
+        recipes={[shellRecipe]}
+        runs={[]}
+        worktree={null}
+        pendingJump={null}
+        isLoading={false}
+        isStarting={false}
+        isCancelling={false}
+        isPreparingWorktree={false}
+        errorMessage={null}
+        onClearPendingJump={vi.fn()}
+        onPrepareWorktree={vi.fn()}
+        onStartBuild={vi.fn()}
+        onCancelBuild={vi.fn()}
+        onCreateRecipe={vi.fn().mockResolvedValue(undefined)}
+        onUpdateRecipe={onUpdateRecipe}
+        onDeleteRecipe={vi.fn().mockResolvedValue(undefined)}
+        onAttachToReplyDraft={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "配置配方" }));
+    await user.click(screen.getByRole("button", { name: "编辑配方 Shell Check" }));
+
+    const nameInput = screen.getByDisplayValue("Shell Check");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Shell Check Renamed");
+
+    await user.click(screen.getByRole("button", { name: "更新配方" }));
+    await waitFor(() => {
+      expect(onUpdateRecipe).toHaveBeenCalledTimes(1);
+    });
+    const [calledId, payload] = onUpdateRecipe.mock.calls[0]!;
+    expect(calledId).toBe("recipe-shell");
+    expect(payload.name).toBe("Shell Check Renamed");
+    expect(payload.steps[0].args).toEqual(["-c", "true && false"]);
   });
 });

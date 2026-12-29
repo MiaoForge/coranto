@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cpu,
   FolderGit2,
   MessageSquarePlus,
+  Pencil,
   Play,
   Plus,
   Settings2,
@@ -19,13 +22,16 @@ import {
 import type {
   BuildRecipeDto,
   BuildRecipeKind,
+  BuildRecipeStepDto,
   CreateBuildRecipeRequest,
+  UpdateBuildRecipeRequest,
   VerificationRunDto,
   VerificationRunStepDto,
   VerificationStepStatus,
   WorktreeDto,
 } from "../generated";
 import type { PendingBuildStepJump } from "../store/uiStore";
+import { formatRecipeArgs, parseRecipeArgs } from "../utils/recipeArgs";
 
 interface BuildTabProps {
   itemId: string;
@@ -38,15 +44,85 @@ interface BuildTabProps {
   isStarting: boolean;
   isCancelling: boolean;
   isPreparingWorktree: boolean;
+  deletingWorktreeId?: string | null;
   isAttachingToReplyDraft?: boolean;
   errorMessage: string | null;
   onClearPendingJump: () => void;
   onPrepareWorktree: () => void;
+  onDeleteWorktree?: (worktreeId: string) => void;
   onStartBuild: (recipeId: string) => void;
   onCancelBuild: (runId: string) => void;
   onCreateRecipe: (payload: CreateBuildRecipeRequest) => Promise<void>;
+  onUpdateRecipe?: (
+    recipeId: string,
+    payload: UpdateBuildRecipeRequest,
+  ) => Promise<void>;
   onDeleteRecipe: (recipeId: string) => Promise<void>;
   onAttachToReplyDraft: (text: string, label: string) => Promise<void> | void;
+}
+
+interface RecipeStepDraft {
+  id: string;
+  name: string;
+  program: string;
+  args: string;
+  envText: string;
+  timeout: string;
+  continueOnError: boolean;
+}
+
+let nextRecipeStepCounter = 1;
+
+function createEmptyStepDraft(index: number): RecipeStepDraft {
+  const id = `step-${index}-${nextRecipeStepCounter++}`;
+  return {
+    id,
+    name: index === 1 ? "Build" : `Step ${index}`,
+    program: "",
+    args: "",
+    envText: "",
+    timeout: "300",
+    continueOnError: false,
+  };
+}
+
+function stepDtoToDraft(step: BuildRecipeStepDto): RecipeStepDraft {
+  const envEntries = Object.entries(step.env ?? {}).map(
+    ([key, val]) => `${key}=${val}`,
+  );
+  return {
+    id: step.id,
+    name: step.name,
+    program: step.program,
+    args: formatRecipeArgs(step.args),
+    envText: envEntries.join("\n"),
+    timeout: String(step.timeout_secs),
+    continueOnError: step.continue_on_error,
+  };
+}
+
+function parseStepEnv(
+  envText: string,
+): { env: Record<string, string> } | { error: string } {
+  const env: Record<string, string> = {};
+  const lines = envText.replace(/\r\n/g, "\n").split("\n");
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx <= 0) {
+      return { error: `环境变量格式应为 KEY=VALUE：${trimmed}` };
+    }
+    const key = trimmed.slice(0, eqIdx).trim();
+    const val = trimmed.slice(eqIdx + 1);
+    if (!key) {
+      return { error: `环境变量名不能为空：${trimmed}` };
+    }
+    env[key] = val;
+  }
+  return { env };
 }
 
 const RECIPE_KINDS: ReadonlyArray<{ value: BuildRecipeKind; label: string }> = [
@@ -219,13 +295,16 @@ export function BuildTab({
   isStarting,
   isCancelling,
   isPreparingWorktree,
+  deletingWorktreeId = null,
   isAttachingToReplyDraft = false,
   errorMessage,
   onClearPendingJump,
   onPrepareWorktree,
+  onDeleteWorktree,
   onStartBuild,
   onCancelBuild,
   onCreateRecipe,
+  onUpdateRecipe,
   onDeleteRecipe,
   onAttachToReplyDraft,
 }: BuildTabProps) {
@@ -240,13 +319,14 @@ export function BuildTab({
   >({});
   const [recipeDrawerOpen, setRecipeDrawerOpen] = useState(false);
 
-  // Recipe creation form state
+  // Recipe creation/editing form state
+  const [editingRecipeId, setEditingRecipeId] = useState<string | null>(null);
   const [recipeName, setRecipeName] = useState("");
   const [recipeKind, setRecipeKind] = useState<BuildRecipeKind>("build");
-  const [stepName, setStepName] = useState("Build");
-  const [stepProgram, setStepProgram] = useState("");
-  const [stepArgs, setStepArgs] = useState("");
-  const [stepTimeout, setStepTimeout] = useState("300");
+  const [recipeEnabled, setRecipeEnabled] = useState(true);
+  const [recipeSteps, setRecipeSteps] = useState<RecipeStepDraft[]>(() => [
+    createEmptyStepDraft(1),
+  ]);
   const [recipeFormError, setRecipeFormError] = useState<string | null>(null);
   const [isSavingRecipe, setIsSavingRecipe] = useState(false);
 
@@ -320,53 +400,119 @@ export function BuildTab({
     }
   };
 
-  const handleCreateRecipeSubmit = async (e: React.FormEvent) => {
+  const resetRecipeForm = () => {
+    setEditingRecipeId(null);
+    setRecipeName("");
+    setRecipeKind("build");
+    setRecipeEnabled(true);
+    setRecipeSteps([createEmptyStepDraft(1)]);
+    setRecipeFormError(null);
+  };
+
+  const handleStartEditRecipe = (recipe: BuildRecipeDto) => {
+    setEditingRecipeId(recipe.id);
+    setRecipeName(recipe.name);
+    setRecipeKind(recipe.kind);
+    setRecipeEnabled(recipe.enabled);
+    setRecipeSteps(
+      recipe.steps.length > 0
+        ? recipe.steps.map(stepDtoToDraft)
+        : [createEmptyStepDraft(1)],
+    );
+    setRecipeFormError(null);
+    setRecipeDrawerOpen(true);
+  };
+
+  const handleUpdateStepField = <K extends keyof RecipeStepDraft>(
+    idx: number,
+    field: K,
+    value: RecipeStepDraft[K],
+  ) => {
+    setRecipeSteps((prev) =>
+      prev.map((step, i) => (i === idx ? { ...step, [field]: value } : step)),
+    );
+  };
+
+  const handleMoveStep = (idx: number, delta: -1 | 1) => {
+    setRecipeSteps((prev) => {
+      const target = idx + delta;
+      if (target < 0 || target >= prev.length) {
+        return prev;
+      }
+      const next = [...prev];
+      const current = next[idx]!;
+      next[idx] = next[target]!;
+      next[target] = current;
+      return next;
+    });
+  };
+
+  const handleSaveRecipeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedName = recipeName.trim();
-    const trimmedProgram = stepProgram.trim();
-    const trimmedStepName = stepName.trim() || "Step 1";
-    const timeoutNum = Number(stepTimeout);
-
     if (!trimmedName) {
       setRecipeFormError("请填写配方名称");
       return;
     }
-    if (!trimmedProgram) {
-      setRecipeFormError("请填写可执行程序路径或命令名");
-      return;
-    }
-    if (!Number.isFinite(timeoutNum) || timeoutNum < 1 || timeoutNum > 7200) {
-      setRecipeFormError("超时时间需在 1–7200 秒之间");
+    if (recipeSteps.length === 0) {
+      setRecipeFormError("请至少保留一个构建步骤");
       return;
     }
 
-    const args = stepArgs
-      .trim()
-      .split(/\s+/)
-      .filter((tok) => tok.length > 0);
+    const compiledSteps: BuildRecipeStepDto[] = [];
+    for (let i = 0; i < recipeSteps.length; i += 1) {
+      const draft = recipeSteps[i]!;
+      const trimmedProgram = draft.program.trim();
+      const trimmedStepName = draft.name.trim() || `Step ${i + 1}`;
+      const timeoutNum = Number(draft.timeout);
+      if (!trimmedProgram) {
+        setRecipeFormError(`步骤 ${i + 1} 请填写可执行程序路径或命令名`);
+        return;
+      }
+      if (!Number.isFinite(timeoutNum) || timeoutNum < 1 || timeoutNum > 7200) {
+        setRecipeFormError(`步骤 ${i + 1} 超时时间需在 1–7200 秒之间`);
+        return;
+      }
+      const envParsed = parseStepEnv(draft.envText);
+      if ("error" in envParsed) {
+        setRecipeFormError(`步骤 ${i + 1}：${envParsed.error}`);
+        return;
+      }
+      const parsedArgs = parseRecipeArgs(draft.args);
+      if ("error" in parsedArgs) {
+        setRecipeFormError(`步骤 ${i + 1}：${parsedArgs.error}`);
+        return;
+      }
+      compiledSteps.push({
+        id: draft.id || `step-${i + 1}`,
+        name: trimmedStepName,
+        program: trimmedProgram,
+        args: parsedArgs.args,
+        env: envParsed.env,
+        timeout_secs: Math.floor(timeoutNum),
+        continue_on_error: draft.continueOnError,
+      });
+    }
 
     setRecipeFormError(null);
     setIsSavingRecipe(true);
     try {
-      await onCreateRecipe({
-        name: trimmedName,
-        kind: recipeKind,
-        steps: [
-          {
-            id: "step-1",
-            name: trimmedStepName,
-            program: trimmedProgram,
-            args,
-            env: {},
-            timeout_secs: Math.floor(timeoutNum),
-            continue_on_error: false,
-          },
-        ],
-        enabled: true,
-      });
-      setRecipeName("");
-      setStepProgram("");
-      setStepArgs("");
+      if (editingRecipeId && onUpdateRecipe) {
+        await onUpdateRecipe(editingRecipeId, {
+          name: trimmedName,
+          kind: recipeKind,
+          steps: compiledSteps,
+          enabled: recipeEnabled,
+        });
+      } else {
+        await onCreateRecipe({
+          name: trimmedName,
+          kind: recipeKind,
+          steps: compiledSteps,
+          enabled: recipeEnabled,
+        });
+      }
+      resetRecipeForm();
       setRecipeDrawerOpen(false);
     } catch (err) {
       setRecipeFormError(err instanceof Error ? err.message : "保存配方失败");
@@ -389,8 +535,20 @@ export function BuildTab({
               构建与验证流水线
             </h2>
             {worktree && (
-              <span className="text-[11.5px] font-mono-code text-[#86868B] truncate max-w-[300px]">
-                {worktree.path}
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono-code text-[#86868B] max-w-[360px] min-w-0">
+                <span className="truncate">{worktree.path}</span>
+                {onDeleteWorktree && !isRunning && (
+                  <button
+                    type="button"
+                    disabled={deletingWorktreeId === worktree.id}
+                    aria-label="清理当前工作树"
+                    title="删除并清理此隔离工作树"
+                    className="p-1 rounded-[5px] text-[#86868B] hover:text-[#CF222E] hover:bg-[#FFF3F2] disabled:opacity-50 cursor-pointer shrink-0"
+                    onClick={() => onDeleteWorktree(worktree.id)}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                )}
               </span>
             )}
           </div>
@@ -504,16 +662,29 @@ export function BuildTab({
                         </span>
                         <span className="ml-2 text-[#86868B]">
                           [{recipe.kind}] · {recipe.steps.length} 步
+                          {!recipe.enabled ? " · 已停用" : ""}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        aria-label={`删除配方 ${recipe.name}`}
-                        className="p-1 rounded-[6px] text-[#86868B] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
-                        onClick={() => void onDeleteRecipe(recipe.id)}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {onUpdateRecipe && (
+                          <button
+                            type="button"
+                            aria-label={`编辑配方 ${recipe.name}`}
+                            className="p-1 rounded-[6px] text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
+                            onClick={() => handleStartEditRecipe(recipe)}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`删除配方 ${recipe.name}`}
+                          className="p-1 rounded-[6px] text-[#86868B] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
+                          onClick={() => void onDeleteRecipe(recipe.id)}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -521,12 +692,38 @@ export function BuildTab({
             </div>
 
             <form
-              onSubmit={(e) => void handleCreateRecipeSubmit(e)}
+              onSubmit={(e) => void handleSaveRecipeSubmit(e)}
               className="rounded-[9px] bg-[#F7F7F9] border border-black/[0.06] p-4 space-y-3"
             >
-              <div className="text-[12px] font-semibold text-[#1D1D1F] flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5" />
-                <span>新增构建配方</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[12px] font-semibold text-[#1D1D1F] flex items-center gap-1.5">
+                  {editingRecipeId ? (
+                    <Pencil className="w-3.5 h-3.5" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  <span>{editingRecipeId ? "编辑构建配方" : "新增构建配方"}</span>
+                </div>
+                <div className="flex items-center gap-3">
+                  <label className="flex items-center gap-1.5 text-[11.5px] text-[#424245] cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={recipeEnabled}
+                      onChange={(e) => setRecipeEnabled(e.target.checked)}
+                      className="accent-[#0071E3]"
+                    />
+                    <span>启用</span>
+                  </label>
+                  {editingRecipeId && (
+                    <button
+                      type="button"
+                      onClick={resetRecipeForm}
+                      className="text-[11.5px] text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
+                    >
+                      取消编辑
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <input
@@ -553,36 +750,143 @@ export function BuildTab({
                     </option>
                   ))}
                 </select>
-                <input
-                  type="text"
-                  placeholder="步骤名称（如 Compile）"
-                  value={stepName}
-                  onChange={(e) => setStepName(e.target.value)}
-                  className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-[12.5px] outline-none"
-                />
-                <input
-                  type="number"
-                  min={1}
-                  max={7200}
-                  placeholder="超时（秒）"
-                  value={stepTimeout}
-                  onChange={(e) => setStepTimeout(e.target.value)}
-                  className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-[12.5px] outline-none"
-                />
-                <input
-                  type="text"
-                  placeholder="程序（如 make / ninja / llvm-lit）"
-                  value={stepProgram}
-                  onChange={(e) => setStepProgram(e.target.value)}
-                  className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-[12.5px] font-mono-code outline-none"
-                />
-                <input
-                  type="text"
-                  placeholder="参数（空格分隔，直接传 argv）"
-                  value={stepArgs}
-                  onChange={(e) => setStepArgs(e.target.value)}
-                  className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-[12.5px] font-mono-code outline-none"
-                />
+              </div>
+
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11.5px] font-medium text-[#6E6E73]">
+                    构建步骤（{recipeSteps.length}）
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRecipeSteps((prev) => [
+                        ...prev,
+                        createEmptyStepDraft(prev.length + 1),
+                      ])
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-[6px] text-[11.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/[0.08] cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>添加步骤</span>
+                  </button>
+                </div>
+                {recipeSteps.map((step, idx) => (
+                  <div
+                    key={step.id}
+                    data-testid={`recipe-step-editor-${idx}`}
+                    className="rounded-[8px] border border-black/[0.08] bg-white p-3 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-[#6E6E73]">
+                        步骤 {idx + 1}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={idx === 0}
+                          aria-label={`上移步骤 ${idx + 1}`}
+                          onClick={() => handleMoveStep(idx, -1)}
+                          className="p-1 rounded text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
+                        >
+                          <ArrowUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={idx === recipeSteps.length - 1}
+                          aria-label={`下移步骤 ${idx + 1}`}
+                          onClick={() => handleMoveStep(idx, 1)}
+                          className="p-1 rounded text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
+                        >
+                          <ArrowDown className="w-3 h-3" />
+                        </button>
+                        {recipeSteps.length > 1 && (
+                          <button
+                            type="button"
+                            aria-label={`删除步骤 ${idx + 1}`}
+                            onClick={() =>
+                              setRecipeSteps((prev) =>
+                                prev.filter((_, i) => i !== idx),
+                              )
+                            }
+                            className="p-1 rounded text-[#86868B] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        aria-label={`步骤 ${idx + 1} 名称`}
+                        placeholder="步骤名称（如 Compile）"
+                        value={step.name}
+                        onChange={(e) =>
+                          handleUpdateStepField(idx, "name", e.target.value)
+                        }
+                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] outline-none"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={7200}
+                        aria-label={`步骤 ${idx + 1} 超时（秒）`}
+                        placeholder="超时（秒）"
+                        value={step.timeout}
+                        onChange={(e) =>
+                          handleUpdateStepField(idx, "timeout", e.target.value)
+                        }
+                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] outline-none"
+                      />
+                      <input
+                        type="text"
+                        aria-label={`步骤 ${idx + 1} 程序`}
+                        placeholder="程序（如 make / ninja / llvm-lit）"
+                        value={step.program}
+                        onChange={(e) =>
+                          handleUpdateStepField(idx, "program", e.target.value)
+                        }
+                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] font-mono-code outline-none"
+                      />
+                      <input
+                        type="text"
+                        aria-label={`步骤 ${idx + 1} 参数`}
+                        placeholder="参数（空格分隔，直接传 argv）"
+                        value={step.args}
+                        onChange={(e) =>
+                          handleUpdateStepField(idx, "args", e.target.value)
+                        }
+                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] font-mono-code outline-none"
+                      />
+                      <textarea
+                        rows={2}
+                        aria-label={`步骤 ${idx + 1} 环境变量`}
+                        placeholder="可选环境变量（每行一个 KEY=VALUE）"
+                        value={step.envText}
+                        onChange={(e) =>
+                          handleUpdateStepField(idx, "envText", e.target.value)
+                        }
+                        className="sm:col-span-2 px-2.5 py-1.5 rounded-[6px] border border-black/[0.1] bg-white text-[11.5px] font-mono-code outline-none resize-y"
+                      />
+                    </div>
+                    <label className="flex items-center gap-1.5 text-[11.5px] text-[#424245] cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={step.continueOnError}
+                        onChange={(e) =>
+                          handleUpdateStepField(
+                            idx,
+                            "continueOnError",
+                            e.target.checked,
+                          )
+                        }
+                        className="accent-[#0071E3]"
+                      />
+                      <span>失败后继续执行后续步骤 (continue_on_error)</span>
+                    </label>
+                  </div>
+                ))}
               </div>
               {recipeFormError && (
                 <p role="alert" className="text-[12px] text-[#CF222E]">
@@ -595,7 +899,11 @@ export function BuildTab({
                   disabled={isSavingRecipe}
                   className="px-3.5 py-1.5 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] cursor-pointer disabled:opacity-60"
                 >
-                  {isSavingRecipe ? "保存中…" : "保存配方"}
+                  {isSavingRecipe
+                    ? "保存中…"
+                    : editingRecipeId
+                      ? "更新配方"
+                      : "保存配方"}
                 </button>
               </div>
             </form>

@@ -635,4 +635,46 @@ describe("SettingsPage and navigation entry points", () => {
     // Manual custom subscription rule form remains available below.
     expect(screen.getByText("手动添加自定义订阅规则")).toBeInTheDocument();
   });
+
+  it("edits an existing repository display name, local Git path, and pinned slot inline (#178)", async () => {
+    const user = userEvent.setup();
+    const onUpdateRepo = vi.fn().mockResolvedValue(undefined);
+
+    renderWithQuery(
+      <SettingsPage
+        repos={[SAMPLE_REPOS[0]!]}
+        subscriptions={[]}
+        onCreateRepo={vi.fn().mockResolvedValue(undefined)}
+        onUpdateRepo={onUpdateRepo}
+        onDeleteRepo={vi.fn().mockResolvedValue(undefined)}
+        onSyncRepo={vi.fn().mockResolvedValue(undefined)}
+        onCreateSubscription={vi.fn().mockResolvedValue(undefined)}
+        onToggleSubscription={vi.fn().mockResolvedValue(undefined)}
+        onDeleteSubscription={vi.fn().mockResolvedValue(undefined)}
+        onExportJson={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: `编辑 ${SAMPLE_REPOS[0]!.display_name}` }));
+    const nameInput = screen.getByLabelText("编辑显示名称");
+    const pathInput = screen.getByLabelText("编辑本地 Git 路径");
+    const slotSelect = screen.getByLabelText("编辑固定槽位");
+
+    await user.clear(nameInput);
+    await user.type(nameInput, "Linux Mainline");
+    await user.clear(pathInput);
+    await user.type(pathInput, "/src/linux-mainline");
+    await user.selectOptions(slotSelect, "2");
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+
+    await waitFor(() => {
+      expect(onUpdateRepo).toHaveBeenCalledWith(SAMPLE_REPOS[0]!.id, {
+        display_name: "Linux Mainline",
+        local_git_path: "/src/linux-mainline",
+        clear_local_git_path: false,
+        pinned_slot: 2,
+        clear_pinned_slot: false,
+      });
+    });
+  });
 });

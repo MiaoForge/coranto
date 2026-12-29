@@ -293,6 +293,7 @@ export function decodeDaemonInfo(value: unknown): DaemonInfo {
     api_version: reqString(obj, "api_version", "DaemonInfo"),
     bind_addr: reqString(obj, "bind_addr", "DaemonInfo"),
     static_assets_available: reqBoolean(obj, "static_assets_available", "DaemonInfo"),
+    git_identity: optString(obj, "git_identity", "DaemonInfo"),
   };
 }
 

@@ -64,7 +64,10 @@ import {
   mergePrInlineDraftMutation,
   type PrInlineDraftMutation,
 } from "../utils/replyComposer";
-import { useHighlightedLines } from "../utils/shiki";
+import {
+  useShikiBatchHighlighter,
+  type HighlightToken,
+} from "../utils/shiki";
 import {
   InlineCommentComposer,
   InlineDraftCard,
@@ -245,15 +248,13 @@ function rangeStatusBadge(status: RangeDiffEntryStatus): {
 }
 
 function HighlightedCode({
-  filePath,
+  tokens,
   content,
 }: {
-  filePath: string;
+  tokens?: ReadonlyArray<HighlightToken>;
   content: string;
 }) {
-  const single = useMemo(() => [content], [content]);
-  const tokens = useHighlightedLines(filePath, single);
-  const lineTokens = tokens[0] ?? [{ content }];
+  const lineTokens = tokens ?? [{ content }];
 
   return (
     <span className="whitespace-pre">
@@ -872,6 +873,64 @@ export function DiffTab({
   }, [scopeKey]);
 
   const files = useMemo(() => diff?.files ?? [], [diff?.files]);
+  const filePaths = useMemo(
+    () => files.map((file) => file.display_path),
+    [files],
+  );
+  const shikiBatch = useShikiBatchHighlighter(filePaths);
+  const hunkTokensByKey = useMemo(() => {
+    const out = new Map<string, ReadonlyArray<ReadonlyArray<HighlightToken>>>();
+    for (let fIdx = 0; fIdx < files.length; fIdx += 1) {
+      const file = files[fIdx];
+      if (!file || file.status === "binary") {
+        continue;
+      }
+      for (let hIdx = 0; hIdx < file.hunks.length; hIdx += 1) {
+        const hunk = file.hunks[hIdx];
+        if (!hunk) {
+          continue;
+        }
+        out.set(
+          `hunk:${fIdx}:${hIdx}`,
+          shikiBatch.tokenizeBlock(
+            file.display_path,
+            hunk.lines.map((line) => line.content),
+          ),
+        );
+      }
+    }
+    return out;
+  }, [files, shikiBatch]);
+  const expandedTokensByKey = useMemo(() => {
+    const out = new Map<string, ReadonlyArray<ReadonlyArray<HighlightToken>>>();
+    for (const [ctxKey, ctx] of Object.entries(expandedByHunk)) {
+      const fIdxStr = ctxKey.split(":")[0];
+      const fIdx = fIdxStr !== undefined ? Number.parseInt(fIdxStr, 10) : -1;
+      const file = Number.isInteger(fIdx) ? files[fIdx] : undefined;
+      if (!file) {
+        continue;
+      }
+      if (ctx.topLines.length > 0) {
+        out.set(
+          `ctx-top:${ctxKey}`,
+          shikiBatch.tokenizeBlock(
+            file.display_path,
+            ctx.topLines.map((line) => line.content),
+          ),
+        );
+      }
+      if (ctx.bottomLines.length > 0) {
+        out.set(
+          `ctx-bot:${ctxKey}`,
+          shikiBatch.tokenizeBlock(
+            file.display_path,
+            ctx.bottomLines.map((line) => line.content),
+          ),
+        );
+      }
+    }
+    return out;
+  }, [expandedByHunk, files, shikiBatch]);
   const treeNodes = useMemo(() => buildFileDirectoryTree(files), [files]);
 
   const collapsedFileIndices = useMemo(() => {
@@ -925,7 +984,7 @@ export function DiffTab({
 
   const inlineByLineKey = useMemo(() => {
     const map = new Map<string, InlineAnnotationSlot>();
-    if (flatMode !== "unified" || files.length === 0) {
+    if (files.length === 0) {
       return map;
     }
     for (const draft of drafts) {
@@ -963,7 +1022,7 @@ export function DiffTab({
       }
     }
     return map;
-  }, [composer, drafts, files, flatMode, itemId, revision]);
+  }, [composer, drafts, files, itemId, revision]);
 
   const flattened = useMemo(
     () =>
@@ -1004,7 +1063,7 @@ export function DiffTab({
   const dismissedIdSet = useMemo(() => new Set(dismissedIds), [dismissedIds]);
 
   const marginCards = useMemo(() => {
-    if (diffViewMode !== "unified") {
+    if (diffViewMode === "range-diff") {
       return [];
     }
     return clusterMarginCards(
@@ -1388,7 +1447,7 @@ export function DiffTab({
       : `fb:${fallbackWindow.start}:${fallbackWindow.end}`;
 
   const recomputeMarginLayout = useCallback(() => {
-    if (diffViewMode !== "unified" || marginCards.length === 0) {
+    if (diffViewMode === "range-diff" || marginCards.length === 0) {
       setCardTops({});
       setConnectorPaths([]);
       setRailMinHeight(260);
@@ -1554,12 +1613,17 @@ export function DiffTab({
     [],
   );
 
-  const handleOpenOrExtendComment = useCallback(
+  const handleOpenOrExtendLineComment = useCallback(
     (
-      row: Extract<VirtualDiffRow, { kind: "unified_line" }>,
+      target: {
+        fileIndex: number;
+        hunkIndex: number;
+        line: DiffFileDto["hunks"][number]["lines"][number];
+        side?: "old" | "new";
+      },
       extendWithShift: boolean,
     ) => {
-      const file = files[row.fileIndex];
+      const file = files[target.fileIndex];
       if (!file || !diff) {
         return;
       }
@@ -1570,13 +1634,13 @@ export function DiffTab({
         // and `new_line` for `new`). Ignore invalid cross-file/cross-hunk/cross-side
         // clicks without clearing typed text or resetting the anchor.
         if (
-          row.fileIndex !== composer.fileIndex ||
-          row.hunkIndex !== composer.hunkIndex
+          target.fileIndex !== composer.fileIndex ||
+          target.hunkIndex !== composer.hunkIndex
         ) {
           return;
         }
         const sideLineNo =
-          composer.side === "old" ? row.line.old_line : row.line.new_line;
+          composer.side === "old" ? target.line.old_line : target.line.new_line;
         if (sideLineNo === undefined) {
           return;
         }
@@ -1593,19 +1657,19 @@ export function DiffTab({
       }
 
       const side: "old" | "new" =
-        row.line.kind === "deletion" ? "old" : "new";
+        target.side ?? (target.line.kind === "deletion" ? "old" : "new");
       const lineNo =
         side === "old"
-          ? row.line.old_line
-          : row.line.new_line ?? row.line.old_line;
+          ? target.line.old_line
+          : target.line.new_line ?? target.line.old_line;
       if (lineNo === undefined) {
         return;
       }
 
       setComposerBody("");
       setComposer({
-        fileIndex: row.fileIndex,
-        hunkIndex: row.hunkIndex,
+        fileIndex: target.fileIndex,
+        hunkIndex: target.hunkIndex,
         filePath: file.display_path,
         side,
         anchorLine: lineNo,
@@ -1616,6 +1680,23 @@ export function DiffTab({
       });
     },
     [composer, diff, files],
+  );
+
+  const handleOpenOrExtendComment = useCallback(
+    (
+      row: Extract<VirtualDiffRow, { kind: "unified_line" }>,
+      extendWithShift: boolean,
+    ) => {
+      handleOpenOrExtendLineComment(
+        {
+          fileIndex: row.fileIndex,
+          hunkIndex: row.hunkIndex,
+          line: row.line,
+        },
+        extendWithShift,
+      );
+    },
+    [handleOpenOrExtendLineComment],
   );
 
   const nextExtendableLine = useMemo(() => {
@@ -1925,16 +2006,21 @@ export function DiffTab({
           </div>
         );
 
-      case "context_line":
+      case "context_line": {
+        const ctxKey = hunkContextKey(row.fileIndex, row.hunkIndex);
+        const tokens = expandedTokensByKey.get(
+          `ctx-${row.contextGroup}:${ctxKey}`,
+        )?.[row.contextLineIndex];
         return (
           <div className="grid grid-cols-[48px_18px_1fr] pr-4 font-mono-code text-[12px] leading-[1.62] bg-[#FAFBFD] text-[#4E5969]">
             <span className="text-right pr-2.5 select-none text-[11px] text-[#A1A1AA]">
               {row.line.line_number}
             </span>
             <span className="text-center select-none"> </span>
-            <HighlightedCode filePath={row.filePath} content={row.line.content} />
+            <HighlightedCode tokens={tokens} content={row.line.content} />
           </div>
         );
+      }
 
       case "unified_line": {
         const isFlashing = flashingLineSet.has(row.lineKey);
@@ -2024,7 +2110,14 @@ export function DiffTab({
               {displayLineNo ?? ""}
             </span>
             <span className="text-center select-none font-semibold">{sign}</span>
-            <HighlightedCode filePath={row.filePath} content={row.line.content} />
+            <HighlightedCode
+              tokens={
+                hunkTokensByKey.get(`hunk:${row.fileIndex}:${row.hunkIndex}`)?.[
+                  row.lineIndex
+                ]
+              }
+              content={row.line.content}
+            />
           </div>
         );
       }
@@ -2071,6 +2164,9 @@ export function DiffTab({
         ) : null;
 
       case "split_line": {
+        const hunkTokens = hunkTokensByKey.get(
+          `hunk:${row.fileIndex}:${row.hunkIndex}`,
+        );
         const leftFlash = row.leftLineKey
           ? flashingLineSet.has(row.leftLineKey)
           : false;
@@ -2079,6 +2175,38 @@ export function DiffTab({
           : false;
         const left = row.pair.left;
         const right = row.pair.right;
+        const leftLineNo = left?.line.old_line;
+        const rightLineNo = right?.line.new_line;
+        const leftCard = row.leftLineKey
+          ? marginCardByLineKey.get(row.leftLineKey)
+          : undefined;
+        const rightCard = row.rightLineKey
+          ? marginCardByLineKey.get(row.rightLineKey)
+          : undefined;
+        const leftActive = Boolean(
+          leftCard && activeMarginCardId === leftCard.id,
+        );
+        const rightActive = Boolean(
+          rightCard && activeMarginCardId === rightCard.id,
+        );
+        const leftInRange = Boolean(
+          composer &&
+            leftLineNo !== undefined &&
+            composer.fileIndex === row.fileIndex &&
+            composer.hunkIndex === row.hunkIndex &&
+            composer.side === "old" &&
+            leftLineNo >= composer.startLine &&
+            leftLineNo <= composer.endLine,
+        );
+        const rightInRange = Boolean(
+          composer &&
+            rightLineNo !== undefined &&
+            composer.fileIndex === row.fileIndex &&
+            composer.hunkIndex === row.hunkIndex &&
+            composer.side === "new" &&
+            rightLineNo >= composer.startLine &&
+            rightLineNo <= composer.endLine,
+        );
         const leftBg = !left
           ? "bg-[#F7F7F9]"
           : left.line.kind === "deletion"
@@ -2104,19 +2232,78 @@ export function DiffTab({
               }}
               data-diff-line={row.leftLineKey}
               data-split-side="left"
+              data-line-number={leftLineNo}
               data-flashing={leftFlash ? "true" : undefined}
-              className={`grid grid-cols-[40px_14px_1fr] pr-2 border-r border-black/[0.06] min-w-0 overflow-x-auto ${leftBg} ${
+              data-in-comment-range={leftInRange ? "true" : undefined}
+              data-anchored-card={leftCard?.id}
+              onMouseEnter={() => {
+                if (leftCard) {
+                  setActiveMarginCardId(leftCard.id);
+                }
+              }}
+              onClick={(e) => {
+                if (e.shiftKey && left && leftLineNo !== undefined) {
+                  e.preventDefault();
+                  handleOpenOrExtendLineComment(
+                    {
+                      fileIndex: row.fileIndex,
+                      hunkIndex: row.hunkIndex,
+                      line: left.line,
+                      side: "old",
+                    },
+                    true,
+                  );
+                } else if (leftCard) {
+                  setActiveMarginCardId(leftCard.id);
+                }
+              }}
+              className={`group grid grid-cols-[18px_36px_14px_1fr] pr-2 border-r border-black/[0.06] min-w-0 overflow-x-auto ${leftBg} ${
                 leftFlash ? "diff-line-flash" : ""
-              }`}
+              } ${
+                leftCard
+                  ? `diff-line-anchored ${
+                      leftCard.highestSeverity === "high"
+                        ? "sev-high"
+                        : "sev-note"
+                    } ${leftActive ? "is-active" : ""}`
+                  : ""
+              } ${leftInRange ? "diff-line-in-range" : ""}`}
             >
+              <div className="flex items-center justify-center">
+                {left && leftLineNo !== undefined && (
+                  <button
+                    type="button"
+                    aria-label={`在 ${row.filePath}:${leftLineNo} (old) 添加评论`}
+                    title="点击添加评论（Shift+Click 可选择多行范围）"
+                    className="w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenOrExtendLineComment(
+                        {
+                          fileIndex: row.fileIndex,
+                          hunkIndex: row.hunkIndex,
+                          line: left.line,
+                          side: "old",
+                        },
+                        e.shiftKey,
+                      );
+                    }}
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                  </button>
+                )}
+              </div>
               <span className={`text-right pr-2 select-none text-[11px] ${left?.line.kind === "deletion" ? "text-[#CF222E]/80" : "text-[#A1A1AA]"}`}>
-                {left?.line.old_line ?? ""}
+                {leftLineNo ?? ""}
               </span>
               <span className="text-center select-none font-semibold">
                 {left?.line.kind === "deletion" ? "-" : " "}
               </span>
               {left ? (
-                <HighlightedCode filePath={row.filePath} content={left.line.content} />
+                <HighlightedCode
+                  tokens={hunkTokens?.[left.lineIndex]}
+                  content={left.line.content}
+                />
               ) : (
                 <span />
               )}
@@ -2133,19 +2320,78 @@ export function DiffTab({
               }}
               data-diff-line={row.rightLineKey}
               data-split-side="right"
+              data-line-number={rightLineNo}
               data-flashing={rightFlash ? "true" : undefined}
-              className={`grid grid-cols-[40px_14px_1fr] pr-2 min-w-0 overflow-x-auto ${rightBg} ${
+              data-in-comment-range={rightInRange ? "true" : undefined}
+              data-anchored-card={rightCard?.id}
+              onMouseEnter={() => {
+                if (rightCard) {
+                  setActiveMarginCardId(rightCard.id);
+                }
+              }}
+              onClick={(e) => {
+                if (e.shiftKey && right && rightLineNo !== undefined) {
+                  e.preventDefault();
+                  handleOpenOrExtendLineComment(
+                    {
+                      fileIndex: row.fileIndex,
+                      hunkIndex: row.hunkIndex,
+                      line: right.line,
+                      side: "new",
+                    },
+                    true,
+                  );
+                } else if (rightCard) {
+                  setActiveMarginCardId(rightCard.id);
+                }
+              }}
+              className={`group grid grid-cols-[18px_36px_14px_1fr] pr-2 min-w-0 overflow-x-auto ${rightBg} ${
                 rightFlash ? "diff-line-flash" : ""
-              }`}
+              } ${
+                rightCard
+                  ? `diff-line-anchored ${
+                      rightCard.highestSeverity === "high"
+                        ? "sev-high"
+                        : "sev-note"
+                    } ${rightActive ? "is-active" : ""}`
+                  : ""
+              } ${rightInRange ? "diff-line-in-range" : ""}`}
             >
+              <div className="flex items-center justify-center">
+                {right && rightLineNo !== undefined && (
+                  <button
+                    type="button"
+                    aria-label={`在 ${row.filePath}:${rightLineNo} (new) 添加评论`}
+                    title="点击添加评论（Shift+Click 可选择多行范围）"
+                    className="w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleOpenOrExtendLineComment(
+                        {
+                          fileIndex: row.fileIndex,
+                          hunkIndex: row.hunkIndex,
+                          line: right.line,
+                          side: "new",
+                        },
+                        e.shiftKey,
+                      );
+                    }}
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                  </button>
+                )}
+              </div>
               <span className="text-right pr-2 select-none text-[11px] text-[#A1A1AA]">
-                {right?.line.new_line ?? ""}
+                {rightLineNo ?? ""}
               </span>
               <span className="text-center select-none font-semibold">
                 {right?.line.kind === "addition" ? "+" : " "}
               </span>
               {right ? (
-                <HighlightedCode filePath={row.filePath} content={right.line.content} />
+                <HighlightedCode
+                  tokens={hunkTokens?.[right.lineIndex]}
+                  content={right.line.content}
+                />
               ) : (
                 <span />
               )}
@@ -2345,7 +2591,7 @@ export function DiffTab({
               )}
             </div>
 
-            {diffViewMode === "unified" && marginCards.length > 0 && (
+            {marginCards.length > 0 && (
               <>
                 <svg
                   aria-label="批注连线"
