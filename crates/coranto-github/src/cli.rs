@@ -744,6 +744,44 @@ impl GhClient {
         })
     }
 
+    /// Fetch only lifecycle changes for cached rows absent from the open pages.
+    pub async fn terminal_pr_states(
+        &self,
+        repo: &GithubRepoSlug,
+        numbers: &[u64],
+        cancel: CancellationToken,
+    ) -> Result<Vec<(u64, String, i64)>, GithubError> {
+        let mut changes = Vec::new();
+        for batch in numbers.chunks(50) {
+            // Only typed numbers are interpolated. Owner and name remain variables.
+            let fields = batch
+                .iter()
+                .map(|n| format!("p{n}:pullRequest(number:{n}){{state updatedAt}}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let query=format!("query CorantoCachedStates($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{fields}}}}}");
+            let data = self
+                .run_graphql_query(
+                    &query,
+                    &[
+                        GqlVar::Str("owner", repo.owner()),
+                        GqlVar::Str("name", repo.repo()),
+                    ],
+                    cancel.clone(),
+                )
+                .await?;
+            for &number in batch {
+                let node = &data["repository"][format!("p{number}")];
+                if let Some(state @ ("CLOSED" | "MERGED")) = node["state"].as_str() {
+                    let updated =
+                        parse_rfc3339_unix_secs(node["updatedAt"].as_str().unwrap_or_default())?;
+                    changes.push((number, state.to_ascii_lowercase(), updated));
+                }
+            }
+        }
+        Ok(changes)
+    }
+
     /// Reconcile a previously open PR without pulling its discussion or patch.
     pub async fn pr_state(
         &self,
