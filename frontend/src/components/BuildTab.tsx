@@ -31,6 +31,7 @@ import type {
   WorktreeDto,
 } from "../generated";
 import type { PendingBuildStepJump } from "../store/uiStore";
+import { formatRecipeArgs, parseRecipeArgs } from "../utils/recipeArgs";
 
 interface BuildTabProps {
   itemId: string;
@@ -93,7 +94,7 @@ function stepDtoToDraft(step: BuildRecipeStepDto): RecipeStepDraft {
     id: step.id,
     name: step.name,
     program: step.program,
-    args: step.args.join(" "),
+    args: formatRecipeArgs(step.args),
     envText: envEntries.join("\n"),
     timeout: String(step.timeout_secs),
     continueOnError: step.continue_on_error,
@@ -477,15 +478,16 @@ export function BuildTab({
         setRecipeFormError(`步骤 ${i + 1}：${envParsed.error}`);
         return;
       }
-      const args = draft.args
-        .trim()
-        .split(/\s+/)
-        .filter((tok) => tok.length > 0);
+      const parsedArgs = parseRecipeArgs(draft.args);
+      if ("error" in parsedArgs) {
+        setRecipeFormError(`步骤 ${i + 1}：${parsedArgs.error}`);
+        return;
+      }
       compiledSteps.push({
         id: draft.id || `step-${i + 1}`,
         name: trimmedStepName,
         program: trimmedProgram,
-        args,
+        args: parsedArgs.args,
         env: envParsed.env,
         timeout_secs: Math.floor(timeoutNum),
         continue_on_error: draft.continueOnError,

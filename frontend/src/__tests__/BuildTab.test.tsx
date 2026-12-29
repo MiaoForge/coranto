@@ -770,4 +770,88 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(payload.steps[2].timeout_secs).toBe(45);
     expect(payload.steps[2].continue_on_error).toBe(true);
   });
+
+  it("preserves argument boundaries with whitespace, quotes, escapes, and empty args when editing recipes (#178)", async () => {
+    const user = userEvent.setup();
+    const onUpdateRecipe = vi.fn().mockResolvedValue(undefined);
+    const { BuildTab } = await import("../components/BuildTab");
+    const { formatRecipeArgs, parseRecipeArgs } = await import(
+      "../utils/recipeArgs"
+    );
+
+    const trickyArgs = [
+      "-c",
+      'true && false && echo "hello world" && printf \'a\\tb\n\'',
+      "",
+      "plain-flag",
+      "path\\with\\backslash",
+    ];
+    expect(parseRecipeArgs(formatRecipeArgs(trickyArgs))).toEqual({
+      args: trickyArgs,
+    });
+    expect(parseRecipeArgs('-c "unterminated')).toEqual({
+      error: "参数中存在未闭合的双引号",
+    });
+
+    const shellRecipe: BuildRecipeDto = {
+      id: "recipe-shell",
+      repo_id: "repo-1",
+      name: "Shell Check",
+      kind: "test" as const,
+      enabled: true,
+      steps: [
+        {
+          id: "s-bash",
+          name: "Bash Guard",
+          program: "bash",
+          args: ["-c", "true && false"],
+          env: {},
+          timeout_secs: 60,
+          continue_on_error: false,
+        },
+      ],
+      created_at: 100,
+      updated_at: 100,
+    };
+
+    render(
+      <BuildTab
+        itemId="pr-1"
+        repoId="repo-1"
+        recipes={[shellRecipe]}
+        runs={[]}
+        worktree={null}
+        pendingJump={null}
+        isLoading={false}
+        isStarting={false}
+        isCancelling={false}
+        isPreparingWorktree={false}
+        errorMessage={null}
+        onClearPendingJump={vi.fn()}
+        onPrepareWorktree={vi.fn()}
+        onStartBuild={vi.fn()}
+        onCancelBuild={vi.fn()}
+        onCreateRecipe={vi.fn().mockResolvedValue(undefined)}
+        onUpdateRecipe={onUpdateRecipe}
+        onDeleteRecipe={vi.fn().mockResolvedValue(undefined)}
+        onAttachToReplyDraft={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "配置配方" }));
+    await user.click(screen.getByRole("button", { name: "编辑配方 Shell Check" }));
+
+    const nameInput = screen.getByDisplayValue("Shell Check");
+    await user.clear(nameInput);
+    await user.type(nameInput, "Shell Check Renamed");
+
+    await user.click(screen.getByRole("button", { name: "更新配方" }));
+    await waitFor(() => {
+      expect(onUpdateRecipe).toHaveBeenCalledTimes(1);
+    });
+    const [calledId, payload] = onUpdateRecipe.mock.calls[0]!;
+    expect(calledId).toBe("recipe-shell");
+    expect(payload.name).toBe("Shell Check Renamed");
+    expect(payload.steps[0].args).toEqual(["-c", "true && false"]);
+  });
 });
