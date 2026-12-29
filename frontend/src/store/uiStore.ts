@@ -6,6 +6,12 @@ export type QueueTriageFilter = "active" | "snoozed" | "muted" | "archived";
 export type DiscussionViewMode = "tree" | "chronological";
 export type DiffViewMode = "unified" | "split" | "range-diff";
 export type ToastSeverity = "info" | "success" | "warning" | "error";
+export type SettingsSection =
+  | "repositories"
+  | "subscriptions"
+  | "data"
+  | "system"
+  | "shortcuts";
 
 export interface ToastItem {
   id: string;
@@ -190,6 +196,7 @@ export interface UiState {
   commandPaletteOpen: boolean;
   shortcutsOpen: boolean;
   settingsOpen: boolean;
+  settingsSection: SettingsSection;
   publishPlaceholderOpen: boolean;
   searchQuery: string;
   toasts: ToastItem[];
@@ -231,6 +238,8 @@ export interface UiState {
   setCommandPaletteOpen: (open: boolean) => void;
   setShortcutsOpen: (open: boolean) => void;
   setSettingsOpen: (open: boolean) => void;
+  setSettingsSection: (section: SettingsSection) => void;
+  openSettings: (section?: SettingsSection) => void;
   setPublishPlaceholderOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
   pushToast: (input: PushToastInput) => string;
@@ -278,6 +287,7 @@ export const useUiStore = create<UiState>((set) => ({
   commandPaletteOpen: false,
   shortcutsOpen: false,
   settingsOpen: false,
+  settingsSection: "repositories",
   publishPlaceholderOpen: false,
   searchQuery: "",
   toasts: [],
@@ -287,15 +297,32 @@ export const useUiStore = create<UiState>((set) => ({
   agentLiveProgress: {},
 
   setSelectedView: (view) =>
-    set({ selectedView: view, triageFilter: "active", showArchived: false }),
+    set({
+      selectedView: view,
+      triageFilter: "active",
+      showArchived: false,
+      settingsOpen: false,
+    }),
   setTriageFilter: (filter) =>
-    set({ triageFilter: filter, showArchived: filter === "archived" }),
+    set({
+      triageFilter: filter,
+      showArchived: filter === "archived",
+      settingsOpen: false,
+    }),
   setShowArchived: (show) =>
-    set({ showArchived: show, triageFilter: show ? "archived" : "active" }),
+    set({
+      showArchived: show,
+      triageFilter: show ? "archived" : "active",
+      settingsOpen: false,
+    }),
   toggleShowArchived: () =>
     set((state) => {
       const next = !state.showArchived;
-      return { showArchived: next, triageFilter: next ? "archived" : "active" };
+      return {
+        showArchived: next,
+        triageFilter: next ? "archived" : "active",
+        settingsOpen: false,
+      };
     }),
   toggleRepoFilter: (repoId) =>
     set((state) => ({
@@ -438,6 +465,12 @@ export const useUiStore = create<UiState>((set) => ({
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setShortcutsOpen: (open) => set({ shortcutsOpen: open }),
   setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setSettingsSection: (section) => set({ settingsSection: section }),
+  openSettings: (section) =>
+    set((state) => ({
+      settingsOpen: true,
+      settingsSection: section ?? state.settingsSection,
+    })),
   setPublishPlaceholderOpen: (open) => set({ publishPlaceholderOpen: open }),
   setSearchQuery: (query) => set({ searchQuery: query }),
   pushToast: (input) => {

@@ -129,7 +129,7 @@ export function MainCanvas({
   const clearReplyDraftAttachments = useUiStore((s) => s.clearReplyDraftAttachments);
   const clearReplyTarget = useUiStore((s) => s.clearReplyTarget);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
-  const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const openSettings = useUiStore((s) => s.openSettings);
 
   const latestBuildRun = buildRuns[0] ?? null;
   const currentReplyAttachments = selectedItem
@@ -230,7 +230,7 @@ export function MainCanvas({
               <button
                 type="button"
                 className="mt-5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium text-[#1D1D1F] bg-[#F5F5F7] hover:bg-[#ECECEF] transition-colors cursor-pointer"
-                onClick={() => setSettingsOpen(true)}
+                onClick={() => openSettings("repositories")}
               >
                 配置仓库与订阅
               </button>

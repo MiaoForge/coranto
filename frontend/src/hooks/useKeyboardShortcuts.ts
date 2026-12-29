@@ -38,21 +38,25 @@ export function useKeyboardShortcuts({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const store = useUiStore.getState();
-      const nonCmdOverlayOpen =
+      const blockingModalOpen =
         store.authPromptOpen ||
         store.shortcutsOpen ||
-        store.settingsOpen ||
         store.publishPlaceholderOpen;
+      const nonCmdOverlayOpen = blockingModalOpen || store.settingsOpen;
 
       if (event.key === "Escape") {
-        if (
-          store.commandPaletteOpen ||
-          store.shortcutsOpen ||
-          store.settingsOpen ||
-          store.publishPlaceholderOpen
-        ) {
+        if (store.commandPaletteOpen) {
           event.preventDefault();
-          store.closeAllOverlays();
+          store.setCommandPaletteOpen(false);
+        } else if (store.shortcutsOpen) {
+          event.preventDefault();
+          store.setShortcutsOpen(false);
+        } else if (store.publishPlaceholderOpen) {
+          event.preventDefault();
+          store.setPublishPlaceholderOpen(false);
+        } else if (store.settingsOpen) {
+          event.preventDefault();
+          store.setSettingsOpen(false);
         }
         return;
       }
@@ -62,11 +66,21 @@ export function useKeyboardShortcuts({
       }
 
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
-        if (nonCmdOverlayOpen || !store.authenticated) {
+        if (blockingModalOpen || !store.authenticated) {
           return;
         }
         event.preventDefault();
         store.setCommandPaletteOpen(!store.commandPaletteOpen);
+        return;
+      }
+
+      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+        if (blockingModalOpen || !store.authenticated) {
+          return;
+        }
+        event.preventDefault();
+        store.setCommandPaletteOpen(false);
+        store.setSettingsOpen(!store.settingsOpen);
         return;
       }
 
