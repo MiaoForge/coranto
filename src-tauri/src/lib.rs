@@ -1,4 +1,5 @@
 pub mod daemon;
+pub mod logging;
 pub mod shell_path;
 
 use std::path::PathBuf;
@@ -186,14 +187,19 @@ fn prepare_daemon_config(
     for tool in &tools {
         if tool.found {
             if let Some(path) = &tool.path {
-                eprintln!(
-                    "[coranto-desktop] cli ok: {} ({})",
-                    tool.name,
-                    path.display()
+                tracing::info!(
+                    component = "cli_discovery",
+                    tool = %tool.name,
+                    path = %path.display(),
+                    "cli tool found"
                 );
             }
         } else {
-            eprintln!("[coranto-desktop] cli missing: {}", tool.name);
+            tracing::warn!(
+                component = "cli_discovery",
+                tool = %tool.name,
+                "cli tool missing"
+            );
         }
     }
 
@@ -242,7 +248,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let dev_override = std::env::var("CORANTO_DEV_URL").ok();
             let dev_reachable = is_debug && is_tcp_reachable(DEFAULT_DEV_SERVER_URL);
             let dev_origin = if is_debug {
-                if let Some(raw) = dev_override.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(raw) = dev_override
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
                     Some(raw.to_owned())
                 } else if dev_reachable {
@@ -268,14 +277,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .parse()
                 .map_err(|err| ShellError::InvalidConfig(format!("invalid target URL: {err}")))?;
 
-            eprintln!(
-                "[coranto-desktop] corantod ready at {} (bootstrap secret written to private 0600 file; value never logged)",
-                daemon.addr()
+            tracing::info!(
+                component = "daemon",
+                listen_addr = %daemon.addr(),
+                "corantod ready (bootstrap secret written to private 0600 file; value never logged)"
             );
 
             if let Some(window) = app.get_webview_window("main") {
                 if is_debug && selected.trim_end_matches('/') == DEFAULT_DEV_SERVER_URL {
-                    eprintln!("[coranto-desktop] dev mode active; preserving Vite HMR at {selected}");
+                    tracing::info!(
+                        component = "webview",
+                        target_url = %selected,
+                        "dev mode active; preserving Vite HMR"
+                    );
                 } else {
                     window.navigate(target_url)?;
                 }

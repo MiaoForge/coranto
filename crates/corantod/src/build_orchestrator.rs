@@ -616,6 +616,15 @@ impl BuildOrchestrator {
         .await?;
         tx.commit().await.map_err(DbError::from)?;
 
+        tracing::info!(
+            component = "build",
+            repo_id = %item.repo_id,
+            item_id = %item.id,
+            run_id = %run_id,
+            recipe_name = %recipe.name,
+            "started build run"
+        );
+
         // Transfer unregister ownership to the background task now that DB rows exist.
         unregister_guard.disarm();
 
@@ -706,6 +715,14 @@ impl BuildOrchestrator {
                 message: format!("build run `{run_id}` is not currently running"),
             });
         }
+
+        tracing::info!(
+            component = "build",
+            repo_id = %row.repo_id,
+            item_id = %row.item_id,
+            run_id = %run_id,
+            "cancelled build run"
+        );
 
         let mut digest_cache = HashMap::new();
         self.hydrate_run_dto(row, &mut digest_cache).await

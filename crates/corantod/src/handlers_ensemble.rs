@@ -612,6 +612,13 @@ async fn execute_ensemble_background(
     };
 
     if let Some(status) = final_status {
+        tracing::info!(
+            component = "ensemble",
+            item_id = %item_id,
+            run_id = %run_id,
+            status = ?status,
+            "ensemble run completed"
+        );
         active_guard.mark_finished(status);
     }
     drop(active_guard);
@@ -696,6 +703,14 @@ pub async fn start_ensemble_run_handler(
         revision: revision.clone(),
         diff_text,
     };
+
+    tracing::info!(
+        component = "ensemble",
+        item_id = %item.id,
+        run_id = %run_id,
+        provider_count = provider_names.len(),
+        "started ensemble run"
+    );
 
     let bg_state = state.clone();
     state.ensemble_tasks.spawn(execute_ensemble_background(

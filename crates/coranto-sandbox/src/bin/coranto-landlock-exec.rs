@@ -226,7 +226,21 @@ fn exec_confined(_parsed: ParsedArgs) -> Result<(), String> {
     Err("coranto-landlock-exec is only supported on Linux".to_owned())
 }
 
+fn init_stderr_tracing() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .without_time()
+        .with_target(false)
+        .try_init();
+}
+
 fn main() -> ExitCode {
+    init_stderr_tracing();
+
     let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if let Some(first) = raw_args.first() {
         if first == "--probe" {
@@ -234,7 +248,7 @@ fn main() -> ExitCode {
                 Some([]) => false,
                 Some([opt]) if opt == "--unshare-net" => true,
                 _ => {
-                    eprintln!("coranto-landlock-exec: unexpected arguments for --probe");
+                    tracing::error!("coranto-landlock-exec: unexpected arguments for --probe");
                     return ExitCode::from(126);
                 }
             };
@@ -243,7 +257,7 @@ fn main() -> ExitCode {
             ) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("coranto-landlock-exec: {err}");
+                    tracing::error!("coranto-landlock-exec: {err}");
                     ExitCode::from(126)
                 }
             };
@@ -253,13 +267,13 @@ fn main() -> ExitCode {
     let parsed = match parse_args() {
         Ok(parsed) => parsed,
         Err(msg) => {
-            eprintln!("coranto-landlock-exec: {msg}");
+            tracing::error!("coranto-landlock-exec: {msg}");
             return ExitCode::from(126);
         }
     };
 
     if let Err(msg) = exec_confined(parsed) {
-        eprintln!("coranto-landlock-exec: {msg}");
+        tracing::error!("coranto-landlock-exec: {msg}");
         return ExitCode::from(126);
     }
 

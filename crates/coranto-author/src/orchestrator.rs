@@ -1095,7 +1095,13 @@ async fn rollback_with_fallback_post_head(
     // Re-restore `.git` gitfile before inspecting HEAD or resetting so a tampered
     // `.git` cannot hijack cleanup.
     if let Err(err) = verify_or_restore_git_metadata(worktree_path, trusted) {
-        eprintln!("coranto-author: failed to restore `.git` before rollback: {err}");
+        tracing::error!(
+            component = "author",
+            worktree = %worktree_path.display(),
+            target_head = pre_head.unwrap_or("unborn"),
+            error = %redact_string_secrets(&err.to_string()),
+            "failed to restore `.git` before rollback"
+        );
     }
     let post_head = if pre_head.is_none() {
         git_head_sha_pinned(
@@ -1136,7 +1142,13 @@ async fn rollback_worktree_to_pre_head(
 ) {
     // Re-restore `.git` gitfile before running rollback git commands.
     if let Err(err) = verify_or_restore_git_metadata(worktree_path, trusted) {
-        eprintln!("coranto-author: failed to restore `.git` before rollback: {err}");
+        tracing::error!(
+            component = "author",
+            worktree = %worktree_path.display(),
+            target_head = pre_head.unwrap_or("unborn"),
+            error = %redact_string_secrets(&err.to_string()),
+            "failed to restore `.git` before rollback"
+        );
     }
     let fresh = CancellationToken::new();
     match pre_head {
@@ -1154,14 +1166,23 @@ async fn rollback_worktree_to_pre_head(
             match runner.run_with_cancel(&spec, fresh.clone()).await {
                 Ok(out) if out.success() => {}
                 Ok(out) => {
-                    eprintln!(
-                        "coranto-author: failed to reset worktree to {pre} (exit {:?}): {}",
-                        out.exit_code,
-                        out.stderr_lossy().trim()
+                    tracing::warn!(
+                        component = "author",
+                        worktree = %worktree_path.display(),
+                        target_head = %pre,
+                        exit_code = ?out.exit_code,
+                        error = %redact_string_secrets(out.stderr_lossy().trim()),
+                        "failed to reset worktree during rollback"
                     );
                 }
                 Err(err) => {
-                    eprintln!("coranto-author: error resetting worktree to {pre}: {err}");
+                    tracing::error!(
+                        component = "author",
+                        worktree = %worktree_path.display(),
+                        target_head = %pre,
+                        error = %redact_string_secrets(&err.to_string()),
+                        "error resetting worktree during rollback"
+                    );
                 }
             }
         }
@@ -1177,15 +1198,22 @@ async fn rollback_worktree_to_pre_head(
                 match runner.run_with_cancel(&spec, fresh.clone()).await {
                     Ok(out) if out.success() => {}
                     Ok(out) => {
-                        eprintln!(
-                            "coranto-author: failed to delete unborn HEAD commit {post} (exit {:?}): {}",
-                            out.exit_code,
-                            out.stderr_lossy().trim()
+                        tracing::warn!(
+                            component = "author",
+                            worktree = %worktree_path.display(),
+                            target_head = %post,
+                            exit_code = ?out.exit_code,
+                            error = %redact_string_secrets(out.stderr_lossy().trim()),
+                            "failed to delete unborn HEAD commit during rollback"
                         );
                     }
                     Err(err) => {
-                        eprintln!(
-                            "coranto-author: error deleting unborn HEAD commit {post}: {err}"
+                        tracing::error!(
+                            component = "author",
+                            worktree = %worktree_path.display(),
+                            target_head = %post,
+                            error = %redact_string_secrets(&err.to_string()),
+                            "error deleting unborn HEAD commit during rollback"
                         );
                     }
                 }
@@ -1199,14 +1227,23 @@ async fn rollback_worktree_to_pre_head(
     match runner.run_with_cancel(&clean_spec, fresh).await {
         Ok(out) if out.success() => {}
         Ok(out) => {
-            eprintln!(
-                "coranto-author: failed to clean untracked files during rollback (exit {:?}): {}",
-                out.exit_code,
-                out.stderr_lossy().trim()
+            tracing::warn!(
+                component = "author",
+                worktree = %worktree_path.display(),
+                target_head = pre_head.unwrap_or("unborn"),
+                exit_code = ?out.exit_code,
+                error = %redact_string_secrets(out.stderr_lossy().trim()),
+                "failed to clean untracked files during rollback"
             );
         }
         Err(err) => {
-            eprintln!("coranto-author: error cleaning untracked files during rollback: {err}");
+            tracing::error!(
+                component = "author",
+                worktree = %worktree_path.display(),
+                target_head = pre_head.unwrap_or("unborn"),
+                error = %redact_string_secrets(&err.to_string()),
+                "error cleaning untracked files during rollback"
+            );
         }
     }
 }

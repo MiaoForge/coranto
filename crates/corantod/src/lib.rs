@@ -14,6 +14,7 @@ pub mod handlers_build;
 pub mod handlers_diff;
 pub mod handlers_discussion;
 pub mod handlers_ensemble;
+pub mod handlers_logs;
 pub mod handlers_onboarding;
 pub mod handlers_outbound;
 pub mod handlers_outbound_github;
@@ -21,6 +22,7 @@ pub mod handlers_outbound_mail;
 pub mod handlers_reply;
 pub mod handlers_series;
 pub mod handlers_worktree;
+pub mod logging;
 pub mod pty_ws;
 pub mod revision;
 pub mod secret_file;
@@ -40,6 +42,12 @@ pub use config::{
     DEFAULT_CLI_TIMEOUT, DEFAULT_SESSION_TTL, DEFAULT_STATIC_DIR,
 };
 pub use error::{DaemonError, HttpError};
+pub use logging::{
+    default_log_dir, ensure_private_log_dir, init_daemon_tracing, init_fallback_stderr_tracing,
+    is_sensitive_log_key, redact_log_entry, redact_log_fields, redact_log_text, resolve_log_dir,
+    LogHub, LogHubConfig, LogHubLayer, DEFAULT_LOG_FILE_NAME, DEFAULT_MAX_LOG_FILE_BYTES,
+    DEFAULT_MAX_MEMORY_ENTRIES, DEFAULT_MAX_ROTATED_FILES,
+};
 pub use secret_file::{
     default_bootstrap_secret_path, ensure_private_dir, remove_private_file,
     resolve_bootstrap_secret_path_from, write_secret_file,
