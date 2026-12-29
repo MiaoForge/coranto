@@ -411,10 +411,37 @@ fn quote_display_name(name: &str) -> String {
 }
 
 fn extract_plain_body(msg: &Message<'_>) -> String {
-    if let Some(body) = msg.body_text(0) {
-        return body.into_owned();
+    let mut parts = Vec::with_capacity(msg.text_body_count());
+    for idx in 0..msg.text_body_count() {
+        if let Some(body) = msg.body_text(idx) {
+            if !body.is_empty() {
+                parts.push(body);
+            }
+        }
     }
-    String::new()
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.len() == 1 {
+        return parts
+            .pop()
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
+    }
+    let mut out = String::new();
+    for part in parts {
+        if !out.is_empty() {
+            if out.ends_with("\n\n") {
+                // Already separated by a blank line.
+            } else if out.ends_with('\n') {
+                out.push('\n');
+            } else {
+                out.push_str("\n\n");
+            }
+        }
+        out.push_str(&part);
+    }
+    out
 }
 
 /// Extracts structured git/kernel trailers from non-quoted body lines before any
@@ -479,23 +506,56 @@ pub fn parse_series_subject(raw_subject: &str) -> SeriesInfo {
     let mut patch_index = None;
     let mut patch_total = None;
 
-    while let Some(after_open) = rest.strip_prefix('[') {
-        let Some((tag, after_close)) = after_open.split_once(']') else {
-            break;
-        };
-        if !is_patch_tag(tag) {
-            break;
-        }
-        has_patch_tag = true;
-        for tok in tag.split_whitespace() {
-            if let Some(v) = parse_version_token(tok) {
-                version = v;
-            } else if let Some((idx, total)) = parse_fraction_token(tok) {
-                patch_index = Some(idx);
-                patch_total = Some(total);
+    // Scan consecutive leading `[tag]` prefixes; skip non-patch list prefixes
+    // (e.g. `[Qemu-devel]`, `[linux-riscv]`, `[LKML]`) only when a patch tag
+    // follows so non-patch subjects keep their leading brackets intact.
+    let mut cursor = rest.as_str();
+    let mut after_last_prefix = cursor;
+    let mut saw_patch_tag = false;
+    let mut deferred_reply = false;
+    loop {
+        if let Some(after_open) = cursor.strip_prefix('[') {
+            let Some((tag, after_close)) = after_open.split_once(']') else {
+                break;
+            };
+            if is_patch_tag(tag) {
+                saw_patch_tag = true;
+                has_patch_tag = true;
+                if deferred_reply {
+                    is_reply = true;
+                }
+                for tok in tag.split_whitespace() {
+                    if let Some(v) = parse_version_token(tok) {
+                        version = v;
+                    } else if let Some((idx, total)) = parse_fraction_token(tok) {
+                        patch_index = Some(idx);
+                        patch_total = Some(total);
+                    }
+                }
+                cursor = after_close.trim_start();
+                after_last_prefix = cursor;
+            } else if saw_patch_tag {
+                // Preserve title brackets after a patch tag (e.g. `[PATCH] [API] rename`).
+                break;
+            } else {
+                cursor = after_close.trim_start();
             }
+        } else if !saw_patch_tag {
+            let lower = cursor.to_ascii_lowercase();
+            if let Some(after) = strip_reply_prefix(cursor, &lower) {
+                deferred_reply = true;
+                cursor = after.trim_start();
+            } else {
+                break;
+            }
+        } else {
+            break;
         }
-        rest = after_close.trim_start().to_owned();
+    }
+    if saw_patch_tag {
+        rest = after_last_prefix.to_owned();
+    } else if deferred_reply {
+        is_reply = true;
     }
 
     let base_subject = collapse_whitespace(&rest);
@@ -534,7 +594,16 @@ fn is_patch_tag(tag: &str) -> bool {
 }
 
 fn parse_version_token(tok: &str) -> Option<u32> {
-    let digits = tok.strip_prefix('v').or_else(|| tok.strip_prefix('V'))?;
+    let digits = if let Some(rest) = tok.strip_prefix('v').or_else(|| tok.strip_prefix('V')) {
+        rest
+    } else if tok
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("patchv"))
+    {
+        &tok[6..]
+    } else {
+        return None;
+    };
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

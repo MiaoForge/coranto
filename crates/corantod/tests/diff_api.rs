@@ -648,24 +648,17 @@ async fn diff_context_range_diff_and_viewed_persistence_end_to_end() {
     assert_eq!(rd.entries[0].status, RangeDiffEntryStatus::Modified);
     assert_eq!(rd.entries[1].status, RangeDiffEntryStatus::Added);
 
-    // Missing object returns non-fatal unavailable.
-    let missing_rd: RangeDiffResponse = serde_json::from_str(
-        &send_http(
-            addr,
-            "GET",
-            "/api/v1/items/pr-item/range-diff?from_revision=deadbeef0000&to_revision=cafebabe0000&from_base=11111111&to_base=22222222",
-            &auth,
-            None,
-        )
-        .await
-        .body,
+    // Unowned refs must be rejected without invoking git range-diff.
+    let unowned_rd = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/pr-item/range-diff?from_revision=deadbeef0000&to_revision=cafebabe0000&from_base=11111111&to_base=22222222",
+        &auth,
+        None,
     )
-    .expect("missing rd");
-    assert!(!missing_rd.available);
-    assert_eq!(
-        missing_rd.unavailable_reason,
-        Some(UnavailableReason::MissingGitObjects)
-    );
+    .await;
+    assert_eq!(unowned_rd.status, 400, "{}", unowned_rd.body);
+    assert!(unowned_rd.body.contains("revision_not_in_item"));
 
     // Non-blocking #8: upward expansion starting past EOF reports has_more=false.
     let past_eof_ctx: DiffContextResponse = serde_json::from_str(
@@ -1328,6 +1321,28 @@ async fn partial_clone_no_lazy_fetch_merge_base_disambiguation_utf8_and_mail_tag
     );
     assert!(!marker.exists(), "lazy fetch must never be triggered");
 
+    // 3b. PR owning missing commit SHAs returns non-fatal MissingGitObjects.
+    let missing_rd: RangeDiffResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "GET",
+            &format!(
+                "/api/v1/items/pr-missing-blob/range-diff?from_revision={missing_head_sha}&to_revision={missing_head_sha}"
+            ),
+            &auth,
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("missing rd");
+    assert!(!missing_rd.available);
+    assert_eq!(
+        missing_rd.unavailable_reason,
+        Some(UnavailableReason::MissingGitObjects)
+    );
+    assert!(!marker.exists(), "lazy fetch must never be triggered");
+
     // 4. Multi-patch mail disambiguation: omitted selector -> 400; patch_index=1 vs 2 -> distinct blobs.
     let ambig = send_http(
         addr,
@@ -1385,6 +1400,217 @@ async fn partial_clone_no_lazy_fetch_merge_base_disambiguation_utf8_and_mail_tag
         mail_rd.unavailable_reason,
         Some(UnavailableReason::MissingRangeMetadata)
     );
+
+    // 6. Mail item with stored v2 & v3 patches, cover letter diff snippet, and v4 reply:
+    //    - available_revisions excludes reply-only v4
+    //    - diff files exclude 0/N cover letter snippet
+    //    - range-diff compares v2 vs v3 offline (Equal, Modified, Removed, Added)
+    //    - arbitrary raw git refs are rejected
+    let mut tx = handle.db().begin().await.expect("begin ml rd");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "ml-rd".to_owned(),
+            repo_id: "r-ml-adv".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "series:ml-rd".to_owned(),
+            role: ItemRole::ToReview,
+            title: "[PATCH v3 0/3] demo".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: Some("ada@example.org".to_owned()),
+            latest_revision: "v3".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 300,
+        },
+    )
+    .await
+    .expect("ml-rd item");
+    let ml_msgs = [
+        (
+            "ml-rd-v2-0",
+            2,
+            Some(0),
+            Some(3),
+            "[PATCH v2 0/3] demo",
+            "Cover example:\ndiff --git a/cover-leak.c b/cover-leak.c\n--- a/cover-leak.c\n+++ b/cover-leak.c\n@@ -1 +1 @@\n-a\n+b\n",
+            r#"{"is_reply":false,"has_patch_tag":true,"is_cover_letter":true}"#,
+            100,
+        ),
+        (
+            "ml-rd-v2-1",
+            2,
+            Some(1),
+            Some(3),
+            "[PATCH v2 1/3] keep unchanged",
+            "diff --git a/keep.c b/keep.c\nindex 1111111..2222222 100644\n--- a/keep.c\n+++ b/keep.c\n@@ -1 +1 @@\n-k1\n+k2\n",
+            r#"{"is_reply":false,"has_patch_tag":true,"is_cover_letter":false}"#,
+            101,
+        ),
+        (
+            "ml-rd-v2-2",
+            2,
+            Some(2),
+            Some(3),
+            "[PATCH v2 2/3] modify me",
+            "diff --git a/mod.c b/mod.c\nindex 1111111..3333333 100644\n--- a/mod.c\n+++ b/mod.c\n@@ -1 +1 @@\n-m0\n+m1\n",
+            r#"{"is_reply":false,"has_patch_tag":true,"is_cover_letter":false}"#,
+            102,
+        ),
+        (
+            "ml-rd-v2-3",
+            2,
+            Some(3),
+            Some(3),
+            "[PATCH v2 3/3] drop me",
+            "diff --git a/drop.c b/drop.c\nindex 1111111..4444444 100644\n--- a/drop.c\n+++ b/drop.c\n@@ -1 +1 @@\n-d0\n+d1\n",
+            r#"{"is_reply":false,"has_patch_tag":true,"is_cover_letter":false}"#,
+            103,
+        ),
+        (
+            "ml-rd-v3-1",
+            3,
+            Some(1),
+            Some(3),
+            "[PATCH v3 1/3] keep unchanged",
+            "diff --git a/keep.c b/keep.c\nindex 9999999..8888888 100644\n--- a/keep.c\n+++ b/keep.c\n@@ -5 +5 @@\n-k1\n+k2\n",
+            r#"{"is_reply":false,"has_patch_tag":true,"is_cover_letter":false}"#,
+            201,
+        ),
+        (
+            "ml-rd-v3-2",
+            3,
+            Some(2),
+            Some(3),
+            "[PATCH v3 2/3] modify me",
+            "diff --git a/mod.c b/mod.c\nindex 1111111..5555555 100644\n--- a/mod.c\n+++ b/mod.c\n@@ -1 +1 @@\n-m0\n+m2\n",
+            r#"{"is_reply":false,"has_patch_tag":true,"is_cover_letter":false}"#,
+            202,
+        ),
+        (
+            "ml-rd-v3-3",
+            3,
+            Some(3),
+            Some(3),
+            "[PATCH v3 3/3] add me",
+            "diff --git a/add.c b/add.c\nnew file mode 100644\nindex 0000000..6666666\n--- /dev/null\n+++ b/add.c\n@@ -0,0 +1 @@\n+new\n",
+            r#"{"is_reply":false,"has_patch_tag":true,"is_cover_letter":false}"#,
+            203,
+        ),
+        (
+            "ml-rd-reply-v4",
+            4,
+            Some(1),
+            Some(3),
+            "Re: [PATCH v4 1/3] keep unchanged",
+            "Waiting for v4!\n",
+            r#"{"is_reply":true,"has_patch_tag":true,"is_cover_letter":false}"#,
+            300,
+        ),
+    ];
+    for (id, ver, idx, total, subj, body, hdr, ts) in ml_msgs {
+        upsert_mail_message_tx(
+            &mut tx,
+            &MailMessageRecord {
+                id: id.to_owned(),
+                item_id: "ml-rd".to_owned(),
+                message_id: format!("{id}@example.org"),
+                in_reply_to: None,
+                references_json: "[]".to_owned(),
+                series_version: Some(ver),
+                patch_index: idx,
+                patch_total: total,
+                from_name: "Ada".to_owned(),
+                from_addr: "ada@example.org".to_owned(),
+                to_json: "[]".to_owned(),
+                cc_json: "[]".to_owned(),
+                subject: subj.to_owned(),
+                body_text: body.to_owned(),
+                raw_headers_json: hdr.to_owned(),
+                sent_at: ts,
+                created_at: ts,
+            },
+        )
+        .await
+        .expect("insert ml msg");
+    }
+    tx.commit().await.expect("commit ml rd");
+
+    let diff_v2: ItemDiffResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "GET",
+            "/api/v1/items/ml-rd/diff?revision=v2",
+            &auth,
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("diff v2");
+    assert_eq!(diff_v2.available_revisions, vec!["v2", "v3"]);
+    assert!(
+        !diff_v2
+            .files
+            .iter()
+            .any(|f| f.display_path == "cover-leak.c"),
+        "cover letter diff snippet must not leak into ItemDiffResponse.files"
+    );
+    assert_eq!(diff_v2.files.len(), 3);
+
+    let ml_rd_ok: RangeDiffResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "GET",
+            "/api/v1/items/ml-rd/range-diff?from_revision=v2&to_revision=v3",
+            &auth,
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("ml range diff ok");
+    assert!(
+        ml_rd_ok.available,
+        "expected available ml range-diff: {ml_rd_ok:?}"
+    );
+    assert_eq!(ml_rd_ok.entries.len(), 4);
+    assert_eq!(ml_rd_ok.entries[0].status, RangeDiffEntryStatus::Equal);
+    assert_eq!(ml_rd_ok.entries[0].title, "keep unchanged");
+    assert_eq!(ml_rd_ok.entries[1].status, RangeDiffEntryStatus::Modified);
+    assert_eq!(ml_rd_ok.entries[1].title, "modify me");
+    assert!(ml_rd_ok.entries[1].raw_diff.contains("+m2"));
+    assert_eq!(ml_rd_ok.entries[2].status, RangeDiffEntryStatus::Added);
+    assert_eq!(ml_rd_ok.entries[2].title, "add me");
+    assert_eq!(ml_rd_ok.entries[3].status, RangeDiffEntryStatus::Removed);
+    assert_eq!(ml_rd_ok.entries[3].title, "drop me");
+
+    // Default adjacent revisions (omitted params) also compare v2 vs v3.
+    let ml_rd_default: RangeDiffResponse = serde_json::from_str(
+        &send_http(addr, "GET", "/api/v1/items/ml-rd/range-diff", &auth, None)
+            .await
+            .body,
+    )
+    .expect("ml range diff default");
+    assert!(ml_rd_default.available);
+    assert_eq!(ml_rd_default.from_revision, "v2");
+    assert_eq!(ml_rd_default.to_revision, "v3");
+
+    // Unowned raw git refs passed to mailing list range-diff must be rejected.
+    let ml_bad_override = send_http(
+        addr,
+        "GET",
+        &format!(
+            "/api/v1/items/ml-rd/range-diff?from_revision=v2&to_revision=v3&from_base={merge_base}&from_head={p1_sha}&to_base={merge_base}&to_head={advanced_base}"
+        ),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(ml_bad_override.status, 400, "{}", ml_bad_override.body);
+    assert!(ml_bad_override.body.contains("revision_not_in_item"));
 
     handle.shutdown().await.expect("shutdown");
 }

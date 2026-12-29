@@ -563,6 +563,243 @@ fn extracts_file_line_refs_including_dot_slash_and_rejects_bad_suffixes() {
             },
         ]
     );
+
+    // Compiler diagnostic `file:line:col[:]` formats (#149).
+    let diag_body = concat!(
+        "drivers/foo.c:42:15: warning: unused variable\n",
+        "include/linux/sched.h:128:3 error here\n",
+        "drivers/foo.c:42:15abc ignore\n",
+        "drivers/foo.c:42:15:99 ignore\n",
+        "drivers/foo.c:0:1: ignore\n",
+        "See https://example.com:443/doc:10:2 and From: bob.\n",
+    );
+    assert_eq!(
+        extract_file_line_refs(diag_body),
+        vec![
+            FileLineRef {
+                path: "drivers/foo.c".to_owned(),
+                start_line: 42,
+                end_line: None,
+            },
+            FileLineRef {
+                path: "include/linux/sched.h".to_owned(),
+                start_line: 128,
+                end_line: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn parses_list_prefixes_compact_patchvn_and_multipart_plain_bodies() {
+    let prefixed = parse_series_subject("[Qemu-devel] [PATCH v2 1/3] target/riscv: fix timer");
+    assert!(prefixed.has_patch_tag);
+    assert!(!prefixed.is_reply);
+    assert_eq!(prefixed.version, 2);
+    assert_eq!(prefixed.patch_index, Some(1));
+    assert_eq!(prefixed.patch_total, Some(3));
+    assert_eq!(prefixed.base_subject, "target/riscv: fix timer");
+
+    let list_then_re = parse_series_subject("[Qemu-devel] Re: [PATCH v3 2/3] target/riscv: fix");
+    assert!(list_then_re.has_patch_tag);
+    assert!(list_then_re.is_reply);
+    assert_eq!(list_then_re.version, 3);
+    assert_eq!(list_then_re.patch_index, Some(2));
+    assert_eq!(list_then_re.base_subject, "target/riscv: fix");
+
+    let compact_1 = parse_series_subject("[PATCHv2 1/3] mm: compact");
+    assert!(compact_1.has_patch_tag);
+    assert_eq!(compact_1.version, 2);
+    assert_eq!(compact_1.patch_index, Some(1));
+    assert_eq!(compact_1.patch_total, Some(3));
+
+    let compact_10 = parse_series_subject("[PATCHv10] mm: single");
+    assert!(compact_10.has_patch_tag);
+    assert_eq!(compact_10.version, 10);
+    assert_eq!(compact_10.patch_index, None);
+
+    let compact_rfc = parse_series_subject("[LKML] [rfc patchv3 0/4] mm: cover");
+    assert!(compact_rfc.has_patch_tag);
+    assert!(compact_rfc.is_cover_letter);
+    assert_eq!(compact_rfc.version, 3);
+    assert_eq!(compact_rfc.patch_index, Some(0));
+    assert_eq!(compact_rfc.patch_total, Some(4));
+
+    let non_patch = parse_series_subject("[feature] allow foo");
+    assert!(!non_patch.has_patch_tag);
+    assert_eq!(non_patch.base_subject, "[feature] allow foo");
+
+    let keep_inner_bracket = parse_series_subject("[PATCH v2] [API] rename foo");
+    assert!(keep_inner_bracket.has_patch_tag);
+    assert_eq!(keep_inner_bracket.base_subject, "[API] rename foo");
+
+    let multipart_eml = concat!(
+        "From: Ada <ada@example.org>\r\n",
+        "To: list@example.org\r\n",
+        "Subject: [Qemu-devel] [PATCHv2 1/1] mm: multipart patch\r\n",
+        "Message-ID: <mp1@example.org>\r\n",
+        "Date: Mon, 28 Dec 2026 01:00:00 +0000\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/mixed; boundary=\"bnd\"\r\n",
+        "\r\n",
+        "--bnd\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Cover text describing the fix.\r\n",
+        "\r\n",
+        "--bnd\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "diff --git a/mm/foo.c b/mm/foo.c\r\n",
+        "--- a/mm/foo.c\r\n",
+        "+++ b/mm/foo.c\r\n",
+        "@@ -1 +1 @@\r\n",
+        "-old\r\n",
+        "+new\r\n",
+        "--bnd--\r\n",
+    );
+    let parsed = parse_eml(multipart_eml.as_bytes()).expect("parse multipart eml");
+    assert!(parsed.body_text.contains("Cover text describing the fix."));
+    assert!(parsed
+        .body_text
+        .contains("diff --git a/mm/foo.c b/mm/foo.c"));
+    assert!(parsed.has_diff_hunk);
+    assert_eq!(parsed.series.version, 2);
+}
+
+#[tokio::test]
+async fn reply_mentioning_higher_version_does_not_bump_item_latest_revision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open(&dir.path().join("coranto.db"))
+        .await
+        .expect("open db");
+
+    let mut tx = db.begin().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-rev".to_owned(),
+            slug: "linux/rev".to_owned(),
+            display_name: "Rev".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo");
+    tx.commit().await.expect("commit");
+
+    let v2_mbox = concat!(
+        "From ada@example.org Mon Dec 28 00:00:00 2026\n",
+        "Message-ID: <rev-v2-0@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 00:00:00 +0000\n",
+        "Subject: [PATCH v2 0/1] mm: guard revision\n",
+        "\n",
+        "Cover text.\n",
+        "\n",
+        "From ada@example.org Mon Dec 28 00:01:00 2026\n",
+        "Message-ID: <rev-v2-1@example.org>\n",
+        "In-Reply-To: <rev-v2-0@example.org>\n",
+        "From: Ada <ada@example.org>\n",
+        "Date: Mon, 28 Dec 2026 00:01:00 +0000\n",
+        "Subject: [PATCH v2 1/1] mm: guard revision\n",
+        "\n",
+        "Patch body.\n",
+        "\n",
+    );
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-rev".to_owned(),
+            subscription_id: None,
+            synced_at: 100,
+        },
+        &parse_mbox(v2_mbox.as_bytes()).expect("parse v2"),
+    )
+    .await
+    .expect("ingest v2");
+
+    let reply_v3_mbox = concat!(
+        "From bob@example.org Mon Dec 28 01:00:00 2026\n",
+        "Message-ID: <rev-reply-v3@example.org>\n",
+        "In-Reply-To: <rev-v2-0@example.org>\n",
+        "From: Bob <bob@example.org>\n",
+        "Date: Mon, 28 Dec 2026 01:00:00 +0000\n",
+        "Subject: Re: [PATCH v3 0/1] mm: guard revision\n",
+        "\n",
+        "Looks good, expecting v3 soon!\n",
+        "\n",
+    );
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-rev".to_owned(),
+            subscription_id: None,
+            synced_at: 200,
+        },
+        &parse_mbox(reply_v3_mbox.as_bytes()).expect("parse reply v3"),
+    )
+    .await
+    .expect("ingest reply v3");
+
+    let items: Vec<_> = db
+        .list_items(None)
+        .await
+        .expect("list items")
+        .into_iter()
+        .filter(|i| i.repo_id == "repo-rev")
+        .collect();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].latest_revision, "v2");
+    assert_eq!(items[0].title, "[PATCH v2 0/1] mm: guard revision");
+
+    // Brand-new batch containing both `[PATCH v2]` and `Re: [PATCH v3]` must pick `v2`.
+    let mixed_mbox = concat!(
+        "From carol@example.org Mon Dec 28 02:00:00 2026\n",
+        "Message-ID: <mix-v2-0@example.org>\n",
+        "From: Carol <carol@example.org>\n",
+        "Date: Mon, 28 Dec 2026 02:00:00 +0000\n",
+        "Subject: [PATCH v2 0/1] net: mixed batch\n",
+        "\n",
+        "Cover.\n",
+        "\n",
+        "From dave@example.org Mon Dec 28 02:05:00 2026\n",
+        "Message-ID: <mix-reply-v3@example.org>\n",
+        "In-Reply-To: <mix-v2-0@example.org>\n",
+        "From: Dave <dave@example.org>\n",
+        "Date: Mon, 28 Dec 2026 02:05:00 +0000\n",
+        "Subject: Re: [PATCH v3 0/1] net: mixed batch\n",
+        "\n",
+        "Reply mentioning v3.\n",
+        "\n",
+    );
+    MailIngestor::ingest_messages(
+        &db,
+        &IngestRequest {
+            repo_id: "repo-rev".to_owned(),
+            subscription_id: None,
+            synced_at: 300,
+        },
+        &parse_mbox(mixed_mbox.as_bytes()).expect("parse mixed"),
+    )
+    .await
+    .expect("ingest mixed");
+
+    let mixed_item = db
+        .list_items(None)
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|i| i.repo_id == "repo-rev" && i.title.contains("net: mixed batch"))
+        .expect("mixed item");
+    assert_eq!(mixed_item.latest_revision, "v2");
+    assert_eq!(mixed_item.title, "[PATCH v2 0/1] net: mixed batch");
+
+    db.close().await;
 }
 
 #[tokio::test]

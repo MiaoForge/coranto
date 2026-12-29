@@ -1,15 +1,17 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{
     ContextExpandDirection, DiffContextResponse, DiffContextSide, DiffFileDto, DiffFileStatus,
-    ItemDiffResponse, ProtocolKind, RangeDiffResponse, SetFileViewedRequest, SetFileViewedResponse,
-    UnavailableReason, WsServerEvent,
+    DiffLineKind, ItemDiffResponse, ProtocolKind, RangeDiffEntryDto, RangeDiffEntryStatus,
+    RangeDiffResponse, SetFileViewedRequest, SetFileViewedResponse, UnavailableReason,
+    WsServerEvent,
 };
 use coranto_db::store::{get_item_tx, set_file_viewed_tx};
 use coranto_db::{DbError, FileViewedStateRecord, MailMessageRecord};
+use coranto_mail::parse_series_subject;
 use serde::Deserialize;
 
 use crate::diff_parser::{parse_range_diff, parse_unified_diff};
@@ -45,8 +47,8 @@ pub struct DiffContextQuery {
 
 #[derive(Debug, Default, Deserialize)]
 pub struct RangeDiffQuery {
-    pub from_revision: String,
-    pub to_revision: String,
+    pub from_revision: Option<String>,
+    pub to_revision: Option<String>,
     pub from_base: Option<String>,
     pub from_head: Option<String>,
     pub to_base: Option<String>,
@@ -54,9 +56,38 @@ pub struct RangeDiffQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct MailMetaReplyFlag {
+struct MailMetaFlags {
     #[serde(default)]
     is_reply: bool,
+    #[serde(default)]
+    has_patch_tag: Option<bool>,
+    #[serde(default)]
+    is_cover_letter: bool,
+}
+
+fn parse_mail_meta(raw_headers_json: &str) -> MailMetaFlags {
+    serde_json::from_str(raw_headers_json).unwrap_or_default()
+}
+
+fn is_non_reply_patch(meta: &MailMetaFlags) -> bool {
+    !meta.is_reply && meta.has_patch_tag != Some(false)
+}
+
+fn is_cover_letter_message(msg: &MailMessageRecord, meta: &MailMetaFlags) -> bool {
+    meta.is_cover_letter || (msg.patch_index == Some(0) && msg.patch_total.is_some_and(|t| t > 0))
+}
+
+fn parse_canonical_mail_version(rev: &str) -> Option<i64> {
+    let digits = rev.strip_prefix('v')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ver: i64 = digits.parse().ok()?;
+    if ver >= 1 && format!("v{ver}") == rev {
+        Some(ver)
+    } else {
+        None
+    }
 }
 
 fn map_db_err(err: DbError) -> HttpError {
@@ -137,6 +168,10 @@ async fn load_item_diff_files(
                 .map_err(map_db_err)?;
             let mut versions = BTreeSet::new();
             for msg in &messages {
+                let meta = parse_mail_meta(&msg.raw_headers_json);
+                if !is_non_reply_patch(&meta) {
+                    continue;
+                }
                 if let Some(v) = msg.series_version {
                     versions.insert(v);
                 }
@@ -171,22 +206,20 @@ async fn load_item_diff_files(
                     }
                 },
             };
-            let target_ver: i64 = revision
-                .strip_prefix('v')
-                .and_then(|d| d.parse().ok())
-                .ok_or_else(|| {
-                    HttpError::not_found(
-                        "revision_not_found",
-                        format!("revision `{revision}` not found for item `{item_id}`"),
-                    )
-                })?;
+            let target_ver: i64 = parse_canonical_mail_version(&revision).ok_or_else(|| {
+                HttpError::not_found(
+                    "revision_not_found",
+                    format!("revision `{revision}` not found for item `{item_id}`"),
+                )
+            })?;
 
             let mut patch_msgs: Vec<&MailMessageRecord> = messages
                 .iter()
                 .filter(|m| {
-                    let meta: MailMetaReplyFlag =
-                        serde_json::from_str(&m.raw_headers_json).unwrap_or_default();
-                    !meta.is_reply && m.series_version == Some(target_ver)
+                    let meta = parse_mail_meta(&m.raw_headers_json);
+                    is_non_reply_patch(&meta)
+                        && !is_cover_letter_message(m, &meta)
+                        && m.series_version == Some(target_ver)
                 })
                 .collect();
             patch_msgs.sort_by(|a, b| {
@@ -647,6 +680,249 @@ fn unavailable_range_diff(
     })
 }
 
+struct MailPatchSnapshot {
+    index: u32,
+    title: String,
+    norm_title: String,
+    canonical_diff: String,
+    diff_lines: Vec<String>,
+}
+
+fn build_mail_patch_snapshot(msg: &MailMessageRecord, fallback_index: u32) -> MailPatchSnapshot {
+    let parsed_subject = parse_series_subject(&msg.subject);
+    let title = if parsed_subject.base_subject.is_empty() {
+        msg.subject.clone()
+    } else {
+        parsed_subject.base_subject
+    };
+    let norm_title = parsed_subject.series_key;
+    let index = msg
+        .patch_index
+        .and_then(|i| u32::try_from(i).ok())
+        .filter(|&i| i >= 1)
+        .unwrap_or(fallback_index);
+
+    let files = parse_unified_diff(&msg.body_text);
+    let mut canonical_diff = String::new();
+    let mut diff_lines = Vec::new();
+    for file in &files {
+        let header = format!(
+            "diff --git a/{} b/{} ({:?})",
+            file.old_path.as_deref().unwrap_or("/dev/null"),
+            file.new_path.as_deref().unwrap_or("/dev/null"),
+            file.status
+        );
+        canonical_diff.push_str(&header);
+        canonical_diff.push('\n');
+        diff_lines.push(format!("file {} ({:?})", file.display_path, file.status));
+        for hunk in &file.hunks {
+            for line in &hunk.lines {
+                let prefix = match line.kind {
+                    DiffLineKind::Context => ' ',
+                    DiffLineKind::Deletion => '-',
+                    DiffLineKind::Addition => '+',
+                };
+                canonical_diff.push(prefix);
+                canonical_diff.push_str(&line.content);
+                canonical_diff.push('\n');
+                if line.kind != DiffLineKind::Context {
+                    diff_lines.push(format!("{}: {prefix}{}", file.display_path, line.content));
+                }
+            }
+        }
+    }
+
+    MailPatchSnapshot {
+        index,
+        title,
+        norm_title,
+        canonical_diff,
+        diff_lines,
+    }
+}
+
+fn render_mail_patch_delta(old_lines: &[String], new_lines: &[String]) -> String {
+    let mut out = Vec::new();
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    let mut new_counts: HashMap<&str, usize> = HashMap::new();
+    for l in old_lines {
+        *old_counts.entry(l.as_str()).or_insert(0) += 1;
+    }
+    for l in new_lines {
+        *new_counts.entry(l.as_str()).or_insert(0) += 1;
+    }
+    let mut rem_old = old_counts;
+    let mut rem_new = new_counts;
+    for l in old_lines {
+        let n_avail = rem_new.get_mut(l.as_str()).copied().unwrap_or(0);
+        if n_avail > 0 {
+            if let Some(v) = rem_new.get_mut(l.as_str()) {
+                *v -= 1;
+            }
+        } else {
+            out.push(format!("- {l}"));
+        }
+    }
+    for l in new_lines {
+        let o_avail = rem_old.get_mut(l.as_str()).copied().unwrap_or(0);
+        if o_avail > 0 {
+            if let Some(v) = rem_old.get_mut(l.as_str()) {
+                *v -= 1;
+            }
+        } else {
+            out.push(format!("+ {l}"));
+        }
+    }
+    const MAX_DELTA_LINES: usize = 200;
+    if out.len() > MAX_DELTA_LINES {
+        out.truncate(MAX_DELTA_LINES);
+        out.push("... (delta truncated)".to_owned());
+    }
+    out.join("\n")
+}
+
+fn compute_mail_range_diff_entries(
+    from_patches: &[MailPatchSnapshot],
+    to_patches: &[MailPatchSnapshot],
+) -> (Vec<RangeDiffEntryDto>, String) {
+    let mut old_matched = vec![false; from_patches.len()];
+    let mut new_matched = vec![false; to_patches.len()];
+    let mut entries = Vec::new();
+
+    // Pass 1: exact canonical diff equality (preferring identical normalized title).
+    for (ni, np) in to_patches.iter().enumerate() {
+        let found = from_patches
+            .iter()
+            .enumerate()
+            .filter(|(oi, op)| {
+                !old_matched[*oi]
+                    && op.canonical_diff == np.canonical_diff
+                    && (!np.canonical_diff.is_empty() || op.norm_title == np.norm_title)
+            })
+            .min_by_key(|(_, op)| {
+                let title_penalty = u8::from(op.norm_title != np.norm_title);
+                let dist = op.index.abs_diff(np.index);
+                (title_penalty, dist)
+            })
+            .map(|(oi, _)| oi);
+        if let Some(oi) = found {
+            old_matched[oi] = true;
+            new_matched[ni] = true;
+            let op = &from_patches[oi];
+            entries.push(RangeDiffEntryDto {
+                old_index: Some(op.index),
+                old_sha: None,
+                new_index: Some(np.index),
+                new_sha: None,
+                status: RangeDiffEntryStatus::Equal,
+                title: np.title.clone(),
+                raw_diff: String::new(),
+            });
+        }
+    }
+
+    // Pass 2: match remaining patches with identical normalized title as Modified.
+    for (ni, np) in to_patches.iter().enumerate() {
+        if new_matched[ni] {
+            continue;
+        }
+        let found = from_patches
+            .iter()
+            .enumerate()
+            .filter(|(oi, op)| {
+                !old_matched[*oi] && !np.norm_title.is_empty() && op.norm_title == np.norm_title
+            })
+            .min_by_key(|(_, op)| op.index.abs_diff(np.index))
+            .map(|(oi, _)| oi);
+        if let Some(oi) = found {
+            old_matched[oi] = true;
+            new_matched[ni] = true;
+            let op = &from_patches[oi];
+            entries.push(RangeDiffEntryDto {
+                old_index: Some(op.index),
+                old_sha: None,
+                new_index: Some(np.index),
+                new_sha: None,
+                status: RangeDiffEntryStatus::Modified,
+                title: np.title.clone(),
+                raw_diff: render_mail_patch_delta(&op.diff_lines, &np.diff_lines),
+            });
+        }
+    }
+
+    for (oi, op) in from_patches.iter().enumerate() {
+        if !old_matched[oi] {
+            entries.push(RangeDiffEntryDto {
+                old_index: Some(op.index),
+                old_sha: None,
+                new_index: None,
+                new_sha: None,
+                status: RangeDiffEntryStatus::Removed,
+                title: op.title.clone(),
+                raw_diff: String::new(),
+            });
+        }
+    }
+
+    for (ni, np) in to_patches.iter().enumerate() {
+        if !new_matched[ni] {
+            entries.push(RangeDiffEntryDto {
+                old_index: None,
+                old_sha: None,
+                new_index: Some(np.index),
+                new_sha: None,
+                status: RangeDiffEntryStatus::Added,
+                title: np.title.clone(),
+                raw_diff: String::new(),
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        a.new_index
+            .unwrap_or(u32::MAX)
+            .cmp(&b.new_index.unwrap_or(u32::MAX))
+            .then_with(|| {
+                a.old_index
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.old_index.unwrap_or(u32::MAX))
+            })
+            .then_with(|| a.title.cmp(&b.title))
+    });
+
+    let mut raw_lines = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let old_idx = entry
+            .old_index
+            .map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let new_idx = entry
+            .new_index
+            .map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let sym = match entry.status {
+            RangeDiffEntryStatus::Equal => '=',
+            RangeDiffEntryStatus::Modified => '!',
+            RangeDiffEntryStatus::Removed => '<',
+            RangeDiffEntryStatus::Added => '>',
+        };
+        raw_lines.push(format!(
+            "{old_idx}:  ------- {sym} {new_idx}:  ------- {}",
+            entry.title
+        ));
+        if !entry.raw_diff.is_empty() {
+            for line in entry.raw_diff.lines() {
+                raw_lines.push(format!("    {line}"));
+            }
+        }
+    }
+
+    (entries, raw_lines.join("\n"))
+}
+
+fn ref_is_allowed(candidate: &str, allowed_lower: &HashSet<String>) -> bool {
+    let lower = candidate.trim().to_ascii_lowercase();
+    !lower.is_empty() && allowed_lower.contains(&lower)
+}
+
 /// `GET /api/v1/items/:item_id/range-diff`
 pub async fn get_range_diff_handler(
     State(state): State<AppState>,
@@ -656,10 +932,16 @@ pub async fn get_range_diff_handler(
 ) -> Result<Json<RangeDiffResponse>, HttpError> {
     require_session(&state, &headers)?;
 
-    let from_rev = validate_git_ref(&query.from_revision)
-        .map_err(|msg| HttpError::bad_request("invalid_revision", msg))?;
-    let to_rev = validate_git_ref(&query.to_revision)
-        .map_err(|msg| HttpError::bad_request("invalid_revision", msg))?;
+    let from_rev_opt = validate_opt_ref(query.from_revision.as_deref(), "invalid_revision")?;
+    let to_rev_opt = validate_opt_ref(query.to_revision.as_deref(), "invalid_revision")?;
+    if matches!(query.from_revision.as_deref(), Some(""))
+        || matches!(query.to_revision.as_deref(), Some(""))
+    {
+        return Err(HttpError::bad_request(
+            "invalid_revision",
+            "from_revision and to_revision must not be empty",
+        ));
+    }
     let from_base_override = validate_opt_ref(query.from_base.as_deref(), "invalid_base")?;
     let from_head_override = validate_opt_ref(query.from_head.as_deref(), "invalid_head")?;
     let to_base_override = validate_opt_ref(query.to_base.as_deref(), "invalid_base")?;
@@ -673,6 +955,309 @@ pub async fn get_range_diff_handler(
         .ok_or_else(|| {
             HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
         })?;
+
+    if item.protocol == ProtocolKind::MailingList {
+        let override_count = [
+            from_base_override.is_some(),
+            from_head_override.is_some(),
+            to_base_override.is_some(),
+            to_head_override.is_some(),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+
+        if override_count > 0 {
+            if override_count != 4 {
+                return Err(HttpError::bad_request(
+                    "incomplete_range_override",
+                    "all four git endpoints (from_base, from_head, to_base, to_head) are required when overriding mailing list range-diff",
+                ));
+            }
+            let (Some(from_base), Some(from_head), Some(to_base), Some(to_head)) = (
+                from_base_override,
+                from_head_override,
+                to_base_override,
+                to_head_override,
+            ) else {
+                unreachable!("override_count == 4");
+            };
+
+            let mut allowed = HashSet::new();
+            if let Some(wt) = state
+                .db
+                .get_worktree_by_item(&item.id)
+                .await
+                .map_err(map_db_err)?
+            {
+                let base = wt.base_commit.trim().to_ascii_lowercase();
+                if !base.is_empty() {
+                    allowed.insert(base);
+                }
+            }
+            for endpoint in [&from_base, &from_head, &to_base, &to_head] {
+                if !ref_is_allowed(endpoint, &allowed) {
+                    return Err(HttpError::bad_request(
+                        "revision_not_in_item",
+                        format!(
+                            "git ref `{endpoint}` does not belong to mailing list item `{}`",
+                            item.id
+                        ),
+                    ));
+                }
+            }
+
+            let repo = state
+                .db
+                .get_repository(&item.repo_id)
+                .await
+                .map_err(map_db_err)?
+                .ok_or_else(|| {
+                    HttpError::not_found(
+                        "repo_not_found",
+                        format!("repository `{}` not found", item.repo_id),
+                    )
+                })?;
+            let from_rev = from_rev_opt.unwrap_or_else(|| from_head.clone());
+            let to_rev = to_rev_opt.unwrap_or_else(|| to_head.clone());
+            let repo_path = match ensure_local_git_repo(
+                &state.git_bin,
+                &state.cli_runner,
+                repo.local_git_path.as_deref(),
+                state.cli_timeout,
+                state.shutdown.child_token(),
+            )
+            .await
+            {
+                Ok(p) => p,
+                Err((reason, msg)) => {
+                    return Ok(unavailable_range_diff(
+                        item.id, from_rev, to_rev, reason, msg,
+                    ));
+                }
+            };
+            return match run_git_range_diff(
+                &state.git_bin,
+                &state.cli_runner,
+                repo_path,
+                &from_base,
+                &from_head,
+                &to_base,
+                &to_head,
+                state.cli_timeout,
+                state.shutdown.child_token(),
+            )
+            .await
+            {
+                Ok(raw_output) => {
+                    let entries = parse_range_diff(&raw_output);
+                    Ok(Json(RangeDiffResponse {
+                        available: true,
+                        item_id: item.id,
+                        from_revision: from_rev,
+                        to_revision: to_rev,
+                        from_range: Some(format!("{from_base}..{from_head}")),
+                        to_range: Some(format!("{to_base}..{to_head}")),
+                        entries,
+                        raw_output,
+                        unavailable_reason: None,
+                        unavailable_message: None,
+                    }))
+                }
+                Err((reason, msg)) => Ok(unavailable_range_diff(
+                    item.id, from_rev, to_rev, reason, msg,
+                )),
+            };
+        }
+
+        // Standard offline deterministic patch-level range-diff from stored mail messages.
+        let messages = state
+            .db
+            .list_mail_messages(&item.id)
+            .await
+            .map_err(map_db_err)?;
+        let mut by_ver: BTreeMap<i64, Vec<&MailMessageRecord>> = BTreeMap::new();
+        for msg in &messages {
+            let meta = parse_mail_meta(&msg.raw_headers_json);
+            if !is_non_reply_patch(&meta) || is_cover_letter_message(msg, &meta) {
+                continue;
+            }
+            if let Some(v) = msg.series_version {
+                by_ver.entry(v).or_default().push(msg);
+            }
+        }
+        for list in by_ver.values_mut() {
+            list.sort_by(|a, b| {
+                a.patch_index
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.patch_index.unwrap_or(i64::MAX))
+                    .then_with(|| a.sent_at.cmp(&b.sent_at))
+                    .then_with(|| a.message_id.cmp(&b.message_id))
+            });
+        }
+
+        let (from_ver, to_ver) = match (from_rev_opt.as_deref(), to_rev_opt.as_deref()) {
+            (Some(f), Some(t)) => {
+                let Some(fv) = parse_canonical_mail_version(f) else {
+                    return Ok(unavailable_range_diff(
+                        item.id,
+                        f.to_owned(),
+                        t.to_owned(),
+                        UnavailableReason::InvalidRevision,
+                        format!("invalid mailing list revision `{f}` (expected `v<N>`)"),
+                    ));
+                };
+                let Some(tv) = parse_canonical_mail_version(t) else {
+                    return Ok(unavailable_range_diff(
+                        item.id,
+                        f.to_owned(),
+                        t.to_owned(),
+                        UnavailableReason::InvalidRevision,
+                        format!("invalid mailing list revision `{t}` (expected `v<N>`)"),
+                    ));
+                };
+                (fv, tv)
+            }
+            (None, None) => {
+                let vers: Vec<i64> = by_ver.keys().copied().collect();
+                if vers.len() < 2 {
+                    let only = vers
+                        .last()
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_else(|| item.latest_revision.clone());
+                    return Ok(unavailable_range_diff(
+                        item.id,
+                        only.clone(),
+                        only,
+                        UnavailableReason::MissingRangeMetadata,
+                        "fewer than two stored patch revisions available for mailing list range-diff"
+                            .to_owned(),
+                    ));
+                }
+                (vers[vers.len() - 2], vers[vers.len() - 1])
+            }
+            _ => {
+                return Err(HttpError::bad_request(
+                    "invalid_revision",
+                    "specify both from_revision and to_revision, or omit both to compare the latest two versions",
+                ));
+            }
+        };
+
+        let from_label = format!("v{from_ver}");
+        let to_label = format!("v{to_ver}");
+        let (Some(from_msgs), Some(to_msgs)) = (by_ver.get(&from_ver), by_ver.get(&to_ver)) else {
+            return Ok(unavailable_range_diff(
+                item.id,
+                from_label,
+                to_label,
+                UnavailableReason::MissingRangeMetadata,
+                format!("missing stored patch messages for revision `v{from_ver}` or `v{to_ver}`"),
+            ));
+        };
+
+        let from_snaps: Vec<MailPatchSnapshot> = from_msgs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| build_mail_patch_snapshot(m, u32::try_from(i + 1).unwrap_or(u32::MAX)))
+            .collect();
+        let to_snaps: Vec<MailPatchSnapshot> = to_msgs
+            .iter()
+            .enumerate()
+            .map(|(i, m)| build_mail_patch_snapshot(m, u32::try_from(i + 1).unwrap_or(u32::MAX)))
+            .collect();
+
+        let (entries, raw_output) = compute_mail_range_diff_entries(&from_snaps, &to_snaps);
+        return Ok(Json(RangeDiffResponse {
+            available: true,
+            item_id: item.id,
+            from_revision: from_label,
+            to_revision: to_label,
+            from_range: Some(format!("v{from_ver} ({} patch(es))", from_snaps.len())),
+            to_range: Some(format!("v{to_ver} ({} patch(es))", to_snaps.len())),
+            entries,
+            raw_output,
+            unavailable_reason: None,
+            unavailable_message: None,
+        }));
+    }
+
+    // GitHub PR mode: require explicit from/to revisions and restrict every
+    // git ref endpoint strictly to SHAs stored for this PR item.
+    let (Some(from_rev), Some(to_rev)) = (from_rev_opt, to_rev_opt) else {
+        return Err(HttpError::bad_request(
+            "invalid_revision",
+            "from_revision and to_revision are required for GitHub PR range-diff",
+        ));
+    };
+
+    let metas = state
+        .db
+        .list_pr_diff_metas(&item.id)
+        .await
+        .map_err(map_db_err)?;
+    let pr_commits = state
+        .db
+        .list_pr_commits(&item.id)
+        .await
+        .map_err(map_db_err)?;
+    let mut allowed_shas = HashSet::new();
+    if !item.latest_revision.trim().is_empty() {
+        allowed_shas.insert(item.latest_revision.trim().to_ascii_lowercase());
+    }
+    for m in &metas {
+        if !m.head_sha.trim().is_empty() {
+            allowed_shas.insert(m.head_sha.trim().to_ascii_lowercase());
+        }
+        if !m.base_sha.trim().is_empty() {
+            allowed_shas.insert(m.base_sha.trim().to_ascii_lowercase());
+        }
+    }
+    for c in &pr_commits {
+        if !c.commit_sha.trim().is_empty() {
+            allowed_shas.insert(c.commit_sha.trim().to_ascii_lowercase());
+        }
+    }
+
+    let from_base = from_base_override.or_else(|| {
+        metas
+            .iter()
+            .find(|m| m.head_sha == from_rev)
+            .map(|m| m.base_sha.clone())
+            .filter(|s| !s.trim().is_empty())
+    });
+    let to_base = to_base_override.or_else(|| {
+        metas
+            .iter()
+            .find(|m| m.head_sha == to_rev)
+            .map(|m| m.base_sha.clone())
+            .filter(|s| !s.trim().is_empty())
+    });
+    let from_head = from_head_override.unwrap_or_else(|| from_rev.clone());
+    let to_head = to_head_override.unwrap_or_else(|| to_rev.clone());
+
+    let (Some(from_base), Some(to_base)) = (from_base, to_base) else {
+        return Ok(unavailable_range_diff(
+            item.id,
+            from_rev,
+            to_rev,
+            UnavailableReason::MissingRangeMetadata,
+            "missing explicit git base/head commit metadata for range-diff".to_owned(),
+        ));
+    };
+
+    for endpoint in [&from_base, &from_head, &to_base, &to_head] {
+        if !ref_is_allowed(endpoint, &allowed_shas) {
+            return Err(HttpError::bad_request(
+                "revision_not_in_item",
+                format!(
+                    "git ref `{endpoint}` does not belong to GitHub PR item `{}`",
+                    item.id
+                ),
+            ));
+        }
+    }
+
     let repo = state
         .db
         .get_repository(&item.repo_id)
@@ -700,53 +1285,6 @@ pub async fn get_range_diff_handler(
                 item.id, from_rev, to_rev, reason, msg,
             ));
         }
-    };
-
-    // Never pass Mailing List revision labels (`v2`, `v3`) directly as Git refs
-    // because they can collide with unrelated release tags in the local repo.
-    let (from_base, from_head, to_base, to_head) = match item.protocol {
-        ProtocolKind::GithubPr => {
-            let metas = state
-                .db
-                .list_pr_diff_metas(&item.id)
-                .await
-                .map_err(map_db_err)?;
-            let fb = from_base_override.or_else(|| {
-                metas
-                    .iter()
-                    .find(|m| m.head_sha == from_rev)
-                    .map(|m| m.base_sha.clone())
-                    .filter(|s| !s.trim().is_empty())
-            });
-            let tb = to_base_override.or_else(|| {
-                metas
-                    .iter()
-                    .find(|m| m.head_sha == to_rev)
-                    .map(|m| m.base_sha.clone())
-                    .filter(|s| !s.trim().is_empty())
-            });
-            let fh = from_head_override.unwrap_or_else(|| from_rev.clone());
-            let th = to_head_override.unwrap_or_else(|| to_rev.clone());
-            (fb, Some(fh), tb, Some(th))
-        }
-        ProtocolKind::MailingList => (
-            from_base_override,
-            from_head_override,
-            to_base_override,
-            to_head_override,
-        ),
-    };
-
-    let (Some(from_base), Some(from_head), Some(to_base), Some(to_head)) =
-        (from_base, from_head, to_base, to_head)
-    else {
-        return Ok(unavailable_range_diff(
-            item.id,
-            from_rev,
-            to_rev,
-            UnavailableReason::MissingRangeMetadata,
-            "missing explicit git base/head commit metadata for range-diff".to_owned(),
-        ));
     };
 
     if let Err(msg) = validate_git_ref(&from_base)
