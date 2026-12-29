@@ -250,6 +250,7 @@ pub struct DaemonHandle {
     db: Database,
     worktrees: WorktreeManager,
     sandbox_config: coranto_sandbox::SandboxConfig,
+    sync: SyncManager,
     build_tasks: BuildTaskTracker,
     agent_coordinator: Arc<AgentSessionCoordinator>,
     ensemble_tasks: EnsembleTaskTracker,
@@ -326,6 +327,7 @@ impl DaemonHandle {
         // new run can slip in during teardown.
         self.agent_coordinator.shutdown().await;
         self.cli_runner.shutdown().await;
+        self.sync.shutdown().await;
         self.build_tasks.wait_all().await;
         // Drain background Ensemble tasks after HTTP handlers stop spawning new
         // ones so every in-flight run writes its terminal state before DB close.
@@ -513,7 +515,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         approval_tokens: ApprovalTokenStore::new(db.clone()),
         outbound_mail,
         events,
-        sync,
+        sync: sync.clone(),
         worktrees: worktrees.clone(),
         pty_manager: pty_manager.clone(),
         builds,
@@ -545,6 +547,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         db,
         worktrees,
         sandbox_config,
+        sync,
         build_tasks,
         agent_coordinator,
         ensemble_tasks,

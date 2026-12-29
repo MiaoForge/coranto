@@ -104,10 +104,25 @@ pub struct FetchedPullRequest {
     pub updated_at: i64,
     pub commits: Vec<FetchedPrCommit>,
     pub raw_diff: String,
+    pub reviews: Vec<FetchedReview>,
     pub review_threads: Vec<FetchedReviewThread>,
     pub issue_comments: Vec<FetchedIssueComment>,
     pub checks: Vec<FetchedCheck>,
     pub ci_summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedReview {
+    pub id: String,
+    pub database_id: Option<i64>,
+    pub author_login: String,
+    pub body: String,
+    pub state: String,
+    pub submitted_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub commit_oid: Option<String>,
+    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

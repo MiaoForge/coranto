@@ -3245,3 +3245,684 @@ async fn item_detail_returns_accurate_navigation_targets_for_mail_and_pr() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn github_pr_query_allows_negation_filters_and_rejects_control_chars() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let args_log = dir.path().join("gh-args.log");
+    let mock_gh = dir.path().join("mock-gh-neg");
+    write_exec_script(
+        &mock_gh,
+        &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\necho '[]'\n",
+            args_log.display()
+        ),
+    );
+    let mut cfg = test_config(dir.path().join("neg.db"));
+    cfg.gh_bin = mock_gh;
+    let handle = start_server(cfg).await.expect("start");
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+    let mut_auth = [
+        ("Cookie", cookie.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+
+    let repo_body = serde_json::to_string(&CreateRepositoryRequest {
+        slug: "example/neg".to_owned(),
+        display_name: "Neg".to_owned(),
+        protocol: ProtocolKind::GithubPr,
+        local_git_path: None,
+        pinned_slot: None,
+    })
+    .expect("json");
+    let repo_resp = send_http(addr, "POST", "/api/v1/repos", &mut_auth, Some(&repo_body)).await;
+    assert_eq!(repo_resp.status, 201, "body: {}", repo_resp.body);
+    let repo: RepositoryDto = serde_json::from_str(&repo_resp.body).expect("repo");
+
+    // Creating a github_pr_query subscription with leading negation succeeds.
+    let create_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/subscriptions",
+        &mut_auth,
+        Some(&format!(
+            r#"{{"repo_id":"{}","kind":"github_pr_query","query":"-is:draft -label:wip","enabled":true}}"#,
+            repo.id
+        )),
+    )
+    .await;
+    assert_eq!(create_resp.status, 201, "body: {}", create_resp.body);
+    let sub: SubscriptionDto = serde_json::from_str(&create_resp.body).expect("sub");
+    assert_eq!(sub.query, "-is:draft -label:wip");
+
+    // Updating a github_pr_query subscription with leading negation also succeeds.
+    let patch_resp = send_http(
+        addr,
+        "PATCH",
+        &format!("/api/v1/subscriptions/{}", sub.id),
+        &mut_auth,
+        Some(r#"{"query":"-is:draft -author:bot"}"#),
+    )
+    .await;
+    assert_eq!(patch_resp.status, 200, "body: {}", patch_resp.body);
+
+    // Control characters remain rejected.
+    let bad_ctrl = send_http(
+        addr,
+        "POST",
+        "/api/v1/subscriptions",
+        &mut_auth,
+        Some(&format!(
+            r#"{{"repo_id":"{}","kind":"github_pr_query","query":"-is:draft\nfoo","enabled":true}}"#,
+            repo.id
+        )),
+    )
+    .await;
+    assert_eq!(bad_ctrl.status, 400);
+
+    // Non-query subscription kinds still reject leading '-'.
+    let bad_num = send_http(
+        addr,
+        "POST",
+        "/api/v1/subscriptions",
+        &mut_auth,
+        Some(&format!(
+            r#"{{"repo_id":"{}","kind":"github_pr_number","query":"-1","enabled":true}}"#,
+            repo.id
+        )),
+    )
+    .await;
+    assert_eq!(bad_num.status, 400);
+
+    let sync_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/subscriptions/{}/sync", sub.id),
+        &mut_auth,
+        None,
+    )
+    .await;
+    assert_eq!(sync_resp.status, 200, "body: {}", sync_resp.body);
+    let logged = std::fs::read_to_string(&args_log).expect("args log");
+    let args: Vec<&str> = logged.lines().collect();
+    assert!(
+        args.contains(&"--search=-is:draft -author:bot"),
+        "expected single --search= arg, got {args:?}"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn background_sync_survives_client_disconnect_and_supports_async_202() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ready_fifo = dir.path().join("sync-ready.fifo");
+    let gate_fifo = dir.path().join("sync-gate.fifo");
+    assert_eq!(
+        unsafe {
+            libc::mkfifo(
+                std::ffi::CString::new(ready_fifo.to_str().unwrap())
+                    .unwrap()
+                    .as_ptr(),
+                0o600,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        unsafe {
+            libc::mkfifo(
+                std::ffi::CString::new(gate_fifo.to_str().unwrap())
+                    .unwrap()
+                    .as_ptr(),
+                0o600,
+            )
+        },
+        0
+    );
+    let mut ready_rx = tokio::io::BufReader::new(
+        tokio::net::unix::pipe::OpenOptions::new()
+            .open_receiver(&ready_fifo)
+            .expect("ready rx"),
+    );
+    let _ready_keep = tokio::net::unix::pipe::OpenOptions::new()
+        .open_sender(&ready_fifo)
+        .expect("ready keep");
+    let _gate_rx = tokio::net::unix::pipe::OpenOptions::new()
+        .open_receiver(&gate_fifo)
+        .expect("gate rx");
+    let gate_tx = tokio::net::unix::pipe::OpenOptions::new()
+        .open_sender(&gate_fifo)
+        .expect("gate tx");
+
+    let gate_flag = dir.path().join("gate.flag");
+    std::fs::write(&gate_flag, "1").expect("gate flag");
+    let mock_gh = dir.path().join("mock-gh-bg");
+    let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  echo 'diff --git a/x b/x'
+  exit 0
+fi
+if [ -f '__FLAG__' ]; then
+  rm -f '__FLAG__'
+  # Open gate FIFO before signaling ready so dropping gate_tx never races open().
+  exec 3<'__GATE__'
+  printf 'ready\n' > '__READY__'
+  cat <&3 > /dev/null
+  exec 3<&-
+fi
+cat <<'JSON'
+{"data":{"repository":{"pullRequest":{"number":5,"title":"Detached PR","body":"ok","state":"OPEN","isDraft":false,"baseRefName":"main","baseRefOid":"b5","headRefName":"h","headRefOid":"s5","mergeable":"MERGEABLE","createdAt":"2026-12-28T01:00:00Z","updatedAt":"2026-12-28T01:00:00Z","author":{"login":"ada","name":"Ada"},"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"statusCheckRollup":{"nodes":[]}}}}}
+JSON
+"#
+    .replace("__FLAG__", &gate_flag.display().to_string())
+    .replace("__READY__", &ready_fifo.display().to_string())
+    .replace("__GATE__", &gate_fifo.display().to_string());
+    write_exec_script(&mock_gh, &script);
+
+    let mut cfg = test_config(dir.path().join("bg_sync.db"));
+    cfg.gh_bin = mock_gh.clone();
+    let handle = start_server(cfg).await.expect("start");
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+    let mut_auth = [
+        ("Cookie", cookie.as_str()),
+        ("Origin", origin.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let mut ws = open_ws(addr, &origin, &cookie).await;
+
+    let repo_body = serde_json::to_string(&CreateRepositoryRequest {
+        slug: "example/bg".to_owned(),
+        display_name: "BG".to_owned(),
+        protocol: ProtocolKind::GithubPr,
+        local_git_path: None,
+        pinned_slot: None,
+    })
+    .expect("json");
+    let repo_resp = send_http(addr, "POST", "/api/v1/repos", &mut_auth, Some(&repo_body)).await;
+    assert_eq!(repo_resp.status, 201, "body: {}", repo_resp.body);
+    let repo: RepositoryDto = serde_json::from_str(&repo_resp.body).expect("repo");
+    let _ = next_ws_event(&mut ws).await;
+    let sub: SubscriptionDto = serde_json::from_str(
+        &send_http(
+            addr,
+            "POST",
+            "/api/v1/subscriptions",
+            &mut_auth,
+            Some(&format!(
+                r#"{{"repo_id":"{}","kind":"github_pr_number","query":"5","enabled":true}}"#,
+                repo.id
+            )),
+        )
+        .await
+        .body,
+    )
+    .expect("sub");
+    let _ = next_ws_event(&mut ws).await;
+
+    // 1. Open raw TCP request, wait for gh subprocess readiness, then abruptly
+    //    drop the TCP socket mid-flight. The daemon-owned sync MUST continue.
+    {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req = format!(
+            "POST /api/v1/repos/{}/sync HTTP/1.1\r\nHost: {addr}\r\nCookie: {cookie}\r\nOrigin: {origin}\r\nX-Coranto-Csrf: {csrf}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            repo.id
+        );
+        tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes())
+            .await
+            .expect("write");
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut ready_rx, &mut line)
+            .await
+            .expect("wait ready");
+        drop(stream);
+    }
+
+    // Release mock gh; background task must finish and emit SyncCompleted(Succeeded).
+    drop(gate_tx);
+    let mut completed = false;
+    for _ in 0..8 {
+        if let WsServerEvent::SyncCompleted {
+            repo_id,
+            status,
+            items_touched,
+            ..
+        } = next_ws_event(&mut ws).await
+        {
+            assert_eq!(repo_id, repo.id);
+            assert_eq!(status, SyncStatus::Succeeded);
+            assert_eq!(items_touched, 1);
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "detached sync must complete after disconnect");
+
+    let (rows, total) = handle
+        .db()
+        .query_inbox(&coranto_db::InboxQueryParams {
+            view: coranto_core::InboxView::All,
+            repo_id: Some(repo.id.clone()),
+            triage: coranto_core::InboxTriageFilter::All,
+            q: None,
+            limit: 10,
+            offset: 0,
+            now_unix_secs: 9999,
+        })
+        .await
+        .expect("query");
+    assert_eq!(total, 1);
+    assert_eq!(rows[0].title, "Detached PR");
+
+    // 2. Also verify HTTP `?async=true` returns 202 Accepted immediately with status=running.
+    let async_resp = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/subscriptions/{}/sync?async=true", sub.id),
+        &mut_auth,
+        None,
+    )
+    .await;
+    assert_eq!(async_resp.status, 202, "body: {}", async_resp.body);
+    let initial: SyncRunResultDto = serde_json::from_str(&async_resp.body).expect("initial dto");
+    assert_eq!(initial.status, SyncStatus::Running);
+    // Shut down daemon: must cancel and await the background sync cleanly before DB close.
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn github_sync_skips_unchanged_prs_and_isolates_per_pr_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fetch_log = dir.path().join("fetches.log");
+    let list_file = dir.path().join("list.json");
+    let fail_pr2 = dir.path().join("fail_pr2");
+    std::fs::write(&fail_pr2, "1").expect("fail marker");
+    std::fs::write(
+        &list_file,
+        r#"[
+          {"number":1,"title":"PR 1","state":"OPEN","isDraft":false,"author":{"login":"a"},"updatedAt":"2026-12-28T01:00:00Z"},
+          {"number":2,"title":"PR 2","state":"OPEN","isDraft":false,"author":{"login":"a"},"updatedAt":"2026-12-28T01:00:00Z"},
+          {"number":3,"title":"PR 3","state":"OPEN","isDraft":false,"author":{"login":"a"},"updatedAt":"2026-12-28T01:00:00Z"}
+        ]"#,
+    )
+    .expect("list");
+
+    let mock_gh = dir.path().join("mock-gh-inc");
+    let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  cat '__LIST__'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  echo "diff --git a/$3 b/$3"
+  exit 0
+fi
+case "$*" in
+  *CorantoPrSnapshot*)
+    case "$*" in
+      *number=2*)
+        if [ -f '__FAIL2__' ]; then
+          echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b2","headRefOid":"s2-raced"}}}}'
+          exit 0
+        fi
+        echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b2","headRefOid":"s2"}}}}'
+        ;;
+      *number=1*)
+        echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b1","headRefOid":"s1"}}}}'
+        ;;
+      *number=3*)
+        echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b3","headRefOid":"s3"}}}}'
+        ;;
+    esac
+    exit 0
+    ;;
+  *number=1*)
+    echo '1' >> '__LOG__'
+    echo '{"data":{"repository":{"pullRequest":{"number":1,"title":"PR 1","body":"ok","state":"OPEN","isDraft":false,"baseRefName":"main","baseRefOid":"b1","headRefName":"h1","headRefOid":"s1","mergeable":"MERGEABLE","createdAt":"2026-12-28T01:00:00Z","updatedAt":"2026-12-28T01:00:00Z","author":{"login":"a","name":"A"},"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"statusCheckRollup":{"nodes":[]}}}}}'
+    ;;
+  *number=2*)
+    echo '2' >> '__LOG__'
+    echo '{"data":{"repository":{"pullRequest":{"number":2,"title":"PR 2","body":"ok","state":"OPEN","isDraft":false,"baseRefName":"main","baseRefOid":"b2","headRefName":"h2","headRefOid":"s2","mergeable":"MERGEABLE","createdAt":"2026-12-28T01:00:00Z","updatedAt":"2026-12-28T01:00:00Z","author":{"login":"a","name":"A"},"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"statusCheckRollup":{"nodes":[]}}}}}'
+    ;;
+  *number=3*)
+    echo '3' >> '__LOG__'
+    echo '{"data":{"repository":{"pullRequest":{"number":3,"title":"PR 3","body":"ok","state":"OPEN","isDraft":false,"baseRefName":"main","baseRefOid":"b3","headRefName":"h3","headRefOid":"s3","mergeable":"MERGEABLE","createdAt":"2026-12-28T01:00:00Z","updatedAt":"2026-12-28T01:00:00Z","author":{"login":"a","name":"A"},"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"statusCheckRollup":{"nodes":[]}}}}}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+    .replace("__LIST__", &list_file.display().to_string())
+    .replace("__LOG__", &fetch_log.display().to_string())
+    .replace("__FAIL2__", &fail_pr2.display().to_string());
+    write_exec_script(&mock_gh, &script);
+
+    let db = coranto_db::Database::open(&dir.path().join("inc.db"))
+        .await
+        .expect("open db");
+    let mut tx = db.begin().await.expect("begin");
+    let repo = coranto_db::RepositoryRecord {
+        id: "r-inc".to_owned(),
+        slug: "example/inc".to_owned(),
+        display_name: "Inc".to_owned(),
+        protocol: ProtocolKind::GithubPr,
+        local_git_path: None,
+        pinned_slot: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    let sub = coranto_db::SubscriptionRecord {
+        id: "s-inc".to_owned(),
+        repo_id: "r-inc".to_owned(),
+        kind: "github_pr_query".to_owned(),
+        query: "is:open".to_owned(),
+        enabled: true,
+        last_synced_at: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    coranto_db::store::upsert_repository_tx(&mut tx, &repo)
+        .await
+        .expect("repo");
+    coranto_db::store::upsert_subscription_tx(&mut tx, &sub)
+        .await
+        .expect("sub");
+    tx.commit().await.expect("commit");
+
+    let runner = coranto_cli::CliRunner::new();
+    let events = corantod::EventBus::new();
+    let sync = corantod::SyncManager::new(corantod::SyncCliPaths {
+        lei_bin: std::path::PathBuf::from("lei"),
+        b4_bin: std::path::PathBuf::from("b4"),
+        gh_bin: mock_gh,
+        timeout: Duration::from_secs(10),
+        github_logins: Vec::new(),
+        mail_addresses: Vec::new(),
+    });
+
+    // Run 1: PR #1 and PR #3 succeed, PR #2 fails with SnapshotMismatch.
+    // Error is isolated so PR #3 STILL syncs and last_synced_at advances.
+    let res1 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 1");
+    assert_eq!(res1.status, SyncStatus::Failed);
+    assert_eq!(res1.items_touched, 2, "healthy PR #1 and #3 must sync");
+    assert!(
+        res1.error.as_deref().unwrap_or("").contains("PR #2"),
+        "error should mention PR #2: {:?}",
+        res1.error
+    );
+    let sub_after_1 = db
+        .get_subscription("s-inc")
+        .await
+        .expect("get sub")
+        .expect("present");
+    assert!(
+        sub_after_1.last_synced_at.is_some(),
+        "last_synced_at should advance when healthy PRs succeeded"
+    );
+
+    // Run 2: clear PR #2 failure marker and drop PR #3 from search results.
+    // PR #1 (unchanged updated_at) MUST be skipped; PR #2 (previously failed)
+    // and PR #3 (tracked open, absent from search results) MUST be fetched.
+    std::fs::remove_file(&fail_pr2).expect("rm fail2");
+    std::fs::write(&fetch_log, "").expect("reset log");
+    std::fs::write(
+        &list_file,
+        r#"[
+          {"number":1,"title":"PR 1","state":"OPEN","isDraft":false,"author":{"login":"a"},"updatedAt":"2026-12-28T01:00:00Z"},
+          {"number":2,"title":"PR 2","state":"OPEN","isDraft":false,"author":{"login":"a"},"updatedAt":"2026-12-28T01:00:00Z"}
+        ]"#,
+    )
+    .expect("list 2");
+
+    let res2 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub_after_1,
+        )
+        .await
+        .expect("run 2");
+    assert_eq!(res2.status, SyncStatus::Succeeded);
+    assert_eq!(res2.items_touched, 2, "PR #2 and absent PR #3 fetched");
+
+    let log2 = std::fs::read_to_string(&fetch_log).expect("log2");
+    let fetched: Vec<&str> = log2.lines().collect();
+    assert!(
+        !fetched.contains(&"1"),
+        "unchanged PR #1 must be skipped, got {fetched:?}"
+    );
+    assert!(fetched.contains(&"2"), "failed PR #2 must be retried");
+    assert!(
+        fetched.contains(&"3"),
+        "absent tracked open PR #3 must still be reconciled"
+    );
+
+    db.close().await;
+    runner.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn github_sync_refreshes_pending_checks_and_expired_cache_even_with_unchanged_updated_at() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fetch_log = dir.path().join("fetches.log");
+    let check_state_file = dir.path().join("check_state.txt");
+    std::fs::write(&check_state_file, "pending").expect("initial check state");
+
+    let mock_gh = dir.path().join("mock-gh-ci");
+    let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  echo '[{"number":10,"title":"PR 10","state":"OPEN","isDraft":false,"author":{"login":"a"},"updatedAt":"2026-12-28T01:00:00Z"}]'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  echo "diff --git a/f.rs b/f.rs"
+  exit 0
+fi
+case "$*" in
+  *CorantoPrSnapshot*)
+    echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b10","headRefOid":"s10"}}}}'
+    exit 0
+    ;;
+  *number=10*)
+    echo '10' >> '__LOG__'
+    STATE="$(cat '__STATE__')"
+    if [ "$STATE" = "pending" ]; then
+      CHECKS='{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"CR_1","name":"ci","status":"IN_PROGRESS","conclusion":null,"detailsUrl":null,"startedAt":"2026-12-28T01:00:00Z","completedAt":null}]}}}}]}'
+    elif [ "$STATE" = "failed" ]; then
+      CHECKS='{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"CR_1","name":"ci","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":null,"startedAt":"2026-12-28T01:00:00Z","completedAt":"2026-12-28T01:02:00Z"}]}}}}]}'
+    else
+      CHECKS='{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"CR_1","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":null,"startedAt":"2026-12-28T01:00:00Z","completedAt":"2026-12-28T01:05:00Z"}]}}}}]}'
+    fi
+    echo "{\"data\":{\"repository\":{\"pullRequest\":{\"number\":10,\"title\":\"PR 10\",\"body\":\"ok\",\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"main\",\"baseRefOid\":\"b10\",\"headRefName\":\"h10\",\"headRefOid\":\"s10\",\"mergeable\":\"MERGEABLE\",\"createdAt\":\"2026-12-28T01:00:00Z\",\"updatedAt\":\"2026-12-28T01:00:00Z\",\"author\":{\"login\":\"a\",\"name\":\"A\"},\"commits\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"reviews\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"comments\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"statusCheckRollup\":${CHECKS}}}}}"
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+    .replace("__LOG__", &fetch_log.display().to_string())
+    .replace("__STATE__", &check_state_file.display().to_string());
+    write_exec_script(&mock_gh, &script);
+
+    let db = coranto_db::Database::open(&dir.path().join("ci-skip.db"))
+        .await
+        .expect("open db");
+    let mut tx = db.begin().await.expect("begin");
+    let repo = coranto_db::RepositoryRecord {
+        id: "r-ci".to_owned(),
+        slug: "example/ci".to_owned(),
+        display_name: "CI".to_owned(),
+        protocol: ProtocolKind::GithubPr,
+        local_git_path: None,
+        pinned_slot: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    let sub = coranto_db::SubscriptionRecord {
+        id: "s-ci".to_owned(),
+        repo_id: "r-ci".to_owned(),
+        kind: "github_pr_query".to_owned(),
+        query: "is:open".to_owned(),
+        enabled: true,
+        last_synced_at: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    coranto_db::store::upsert_repository_tx(&mut tx, &repo)
+        .await
+        .expect("repo");
+    coranto_db::store::upsert_subscription_tx(&mut tx, &sub)
+        .await
+        .expect("sub");
+    tx.commit().await.expect("commit");
+
+    let runner = coranto_cli::CliRunner::new();
+    let events = corantod::EventBus::new();
+    let sync = corantod::SyncManager::new(corantod::SyncCliPaths {
+        lei_bin: std::path::PathBuf::from("lei"),
+        b4_bin: std::path::PathBuf::from("b4"),
+        gh_bin: mock_gh,
+        timeout: Duration::from_secs(10),
+        github_logins: Vec::new(),
+        mail_addresses: Vec::new(),
+    });
+
+    // Run 1: PR #10 has an IN_PROGRESS check.
+    let res1 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 1");
+    assert_eq!(res1.status, SyncStatus::Succeeded);
+    assert_eq!(res1.items_touched, 1);
+
+    // Run 2: Check flips to FAILURE while PR updatedAt stays identical.
+    // Because cached check was pending, sync MUST NOT skip PR #10.
+    std::fs::write(&check_state_file, "failed").expect("failed state");
+    std::fs::write(&fetch_log, "").expect("reset log");
+    let res2 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 2");
+    assert_eq!(res2.status, SyncStatus::Succeeded);
+    assert_eq!(res2.items_touched, 1, "pending CI check must force refresh");
+    let item_id: String = sqlx::query_scalar("SELECT item_id FROM pr_records WHERE pr_number = 10")
+        .fetch_one(db.pool())
+        .await
+        .expect("item_id");
+    let pr_after_2 = db
+        .get_pr_record(&item_id)
+        .await
+        .expect("get pr")
+        .expect("pr present");
+    assert!(
+        pr_after_2
+            .ci_summary
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("failed"),
+        "expected updated failed ci_summary, got {:?}",
+        pr_after_2.ci_summary
+    );
+
+    // Run 3: Check is now terminal (COMPLETED/FAILURE) and recently synced.
+    // Immediate re-sync skips PR #10.
+    std::fs::write(&fetch_log, "").expect("reset log");
+    let res3 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 3");
+    assert_eq!(res3.status, SyncStatus::Succeeded);
+    assert_eq!(res3.items_touched, 0, "terminal recent PR should skip");
+    assert!(
+        std::fs::read_to_string(&fetch_log)
+            .expect("log3")
+            .trim()
+            .is_empty(),
+        "skipped PR must not invoke fetch_pull_request"
+    );
+
+    // Run 4: Age the cached pr_diffs.updated_at beyond the skip TTL and flip
+    // the remote check to SUCCESS (simulating a re-run without bumping updatedAt).
+    sqlx::query("UPDATE pr_diffs SET updated_at = updated_at - 600 WHERE item_id = ?1")
+        .bind(&item_id)
+        .execute(db.pool())
+        .await
+        .expect("backdate diff sync time");
+    std::fs::write(&check_state_file, "passed").expect("passed state");
+    let res4 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 4");
+    assert_eq!(res4.status, SyncStatus::Succeeded);
+    assert_eq!(
+        res4.items_touched, 1,
+        "expired cache TTL must force refresh"
+    );
+    let pr_after_4 = db
+        .get_pr_record(&item_id)
+        .await
+        .expect("get pr")
+        .expect("pr present");
+    assert!(
+        pr_after_4
+            .ci_summary
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("passed"),
+        "expected updated passed ci_summary after TTL expiry, got {:?}",
+        pr_after_4.ci_summary
+    );
+
+    db.close().await;
+    runner.shutdown().await;
+}

@@ -855,25 +855,31 @@ fn classify_get_cli_error(err: CliError) -> GithubOutboundError {
         } => {
             let (status, raw_msg) = extract_status_and_message(&stdout, &stderr, exit_code);
             let clean = sanitize_error_msg(&raw_msg);
-            match status {
-                Some(401) | Some(403) => GithubOutboundError::GithubAuthRequired(clean),
-                Some(404) => GithubOutboundError::GithubNotFound(clean),
-                Some(429) => GithubOutboundError::GithubRateLimited(clean),
-                _ => {
-                    let lower = clean.to_ascii_lowercase();
-                    if is_rate_limit_text(&lower) {
-                        GithubOutboundError::GithubRateLimited(clean)
-                    } else if is_auth_text(&lower) || exit_code == Some(4) {
-                        GithubOutboundError::GithubAuthRequired(clean)
-                    } else if is_not_found_text(&lower) {
-                        GithubOutboundError::GithubNotFound(clean)
-                    } else {
-                        GithubOutboundError::GithubApiFailed {
-                            submission_id: None,
-                            status,
-                            message: clean,
-                        }
-                    }
+            let lower = clean.to_ascii_lowercase();
+            // Classify 5xx before text heuristics, and check rate limits before
+            // HTTP 403 auth handling so GitHub primary/secondary 403 rate limits
+            // map to HTTP 429 (`github_rate_limited`) instead of HTTP 401.
+            if status.is_some_and(|s| (500..=599).contains(&s)) {
+                GithubOutboundError::GithubApiFailed {
+                    submission_id: None,
+                    status,
+                    message: clean,
+                }
+            } else if status == Some(429) || is_rate_limit_text(&lower) {
+                GithubOutboundError::GithubRateLimited(clean)
+            } else if status == Some(401)
+                || status == Some(403)
+                || is_auth_text(&lower)
+                || exit_code == Some(4)
+            {
+                GithubOutboundError::GithubAuthRequired(clean)
+            } else if status == Some(404) || is_not_found_text(&lower) {
+                GithubOutboundError::GithubNotFound(clean)
+            } else {
+                GithubOutboundError::GithubApiFailed {
+                    submission_id: None,
+                    status,
+                    message: clean,
                 }
             }
         }

@@ -87,6 +87,75 @@ pub async fn get_repository(
     row.map(repo_from_row).transpose()
 }
 
+/// Cached metadata for a GitHub PR used for incremental sync skipping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPrSyncState {
+    pub pr_number: u64,
+    pub status: String,
+    pub updated_at: i64,
+    pub has_current_diff: bool,
+    /// Local daemon unix timestamp (`pr_diffs.updated_at`) of the last full PR snapshot sync.
+    pub last_synced_at: Option<i64>,
+    /// True when cached CI checks are still non-terminal (`queued`/`in_progress`/`pending`).
+    pub has_pending_checks: bool,
+}
+
+/// Returns cached sync state for all PRs stored under `repo_id` so incremental
+/// syncs can skip unchanged PRs whose current diff is already persisted.
+pub async fn list_cached_pr_sync_states_for_repo(
+    pool: &SqlitePool,
+    repo_id: &str,
+) -> Result<Vec<CachedPrSyncState>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          pr.pr_number,
+          i.status,
+          pr.updated_at,
+          (
+            SELECT MAX(d.updated_at) FROM pr_diffs d
+            WHERE d.item_id = pr.item_id
+              AND d.head_sha = pr.head_sha
+              AND LENGTH(pr.head_sha) > 0
+          ) AS diff_synced_at,
+          (
+            LOWER(COALESCE(pr.ci_summary, '')) LIKE 'pending%'
+            OR EXISTS (
+              SELECT 1 FROM pr_checks c
+              WHERE c.item_id = pr.item_id
+                AND LOWER(c.status) != 'completed'
+            )
+          ) AS has_pending_checks
+        FROM pr_records pr
+        JOIN items i ON i.id = pr.item_id
+        WHERE i.repo_id = ?1
+        ORDER BY pr.pr_number ASC
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let num: i64 = row.try_get("pr_number")?;
+        let Ok(pr_number) = u64::try_from(num) else {
+            continue;
+        };
+        let last_synced_at: Option<i64> = row.try_get("diff_synced_at")?;
+        let has_pending_i64: i64 = row.try_get("has_pending_checks")?;
+        out.push(CachedPrSyncState {
+            pr_number,
+            status: row.try_get("status")?,
+            updated_at: row.try_get("updated_at")?,
+            has_current_diff: last_synced_at.is_some(),
+            last_synced_at,
+            has_pending_checks: has_pending_i64 != 0,
+        });
+    }
+    Ok(out)
+}
+
 /// Returns PR numbers currently cached as `OPEN` for `repo_id` so subsequent
 /// syncs can still refresh PRs that closed or merged remotely and stopped
 /// matching an `is:open` discovery query.

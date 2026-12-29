@@ -1645,3 +1645,368 @@ JSON
     db.close().await;
     runner.shutdown().await;
 }
+
+#[tokio::test]
+#[cfg(unix)]
+async fn ingests_top_level_reviews_outdated_anchors_and_skips_null_nodes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = setup_repo_db(dir.path()).await;
+    let runner = CliRunner::new();
+    let slug = GithubRepoSlug::parse("example/coranto-fixture").expect("slug");
+
+    let payload = r#"{
+      "data": {
+        "repository": {
+          "pullRequest": {
+            "number": 77,
+            "title": "Add review summaries",
+            "body": "PR description",
+            "state": "OPEN",
+            "isDraft": false,
+            "baseRefName": "main",
+            "baseRefOid": "base77",
+            "headRefName": "feat",
+            "headRefOid": "head77",
+            "mergeable": "MERGEABLE",
+            "createdAt": "2026-12-28T01:00:00Z",
+            "updatedAt": "2026-12-28T02:00:00Z",
+            "author": { "login": "alice", "name": "Alice" },
+            "commits": {
+              "pageInfo": { "hasNextPage": false, "endCursor": null },
+              "nodes": [
+                null,
+                {
+                  "commit": {
+                    "oid": "head77",
+                    "messageHeadline": "feat: reviews",
+                    "messageBody": "",
+                    "committedDate": "2026-12-28T01:30:00Z",
+                    "author": { "name": "Alice", "email": "a@example.com" }
+                  }
+                }
+              ]
+            },
+            "reviews": {
+              "pageInfo": { "hasNextPage": false, "endCursor": null },
+              "nodes": [
+                null,
+                {
+                  "id": "PRR_approved",
+                  "databaseId": 101,
+                  "author": { "login": "bob" },
+                  "body": "",
+                  "state": "APPROVED",
+                  "submittedAt": "2026-12-28T01:40:00Z",
+                  "createdAt": "2026-12-28T01:40:00Z",
+                  "updatedAt": "2026-12-28T01:40:00Z",
+                  "commit": { "oid": "head77" },
+                  "url": "https://github.com/example/coranto-fixture/pull/77#pullrequestreview-101"
+                },
+                {
+                  "id": "PRR_changes",
+                  "databaseId": 102,
+                  "author": { "login": "carol" },
+                  "body": "Please handle overflow.",
+                  "state": "CHANGES_REQUESTED",
+                  "submittedAt": "2026-12-28T01:45:00Z",
+                  "createdAt": "2026-12-28T01:45:00Z",
+                  "updatedAt": "2026-12-28T01:45:00Z",
+                  "commit": { "oid": "head77" },
+                  "url": null
+                },
+                {
+                  "id": "PRR_comment_body",
+                  "databaseId": 103,
+                  "author": { "login": "dave" },
+                  "body": "Looks promising overall.",
+                  "state": "COMMENTED",
+                  "submittedAt": "2026-12-28T01:50:00Z",
+                  "createdAt": "2026-12-28T01:50:00Z",
+                  "updatedAt": "2026-12-28T01:50:00Z",
+                  "commit": null,
+                  "url": null
+                },
+                {
+                  "id": "PRR_comment_empty",
+                  "databaseId": 104,
+                  "author": { "login": "dave" },
+                  "body": "   ",
+                  "state": "COMMENTED",
+                  "submittedAt": "2026-12-28T01:51:00Z",
+                  "createdAt": "2026-12-28T01:51:00Z",
+                  "updatedAt": "2026-12-28T01:51:00Z",
+                  "commit": null,
+                  "url": null
+                },
+                {
+                  "id": "PRR_pending",
+                  "databaseId": 105,
+                  "author": { "login": "eve" },
+                  "body": "draft note",
+                  "state": "PENDING",
+                  "submittedAt": null,
+                  "createdAt": "2026-12-28T01:52:00Z",
+                  "updatedAt": "2026-12-28T01:52:00Z",
+                  "commit": null,
+                  "url": null
+                }
+              ]
+            },
+            "reviewThreads": {
+              "pageInfo": { "hasNextPage": false, "endCursor": null },
+              "nodes": [
+                null,
+                {
+                  "id": "RT_outdated",
+                  "path": "src/lib.rs",
+                  "diffSide": "RIGHT",
+                  "startLine": null,
+                  "originalStartLine": 40,
+                  "line": null,
+                  "originalLine": 42,
+                  "isResolved": false,
+                  "isOutdated": true,
+                  "comments": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [
+                      null,
+                      {
+                        "id": "PRRC_outdated",
+                        "body": "Old anchor comment",
+                        "createdAt": "2026-12-28T01:41:00Z",
+                        "updatedAt": "2026-12-28T01:41:00Z",
+                        "author": { "login": "bob" },
+                        "replyTo": null
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "RT_live",
+                  "path": "src/main.rs",
+                  "diffSide": "RIGHT",
+                  "startLine": null,
+                  "originalStartLine": 90,
+                  "line": 10,
+                  "originalLine": 95,
+                  "isResolved": false,
+                  "isOutdated": false,
+                  "comments": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [
+                      {
+                        "id": "PRRC_live",
+                        "body": "Live anchor comment",
+                        "createdAt": "2026-12-28T01:42:00Z",
+                        "updatedAt": "2026-12-28T01:42:00Z",
+                        "author": { "login": "carol" },
+                        "replyTo": null
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            "comments": {
+              "pageInfo": { "hasNextPage": false, "endCursor": null },
+              "nodes": [
+                null,
+                {
+                  "id": "IC_1",
+                  "body": "Top-level issue comment",
+                  "createdAt": "2026-12-28T01:43:00Z",
+                  "updatedAt": "2026-12-28T01:43:00Z",
+                  "author": { "login": "frank" }
+                }
+              ]
+            },
+            "statusCheckRollup": {
+              "nodes": [
+                null,
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "contexts": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": [
+                          null,
+                          {
+                            "__typename": "CheckRun",
+                            "id": "CR_1",
+                            "name": "ci",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                            "detailsUrl": "https://example.com/ci",
+                            "completedAt": "2026-12-28T01:44:00Z",
+                            "startedAt": "2026-12-28T01:40:00Z"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#;
+
+    let json_path = dir.path().join("pr77.json");
+    std::fs::write(&json_path, payload).expect("write json");
+    let mock_gh = dir.path().join("mock-gh-137");
+    write_exec_script(
+        &mock_gh,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"diff\" ]; then echo 'diff --git a/src/lib.rs b/src/lib.rs'; exit 0; fi\ncat '{}'\n",
+            json_path.display()
+        ),
+    );
+    let client = GhClient::new(
+        runner.clone(),
+        GhConfig {
+            bin: mock_gh,
+            timeout: Duration::from_secs(5),
+            ..GhConfig::default()
+        },
+    );
+
+    let pr = client
+        .fetch_pull_request(&slug, 77, CancellationToken::new())
+        .await
+        .expect("fetch pr 77");
+    assert_eq!(pr.commits.len(), 1);
+    assert_eq!(pr.checks.len(), 1);
+    assert_eq!(pr.issue_comments.len(), 1);
+    assert_eq!(pr.reviews.len(), 3, "empty COMMENTED and PENDING skipped");
+    assert_eq!(pr.review_threads.len(), 2);
+
+    let outdated_thread = pr
+        .review_threads
+        .iter()
+        .find(|t| t.id == "RT_outdated")
+        .expect("outdated thread");
+    assert_eq!(outdated_thread.start_line, Some(40));
+    assert_eq!(outdated_thread.line, Some(42));
+
+    let live_thread = pr
+        .review_threads
+        .iter()
+        .find(|t| t.id == "RT_live")
+        .expect("live thread");
+    assert_eq!(
+        live_thread.start_line, None,
+        "must not mix originalStartLine with live line"
+    );
+    assert_eq!(live_thread.line, Some(10));
+
+    let sum = GithubIngestor::ingest_pull_request(
+        &db,
+        &GithubIngestRequest {
+            repo_id: "repo-gh".to_owned(),
+            subscription_id: None,
+            synced_at: 300,
+        },
+        &pr,
+    )
+    .await
+    .expect("ingest pr 77");
+
+    let comments = db.list_pr_comments(&sum.item_id).await.expect("comments");
+    let approved = comments
+        .iter()
+        .find(|c| c.external_comment_id == "PRR_approved")
+        .expect("approved review persisted");
+    assert!(approved.body_markdown.contains("APPROVED"));
+    let changes = comments
+        .iter()
+        .find(|c| c.external_comment_id == "PRR_changes")
+        .expect("changes requested review persisted");
+    assert!(changes.body_markdown.contains("CHANGES_REQUESTED"));
+    assert!(changes.body_markdown.contains("Please handle overflow."));
+    let comment_body = comments
+        .iter()
+        .find(|c| c.external_comment_id == "PRR_comment_body")
+        .expect("commented review with body persisted");
+    assert_eq!(comment_body.body_markdown, "Looks promising overall.");
+    assert!(comments
+        .iter()
+        .all(|c| c.external_comment_id != "PRR_comment_empty"
+            && c.external_comment_id != "PRR_pending"));
+
+    let outdated_row = comments
+        .iter()
+        .find(|c| c.external_comment_id == "PRRC_outdated")
+        .expect("outdated comment");
+    assert_eq!(outdated_row.start_line, Some(40));
+    assert_eq!(outdated_row.end_line, Some(42));
+    assert!(outdated_row.is_outdated);
+
+    let live_row = comments
+        .iter()
+        .find(|c| c.external_comment_id == "PRRC_live")
+        .expect("live comment");
+    assert_eq!(live_row.start_line, Some(10));
+    assert_eq!(live_row.end_line, Some(10));
+
+    db.close().await;
+    runner.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn search_query_allows_negation_filters_using_equals_flag_syntax() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let args_log = dir.path().join("args.log");
+    let mock_gh = dir.path().join("mock-gh-search");
+    write_exec_script(
+        &mock_gh,
+        &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\necho '[]'\n",
+            args_log.display()
+        ),
+    );
+    let runner = CliRunner::new();
+    let client = GhClient::new(
+        runner.clone(),
+        GhConfig {
+            bin: mock_gh,
+            timeout: Duration::from_secs(5),
+            ..GhConfig::default()
+        },
+    );
+    let slug = GithubRepoSlug::parse("example/coranto-fixture").expect("slug");
+
+    let items = client
+        .list_pull_requests_with_search(
+            &slug,
+            Some("-is:draft -label:wip"),
+            20,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("negation query must succeed");
+    assert!(items.is_empty());
+
+    let logged = std::fs::read_to_string(&args_log).expect("args log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert!(
+        lines.contains(&"--search=-is:draft -label:wip"),
+        "expected single --search= arg, got {lines:?}"
+    );
+
+    let err = client
+        .list_pull_requests_with_search(&slug, Some("foo\nbar"), 20, CancellationToken::new())
+        .await
+        .expect_err("control chars must be rejected");
+    assert!(matches!(err, GithubError::InvalidInput(_)));
+
+    let too_long = "a".repeat(coranto_github::MAX_PR_SEARCH_QUERY_LEN + 1);
+    let err = client
+        .list_pull_requests_with_search(&slug, Some(&too_long), 20, CancellationToken::new())
+        .await
+        .expect_err("oversized query must be rejected");
+    assert!(matches!(err, GithubError::InvalidInput(_)));
+
+    runner.shutdown().await;
+}

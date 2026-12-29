@@ -57,6 +57,17 @@ pub struct SubscriptionsQuery {
     pub repo_id: Option<String>,
 }
 
+/// Query parameters accepted by `POST /api/v1/repos/:repo_id/sync` and
+/// `POST /api/v1/subscriptions/:sub_id/sync`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SyncQuery {
+    /// When `true`, returns `202 Accepted` immediately with `status: "running"`
+    /// while the daemon-owned background sync continues and reports completion
+    /// over WebSocket.
+    #[serde(rename = "async", default)]
+    pub async_mode: bool,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct StoredMailMetaPartial {
     #[serde(default)]
@@ -416,7 +427,21 @@ fn validate_subscription_query(
             "subscription query must not be empty or contain NUL bytes",
         ));
     }
-    if trimmed.starts_with('-') {
+    if kind == SubscriptionKind::GithubPrQuery {
+        // Leading negation qualifiers (e.g. `-is:draft -label:wip`) are valid
+        // GitHub search syntax and are passed safely as `--search=<query>`.
+        if trimmed.len() > coranto_github::MAX_PR_SEARCH_QUERY_LEN
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(HttpError::bad_request(
+                "invalid_subscription_query",
+                format!(
+                    "github_pr_query must be at most {} bytes and must not contain control characters",
+                    coranto_github::MAX_PR_SEARCH_QUERY_LEN
+                ),
+            ));
+        }
+    } else if trimmed.starts_with('-') {
         return Err(HttpError::bad_request(
             "invalid_subscription_query",
             "subscription query must not start with '-'",
@@ -1446,7 +1471,8 @@ pub async fn sync_repo_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(repo_id): Path<String>,
-) -> Result<Json<SyncRunResultDto>, HttpError> {
+    Query(query): Query<SyncQuery>,
+) -> Result<(StatusCode, Json<SyncRunResultDto>), HttpError> {
     require_mutation_auth(&state, &headers)?;
     let repo = state
         .db
@@ -1464,18 +1490,24 @@ pub async fn sync_repo_handler(
         .list_subscriptions(&repo_id)
         .await
         .map_err(map_db_error)?;
-    let result = state
-        .sync
-        .sync_repository(
-            &state.db,
-            &state.cli_runner,
-            &state.events,
-            state.shutdown.child_token(),
-            &repo,
-            &subs,
+    let (initial, rx) = state.sync.spawn_repository_sync(
+        state.db.clone(),
+        state.cli_runner.clone(),
+        state.events.clone(),
+        state.shutdown.child_token(),
+        repo,
+        subs,
+    )?;
+    if query.async_mode {
+        return Ok((StatusCode::ACCEPTED, Json(initial)));
+    }
+    let result = rx.await.map_err(|_| {
+        HttpError::internal(
+            "sync_task_aborted",
+            "background sync task terminated unexpectedly",
         )
-        .await?;
-    Ok(Json(result))
+    })?;
+    Ok((StatusCode::OK, Json(result)))
 }
 
 /// `POST /api/v1/subscriptions/:sub_id/sync`
@@ -1483,7 +1515,8 @@ pub async fn sync_subscription_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(sub_id): Path<String>,
-) -> Result<Json<SyncRunResultDto>, HttpError> {
+    Query(query): Query<SyncQuery>,
+) -> Result<(StatusCode, Json<SyncRunResultDto>), HttpError> {
     require_mutation_auth(&state, &headers)?;
     let sub = state
         .db
@@ -1507,18 +1540,24 @@ pub async fn sync_subscription_handler(
                 format!("repository `{}` not found", sub.repo_id),
             )
         })?;
-    let result = state
-        .sync
-        .sync_subscription(
-            &state.db,
-            &state.cli_runner,
-            &state.events,
-            state.shutdown.child_token(),
-            &repo,
-            &sub,
+    let (initial, rx) = state.sync.spawn_subscription_sync(
+        state.db.clone(),
+        state.cli_runner.clone(),
+        state.events.clone(),
+        state.shutdown.child_token(),
+        repo,
+        sub,
+    )?;
+    if query.async_mode {
+        return Ok((StatusCode::ACCEPTED, Json(initial)));
+    }
+    let result = rx.await.map_err(|_| {
+        HttpError::internal(
+            "sync_task_aborted",
+            "background sync task terminated unexpectedly",
         )
-        .await?;
-    Ok(Json(result))
+    })?;
+    Ok((StatusCode::OK, Json(result)))
 }
 
 /// `GET /api/v1/export`

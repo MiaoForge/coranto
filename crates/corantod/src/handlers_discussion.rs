@@ -326,6 +326,31 @@ fn build_github_discussion(
                         .cmp(&b.created_at)
                         .then_with(|| a.external_comment_id.cmp(&b.external_comment_id))
                 });
+                // Group orphaned replies (whose `in_reply_to_id` references a
+                // missing/deleted comment) under the thread's canonical root
+                // instead of detaching them to the PR body root.
+                if thread_roots.len() > 1 {
+                    let canonical_root_id = thread_roots
+                        .iter()
+                        .find(|c| c.in_reply_to_id.is_none())
+                        .or_else(|| thread_roots.first())
+                        .map(|c| c.external_comment_id.clone());
+                    if let Some(canonical_id) = canonical_root_id {
+                        let mut kept_roots = Vec::with_capacity(thread_roots.len());
+                        for c in thread_roots {
+                            let is_orphan_reply = c.external_comment_id != canonical_id
+                                && c.in_reply_to_id
+                                    .as_deref()
+                                    .is_some_and(|p| !by_ext.contains_key(p));
+                            if is_orphan_reply {
+                                children_of.entry(canonical_id.clone()).or_default().push(c);
+                            } else {
+                                kept_roots.push(c);
+                            }
+                        }
+                        thread_roots = kept_roots;
+                    }
+                }
                 for children in children_of.values_mut() {
                     children.sort_by(|a, b| {
                         a.created_at
