@@ -125,6 +125,10 @@ agent processes. Preserve all four gates.
     local state, or build outputs (`target/`, `dist/`, `node_modules/`).
 - **Issue titles and bodies**:
   - Follow the existing templates in `.github/ISSUE_TEMPLATE/`.
+  - Apply appropriate existing repository labels with `gh issue create --label`
+    (check `gh label list`, e.g., kind labels like `bug`, `enhancement`,
+    `documentation`, plus matching `area:*` labels). Do not create new labels
+    without user approval.
   - Write concise, natural English. Describe the requested feature or the
     observed problem in user-facing terms.
   - Include only necessary context and reproduction steps.
@@ -132,6 +136,10 @@ agent processes. Preserve all four gates.
     it helps explain the problem or requested behavior. Omit redundant images.
     Redact sensitive details before uploading. If sharing permission is unclear,
     ask the user first.
+  - Upload approved images with `gh issue create --attach` (or
+    `gh issue comment` / `gh issue edit --attach`), using
+    `'<file>#<alt text>'` for alt text and referencing the local path in the
+    body when placing an image inline.
   - Avoid redundant explanations, implementation details, proposed solutions,
     and additional sections unless explicitly requested.
 - **PR descriptions and commit bodies**:
