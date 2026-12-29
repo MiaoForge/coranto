@@ -784,10 +784,27 @@ impl SyncManager {
             }
             personal.extend(numbers.into_iter().map(|n| (scope, n)));
         }
+        // A missing row may simply be on a later page. Require positive
+        // evidence of closure and never replace a more recent local snapshot.
+        let mut missing = db
+            .list_open_pr_numbers_for_repo(&repo.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        missing.retain(|n| !processed_prs.contains(n));
+        let terminal = client
+            .terminal_pr_states(&slug, &missing, shutdown.clone())
+            .await
+            .map_err(|e| e.to_string())?;
         if shutdown.is_cancelled() {
             return Err("sync cancelled".into());
         }
         let mut tx = db.begin_immediate().await.map_err(|e| e.to_string())?;
+        let mut reconciled = 0;
+        for (number, status, updated) in terminal {
+            reconciled+=sqlx::query("UPDATE items SET status=?, updated_at=? WHERE repo_id=? AND external_id=? AND status IN ('open','draft') AND updated_at<=?")
+                .bind(status).bind(updated).bind(&repo.id).bind(format!("pr:{number}")).bind(updated)
+                .execute(&mut *tx).await.map_err(|e|e.to_string())?.rows_affected();
+        }
         sqlx::query("DELETE FROM pr_personal WHERE repo_id=?")
             .bind(&repo.id)
             .execute(&mut *tx)
@@ -808,6 +825,8 @@ impl SyncManager {
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().await.map_err(|e| e.to_string())?;
+        guard.add_items(reconciled);
+        guard.add_records(reconciled);
         events.publish(WsServerEvent::SyncProgress {
             completed: Some(page.count),
             total: Some(page.count),
