@@ -15,6 +15,7 @@ use coranto_worktree::{verify_leaf_worktree_path, WorktreeError, WorktreeLease};
 
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
+use crate::handlers_outbound::resolve_verified_build_evidence;
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -268,8 +269,11 @@ pub async fn send_outbound_mail_handler(
         (None, None)
     };
 
-    // Verified build/test records are daemon-owned only (M2.1b); never trust
-    // client-supplied `allow_human_tested_by` without local evidence.
+    let verified_build_evidence = match resolve_verified_build_evidence(&state, &req.payload).await
+    {
+        Ok(evidence) => evidence,
+        Err(err) => return err.into_response(),
+    };
     let outcome = state
         .outbound_mail
         .send_with_approval(SendOutboundMailInput {
@@ -277,7 +281,7 @@ pub async fn send_outbound_mail_handler(
             transport: req.transport,
             payload: &req.payload,
             options: req.options,
-            verified_build_evidence: None,
+            verified_build_evidence: verified_build_evidence.as_ref(),
             b4_worktree_dir: b4_worktree_dir.as_deref(),
             actor: "human",
             now_unix_secs: now_i64(),

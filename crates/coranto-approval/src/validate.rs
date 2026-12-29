@@ -1,6 +1,7 @@
 use coranto_core::{
-    AuditEventKind, MailTrailer, OutboundActionKind, OutboundPayloadDto, PreSendIssueDto,
-    PreSendIssueSeverity, PreSendValidationOptionsDto, ProtocolKind,
+    has_header_control_chars, is_valid_commit_sha_40, split_optional_cover_subject, AuditEventKind,
+    MailTrailer, OutboundActionKind, OutboundPayloadDto, PreSendIssueDto, PreSendIssueSeverity,
+    PreSendValidationOptionsDto, ProtocolKind,
 };
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::{Database, DbError, NewAuditLogEntry};
@@ -10,8 +11,6 @@ use crate::error::ApprovalError;
 
 const MAILING_LIST_SOFT_WRAP_COLS: usize = 72;
 const RFC5322_HARD_LINE_LIMIT_BYTES: usize = 998;
-const MIN_GIT_SHA_LEN: usize = 7;
-const MAX_GIT_SHA_LEN: usize = 64;
 
 /// Structured report returned by [`validate_outbound_payload`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,11 +147,23 @@ pub fn validate_outbound_payload(
             validate_recipients(&mut errors, to, cc);
             validate_opt_header(&mut errors, "target_revision", target_revision.as_deref());
             if let Some(cover) = cover_letter {
+                let body_to_validate = match split_optional_cover_subject(cover) {
+                    Some((subject, body)) => {
+                        validate_header_non_empty(
+                            &mut errors,
+                            "cover_letter.subject",
+                            subject,
+                            "cover letter subject",
+                        );
+                        body
+                    }
+                    None => cover.as_str(),
+                };
                 validate_mailing_list_body(
                     &mut errors,
                     &mut warnings,
                     "cover_letter",
-                    cover,
+                    body_to_validate,
                     options,
                     has_verified_build_evidence,
                 );
@@ -370,12 +381,6 @@ fn push_warning(warnings: &mut Vec<PreSendIssueDto>, code: &str, field: &str, me
         severity: PreSendIssueSeverity::Warning,
         message: message.to_owned(),
     });
-}
-
-fn has_header_control_chars(value: &str) -> bool {
-    value
-        .bytes()
-        .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b < 0x20 || b == 0x7f)
 }
 
 fn has_forbidden_body_control_chars(value: &str) -> bool {
@@ -936,14 +941,12 @@ fn is_valid_github_slug_segment(seg: &str) -> bool {
 }
 
 fn validate_head_sha(errors: &mut Vec<PreSendIssueDto>, head_sha: &str) {
-    let valid_len = (MIN_GIT_SHA_LEN..=MAX_GIT_SHA_LEN).contains(&head_sha.len());
-    let valid_hex = head_sha.bytes().all(|b| b.is_ascii_hexdigit());
-    if !valid_len || !valid_hex {
+    if !is_valid_commit_sha_40(head_sha) {
         push_error(
             errors,
             "invalid_head_sha",
             "head_sha",
-            "head_sha must be a 7-64 character hexadecimal commit SHA",
+            "head_sha must be a 40-character hexadecimal commit SHA",
         );
     }
 }

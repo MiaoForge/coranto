@@ -641,3 +641,39 @@ pub struct SendOutboundMailResponse {
     #[ts(type = "number")]
     pub outcome_audit_id: i64,
 }
+
+/// Canonical length in hexadecimal characters of a full Git SHA-1 commit ID.
+pub const COMMIT_SHA_HEX_LEN: usize = 40;
+
+/// Returns `true` when `raw` is a full 40-character ASCII hexadecimal commit SHA.
+pub fn is_valid_commit_sha_40(raw: &str) -> bool {
+    raw.len() == COMMIT_SHA_HEX_LEN && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` when `value` contains ASCII control bytes (`< 0x20`, `0x7f`)
+/// or Unicode line separators (`U+0085`, `U+2028`, `U+2029`).
+pub fn has_header_control_chars(value: &str) -> bool {
+    value.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || value
+            .chars()
+            .any(|c| matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+}
+
+/// Splits an optional leading `Subject:` header line from a cover letter body.
+///
+/// Mirrors how `coranto-series` emits cover letters and `coranto-outbound-mail`
+/// strips the leading `Subject:` header before rendering RFC 2822 messages.
+pub fn split_optional_cover_subject(cover: &str) -> Option<(&str, &str)> {
+    let normalized_first_line = if let Some((first, rest)) = cover.split_once('\n') {
+        (first.trim_end_matches('\r'), rest)
+    } else {
+        (cover.trim_end_matches('\r'), "")
+    };
+    let subject = normalized_first_line.0.strip_prefix("Subject:")?;
+    let body = normalized_first_line
+        .1
+        .strip_prefix("\r\n")
+        .or_else(|| normalized_first_line.1.strip_prefix('\n'))
+        .unwrap_or(normalized_first_line.1);
+    Some((subject.trim(), body))
+}

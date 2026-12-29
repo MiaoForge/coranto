@@ -448,6 +448,15 @@ impl Database {
         build::list_verification_runs_for_item(&self.pool, item_id).await
     }
 
+    pub async fn list_passing_verification_runs_for_item_and_revision(
+        &self,
+        item_id: &str,
+        revision: &str,
+    ) -> Result<Vec<VerificationRunRecord>, DbError> {
+        build::list_passing_verification_runs_for_item_and_revision(&self.pool, item_id, revision)
+            .await
+    }
+
     pub async fn list_verification_run_steps(
         &self,
         run_id: &str,

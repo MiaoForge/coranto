@@ -113,6 +113,7 @@ async fn start_daemon() -> (tempfile::TempDir, DaemonHandle) {
         bootstrap_secret: Some("test-outbound-secret".to_owned()),
         session_ttl: Duration::from_secs(300),
         db_path: Some(dir.path().join("coranto.db")),
+        worktree_root: Some(dir.path().join("wt")),
         trusted_origins: Vec::new(),
         ..DaemonConfig::default()
     };
@@ -786,6 +787,399 @@ async fn outbound_endpoints_enforce_auth_csrf_origin_human_confirmation_and_hash
     assert!(logs
         .iter()
         .any(|l| l.event_type == AuditEventKind::OutboundSendApproved.as_str()));
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+fn init_temp_git_worktree(parent: &std::path::Path) -> std::path::PathBuf {
+    let wt = parent.join("wt").join("repo-ml").join("item-ml-1");
+    std::fs::create_dir_all(&wt).expect("mkdir wt");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "dev@example.org"],
+        vec!["config", "user.name", "Dev"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&wt)
+            .output()
+            .expect("git init");
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    std::fs::write(wt.join("fence.c"), "void fence(void) {}\n").expect("write fence.c");
+    for args in [vec!["add", "fence.c"], vec!["commit", "-m", "init"]] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&wt)
+            .output()
+            .expect("git commit");
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    wt
+}
+
+#[tokio::test]
+async fn tested_by_honors_verified_passing_build_and_revokes_on_mutation() {
+    use coranto_build::compute_worktree_fingerprint;
+    use coranto_cli::CliRunner;
+    use coranto_core::{
+        DraftDryRunRequest, DraftDryRunResponse, SaveReplyDraftRequest, VerificationRunStatus,
+        VerificationSource,
+    };
+    use coranto_db::build::insert_verification_run_tx;
+    use coranto_db::VerificationRunRecord;
+    use tokio_util::sync::CancellationToken;
+
+    let (dir, handle) = start_daemon().await;
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = login(addr, "test-outbound-secret").await;
+
+    let wt_path = init_temp_git_worktree(dir.path());
+    let runner = CliRunner::new();
+    let fp = compute_worktree_fingerprint(
+        &runner,
+        std::path::Path::new("git"),
+        &wt_path,
+        Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("fingerprint");
+
+    let mut payload = sample_ml_reply();
+    if let OutboundPayloadDto::MailingListReply { trailers, .. } = &mut payload {
+        trailers.push(MailTrailer {
+            key: "Tested-by".to_owned(),
+            value: "Reviewer <rev@example.org>".to_owned(),
+        });
+    }
+    let allow_tested_opts = PreSendValidationOptionsDto {
+        allow_human_signed_off_by: false,
+        allow_human_tested_by: true,
+    };
+
+    let draft_req = |opts: PreSendValidationOptionsDto, trailers: Vec<MailTrailer>| {
+        serde_json::to_string(&DraftDryRunRequest {
+            options: opts,
+            draft: Some(SaveReplyDraftRequest {
+                target_revision: Some("v2".to_owned()),
+                target_message_id: None,
+                reply_to_addr: Some("alice@example.org".to_owned()),
+                subject: Some("Re: [PATCH v2] riscv: fix fence".to_owned()),
+                to: vec!["alice@example.org".to_owned()],
+                cc: vec!["linux-riscv@lists.infradead.org".to_owned()],
+                review_decision: None,
+                body_text: "Looks good to me.\n".to_owned(),
+                quote_block: None,
+                manual_body: None,
+                closing_note: None,
+                inline_comments: Vec::new(),
+                dismissed_inline_ids: Vec::new(),
+                trim_context: false,
+                trailers,
+            }),
+        })
+        .expect("draft dry-run json")
+    };
+
+    let run_record = |id: &str,
+                      item_id: &str,
+                      rev: &str,
+                      status: VerificationRunStatus,
+                      source: VerificationSource,
+                      mutated: bool| VerificationRunRecord {
+        id: id.to_owned(),
+        item_id: item_id.to_owned(),
+        repo_id: "repo-ml".to_owned(),
+        recipe_id: None,
+        recipe_name: "build".to_owned(),
+        worktree_id: None,
+        worktree_path: wt_path.display().to_string(),
+        revision: rev.to_owned(),
+        git_head_sha: fp.head_sha.clone(),
+        worktree_tree_digest: fp.tree_digest.clone(),
+        post_tree_digest: Some(fp.tree_digest.clone()),
+        worktree_mutated_during_run: mutated,
+        status,
+        source,
+        started_at: 200,
+        completed_at: Some(210),
+        summary_text: "build result".to_owned(),
+        failure_attribution: None,
+    };
+
+    // Non-eligible runs (failed, running, cancelled, agent_mcp_note, mutated, wrong revision)
+    // must keep `Tested-by:` blocked with `unverified_tested_by`.
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    for bad in [
+        run_record(
+            "run-fail",
+            "item-ml-1",
+            "v2",
+            VerificationRunStatus::Failed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+        ),
+        run_record(
+            "run-running",
+            "item-ml-1",
+            "v2",
+            VerificationRunStatus::Running,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+        ),
+        run_record(
+            "run-cancel",
+            "item-ml-1",
+            "v2",
+            VerificationRunStatus::Cancelled,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+        ),
+        run_record(
+            "run-agent",
+            "item-ml-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::AgentMcpNote,
+            false,
+        ),
+        run_record(
+            "run-mutated",
+            "item-ml-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            true,
+        ),
+        run_record(
+            "run-old-rev",
+            "item-ml-1",
+            "v1",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+        ),
+    ] {
+        insert_verification_run_tx(&mut tx, &bad)
+            .await
+            .expect("insert bad run");
+    }
+    tx.commit().await.expect("commit bad runs");
+
+    let dr_bad = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&PreSendCheckRequest {
+                payload: payload.clone(),
+                options: allow_tested_opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(dr_bad.status, 200);
+    let parsed_bad: PreSendCheckResponse = serde_json::from_str(&dr_bad.body).expect("parse");
+    assert!(!parsed_bad.ok);
+    assert!(parsed_bad
+        .errors
+        .iter()
+        .any(|e| e.code == "unverified_tested_by"));
+
+    // Insert passing daemon-verified run matching exact (item-ml-1, v2).
+    let mut tx2 = handle.db().begin().await.expect("begin tx2");
+    insert_verification_run_tx(
+        &mut tx2,
+        &run_record(
+            "run-pass-v2",
+            "item-ml-1",
+            "v2",
+            VerificationRunStatus::Passed,
+            VerificationSource::DaemonRecipeRunner,
+            false,
+        ),
+    )
+    .await
+    .expect("insert passing run");
+    tx2.commit().await.expect("commit passing run");
+
+    // Default options (without human opt-in) must STILL block Tested-by!
+    let dr_no_opt = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&PreSendCheckRequest {
+                payload: payload.clone(),
+                options: PreSendValidationOptionsDto::default(),
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(dr_no_opt.status, 200);
+    let parsed_no_opt: PreSendCheckResponse = serde_json::from_str(&dr_no_opt.body).expect("parse");
+    assert!(!parsed_no_opt.ok);
+    assert!(parsed_no_opt
+        .errors
+        .iter()
+        .any(|e| e.code == "forbidden_trailer_tested_by"));
+
+    // Signed-off-by remains strictly blocked when allow_human_signed_off_by is false.
+    let mut with_sob = payload.clone();
+    if let OutboundPayloadDto::MailingListReply { trailers, .. } = &mut with_sob {
+        trailers.push(MailTrailer {
+            key: "Signed-off-by".to_owned(),
+            value: "Agent <agent@example.org>".to_owned(),
+        });
+    }
+    let dr_sob = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&PreSendCheckRequest {
+                payload: with_sob,
+                options: allow_tested_opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    let parsed_sob: PreSendCheckResponse = serde_json::from_str(&dr_sob.body).expect("parse");
+    assert!(!parsed_sob.ok);
+    assert!(parsed_sob
+        .errors
+        .iter()
+        .any(|e| e.code == "forbidden_trailer_signed_off_by"));
+
+    // With passing build AND explicit allow_human_tested_by: true,
+    // draft/dry-run, outbound/dry-run, AND outbound/approve all succeed.
+    let draft_ok = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-ml-1/draft/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&draft_req(
+            allow_tested_opts,
+            vec![MailTrailer {
+                key: "Tested-by".to_owned(),
+                value: "Reviewer <rev@example.org>".to_owned(),
+            }],
+        )),
+    )
+    .await;
+    assert_eq!(draft_ok.status, 200, "{}", draft_ok.body);
+    let parsed_draft_ok: DraftDryRunResponse = serde_json::from_str(&draft_ok.body).expect("parse");
+    assert!(parsed_draft_ok.ok, "errors: {:?}", parsed_draft_ok.errors);
+
+    let dr_ok = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&PreSendCheckRequest {
+                payload: payload.clone(),
+                options: allow_tested_opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(dr_ok.status, 200);
+    let parsed_ok: PreSendCheckResponse = serde_json::from_str(&dr_ok.body).expect("parse");
+    assert!(parsed_ok.ok, "errors: {:?}", parsed_ok.errors);
+
+    let snap_row: String = sqlx::query_scalar("SELECT payload_json FROM audit_log WHERE id = ?1")
+        .bind(parsed_ok.dry_run_audit_id)
+        .fetch_one(handle.db().pool())
+        .await
+        .expect("snapshot row");
+    let snap_json: serde_json::Value = serde_json::from_str(&snap_row).expect("snap json");
+    assert_eq!(snap_json["has_verified_build_evidence"], true);
+    assert_eq!(snap_json["verified_build_record_id"], "run-pass-v2");
+
+    let approve_ok = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/approve",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&IssueApprovalTokenRequest {
+                payload: payload.clone(),
+                expected_payload_sha256: parsed_ok.payload_sha256,
+                options: allow_tested_opts,
+                dry_run_audit_id: Some(parsed_ok.dry_run_audit_id),
+                ttl_secs: Some(300),
+                human_confirmed: true,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(approve_ok.status, 201, "{}", approve_ok.body);
+
+    // Mutating the worktree immediately revokes Tested-by eligibility.
+    std::fs::write(
+        wt_path.join("fence.c"),
+        "void fence(void) { /* modified */ }\n",
+    )
+    .expect("modify worktree");
+    let dr_mutated = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/dry-run",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&PreSendCheckRequest {
+                payload,
+                options: allow_tested_opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    let parsed_mut: PreSendCheckResponse = serde_json::from_str(&dr_mutated.body).expect("parse");
+    assert!(!parsed_mut.ok);
+    assert!(parsed_mut
+        .errors
+        .iter()
+        .any(|e| e.code == "unverified_tested_by"));
 
     handle.shutdown().await.expect("shutdown");
 }

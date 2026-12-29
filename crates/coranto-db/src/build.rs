@@ -296,6 +296,40 @@ pub async fn list_verification_runs_for_item(
     rows.into_iter().map(run_from_row).collect()
 }
 
+/// Lists passing, unmutated daemon-executed verification runs matching the
+/// exact `(item_id, revision)` pair, newest first.
+///
+/// Strictly excludes untrusted `agent_mcp_note` records and runs without a
+/// recorded pre-run worktree tree digest. Callers must still verify the live
+/// worktree digest before treating a run as `Tested-by:` eligible.
+pub async fn list_passing_verification_runs_for_item_and_revision(
+    pool: &SqlitePool,
+    item_id: &str,
+    revision: &str,
+) -> Result<Vec<VerificationRunRecord>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, item_id, repo_id, recipe_id, recipe_name, worktree_id, worktree_path,
+               revision, git_head_sha, worktree_tree_digest, post_tree_digest,
+               worktree_mutated_during_run, status, source,
+               started_at, completed_at, summary_text, failure_attribution
+        FROM verification_runs
+        WHERE item_id = ?1
+          AND revision = ?2
+          AND status = 'passed'
+          AND source = 'daemon_recipe_runner'
+          AND worktree_mutated_during_run = 0
+          AND worktree_tree_digest != ''
+        ORDER BY started_at DESC, id DESC
+        "#,
+    )
+    .bind(item_id)
+    .bind(revision)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter().map(run_from_row).collect()
+}
+
 pub async fn insert_verification_run_step_tx(
     tx: &mut Transaction<'_, Sqlite>,
     step: &VerificationRunStepRecord,

@@ -244,7 +244,7 @@ async fn seed_fixtures(daemon: &DaemonHandle) {
             title: "Add reply composer".to_owned(),
             author_name: "grace".to_owned(),
             author_email: None,
-            latest_revision: "abcdef1234567".to_owned(),
+            latest_revision: "abcdef1234567890abcdef1234567890abcdef12".to_owned(),
             status: "open".to_owned(),
             triage_state: TriageState::Inbox,
             snooze_until: None,
@@ -263,7 +263,7 @@ async fn seed_fixtures(daemon: &DaemonHandle) {
             base_ref: "main".to_owned(),
             base_sha: "0000000abcdef".to_owned(),
             head_ref: "feat/reply".to_owned(),
-            head_sha: "abcdef1234567".to_owned(),
+            head_sha: "abcdef1234567890abcdef1234567890abcdef12".to_owned(),
             mergeable_state: Some("MERGEABLE".to_owned()),
             ci_summary: Some("SUCCESS".to_owned()),
             body_markdown: "Initial PR body".to_owned(),
@@ -409,6 +409,40 @@ async fn mailing_list_draft_persists_across_restart_and_audits_dry_run() {
         key: "Signed-off-by".to_owned(),
         value: "Jane Reviewer <jane@example.org>".to_owned(),
     });
+    // Default options block both Signed-off-by and Tested-by trailers.
+    let dr_default_raw = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-ml/draft/dry-run",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&DraftDryRunRequest {
+                options: PreSendValidationOptionsDto::default(),
+                draft: Some(blocked_draft.clone()),
+            })
+            .expect("serialize default blocked dry-run"),
+        ),
+    )
+    .await;
+    assert_eq!(dr_default_raw.status, 200);
+    let dr_default: DraftDryRunResponse =
+        serde_json::from_str(&dr_default_raw.body).expect("parse default blocked");
+    assert!(!dr_default.ok);
+    assert!(dr_default
+        .errors
+        .iter()
+        .any(|e| e.code == "forbidden_trailer_tested_by"));
+    assert!(dr_default
+        .errors
+        .iter()
+        .any(|e| e.code == "forbidden_trailer_signed_off_by"));
+
+    // Explicit human options honor `allow_human_signed_off_by`, while
+    // `allow_human_tested_by` still requires daemon-verified build evidence.
     let dr_blocked_raw = send_http(
         addr,
         "POST",
@@ -437,8 +471,8 @@ async fn mailing_list_draft_persists_across_restart_and_audits_dry_run() {
     assert!(dr_blocked
         .errors
         .iter()
-        .any(|e| e.code == "forbidden_trailer_tested_by"));
-    assert!(dr_blocked
+        .any(|e| e.code == "unverified_tested_by"));
+    assert!(!dr_blocked
         .errors
         .iter()
         .any(|e| e.code == "forbidden_trailer_signed_off_by"));
@@ -740,7 +774,7 @@ async fn github_pr_draft_dry_run_and_auth_guards() {
 
     // Save batched GitHub PR review draft with `@mention`.
     let save_req = SaveReplyDraftRequest {
-        target_revision: Some("abcdef1234567".to_owned()),
+        target_revision: Some("abcdef1234567890abcdef1234567890abcdef12".to_owned()),
         review_decision: Some(GithubReviewDecision::RequestChanges),
         body_text: "Please address the inline notes before merging.".to_owned(),
         inline_comments: vec![GithubInlineCommentDtoLike {

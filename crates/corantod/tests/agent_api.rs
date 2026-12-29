@@ -1204,3 +1204,115 @@ async fn suggestion_decision_uses_bounded_lookup_and_preserves_reversible_audit_
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn mcp_sink_and_suggestion_decision_redact_secrets_in_audit_log() {
+    use coranto_core::{
+        AgentBuildNoteDto, AgentReviewCommentDto, AgentReviewSeverity, AgentReviewSide,
+    };
+    use coranto_mcp::McpEventSink;
+    use corantod::broadcast::EventBus;
+    use corantod::handlers_agent::SqliteMcpEventSink;
+
+    let (_dir, handle, origin, cookie, csrf, _wt) = setup_daemon(None, false).await;
+    let addr = handle.addr();
+
+    let sink = SqliteMcpEventSink::new(handle.db().clone(), EventBus::new());
+    let comment = AgentReviewCommentDto {
+        suggestion_id: "sug-secret-1".to_owned(),
+        session_id: "sess-1".to_owned(),
+        item_id: "item-1".to_owned(),
+        revision: "v3".to_owned(),
+        file_path: "src/lib.rs".to_owned(),
+        line_start: 10,
+        line_end: 12,
+        side: AgentReviewSide::New,
+        severity: AgentReviewSeverity::High,
+        category: "security".to_owned(),
+        title: "Avoid token ghp_mcpTitle111".to_owned(),
+        body: "Saw github_pat_mcpBody222 and Authorization: Bearer mcpBearer333 plus https://alice:mcpUrlPass444@example.org/repo".to_owned(),
+        suggested_comment: "SMTP_PASSWORD=mcpSmtp555".to_owned(),
+        provider: "codex".to_owned(),
+        evidence_snippet: "let tok = \"ghp_mcpEvid123\";".to_owned(),
+        status: AgentSuggestionStatus::Open,
+        decision_note: None,
+        created_at: 600,
+    };
+    sink.on_review_comment(&comment)
+        .await
+        .expect("persist review comment");
+
+    let note = AgentBuildNoteDto {
+        note_id: "note-secret-1".to_owned(),
+        session_id: "sess-1".to_owned(),
+        item_id: "item-1".to_owned(),
+        revision: "v3".to_owned(),
+        summary: "failed with ghp_noteTok777".to_owned(),
+        command: "curl -H 'X-Coranto-Csrf: mcpCsrf666'".to_owned(),
+        exit_code: Some(1),
+        notes: "Authorization: Custom noteAuth888".to_owned(),
+        provider: "codex".to_owned(),
+        source: AGENT_BUILD_NOTE_SOURCE.to_owned(),
+        tested_by_eligible: false,
+        created_at: 601,
+    };
+    sink.on_build_note(&note).await.expect("persist build note");
+
+    let dec_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/agent/suggestions/sug-secret-1/decision",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&UpdateAgentSuggestionRequest {
+                decision: AgentSuggestionDecision::Adopt,
+                note: Some("copied Bearer decTok999 and X-Coranto-Csrf: decCsrf000".to_owned()),
+            })
+            .expect("req json"),
+        ),
+    )
+    .await;
+    assert_eq!(dec_resp.status, 200, "{}", dec_resp.body);
+
+    let logs = list_audit_logs(handle.db().pool()).await.expect("logs");
+    let relevant: String = logs
+        .iter()
+        .filter(|l| {
+            l.payload_json.contains("sug-secret-1") || l.payload_json.contains("note-secret-1")
+        })
+        .map(|l| l.payload_json.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for secret in [
+        "mcpTitle111",
+        "mcpBody222",
+        "mcpBearer333",
+        "mcpUrlPass444",
+        "mcpSmtp555",
+        "mcpEvid123",
+        "mcpCsrf666",
+        "noteTok777",
+        "noteAuth888",
+        "decTok999",
+        "decCsrf000",
+    ] {
+        assert!(
+            !relevant.contains(secret),
+            "secret `{secret}` leaked in agent audit_log: {relevant}"
+        );
+    }
+    for row in logs.iter().filter(|l| {
+        l.payload_json.contains("sug-secret-1") || l.payload_json.contains("note-secret-1")
+    }) {
+        assert_eq!(
+            row.payload_sha256,
+            coranto_db::sha256_hex(&row.payload_json)
+        );
+    }
+
+    handle.shutdown().await.expect("shutdown");
+}

@@ -5,6 +5,7 @@ use coranto_core::{
 };
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::NewAuditLogEntry;
+use coranto_guardrail::redact_json_secrets;
 use serde::{Deserialize, Serialize};
 use sqlx::{Sqlite, Transaction};
 
@@ -92,7 +93,7 @@ pub async fn record_ensemble_audit_tx(
         raw_finding_count: result.raw_finding_count,
         cluster_count: u32::try_from(result.clusters.len()).unwrap_or(u32::MAX),
     };
-    let summary_json = serde_json::to_string(&summary_payload)?;
+    let summary_json = serialize_redacted(&summary_payload)?;
     let summary_audit_id = append_audit_log_tx(
         tx,
         &NewAuditLogEntry {
@@ -108,7 +109,7 @@ pub async fn record_ensemble_audit_tx(
     let mut cluster_audit_ids = Vec::with_capacity(result.clusters.len());
     for cluster in &result.clusters {
         let vote_payload = cluster_vote_payload(&result.run_id, &result.revision, cluster);
-        let vote_json = serde_json::to_string(&vote_payload)?;
+        let vote_json = serialize_redacted(&vote_payload)?;
         let audit_id = append_audit_log_tx(
             tx,
             &NewAuditLogEntry {
@@ -136,7 +137,7 @@ pub async fn record_ensemble_adoption_tx(
     actor: &str,
     decision: &EnsembleClusterDecisionPayload,
 ) -> Result<i64, EnsembleError> {
-    let payload_json = serde_json::to_string(decision)?;
+    let payload_json = serialize_redacted(decision)?;
     let audit_id = append_audit_log_tx(
         tx,
         &NewAuditLogEntry {
@@ -158,7 +159,7 @@ pub async fn record_ensemble_return_tx(
     actor: &str,
     decision: &EnsembleClusterDecisionPayload,
 ) -> Result<i64, EnsembleError> {
-    let payload_json = serde_json::to_string(decision)?;
+    let payload_json = serialize_redacted(decision)?;
     let audit_id = append_audit_log_tx(
         tx,
         &NewAuditLogEntry {
@@ -171,6 +172,12 @@ pub async fn record_ensemble_return_tx(
     )
     .await?;
     Ok(audit_id)
+}
+
+fn serialize_redacted<T: Serialize>(payload: &T) -> Result<String, EnsembleError> {
+    let mut value = serde_json::to_value(payload)?;
+    redact_json_secrets(&mut value);
+    Ok(serde_json::to_string(&value)?)
 }
 
 fn cluster_vote_payload(

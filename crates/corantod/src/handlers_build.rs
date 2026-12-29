@@ -24,6 +24,7 @@ use coranto_db::store::append_audit_log_tx;
 use coranto_db::{
     BuildRecipeRecord, DbError, NewAuditLogEntry, VerificationRunRecord, VerificationRunStepRecord,
 };
+use coranto_guardrail::redact_json_secrets;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +36,11 @@ use crate::session::{generate_random_hex_token, unix_secs_now};
 
 fn now_i64() -> i64 {
     i64::try_from(unix_secs_now()).unwrap_or(i64::MAX)
+}
+
+fn redacted_json_string(mut payload: serde_json::Value) -> String {
+    redact_json_secrets(&mut payload);
+    payload.to_string()
 }
 
 fn map_db_err(err: DbError) -> HttpError {
@@ -338,7 +344,7 @@ pub async fn create_recipe_handler(
             actor: "human".to_owned(),
             event_type: AuditEventKind::BuildRecipeChanged,
             item_id: None,
-            payload_json: audit_payload.to_string(),
+            payload_json: redacted_json_string(audit_payload),
         },
     )
     .await
@@ -414,7 +420,7 @@ pub async fn update_recipe_handler(
             actor: "human".to_owned(),
             event_type: AuditEventKind::BuildRecipeChanged,
             item_id: None,
-            payload_json: audit_payload.to_string(),
+            payload_json: redacted_json_string(audit_payload),
         },
     )
     .await
@@ -469,7 +475,7 @@ pub async fn delete_recipe_handler(
             actor: "human".to_owned(),
             event_type: AuditEventKind::BuildRecipeChanged,
             item_id: None,
-            payload_json: audit_payload.to_string(),
+            payload_json: redacted_json_string(audit_payload),
         },
     )
     .await
@@ -709,7 +715,7 @@ pub async fn start_build_handler(
             actor: VerificationSource::DaemonRecipeRunner.as_str().to_owned(),
             event_type: AuditEventKind::BuildRunStarted,
             item_id: Some(item.id.clone()),
-            payload_json: start_audit.to_string(),
+            payload_json: redacted_json_string(start_audit),
         },
     )
     .await
@@ -1071,7 +1077,7 @@ async fn run_build_background(
                             actor: VerificationSource::DaemonRecipeRunner.as_str().to_owned(),
                             event_type: audit_kind,
                             item_id: Some(item_id.clone()),
-                            payload_json: audit_payload.to_string(),
+                            payload_json: redacted_json_string(audit_payload),
                         },
                     )
                     .await

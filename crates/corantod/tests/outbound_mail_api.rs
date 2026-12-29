@@ -1019,3 +1019,252 @@ exec sleep 5
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn outbound_mail_send_allows_tested_by_only_with_matching_passing_build() {
+    use coranto_build::compute_worktree_fingerprint;
+    use coranto_cli::CliRunner;
+    use coranto_core::{VerificationRunStatus, VerificationSource};
+    use coranto_db::build::insert_verification_run_tx;
+    use coranto_db::VerificationRunRecord;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp_bin = tempfile::tempdir().expect("tmp bin");
+    let calls_log = tmp_bin.path().join("git-send-email.calls");
+    let real_git = String::from_utf8(
+        std::process::Command::new("which")
+            .arg("git")
+            .output()
+            .expect("which git")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_owned();
+    let mock_git = write_mock_script(
+        tmp_bin.path(),
+        "mock-git",
+        &format!(
+            "case \" $* \" in\n  *\" send-email \"*)\n    printf '%s\\n' \"$*\" >> '{}'\n    echo 'OK: sent'\n    exit 0\n    ;;\nesac\nexec '{}' \"$@\"",
+            calls_log.display(),
+            real_git
+        ),
+    );
+    let mock_b4 = write_mock_script(tmp_bin.path(), "mock-b4", "exit 1");
+    let (dir, handle) = start_daemon(mock_git, mock_b4).await;
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(addr, "test-outbound-mail-secret").await;
+
+    // Create a real local git worktree matching `item-ml-1` revision `v1`.
+    let wt_path = dir.path().join("wt").join("repo-ml").join("item-ml-1");
+    fs::create_dir_all(&wt_path).expect("mkdir wt");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "dev@example.org"],
+        vec!["config", "user.name", "Dev"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&wt_path)
+            .output()
+            .expect("git init");
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    fs::write(wt_path.join("trap.c"), "int trap(void) { return 0; }\n").expect("write");
+    for args in [vec!["add", "trap.c"], vec!["commit", "-m", "init"]] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&wt_path)
+            .output()
+            .expect("git commit");
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    let fp = compute_worktree_fingerprint(
+        &CliRunner::new(),
+        Path::new("git"),
+        &wt_path,
+        Duration::from_secs(10),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("fingerprint");
+
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    insert_verification_run_tx(
+        &mut tx,
+        &VerificationRunRecord {
+            id: "run-pass-mail-v1".to_owned(),
+            item_id: "item-ml-1".to_owned(),
+            repo_id: "repo-ml".to_owned(),
+            recipe_id: None,
+            recipe_name: "build".to_owned(),
+            worktree_id: None,
+            worktree_path: wt_path.display().to_string(),
+            revision: "v1".to_owned(),
+            git_head_sha: fp.head_sha,
+            worktree_tree_digest: fp.tree_digest.clone(),
+            post_tree_digest: Some(fp.tree_digest),
+            worktree_mutated_during_run: false,
+            status: VerificationRunStatus::Passed,
+            source: VerificationSource::DaemonRecipeRunner,
+            started_at: 1000,
+            completed_at: Some(1005),
+            summary_text: "passed".to_owned(),
+            failure_attribution: None,
+        },
+    )
+    .await
+    .expect("insert run");
+    tx.commit().await.expect("commit");
+
+    let opts = PreSendValidationOptionsDto {
+        allow_human_signed_off_by: false,
+        allow_human_tested_by: true,
+    };
+    let reply = OutboundPayloadDto::MailingListReply {
+        item_id: "item-ml-1".to_owned(),
+        subject: "Re: [PATCH] riscv: fix trap".to_owned(),
+        in_reply_to: Some("<orig@example.org>".to_owned()),
+        references: Vec::new(),
+        to: vec!["alice@example.org".to_owned()],
+        cc: Vec::new(),
+        body_72col: "Tested locally and looks good.\n".to_owned(),
+        trailers: vec![MailTrailer {
+            key: "Tested-by".to_owned(),
+            value: "Bob <bob@example.org>".to_owned(),
+        }],
+        target_revision: Some("v1".to_owned()),
+    };
+    let series = OutboundPayloadDto::MailingListSeries {
+        item_id: "item-ml-1".to_owned(),
+        cover_letter: Some("Subject: [PATCH 0/1] riscv: trap fix\n\nTested locally.\n".to_owned()),
+        patches: vec![MailingListPatchDto {
+            index: 1,
+            subject: "[PATCH 1/1] riscv: fix trap".to_owned(),
+            body: "Fix trap handling.\n".to_owned(),
+        }],
+        to: vec!["alice@example.org".to_owned()],
+        cc: Vec::new(),
+        trailers: vec![MailTrailer {
+            key: "Tested-by".to_owned(),
+            value: "Bob <bob@example.org>".to_owned(),
+        }],
+        target_revision: Some("v1".to_owned()),
+        total_patches: None,
+        in_reply_to: None,
+        references: Vec::new(),
+    };
+
+    // Approve both reply and series with passing build evidence.
+    let approve_with_opts = |payload: OutboundPayloadDto| {
+        let origin = origin.clone();
+        let cookie = cookie.clone();
+        let csrf = csrf.clone();
+        async move {
+            let dr = send_http(
+                addr,
+                "POST",
+                "/api/v1/outbound/dry-run",
+                &[
+                    ("Origin", &origin),
+                    ("Cookie", &cookie),
+                    ("X-Coranto-Csrf", &csrf),
+                ],
+                Some(
+                    &serde_json::to_string(&PreSendCheckRequest {
+                        payload: payload.clone(),
+                        options: opts,
+                    })
+                    .expect("json"),
+                ),
+            )
+            .await;
+            assert_eq!(dr.status, 200, "{}", dr.body);
+            let parsed: PreSendCheckResponse = serde_json::from_str(&dr.body).expect("parse");
+            assert!(parsed.ok, "errors: {:?}", parsed.errors);
+
+            let app = send_http(
+                addr,
+                "POST",
+                "/api/v1/outbound/approve",
+                &[
+                    ("Origin", &origin),
+                    ("Cookie", &cookie),
+                    ("X-Coranto-Csrf", &csrf),
+                ],
+                Some(
+                    &serde_json::to_string(&IssueApprovalTokenRequest {
+                        payload,
+                        expected_payload_sha256: parsed.payload_sha256,
+                        options: opts,
+                        dry_run_audit_id: Some(parsed.dry_run_audit_id),
+                        ttl_secs: Some(300),
+                        human_confirmed: true,
+                    })
+                    .expect("json"),
+                ),
+            )
+            .await;
+            assert_eq!(app.status, 201, "{}", app.body);
+            serde_json::from_str::<IssueApprovalTokenResponse>(&app.body).expect("parse")
+        }
+    };
+
+    let reply_tok = approve_with_opts(reply.clone()).await;
+    let send_reply = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/send",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&SendOutboundMailRequest {
+                approval_token: reply_tok.approval_token,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: reply,
+                options: opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(send_reply.status, 200, "{}", send_reply.body);
+    let parsed_send: SendOutboundMailResponse =
+        serde_json::from_str(&send_reply.body).expect("parse");
+    assert_eq!(
+        parsed_send.delivery.status,
+        OutboundMailDeliveryStatus::Sent
+    );
+
+    // Approve series, then mutate the worktree before send: send MUST reject!
+    let series_tok = approve_with_opts(series.clone()).await;
+    fs::write(wt_path.join("trap.c"), "int trap(void) { return 99; }\n").expect("mutate");
+    let send_series = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/send",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&SendOutboundMailRequest {
+                approval_token: series_tok.approval_token,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload: series,
+                options: opts,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(send_series.status, 400, "{}", send_series.body);
+    assert!(send_series.body.contains("unverified_tested_by"));
+
+    handle.shutdown().await.expect("shutdown");
+}

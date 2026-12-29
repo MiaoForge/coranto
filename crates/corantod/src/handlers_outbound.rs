@@ -1,15 +1,19 @@
+use std::path::Path;
+
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use coranto_approval::{
     canonical_payload_sha256, pre_send_dry_run, validate_outbound_payload, ApprovalError,
-    IssueTokenInput, DEFAULT_APPROVAL_TTL_SECS,
+    IssueTokenInput, VerifiedBuildEvidence, DEFAULT_APPROVAL_TTL_SECS,
 };
+use coranto_build::compute_worktree_fingerprint;
 use coranto_core::{
-    AuditEventKind, IssueApprovalTokenRequest, IssueApprovalTokenResponse, OutboundPayloadDto,
-    PreSendCheckRequest, PreSendCheckResponse,
+    evaluate_tested_by_eligibility, AuditEventKind, IssueApprovalTokenRequest,
+    IssueApprovalTokenResponse, OutboundPayloadDto, PreSendCheckRequest, PreSendCheckResponse,
 };
 use coranto_db::sha256_hex;
+use coranto_worktree::verify_leaf_worktree_path;
 use serde::Deserialize;
 use sqlx::Row;
 
@@ -188,6 +192,77 @@ async fn verify_dry_run_audit_ref(
     Ok(())
 }
 
+/// Resolves daemon-verified local build/test evidence from SQLite
+/// `verification_runs` matching the exact `(item_id, target_revision)` of
+/// `payload`, re-checking the live worktree digest so post-build edits
+/// immediately revoke `Tested-by:` eligibility.
+pub(crate) async fn resolve_verified_build_evidence(
+    state: &AppState,
+    payload: &OutboundPayloadDto,
+) -> Result<Option<VerifiedBuildEvidence>, HttpError> {
+    let item_id = payload.item_id();
+    let target_revision = match payload {
+        OutboundPayloadDto::MailingListReply {
+            target_revision, ..
+        }
+        | OutboundPayloadDto::MailingListSeries {
+            target_revision, ..
+        } => target_revision.as_deref(),
+        OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
+    };
+    let Some(revision) = target_revision.map(str::trim).filter(|rev| !rev.is_empty()) else {
+        return Ok(None);
+    };
+
+    let candidates = state
+        .db
+        .list_passing_verification_runs_for_item_and_revision(item_id, revision)
+        .await
+        .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
+
+    let mut digest_cache: std::collections::HashMap<String, Option<String>> =
+        std::collections::HashMap::new();
+    for run in candidates {
+        let current_tree_digest = if let Some(cached) = digest_cache.get(&run.worktree_path) {
+            cached.clone()
+        } else {
+            let wt_path = Path::new(&run.worktree_path);
+            let computed = match verify_leaf_worktree_path(state.worktrees.root(), wt_path) {
+                Ok(verified_path) if verified_path.is_dir() => compute_worktree_fingerprint(
+                    &state.cli_runner,
+                    &state.git_bin,
+                    &verified_path,
+                    state.cli_timeout,
+                    state.shutdown.child_token(),
+                )
+                .await
+                .ok()
+                .map(|fp| fp.tree_digest),
+                _ => None,
+            };
+            digest_cache.insert(run.worktree_path.clone(), computed.clone());
+            computed
+        };
+
+        let (eligible, _reason) = evaluate_tested_by_eligibility(
+            run.source,
+            run.status,
+            run.worktree_mutated_during_run,
+            &run.worktree_tree_digest,
+            current_tree_digest.as_deref(),
+        );
+        if eligible {
+            return Ok(Some(VerifiedBuildEvidence {
+                item_id: run.item_id,
+                revision: run.revision,
+                record_id: run.id,
+            }));
+        }
+    }
+
+    Ok(None)
+}
+
 /// `POST /api/v1/outbound/dry-run`
 ///
 /// Validates an outbound payload against protocol and community guardrail rules
@@ -200,14 +275,12 @@ pub async fn outbound_dry_run_handler(
     require_mutation_auth(&state, &headers)?;
     let item_id = require_matching_item(&state, &req.payload).await?;
 
-    // M2.5b has no local build/test verification records yet (wired in M2.1b), so
-    // daemon-verified evidence is always `None` and `Tested-by:` stays blocked
-    // even when a client sends `allow_human_tested_by: true`.
+    let verified_build_evidence = resolve_verified_build_evidence(&state, &req.payload).await?;
     let dry_run = pre_send_dry_run(
         &state.db,
         &req.payload,
         req.options,
-        None,
+        verified_build_evidence.as_ref(),
         Some(&item_id),
         "human",
         now_i64(),
@@ -255,9 +328,9 @@ pub async fn outbound_approve_handler(
         ));
     }
 
-    // M2.5b has no local build/test verification records yet (wired in M2.1b);
-    // never let client `allow_human_tested_by: true` bypass evidence verification.
-    let report = validate_outbound_payload(&req.payload, req.options, None);
+    let verified_build_evidence = resolve_verified_build_evidence(&state, &req.payload).await?;
+    let report =
+        validate_outbound_payload(&req.payload, req.options, verified_build_evidence.as_ref());
     if !report.ok {
         return Err(HttpError::bad_request(
             "pre_send_validation_failed",

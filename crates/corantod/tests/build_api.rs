@@ -1352,3 +1352,93 @@ async fn startup_reconciles_interrupted_running_builds_preserving_logs_and_allow
 
     handle2.shutdown().await.expect("shutdown 2");
 }
+
+#[tokio::test]
+async fn build_recipe_and_run_audit_logs_redact_inline_secrets() {
+    let dir = new_var_tmp_dir();
+    let (_repo_path, _sha) = init_pr_repo(dir.path());
+    let db_path = dir.path().join("coranto.db");
+    let wt_root = dir.path().join("wt");
+    fs::create_dir_all(&wt_root).expect("wt root");
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        bootstrap_secret: Some("test-build-redact-secret".to_owned()),
+        db_path: Some(db_path),
+        worktree_root: Some(wt_root),
+        static_dir: dir.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-redact".to_owned(),
+            slug: "org/redact".to_owned(),
+            display_name: "Redact".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo");
+    tx.commit().await.expect("commit");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+    let body = serde_json::to_string(&CreateBuildRecipeRequest {
+        name: "build ghp_recSecret111 https://u:recPw222@host/r X-Coranto-Csrf: recCsrf333"
+            .to_owned(),
+        kind: BuildRecipeKind::Build,
+        steps: vec![BuildRecipeStepDto {
+            id: "s1".to_owned(),
+            name: "step".to_owned(),
+            program: "true".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+            timeout_secs: 10,
+            continue_on_error: false,
+        }],
+        enabled: true,
+    })
+    .expect("json");
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/repos/repo-redact/recipes",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&body),
+    )
+    .await;
+    assert_eq!(resp.status, 201, "{}", resp.body);
+
+    let logs = handle.db().list_audit_logs().await.expect("logs");
+    let build_logs: Vec<_> = logs
+        .iter()
+        .filter(|l| l.event_type == coranto_core::AuditEventKind::BuildRecipeChanged.as_str())
+        .collect();
+    assert_eq!(build_logs.len(), 1);
+    for secret in ["recSecret111", "recPw222", "recCsrf333"] {
+        assert!(
+            !build_logs[0].payload_json.contains(secret),
+            "secret `{secret}` leaked in build audit_log: {}",
+            build_logs[0].payload_json
+        );
+    }
+    assert_eq!(
+        build_logs[0].payload_sha256,
+        coranto_db::sha256_hex(&build_logs[0].payload_json)
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}

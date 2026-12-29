@@ -7,14 +7,14 @@ use coranto_approval::{pre_send_dry_run, ApprovalError};
 use coranto_core::{
     DeleteReplyDraftResponse, DraftDryRunRequest, DraftDryRunResponse, DraftInlineCommentDto,
     GetReplyDraftResponse, GithubInlineCommentDto, GithubReviewDecision, MailTrailer,
-    OutboundPayloadDto, PreSendValidationOptionsDto, ProtocolKind, ReplyDraftDto,
-    SaveReplyDraftRequest, SaveReplyDraftResponse,
+    OutboundPayloadDto, ProtocolKind, ReplyDraftDto, SaveReplyDraftRequest, SaveReplyDraftResponse,
 };
 use coranto_db::models::{DraftKind, DraftRecord, ItemRecord, MailMessageRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
+use crate::handlers_outbound::resolve_verified_build_evidence;
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -866,18 +866,12 @@ pub async fn dry_run_reply_draft_handler(
         }
     };
 
-    // Gate 2: M1.7 strictly locks both restricted-trailer overrides to `false`
-    // and supplies no daemon-verified build evidence regardless of client input.
-    let _client_options = req.options;
-    let locked_options = PreSendValidationOptionsDto {
-        allow_human_signed_off_by: false,
-        allow_human_tested_by: false,
-    };
+    let verified_build_evidence = resolve_verified_build_evidence(&state, &payload).await?;
     let dry_run = pre_send_dry_run(
         &state.db,
         &payload,
-        locked_options,
-        None,
+        req.options,
+        verified_build_evidence.as_ref(),
         Some(&item.id),
         "human",
         now_i64(),
