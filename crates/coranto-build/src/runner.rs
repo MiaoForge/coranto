@@ -328,12 +328,55 @@ pub async fn execute_recipe_steps<F>(
 where
     F: Fn(BuildExecutionEvent) + Send + Sync + 'static,
 {
+    execute_recipe_steps_with_input(
+        runner,
+        leases,
+        params,
+        cancel,
+        &ExecutionInputs::default(),
+        on_event,
+    )
+    .await
+}
+
+/// A daemon-owned snapshot shares the item lease and cancellation but
+/// cannot write the checked-out sources or the published compiler cache.
+#[derive(Clone)]
+pub struct BuildWorkspace {
+    pub source: PathBuf,
+    pub output: PathBuf,
+    pub seed: Option<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub struct ExecutionInputs {
+    pub stdin: Option<String>,
+    pub workspace: Option<BuildWorkspace>,
+}
+
+/// Optional stdin is scoped to a single verification command.
+pub async fn execute_recipe_steps_with_input<F>(
+    runner: &CliRunner,
+    leases: &ActiveWorktreeLeases,
+    params: &RunRecipeParams,
+    cancel: CancellationToken,
+    input: &ExecutionInputs,
+    on_event: F,
+) -> Result<BuildExecutionOutcome, BuildError>
+where
+    F: Fn(BuildExecutionEvent) + Send + Sync + 'static,
+{
+    if input.stdin.is_some() && params.steps.len() != 1 {
+        return Err(BuildError::InvalidRecipe(
+            "stdin requires exactly one step".into(),
+        ));
+    }
     validate_recipe_steps(&params.steps)?;
 
     // Acquire an active lease for the entire run so concurrent worktree deletion
     // fails with `409 Conflict` while a build is executing.
     let _lease = leases.acquire(&params.worktree_id, &params.worktree_path)?;
-    execute_recipe_steps_inner(runner, params, cancel, on_event).await
+    execute_recipe_steps_inner(runner, params, cancel, input, on_event).await
 }
 
 /// Variant of [`execute_recipe_steps`] for callers (such as author iteration)
@@ -355,13 +398,21 @@ where
         ));
     }
     validate_recipe_steps(&params.steps)?;
-    execute_recipe_steps_inner(runner, params, cancel, on_event).await
+    execute_recipe_steps_inner(
+        runner,
+        params,
+        cancel,
+        &ExecutionInputs::default(),
+        on_event,
+    )
+    .await
 }
 
 async fn execute_recipe_steps_inner<F>(
     runner: &CliRunner,
     params: &RunRecipeParams,
     cancel: CancellationToken,
+    input: &ExecutionInputs,
     on_event: F,
 ) -> Result<BuildExecutionOutcome, BuildError>
 where
@@ -433,15 +484,22 @@ where
             started_at,
         });
 
-        let inner_spec = build_step_spec(&params.worktree_path, step);
+        let source = input
+            .workspace
+            .as_ref()
+            .map_or(&params.worktree_path, |w| &w.source);
+        let mut inner_spec = build_step_spec(source, step);
+        inner_spec.stdin = input.stdin.as_ref().map(|s| s.as_bytes().to_vec());
         // Wrap EVERY recipe step with `coranto-sandbox` (fail-closed: never fall
         // back to unsandboxed execution when Linux write confinement is unavailable).
-        let mut spec = SandboxSpec::new(
-            params.sandbox.clone(),
-            &params.wt_root,
-            &params.worktree_path,
-        );
-        if let Some(ref probe) = sandbox_probe {
+        let mut spec = SandboxSpec::new(params.sandbox.clone(), &params.wt_root, source);
+        if let Some(w) = &input.workspace {
+            inner_spec.env_clear = true;
+            spec = spec.isolated_build_layout().temp_dir(&w.output);
+            if let Some(seed) = &w.seed {
+                spec = spec.ro_bind(seed);
+            }
+        } else if let Some(ref probe) = sandbox_probe {
             spec = spec.with_probe(probe.clone());
         }
         let prepared = match spec.wrap_cli_spec(&inner_spec) {
@@ -736,7 +794,7 @@ where
     })
 }
 
-fn build_step_spec(worktree_path: &Path, step: &BuildRecipeStepDto) -> CliSpec {
+pub fn build_step_spec(worktree_path: &Path, step: &BuildRecipeStepDto) -> CliSpec {
     let mut spec = strip_credentials(
         CliSpec::new(&step.program)
             .args(&step.args)

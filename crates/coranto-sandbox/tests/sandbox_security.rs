@@ -1515,3 +1515,47 @@ async fn landlock_unshare_net_isolates_or_fails_closed() {
         .expect("run dup unshare-net");
     assert!(!dup_net.success());
 }
+
+#[tokio::test]
+async fn isolated_build_layout_preserves_read_only_sources_and_seed() {
+    let fx = TestFixture::new();
+    let config = fx.base_config(BackendPreference::BwrapOnly);
+    if probe_sandbox(&config).backend.is_none() {
+        return;
+    }
+    let seed = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let sandbox =
+        || SandboxSpec::new(config.clone(), &fx.wt_root, &fx.worktree).isolated_build_layout();
+    assert!(sandbox()
+        .temp_dir(&fx.worktree)
+        .prepare("true", [""])
+        .is_err());
+    let prepared = sandbox()
+        .temp_dir(out.path())
+        .ro_bind(seed.path())
+        .prepare(
+            "/bin/sh",
+            [
+                "-ec",
+                r#"
+        test "$PWD" = /tmp/coranto-src
+        test "$TMPDIR" = /tmp/coranto-out
+        test "$TMP" = "$TMPDIR" && test "$TEMP" = "$TMPDIR"
+        if touch ./unexpected || touch "$1/unexpected"; then exit 1; fi
+        echo ok > /tmp/coranto-out/result
+    "#,
+                "test",
+                seed.path().to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+    CliRunner::new()
+        .run_checked(&prepared.cli_spec)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(out.path().join("result")).unwrap(),
+        "ok\n"
+    );
+}
