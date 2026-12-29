@@ -682,18 +682,16 @@ impl SyncManager {
                         return Err("sync cancelled due to daemon shutdown".to_owned());
                     }
                     // Skip unchanged PRs whose complete snapshot (including diff
-                    // for the current `head_sha`) is already persisted locally.
+                    // for the current `head_sha`) was synced recently and has no
+                    // pending CI checks. Non-terminal CI runs and expired cache
+                    // entries always re-fetch so commit check updates (which do
+                    // not bump PR `updatedAt`) are never frozen indefinitely.
                     // Tracked open PRs absent from search results are still
                     // fetched so closed/merged/unlabeled PRs reconcile cleanly.
                     if let (Some(remote), Some(cached)) =
                         (discovered_map.get(&pr_number), cached_by_pr.get(&pr_number))
                     {
-                        let remote_status = pr_summary_status(remote);
-                        if cached.has_current_diff
-                            && remote.updated_at > 0
-                            && cached.updated_at >= remote.updated_at
-                            && cached.status.eq_ignore_ascii_case(&remote_status)
-                        {
+                        if can_skip_unchanged_pr(remote, cached, synced_at) {
                             continue;
                         }
                     }
@@ -801,6 +799,30 @@ impl SyncManager {
 
         Ok(())
     }
+}
+
+/// Maximum age (seconds) for skipping an unchanged GitHub PR snapshot on
+/// incremental sync. Bounds check-run staleness because commit check runs can
+/// change without bumping the PR's `updatedAt` timestamp.
+const PR_SKIP_CACHE_TTL_SECS: i64 = 300;
+
+fn can_skip_unchanged_pr(
+    remote: &PullRequestSummary,
+    cached: &CachedPrSyncState,
+    synced_at: i64,
+) -> bool {
+    let remote_status = pr_summary_status(remote);
+    let Some(last_synced_at) = cached.last_synced_at else {
+        return false;
+    };
+    let within_ttl = synced_at >= last_synced_at
+        && synced_at.saturating_sub(last_synced_at) < PR_SKIP_CACHE_TTL_SECS;
+    cached.has_current_diff
+        && !cached.has_pending_checks
+        && within_ttl
+        && remote.updated_at > 0
+        && cached.updated_at >= remote.updated_at
+        && cached.status.eq_ignore_ascii_case(&remote_status)
 }
 
 fn pr_summary_status(summary: &PullRequestSummary) -> String {

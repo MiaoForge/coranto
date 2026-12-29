@@ -94,6 +94,10 @@ pub struct CachedPrSyncState {
     pub status: String,
     pub updated_at: i64,
     pub has_current_diff: bool,
+    /// Local daemon unix timestamp (`pr_diffs.updated_at`) of the last full PR snapshot sync.
+    pub last_synced_at: Option<i64>,
+    /// True when cached CI checks are still non-terminal (`queued`/`in_progress`/`pending`).
+    pub has_pending_checks: bool,
 }
 
 /// Returns cached sync state for all PRs stored under `repo_id` so incremental
@@ -108,12 +112,20 @@ pub async fn list_cached_pr_sync_states_for_repo(
           pr.pr_number,
           i.status,
           pr.updated_at,
-          EXISTS (
-            SELECT 1 FROM pr_diffs d
+          (
+            SELECT MAX(d.updated_at) FROM pr_diffs d
             WHERE d.item_id = pr.item_id
               AND d.head_sha = pr.head_sha
               AND LENGTH(pr.head_sha) > 0
-          ) AS has_current_diff
+          ) AS diff_synced_at,
+          (
+            LOWER(COALESCE(pr.ci_summary, '')) LIKE 'pending%'
+            OR EXISTS (
+              SELECT 1 FROM pr_checks c
+              WHERE c.item_id = pr.item_id
+                AND LOWER(c.status) != 'completed'
+            )
+          ) AS has_pending_checks
         FROM pr_records pr
         JOIN items i ON i.id = pr.item_id
         WHERE i.repo_id = ?1
@@ -130,12 +142,15 @@ pub async fn list_cached_pr_sync_states_for_repo(
         let Ok(pr_number) = u64::try_from(num) else {
             continue;
         };
-        let has_diff_i64: i64 = row.try_get("has_current_diff")?;
+        let last_synced_at: Option<i64> = row.try_get("diff_synced_at")?;
+        let has_pending_i64: i64 = row.try_get("has_pending_checks")?;
         out.push(CachedPrSyncState {
             pr_number,
             status: row.try_get("status")?,
             updated_at: row.try_get("updated_at")?,
-            has_current_diff: has_diff_i64 != 0,
+            has_current_diff: last_synced_at.is_some(),
+            last_synced_at,
+            has_pending_checks: has_pending_i64 != 0,
         });
     }
     Ok(out)

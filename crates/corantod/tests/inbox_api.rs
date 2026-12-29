@@ -3720,3 +3720,209 @@ esac
     db.close().await;
     runner.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn github_sync_refreshes_pending_checks_and_expired_cache_even_with_unchanged_updated_at() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fetch_log = dir.path().join("fetches.log");
+    let check_state_file = dir.path().join("check_state.txt");
+    std::fs::write(&check_state_file, "pending").expect("initial check state");
+
+    let mock_gh = dir.path().join("mock-gh-ci");
+    let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  echo '[{"number":10,"title":"PR 10","state":"OPEN","isDraft":false,"author":{"login":"a"},"updatedAt":"2026-12-28T01:00:00Z"}]'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
+  echo "diff --git a/f.rs b/f.rs"
+  exit 0
+fi
+case "$*" in
+  *CorantoPrSnapshot*)
+    echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b10","headRefOid":"s10"}}}}'
+    exit 0
+    ;;
+  *number=10*)
+    echo '10' >> '__LOG__'
+    STATE="$(cat '__STATE__')"
+    if [ "$STATE" = "pending" ]; then
+      CHECKS='{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"CR_1","name":"ci","status":"IN_PROGRESS","conclusion":null,"detailsUrl":null,"startedAt":"2026-12-28T01:00:00Z","completedAt":null}]}}}}]}'
+    elif [ "$STATE" = "failed" ]; then
+      CHECKS='{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"CR_1","name":"ci","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":null,"startedAt":"2026-12-28T01:00:00Z","completedAt":"2026-12-28T01:02:00Z"}]}}}}]}'
+    else
+      CHECKS='{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"CR_1","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":null,"startedAt":"2026-12-28T01:00:00Z","completedAt":"2026-12-28T01:05:00Z"}]}}}}]}'
+    fi
+    echo "{\"data\":{\"repository\":{\"pullRequest\":{\"number\":10,\"title\":\"PR 10\",\"body\":\"ok\",\"state\":\"OPEN\",\"isDraft\":false,\"baseRefName\":\"main\",\"baseRefOid\":\"b10\",\"headRefName\":\"h10\",\"headRefOid\":\"s10\",\"mergeable\":\"MERGEABLE\",\"createdAt\":\"2026-12-28T01:00:00Z\",\"updatedAt\":\"2026-12-28T01:00:00Z\",\"author\":{\"login\":\"a\",\"name\":\"A\"},\"commits\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"reviews\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"comments\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[]},\"statusCheckRollup\":${CHECKS}}}}}"
+    exit 0
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+"#
+    .replace("__LOG__", &fetch_log.display().to_string())
+    .replace("__STATE__", &check_state_file.display().to_string());
+    write_exec_script(&mock_gh, &script);
+
+    let db = coranto_db::Database::open(&dir.path().join("ci-skip.db"))
+        .await
+        .expect("open db");
+    let mut tx = db.begin().await.expect("begin");
+    let repo = coranto_db::RepositoryRecord {
+        id: "r-ci".to_owned(),
+        slug: "example/ci".to_owned(),
+        display_name: "CI".to_owned(),
+        protocol: ProtocolKind::GithubPr,
+        local_git_path: None,
+        pinned_slot: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    let sub = coranto_db::SubscriptionRecord {
+        id: "s-ci".to_owned(),
+        repo_id: "r-ci".to_owned(),
+        kind: "github_pr_query".to_owned(),
+        query: "is:open".to_owned(),
+        enabled: true,
+        last_synced_at: None,
+        created_at: 100,
+        updated_at: 100,
+    };
+    coranto_db::store::upsert_repository_tx(&mut tx, &repo)
+        .await
+        .expect("repo");
+    coranto_db::store::upsert_subscription_tx(&mut tx, &sub)
+        .await
+        .expect("sub");
+    tx.commit().await.expect("commit");
+
+    let runner = coranto_cli::CliRunner::new();
+    let events = corantod::EventBus::new();
+    let sync = corantod::SyncManager::new(corantod::SyncCliPaths {
+        lei_bin: std::path::PathBuf::from("lei"),
+        b4_bin: std::path::PathBuf::from("b4"),
+        gh_bin: mock_gh,
+        timeout: Duration::from_secs(10),
+        github_logins: Vec::new(),
+        mail_addresses: Vec::new(),
+    });
+
+    // Run 1: PR #10 has an IN_PROGRESS check.
+    let res1 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 1");
+    assert_eq!(res1.status, SyncStatus::Succeeded);
+    assert_eq!(res1.items_touched, 1);
+
+    // Run 2: Check flips to FAILURE while PR updatedAt stays identical.
+    // Because cached check was pending, sync MUST NOT skip PR #10.
+    std::fs::write(&check_state_file, "failed").expect("failed state");
+    std::fs::write(&fetch_log, "").expect("reset log");
+    let res2 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 2");
+    assert_eq!(res2.status, SyncStatus::Succeeded);
+    assert_eq!(res2.items_touched, 1, "pending CI check must force refresh");
+    let item_id: String = sqlx::query_scalar("SELECT item_id FROM pr_records WHERE pr_number = 10")
+        .fetch_one(db.pool())
+        .await
+        .expect("item_id");
+    let pr_after_2 = db
+        .get_pr_record(&item_id)
+        .await
+        .expect("get pr")
+        .expect("pr present");
+    assert!(
+        pr_after_2
+            .ci_summary
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("failed"),
+        "expected updated failed ci_summary, got {:?}",
+        pr_after_2.ci_summary
+    );
+
+    // Run 3: Check is now terminal (COMPLETED/FAILURE) and recently synced.
+    // Immediate re-sync skips PR #10.
+    std::fs::write(&fetch_log, "").expect("reset log");
+    let res3 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 3");
+    assert_eq!(res3.status, SyncStatus::Succeeded);
+    assert_eq!(res3.items_touched, 0, "terminal recent PR should skip");
+    assert!(
+        std::fs::read_to_string(&fetch_log)
+            .expect("log3")
+            .trim()
+            .is_empty(),
+        "skipped PR must not invoke fetch_pull_request"
+    );
+
+    // Run 4: Age the cached pr_diffs.updated_at beyond the skip TTL and flip
+    // the remote check to SUCCESS (simulating a re-run without bumping updatedAt).
+    sqlx::query("UPDATE pr_diffs SET updated_at = updated_at - 600 WHERE item_id = ?1")
+        .bind(&item_id)
+        .execute(db.pool())
+        .await
+        .expect("backdate diff sync time");
+    std::fs::write(&check_state_file, "passed").expect("passed state");
+    let res4 = sync
+        .sync_subscription(
+            &db,
+            &runner,
+            &events,
+            tokio_util::sync::CancellationToken::new(),
+            &repo,
+            &sub,
+        )
+        .await
+        .expect("run 4");
+    assert_eq!(res4.status, SyncStatus::Succeeded);
+    assert_eq!(
+        res4.items_touched, 1,
+        "expired cache TTL must force refresh"
+    );
+    let pr_after_4 = db
+        .get_pr_record(&item_id)
+        .await
+        .expect("get pr")
+        .expect("pr present");
+    assert!(
+        pr_after_4
+            .ci_summary
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("passed"),
+        "expected updated passed ci_summary after TTL expiry, got {:?}",
+        pr_after_4.ci_summary
+    );
+
+    db.close().await;
+    runner.shutdown().await;
+}
