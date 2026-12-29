@@ -522,8 +522,8 @@ export function SettingsPage({
           })}
         </nav>
 
-        <div className="flex-1 overflow-y-auto p-6 lg:p-8 bg-white">
-          <div className="max-w-[780px] space-y-6">
+        <div className="flex-1 overflow-y-auto px-6 py-6 lg:px-10 lg:py-8 bg-white">
+          <div className="w-full max-w-[1160px] 2xl:max-w-[1320px] mx-auto space-y-6">
             <div className="pb-4 hairline-b">
               <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
                 {activeNav.label}
