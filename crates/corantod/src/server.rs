@@ -559,6 +559,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
                 log_dir,
                 log_level: config.log_level,
                 log_format: config.log_format,
+                max_retention_secs: config.log_retention_secs,
                 ..LogHubConfig::default()
             })?
         }
@@ -928,18 +929,8 @@ async fn http_request_log_middleware(req: Request, next: middleware::Next) -> Re
             latency_ms,
             "http request rejected"
         );
-    } else if path == "/api/v1/health" {
-        tracing::debug!(
-            component = "http",
-            request_id = %request_id,
-            method = %method,
-            path = %path,
-            status,
-            latency_ms,
-            "http request completed"
-        );
     } else {
-        tracing::info!(
+        tracing::debug!(
             component = "http",
             request_id = %request_id,
             method = %method,

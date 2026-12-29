@@ -7,7 +7,7 @@ use coranto_core::{
     FrontendLogEventResponse, LogEntryDto, LogFormat, LogLevel, LogListResponse, SessionInfo,
     API_VERSION,
 };
-use corantod::{start_server, DaemonConfig, LogHub, LogHubConfig};
+use corantod::{start_server, unix_ms_now, DaemonConfig, LogHub, LogHubConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -123,6 +123,7 @@ fn log_hub_creates_private_permissions_rotates_and_seeds_on_reload() {
         max_file_bytes: 320,
         max_rotated_files: 2,
         max_memory_entries: 10,
+        ..LogHubConfig::default()
     })
     .expect("open log hub");
 
@@ -147,9 +148,10 @@ fn log_hub_creates_private_permissions_rotates_and_seeds_on_reload() {
         assert_eq!(file_mode, 0o600, "active log file must be mode 0600");
     }
 
+    let base_ts = unix_ms_now();
     for idx in 0..10 {
         hub.record(LogEntryDto {
-            timestamp_unix_ms: 1_700_000_000_000 + idx,
+            timestamp_unix_ms: base_ts + idx,
             level: LogLevel::Info,
             source: "corantod".to_owned(),
             component: "rotation".to_owned(),
@@ -193,6 +195,7 @@ fn log_hub_creates_private_permissions_rotates_and_seeds_on_reload() {
         max_file_bytes: 5 * 1024 * 1024,
         max_rotated_files: 5,
         max_memory_entries: 10,
+        ..LogHubConfig::default()
     })
     .expect("reopen log hub");
     let after = reloaded.query(None, None, None, Some(5));
@@ -497,4 +500,83 @@ async fn logs_api_enforces_auth_bounds_filtering_redaction_export_and_persistenc
     );
     assert_eq!(matched.entries.len(), 1);
     assert_eq!(matched.entries[0].source, "frontend");
+}
+
+#[test]
+fn log_hub_prunes_expired_entries_and_rotated_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let log_dir = dir.path().join("logs");
+    let now_ms = unix_ms_now();
+    let old_ts = now_ms.saturating_sub(10 * 24 * 60 * 60 * 1000);
+    let recent_ts = now_ms.saturating_sub(60 * 1000);
+
+    // Pre-populate an active log file with one expired entry and one recent entry.
+    fs::create_dir_all(&log_dir).expect("mkdir logs");
+    let old_entry = LogEntryDto {
+        timestamp_unix_ms: old_ts,
+        level: LogLevel::Info,
+        source: "corantod".to_owned(),
+        component: "lifecycle".to_owned(),
+        message: "old startup event".to_owned(),
+        fields: None,
+    };
+    let recent_entry = LogEntryDto {
+        timestamp_unix_ms: recent_ts,
+        level: LogLevel::Info,
+        source: "corantod".to_owned(),
+        component: "lifecycle".to_owned(),
+        message: "recent startup event".to_owned(),
+        fields: None,
+    };
+    let seeded_content = format!(
+        "{}\n{}\n",
+        serde_json::to_string(&old_entry).expect("serialize old"),
+        serde_json::to_string(&recent_entry).expect("serialize recent"),
+    );
+    fs::write(log_dir.join("corantod.jsonl"), seeded_content).expect("write active log");
+
+    // Open with a 1-day retention window: only the recent entry should be seeded.
+    let hub = LogHub::open(LogHubConfig {
+        log_dir: Some(log_dir.clone()),
+        max_retention_secs: Some(24 * 60 * 60),
+        ..LogHubConfig::default()
+    })
+    .expect("open log hub");
+
+    let list = hub.query(None, None, None, Some(20));
+    assert_eq!(list.entries.len(), 1);
+    assert_eq!(list.entries[0].message, "recent startup event");
+
+    // Advance the clock past the retention window and confirm in-memory pruning.
+    hub.prune_expired_at(now_ms + 2 * 24 * 60 * 60 * 1000);
+    let after_expiry = hub.query(None, None, None, Some(20));
+    assert!(
+        after_expiry.entries.is_empty(),
+        "expected expired entries to be pruned"
+    );
+
+    // Confirm rotated files older than the retention window are pruned on open.
+    drop(hub);
+    let rotated = log_dir.join("corantod.jsonl.1");
+    fs::write(&rotated, "{}\n").expect("write rotated file");
+    let expired_time = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(48 * 60 * 60))
+        .expect("subtract 48h");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&rotated)
+        .expect("open rotated for set_modified")
+        .set_modified(expired_time)
+        .expect("set rotated mtime");
+    let hub_reopened = LogHub::open(LogHubConfig {
+        log_dir: Some(log_dir),
+        max_retention_secs: Some(24 * 60 * 60),
+        ..LogHubConfig::default()
+    })
+    .expect("reopen with 1-day retention");
+    assert!(
+        !rotated.exists(),
+        "expected expired rotated log file to be pruned on open"
+    );
+    drop(hub_reopened);
 }
