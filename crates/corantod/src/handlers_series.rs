@@ -5,11 +5,11 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{
-    AuditEventKind, CoverLetterDraftDto, MailTrailer, ProtocolKind, SaveCoverLetterRequest,
-    SaveCoverLetterResponse, SeriesChangelogEntryDto, SeriesCheckpatchRequest,
-    SeriesCheckpatchResponse, SeriesMaintainersRequest, SeriesMaintainersResponse,
-    SeriesPreflightRequest, SeriesPreflightResponse, SeriesPrepResponse, SeriesReorderRequest,
-    SeriesReorderResponse, WorktreeStatus,
+    strip_patch_subject_prefix, AuditEventKind, CoverLetterDraftDto, MailTrailer, ProtocolKind,
+    SaveCoverLetterRequest, SaveCoverLetterResponse, SeriesChangelogEntryDto,
+    SeriesCheckpatchRequest, SeriesCheckpatchResponse, SeriesMaintainersRequest,
+    SeriesMaintainersResponse, SeriesPreflightRequest, SeriesPreflightResponse, SeriesPrepResponse,
+    SeriesReorderRequest, SeriesReorderResponse, WorktreeStatus,
 };
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::{DbError, DraftKind, DraftRecord, ItemRecord, NewAuditLogEntry, WorktreeRecord};
@@ -153,8 +153,14 @@ async fn load_cover_letter_draft(
         .map_err(map_db_err)?
         .filter(|d| d.draft_kind == DraftKind::CoverLetter)
     else {
+        let stripped = strip_patch_subject_prefix(&item.title);
+        let base_subject = if stripped.is_empty() {
+            item.title.clone()
+        } else {
+            stripped
+        };
         return Ok(CoverLetterDraftDto {
-            subject: item.title.clone(),
+            subject: base_subject,
             version: 1,
             ..CoverLetterDraftDto::default()
         });
@@ -165,7 +171,14 @@ async fn load_cover_letter_draft(
     let trailers: Vec<MailTrailer> = serde_json::from_str(&row.trailers_json).unwrap_or_default();
 
     Ok(CoverLetterDraftDto {
-        subject: row.subject.unwrap_or_else(|| item.title.clone()),
+        subject: row.subject.unwrap_or_else(|| {
+            let stripped = strip_patch_subject_prefix(&item.title);
+            if stripped.is_empty() {
+                item.title.clone()
+            } else {
+                stripped
+            }
+        }),
         version: meta.version.max(1),
         body_72col: row.body_text,
         changelog: meta.changelog,

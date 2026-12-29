@@ -55,17 +55,48 @@ pub async fn run_checkpatch(
             &spec,
             std::slice::from_ref(patch_path),
         )?;
-        // checkpatch.pl returns exit code 1 when style issues are found; only
-        // treat signal termination or execution errors as failures.
+        // checkpatch.pl returns exit code 0 (clean) or 1 (style diagnostics found).
+        // Treat signals, any other exit code (e.g. 2/127/255), or exit code 1 with
+        // zero parsed diagnostics as tool/sandbox execution failures.
         let output = runner.run(&prepared.cli_spec).await?;
         if output.signal.is_some() {
+            let excerpt = format_failure_excerpt(&output.stderr, &output.stdout);
+            let detail = if excerpt.is_empty() {
+                format!("terminated by signal {:?}", output.signal)
+            } else {
+                format!("terminated by signal {:?}: {excerpt}", output.signal)
+            };
             return Err(SeriesError::ToolFailed {
                 tool: "checkpatch.pl".to_owned(),
-                message: format!("terminated by signal {:?}", output.signal),
+                message: detail,
+            });
+        }
+        if !matches!(output.exit_code, Some(0) | Some(1)) {
+            let excerpt = format_failure_excerpt(&output.stderr, &output.stdout);
+            let detail = if excerpt.is_empty() {
+                format!("exited with code {:?}", output.exit_code)
+            } else {
+                format!("exited with code {:?}: {excerpt}", output.exit_code)
+            };
+            return Err(SeriesError::ToolFailed {
+                tool: "checkpatch.pl".to_owned(),
+                message: detail,
             });
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         let parsed = parse_checkpatch_output(patch_index, &stdout)?;
+        if output.exit_code != Some(0) && parsed.is_empty() {
+            let excerpt = format_failure_excerpt(&output.stderr, &output.stdout);
+            let detail = if excerpt.is_empty() {
+                "exited with code 1 and produced no diagnostics".to_owned()
+            } else {
+                format!("exited with code 1 and produced no diagnostics: {excerpt}")
+            };
+            return Err(SeriesError::ToolFailed {
+                tool: "checkpatch.pl".to_owned(),
+                message: detail,
+            });
+        }
         for diag in parsed {
             match diag.severity {
                 CheckpatchSeverity::Error => error_count = error_count.saturating_add(1),
@@ -179,6 +210,28 @@ fn parse_file_location_line(line: &str) -> Option<(String, u32)> {
         return None;
     }
     Some((file_clean.to_owned(), line_no))
+}
+
+fn format_failure_excerpt(stderr: &[u8], stdout: &[u8]) -> String {
+    const MAX_EXCERPT_CHARS: usize = 512;
+    let raw = if !stderr.iter().all(u8::is_ascii_whitespace) {
+        stderr
+    } else {
+        stdout
+    };
+    let text = String::from_utf8_lossy(raw);
+    let cleaned: String = text
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= MAX_EXCERPT_CHARS {
+        trimmed.to_owned()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_EXCERPT_CHARS - 3).collect();
+        out.push_str("...");
+        out
+    }
 }
 
 fn parse_terse_prefix(line: &str) -> Option<(Option<u32>, &str)> {

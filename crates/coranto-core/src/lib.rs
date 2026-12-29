@@ -73,15 +73,15 @@ pub use mcp::{
 };
 pub use outbound::{
     has_header_control_chars, is_valid_commit_sha_40, split_optional_cover_subject,
-    FakeSendRequest, FakeSendResponse, GithubDiffSide, GithubHeadFreshnessDto,
-    GithubInlineCommentDto, GithubReviewDecision, GithubReviewSubmissionDto,
-    GithubReviewSubmissionStatus, IssueApprovalTokenRequest, IssueApprovalTokenResponse,
-    MailingListPatchDto, OutboundActionKind, OutboundMailDeliveryDto, OutboundMailDeliveryStatus,
-    OutboundMailMessageRecordDto, OutboundMailMessageStatus, OutboundMailTransport,
-    OutboundPayloadDto, PreSendCheckRequest, PreSendCheckResponse, PreSendIssueDto,
-    PreSendIssueSeverity, PreSendValidationOptionsDto, SendOutboundMailRequest,
-    SendOutboundMailResponse, SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse,
-    COMMIT_SHA_HEX_LEN,
+    strip_patch_subject_prefix, FakeSendRequest, FakeSendResponse, GithubDiffSide,
+    GithubHeadFreshnessDto, GithubInlineCommentDto, GithubReviewDecision,
+    GithubReviewSubmissionDto, GithubReviewSubmissionStatus, IssueApprovalTokenRequest,
+    IssueApprovalTokenResponse, MailingListPatchDto, OutboundActionKind, OutboundMailDeliveryDto,
+    OutboundMailDeliveryStatus, OutboundMailMessageRecordDto, OutboundMailMessageStatus,
+    OutboundMailTransport, OutboundPayloadDto, PreSendCheckRequest, PreSendCheckResponse,
+    PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto, ResumeOutboundMailRequest,
+    SendOutboundMailRequest, SendOutboundMailResponse, SubmitGithubPrReviewRequest,
+    SubmitGithubPrReviewResponse, COMMIT_SHA_HEX_LEN,
 };
 pub use reply::{
     DeleteReplyDraftResponse, DraftDryRunRequest, DraftDryRunResponse, DraftInlineCommentDto,

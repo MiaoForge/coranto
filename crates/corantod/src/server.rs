@@ -73,7 +73,8 @@ use crate::handlers_outbound_github::{
     list_github_review_submissions_handler, submit_github_pr_review_handler,
 };
 use crate::handlers_outbound_mail::{
-    list_item_outbound_mail_deliveries_handler, send_outbound_mail_handler,
+    list_item_outbound_mail_deliveries_handler, resume_outbound_mail_handler,
+    send_outbound_mail_handler,
 };
 use crate::handlers_reply::{
     delete_reply_draft_handler, dry_run_reply_draft_handler, get_reply_draft_handler,
@@ -763,6 +764,10 @@ pub fn build_router(state: AppState) -> Router {
             get(list_github_review_submissions_handler),
         )
         .route("/outbound/mail/send", post(send_outbound_mail_handler))
+        .route(
+            "/outbound/mail/deliveries/:delivery_id/resume",
+            post(resume_outbound_mail_handler),
+        )
         .route(
             "/items/:item_id/outbound/mail/deliveries",
             get(list_item_outbound_mail_deliveries_handler),

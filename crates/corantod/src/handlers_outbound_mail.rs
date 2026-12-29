@@ -7,10 +7,10 @@ use axum::Json;
 use coranto_approval::ApprovalError;
 use coranto_core::{
     OutboundMailDeliveryDto, OutboundMailMessageRecordDto, OutboundMailTransport, ProtocolKind,
-    SendOutboundMailRequest, SendOutboundMailResponse, WorktreeStatus,
+    ResumeOutboundMailRequest, SendOutboundMailRequest, SendOutboundMailResponse, WorktreeStatus,
 };
 use coranto_db::{OutboundMailDeliveryMessageRecord, OutboundMailDeliveryRecord};
-use coranto_outbound_mail::{OutboundMailError, SendOutboundMailInput};
+use coranto_outbound_mail::{OutboundMailError, ResumeOutboundMailInput, SendOutboundMailInput};
 use coranto_worktree::{verify_leaf_worktree_path, ExclusiveWorktreeGuard, WorktreeError};
 
 use crate::error::HttpError;
@@ -165,6 +165,21 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
             other => HttpError::internal("approval_error", other.to_string()),
         }
         .into_response(),
+        OutboundMailError::DeliveryNotFound(delivery_id) => HttpError::not_found(
+            "delivery_not_found",
+            format!("outbound mail delivery `{delivery_id}` not found"),
+        )
+        .into_response(),
+        OutboundMailError::DeliveryNotResumable {
+            delivery_id,
+            status,
+        } => HttpError::conflict(
+            "delivery_not_resumable",
+            format!(
+                "outbound mail delivery `{delivery_id}` has status `{status}` and cannot be resumed (expected `partial_failure`)"
+            ),
+        )
+        .into_response(),
         OutboundMailError::ResumeNothingUnsent => {
             HttpError::conflict("nothing_unsent", err.to_string()).into_response()
         }
@@ -183,6 +198,59 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
         OutboundMailError::Serialization(ser_err) => {
             HttpError::internal("serialization_error", ser_err.to_string()).into_response()
         }
+    }
+}
+
+async fn acquire_b4_worktree_guard(
+    state: &AppState,
+    item_id: &str,
+    transport: OutboundMailTransport,
+) -> Result<(Option<PathBuf>, Option<ExclusiveWorktreeGuard>), Response> {
+    if transport != OutboundMailTransport::B4Send {
+        return Ok((None, None));
+    }
+
+    match state.db.get_worktree_by_item(item_id).await {
+        Ok(Some(wt)) => {
+            if wt.status != WorktreeStatus::Ready {
+                return Err(HttpError::conflict(
+                    "worktree_not_ready",
+                    format!("worktree `{}` is not ready (status={})", wt.id, wt.status),
+                )
+                .into_response());
+            }
+            let verified =
+                match verify_leaf_worktree_path(state.worktrees.root(), Path::new(&wt.path)) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return Err(HttpError::bad_request(
+                            "unsupported_transport_for_raw_eml",
+                            format!("prepared b4 worktree path failed validation: {err}"),
+                        )
+                        .into_response());
+                    }
+                };
+            let guard = match state.worktrees.try_begin_exclusive(&wt.id, &verified) {
+                Ok(guard) => guard,
+                Err(
+                    WorktreeError::WorktreeBusy { .. } | WorktreeError::WorktreeRemoving { .. },
+                ) => {
+                    return Err(HttpError::conflict(
+                        "worktree_busy",
+                        format!("worktree `{}` is currently busy or being removed", wt.id),
+                    )
+                    .into_response());
+                }
+                Err(err) => {
+                    return Err(
+                        HttpError::internal("worktree_error", err.to_string()).into_response()
+                    );
+                }
+            };
+            Ok((Some(verified), Some(guard)))
+        }
+        Ok(None) => Ok((None, None)),
+        Err(err) => Err(HttpError::internal("db_error", err.to_string()).into_response()),
     }
 }
 
@@ -226,56 +294,10 @@ pub async fn send_outbound_mail_handler(
     // is Ready and a non-symlinked depth-2 leaf inside `state.worktrees.root()`,
     // and holds an exclusive worktree guard across delivery so cleanup, PTYs,
     // builds, or concurrent mutations cannot race `b4 send`.
-    let (b4_worktree_dir, _worktree_guard): (Option<PathBuf>, Option<ExclusiveWorktreeGuard>) =
-        if req.transport == OutboundMailTransport::B4Send {
-            match state.db.get_worktree_by_item(item_id).await {
-                Ok(Some(wt)) => {
-                    if wt.status != WorktreeStatus::Ready {
-                        return HttpError::conflict(
-                            "worktree_not_ready",
-                            format!("worktree `{}` is not ready (status={})", wt.id, wt.status),
-                        )
-                        .into_response();
-                    }
-                    let verified = match verify_leaf_worktree_path(
-                        state.worktrees.root(),
-                        Path::new(&wt.path),
-                    ) {
-                        Ok(path) => path,
-                        Err(err) => {
-                            return HttpError::bad_request(
-                                "unsupported_transport_for_raw_eml",
-                                format!("prepared b4 worktree path failed validation: {err}"),
-                            )
-                            .into_response();
-                        }
-                    };
-                    let guard = match state.worktrees.try_begin_exclusive(&wt.id, &verified) {
-                        Ok(guard) => guard,
-                        Err(
-                            WorktreeError::WorktreeBusy { .. }
-                            | WorktreeError::WorktreeRemoving { .. },
-                        ) => {
-                            return HttpError::conflict(
-                                "worktree_busy",
-                                format!("worktree `{}` is currently busy or being removed", wt.id),
-                            )
-                            .into_response();
-                        }
-                        Err(err) => {
-                            return HttpError::internal("worktree_error", err.to_string())
-                                .into_response();
-                        }
-                    };
-                    (Some(verified), Some(guard))
-                }
-                Ok(None) => (None, None),
-                Err(err) => {
-                    return HttpError::internal("db_error", err.to_string()).into_response();
-                }
-            }
-        } else {
-            (None, None)
+    let (b4_worktree_dir, _worktree_guard) =
+        match acquire_b4_worktree_guard(&state, item_id, req.transport).await {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
         };
 
     let verified_build_evidence = match resolve_verified_build_evidence(&state, &req.payload).await
@@ -289,6 +311,85 @@ pub async fn send_outbound_mail_handler(
             raw_token: &req.approval_token,
             transport: req.transport,
             payload: &req.payload,
+            options: req.options,
+            verified_build_evidence: verified_build_evidence.as_ref(),
+            b4_worktree_dir: b4_worktree_dir.as_deref(),
+            actor: "human",
+            now_unix_secs: now_i64(),
+            cancel: state.shutdown.child_token(),
+        })
+        .await;
+
+    match outcome {
+        Ok(outcome) => {
+            let response = SendOutboundMailResponse {
+                delivery: delivery_to_dto(outcome.delivery, outcome.messages),
+                approval_audit_id: outcome.approval_audit_id,
+                outcome_audit_id: outcome.outcome_audit_id,
+            };
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        Err(err) => map_outbound_mail_error(err),
+    }
+}
+
+/// `POST /api/v1/outbound/mail/deliveries/:delivery_id/resume`
+///
+/// Resumes only the unsent messages of an existing `partial_failure` mailing
+/// list series delivery. Requires the original full series payload matching
+/// the delivery's recorded SHA-256 and a fresh single-use `approval_token`
+/// bound strictly to the reduced unsent-subset payload.
+pub async fn resume_outbound_mail_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(delivery_id): AxumPath<String>,
+    Json(req): Json<ResumeOutboundMailRequest>,
+) -> Response {
+    if let Err(err) = require_mutation_auth(&state, &headers) {
+        return err.into_response();
+    }
+
+    let item_id = req.payload.item_id();
+    let item = match state.db.get_item(item_id).await {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            return HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
+                .into_response();
+        }
+        Err(err) => {
+            return HttpError::internal("db_error", err.to_string()).into_response();
+        }
+    };
+    if item.protocol != ProtocolKind::MailingList {
+        return HttpError::bad_request(
+            "protocol_mismatch",
+            format!(
+                "item `{item_id}` has protocol `{}` (expected `mailing_list`)",
+                item.protocol
+            ),
+        )
+        .into_response();
+    }
+
+    let (b4_worktree_dir, _worktree_guard) =
+        match acquire_b4_worktree_guard(&state, item_id, req.transport).await {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+
+    let verified_build_evidence = match resolve_verified_build_evidence(&state, &req.payload).await
+    {
+        Ok(evidence) => evidence,
+        Err(err) => return err.into_response(),
+    };
+
+    let outcome = state
+        .outbound_mail
+        .resume_delivery_with_approval(ResumeOutboundMailInput {
+            delivery_id: &delivery_id,
+            raw_token: &req.approval_token,
+            transport: req.transport,
+            original_payload: &req.payload,
             options: req.options,
             verified_build_evidence: verified_build_evidence.as_ref(),
             b4_worktree_dir: b4_worktree_dir.as_deref(),

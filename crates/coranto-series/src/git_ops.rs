@@ -364,6 +364,7 @@ pub async fn reorder_series_commits(
 
     // Optional read-only `b4 prep --show-info` probe; report actual mutation method honestly.
     let b4_prep_detected = has_b4_prep_metadata(runner, config, canonical_worktree).await;
+    let original_branch = detect_current_branch_ref(runner, config, canonical_worktree).await?;
 
     let checkout_spec = build_hardened_git_spec(config, canonical_worktree)?.args([
         "checkout",
@@ -388,8 +389,15 @@ pub async fn reorder_series_commits(
         Ok(out) => out,
         Err(cli_err) => {
             let cause = cli_err.to_string();
-            if let Err(rollback_error) =
-                abort_and_restore(runner, config, canonical_worktree, &original_head, true).await
+            if let Err(rollback_error) = abort_and_restore(
+                runner,
+                config,
+                canonical_worktree,
+                &original_head,
+                original_branch.as_deref(),
+                true,
+            )
+            .await
             {
                 return Err(SeriesError::ReorderRollbackFailed {
                     cause,
@@ -401,8 +409,15 @@ pub async fn reorder_series_commits(
     };
     if !cp_out.success() {
         let stderr = cp_out.stderr_lossy().trim().to_owned();
-        if let Err(rollback_error) =
-            abort_and_restore(runner, config, canonical_worktree, &original_head, true).await
+        if let Err(rollback_error) = abort_and_restore(
+            runner,
+            config,
+            canonical_worktree,
+            &original_head,
+            original_branch.as_deref(),
+            true,
+        )
+        .await
         {
             return Err(SeriesError::ReorderRollbackFailed {
                 cause: stderr,
@@ -421,6 +436,7 @@ pub async fn reorder_series_commits(
                 config,
                 canonical_worktree,
                 &original_head,
+                original_branch.as_deref(),
                 err,
             )
             .await);
@@ -434,6 +450,7 @@ pub async fn reorder_series_commits(
                 config,
                 canonical_worktree,
                 &original_head,
+                original_branch.as_deref(),
                 err,
             )
             .await);
@@ -448,6 +465,7 @@ pub async fn reorder_series_commits(
                 config,
                 canonical_worktree,
                 &original_head,
+                original_branch.as_deref(),
                 err,
             )
             .await);
@@ -460,8 +478,15 @@ pub async fn reorder_series_commits(
         .collect();
     if actual_identities != expected_identities || new_tree != original_tree {
         let cause = "reordered commits failed permutation or tree-equivalence check".to_owned();
-        if let Err(rollback_error) =
-            abort_and_restore(runner, config, canonical_worktree, &original_head, false).await
+        if let Err(rollback_error) = abort_and_restore(
+            runner,
+            config,
+            canonical_worktree,
+            &original_head,
+            original_branch.as_deref(),
+            false,
+        )
+        .await
         {
             return Err(SeriesError::ReorderRollbackFailed {
                 cause,
@@ -473,6 +498,40 @@ pub async fn reorder_series_commits(
         )));
     }
 
+    // If HEAD was on a named branch (such as a `b4 prep` branch), advance that
+    // branch ref via CAS and re-attach HEAD so subsequent `b4` commands stay in sync.
+    if let Some(branch_ref) = original_branch.as_deref() {
+        if let Err(attach_err) = attach_branch_at_commit(
+            runner,
+            config,
+            canonical_worktree,
+            branch_ref,
+            &new_head,
+            &original_head,
+        )
+        .await
+        {
+            let cause =
+                format!("failed to update and re-attach branch `{branch_ref}`: {attach_err}");
+            if let Err(rollback_error) = abort_and_restore(
+                runner,
+                config,
+                canonical_worktree,
+                &original_head,
+                Some(branch_ref),
+                false,
+            )
+            .await
+            {
+                return Err(SeriesError::ReorderRollbackFailed {
+                    cause,
+                    rollback_error,
+                });
+            }
+            return Err(SeriesError::GitFailed(cause));
+        }
+    }
+
     Ok(ReorderOutcome {
         commits: new_commits,
         method: "git_cherry_pick".to_owned(),
@@ -481,15 +540,94 @@ pub async fn reorder_series_commits(
     })
 }
 
+async fn detect_current_branch_ref(
+    runner: &CliRunner,
+    config: &SeriesConfig,
+    canonical_worktree: &Path,
+) -> Result<Option<String>, SeriesError> {
+    let spec =
+        build_hardened_git_spec(config, canonical_worktree)?.args(["symbolic-ref", "-q", "HEAD"]);
+    let out = runner.run(&spec).await?;
+    match out.exit_code {
+        Some(0) => {
+            let branch_ref = out.stdout_lossy().trim().to_owned();
+            if branch_ref.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(branch_ref))
+            }
+        }
+        Some(1) => Ok(None),
+        _ => Err(SeriesError::GitFailed(format!(
+            "git symbolic-ref HEAD failed: {}",
+            out.stderr_lossy().trim()
+        ))),
+    }
+}
+
+async fn attach_branch_at_commit(
+    runner: &CliRunner,
+    config: &SeriesConfig,
+    canonical_worktree: &Path,
+    branch_ref: &str,
+    new_oid: &str,
+    expected_old_oid: &str,
+) -> Result<(), String> {
+    let update_spec = build_hardened_git_spec(config, canonical_worktree)
+        .map_err(|err| format!("git metadata validation failed: {err}"))?
+        .args(["update-ref", branch_ref, new_oid, expected_old_oid]);
+    let update_out = runner
+        .run(&update_spec)
+        .await
+        .map_err(|err| format!("git update-ref failed: {err}"))?;
+    if !update_out.success() {
+        return Err(format!(
+            "git update-ref exited {:?}: {}",
+            update_out.exit_code,
+            update_out.stderr_lossy().trim()
+        ));
+    }
+
+    let sym_spec = build_hardened_git_spec(config, canonical_worktree)
+        .map_err(|err| format!("git metadata validation failed: {err}"))?
+        .args(["symbolic-ref", "HEAD", branch_ref]);
+    let sym_out = runner
+        .run(&sym_spec)
+        .await
+        .map_err(|err| format!("git symbolic-ref failed: {err}"))?;
+    if !sym_out.success() {
+        // Best-effort restore of the branch ref so it does not stay advanced while HEAD is detached.
+        if let Ok(revert_spec) = build_hardened_git_spec(config, canonical_worktree) {
+            let _ = runner
+                .run(&revert_spec.args(["update-ref", branch_ref, expected_old_oid, new_oid]))
+                .await;
+        }
+        return Err(format!(
+            "git symbolic-ref exited {:?}: {}",
+            sym_out.exit_code,
+            sym_out.stderr_lossy().trim()
+        ));
+    }
+    Ok(())
+}
+
 async fn restore_or_report_failure(
     runner: &CliRunner,
     config: &SeriesConfig,
     canonical_worktree: &Path,
     original_head: &str,
+    original_branch: Option<&str>,
     err: SeriesError,
 ) -> SeriesError {
-    if let Err(rollback_error) =
-        abort_and_restore(runner, config, canonical_worktree, original_head, false).await
+    if let Err(rollback_error) = abort_and_restore(
+        runner,
+        config,
+        canonical_worktree,
+        original_head,
+        original_branch,
+        false,
+    )
+    .await
     {
         return SeriesError::ReorderRollbackFailed {
             cause: err.to_string(),
@@ -550,6 +688,7 @@ async fn abort_and_restore(
     config: &SeriesConfig,
     canonical_worktree: &Path,
     original_head: &str,
+    original_branch: Option<&str>,
     abort_cherry_pick: bool,
 ) -> Result<(), String> {
     let mut errors = Vec::new();
@@ -591,6 +730,41 @@ async fn abort_and_restore(
             }
         }
         Err(err) => errors.push(format!("git metadata validation failed: {err}")),
+    }
+
+    if let Some(branch_ref) = original_branch {
+        match build_hardened_git_spec(config, canonical_worktree) {
+            Ok(spec) => {
+                let update_spec = spec.args(["update-ref", branch_ref, original_head]);
+                match runner.run(&update_spec).await {
+                    Ok(out) if out.success() => {}
+                    Ok(out) => errors.push(format!(
+                        "update-ref {branch_ref} exited {:?}: {}",
+                        out.exit_code,
+                        out.stderr_lossy().trim()
+                    )),
+                    Err(err) => errors.push(format!("update-ref {branch_ref} failed: {err}")),
+                }
+            }
+            Err(err) => errors.push(format!("git metadata validation failed: {err}")),
+        }
+        match build_hardened_git_spec(config, canonical_worktree) {
+            Ok(spec) => {
+                let sym_spec = spec.args(["symbolic-ref", "HEAD", branch_ref]);
+                match runner.run(&sym_spec).await {
+                    Ok(out) if out.success() => {}
+                    Ok(out) => errors.push(format!(
+                        "symbolic-ref HEAD {branch_ref} exited {:?}: {}",
+                        out.exit_code,
+                        out.stderr_lossy().trim()
+                    )),
+                    Err(err) => {
+                        errors.push(format!("symbolic-ref HEAD {branch_ref} failed: {err}"))
+                    }
+                }
+            }
+            Err(err) => errors.push(format!("git metadata validation failed: {err}")),
+        }
     }
 
     if errors.is_empty() {

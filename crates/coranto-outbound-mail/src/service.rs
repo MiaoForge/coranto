@@ -12,9 +12,10 @@ use coranto_core::{
     OutboundMailTransport, OutboundPayloadDto, PreSendValidationOptionsDto, ProtocolKind,
 };
 use coranto_db::outbound_mail::{
-    finalize_delivery, find_blocking_delivery_by_payload_tx, insert_delivery_message_tx,
-    insert_delivery_tx, list_delivery_messages_tx, mark_all_pending_messages_skipped,
-    mark_remaining_messages_skipped, update_delivery_message_outcome,
+    finalize_delivery, find_blocking_delivery_by_payload_tx, get_delivery_with_messages,
+    insert_delivery_message_tx, insert_delivery_tx, list_delivery_messages_tx,
+    mark_all_pending_messages_skipped, mark_remaining_messages_skipped,
+    update_delivery_message_outcome,
 };
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::{
@@ -68,6 +69,22 @@ pub struct SendOutboundMailInput<'a> {
     pub verified_build_evidence: Option<&'a VerifiedBuildEvidence>,
     /// Daemon-resolved prepared `b4 prep` worktree directory (required for `B4Send`).
     /// Must never be accepted directly from HTTP request payloads.
+    pub b4_worktree_dir: Option<&'a Path>,
+    pub actor: &'a str,
+    pub now_unix_secs: i64,
+    pub cancel: CancellationToken,
+}
+
+/// Inputs for resuming only the unsent subset of a `partial_failure` mailing list delivery.
+pub struct ResumeOutboundMailInput<'a> {
+    pub delivery_id: &'a str,
+    pub raw_token: &'a str,
+    pub transport: OutboundMailTransport,
+    pub original_payload: &'a OutboundPayloadDto,
+    pub options: PreSendValidationOptionsDto,
+    /// Daemon-owned verified build/test evidence (`None` unless verified locally).
+    pub verified_build_evidence: Option<&'a VerifiedBuildEvidence>,
+    /// Daemon-resolved prepared `b4 prep` worktree directory (required for `B4Send`).
     pub b4_worktree_dir: Option<&'a Path>,
     pub actor: &'a str,
     pub now_unix_secs: i64,
@@ -974,6 +991,104 @@ impl OutboundMailSender {
             approval_audit_id: consumed.audit_id,
             outcome_audit_id,
         })
+    }
+
+    /// Resumes only the unsent messages from an existing `partial_failure`
+    /// mailing list series delivery.
+    ///
+    /// Enforces:
+    /// - delivery exists (`DeliveryNotFound`) and has status `partial_failure`
+    ///   (`DeliveryNotResumable`),
+    /// - `original_payload` matches the recorded `item_id` and canonical SHA-256
+    ///   of the original delivery,
+    /// - no indeterminate messages exist (via [`resume_unsent_payload`]),
+    /// - `raw_token` is a fresh single-use approval token bound strictly to the
+    ///   reduced unsent-subset payload SHA-256.
+    pub async fn resume_delivery_with_approval(
+        &self,
+        input: ResumeOutboundMailInput<'_>,
+    ) -> Result<SendOutboundMailOutcome, OutboundMailError> {
+        let now = input.now_unix_secs;
+        let item_id = input.original_payload.item_id();
+        let Some((existing, prev_messages)) =
+            get_delivery_with_messages(self.db.pool(), input.delivery_id).await?
+        else {
+            return Err(OutboundMailError::DeliveryNotFound(
+                input.delivery_id.to_owned(),
+            ));
+        };
+
+        if existing.status != OutboundMailDeliveryStatus::PartialFailure {
+            self.record_blocked(
+                now,
+                input.actor,
+                Some(&existing.item_id),
+                serde_json::json!({
+                    "reason": "delivery_not_resumable",
+                    "delivery_id": existing.id,
+                    "existing_status": existing.status,
+                    "transport": input.transport,
+                }),
+            )
+            .await;
+            return Err(OutboundMailError::DeliveryNotResumable {
+                delivery_id: existing.id,
+                status: existing.status,
+            });
+        }
+
+        if existing.item_id != item_id {
+            self.record_blocked(
+                now,
+                input.actor,
+                Some(&existing.item_id),
+                serde_json::json!({
+                    "reason": "resume_item_mismatch",
+                    "delivery_id": existing.id,
+                    "expected_item_id": existing.item_id,
+                    "provided_item_id": item_id,
+                }),
+            )
+            .await;
+            return Err(OutboundMailError::ResumeMismatch(format!(
+                "delivery `{}` belongs to item `{}`, got `{item_id}`",
+                existing.id, existing.item_id
+            )));
+        }
+
+        let original_sha256 = canonical_payload_sha256(input.original_payload);
+        if original_sha256 != existing.payload_sha256 {
+            self.record_blocked(
+                now,
+                input.actor,
+                Some(&existing.item_id),
+                serde_json::json!({
+                    "reason": "resume_payload_sha256_mismatch",
+                    "delivery_id": existing.id,
+                    "expected_payload_sha256": existing.payload_sha256,
+                    "provided_payload_sha256": original_sha256,
+                }),
+            )
+            .await;
+            return Err(OutboundMailError::ResumeMismatch(format!(
+                "original payload SHA-256 `{original_sha256}` does not match delivery `{}` (`{}`)",
+                existing.id, existing.payload_sha256
+            )));
+        }
+
+        let resumed_payload = resume_unsent_payload(input.original_payload, &prev_messages)?;
+        self.send_with_approval(SendOutboundMailInput {
+            raw_token: input.raw_token,
+            transport: input.transport,
+            payload: &resumed_payload,
+            options: input.options,
+            verified_build_evidence: input.verified_build_evidence,
+            b4_worktree_dir: input.b4_worktree_dir,
+            actor: input.actor,
+            now_unix_secs: now,
+            cancel: input.cancel,
+        })
+        .await
     }
 
     async fn record_all_indeterminate(

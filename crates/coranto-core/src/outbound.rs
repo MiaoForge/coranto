@@ -632,6 +632,20 @@ pub struct SendOutboundMailRequest {
     pub options: PreSendValidationOptionsDto,
 }
 
+/// Request body for `POST /api/v1/outbound/mail/deliveries/:delivery_id/resume`.
+///
+/// Supplies the full original `mailing_list_series` payload whose canonical
+/// SHA-256 must match the `partial_failure` delivery record, together with a
+/// fresh single-use `approval_token` bound strictly to the unsent subset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ResumeOutboundMailRequest {
+    pub approval_token: String,
+    pub transport: OutboundMailTransport,
+    pub payload: OutboundPayloadDto,
+    #[serde(default)]
+    pub options: PreSendValidationOptionsDto,
+}
+
 /// Response body for `POST /api/v1/outbound/mail/send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SendOutboundMailResponse {
@@ -676,4 +690,110 @@ pub fn split_optional_cover_subject(cover: &str) -> Option<(&str, &str)> {
         .or_else(|| normalized_first_line.1.strip_prefix('\n'))
         .unwrap_or(normalized_first_line.1);
     Some((subject.trim(), body))
+}
+
+/// Strips leading reply prefixes (`Re:`, `Aw:`, `Fwd:`) and consecutive
+/// `[PATCH ...]` / `[RFC ... PATCH ...]` / `[RESEND ...]` tags (plus any
+/// mailing-list tag such as `[Qemu-devel]` immediately preceding a patch tag)
+/// from a mailing-list subject line while preserving non-patch brackets that
+/// appear after the patch tag (e.g. `[PATCH v2] [API] rename foo` -> `[API] rename foo`).
+pub fn strip_patch_subject_prefix(raw: &str) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut rest = collapsed.as_str();
+
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        if let Some(after) = strip_reply_prefix_token(rest, &lower) {
+            rest = after.trim_start();
+        } else {
+            break;
+        }
+    }
+
+    let mut cursor = rest;
+    let mut after_last_patch_prefix = cursor;
+    let mut saw_patch_tag = false;
+    loop {
+        if let Some(after_open) = cursor.strip_prefix('[') {
+            let Some((tag, after_close)) = after_open.split_once(']') else {
+                break;
+            };
+            if is_patch_subject_tag(tag) {
+                saw_patch_tag = true;
+                cursor = after_close.trim_start();
+                after_last_patch_prefix = cursor;
+            } else if saw_patch_tag {
+                break;
+            } else {
+                cursor = after_close.trim_start();
+            }
+        } else if !saw_patch_tag {
+            let lower = cursor.to_ascii_lowercase();
+            if let Some(after) = strip_reply_prefix_token(cursor, &lower) {
+                cursor = after.trim_start();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+
+    if saw_patch_tag {
+        after_last_patch_prefix.to_owned()
+    } else {
+        rest.to_owned()
+    }
+}
+
+fn strip_reply_prefix_token<'a>(original: &'a str, lower: &str) -> Option<&'a str> {
+    for prefix in ["re:", "aw:", "fwd:"] {
+        if lower.starts_with(prefix) {
+            return Some(&original[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn is_patch_subject_tag(tag: &str) -> bool {
+    tag.split_whitespace().any(|tok| {
+        tok.eq_ignore_ascii_case("patch")
+            || tok.eq_ignore_ascii_case("rfc")
+            || tok.eq_ignore_ascii_case("resend")
+            || is_patch_version_token(tok)
+            || is_patch_fraction_token(tok)
+    })
+}
+
+fn is_patch_version_token(tok: &str) -> bool {
+    let digits = if let Some(rest) = tok.strip_prefix('v').or_else(|| tok.strip_prefix('V')) {
+        rest
+    } else if tok
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("patchv"))
+    {
+        &tok[6..]
+    } else {
+        return false;
+    };
+    !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<u32>().ok().is_some_and(|v| v > 0)
+}
+
+fn is_patch_fraction_token(tok: &str) -> bool {
+    let Some((a, b)) = tok.split_once('/') else {
+        return false;
+    };
+    if a.is_empty()
+        || b.is_empty()
+        || !a.bytes().all(|c| c.is_ascii_digit())
+        || !b.bytes().all(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    match (a.parse::<u32>(), b.parse::<u32>()) {
+        (Ok(idx), Ok(total)) => total > 0 && idx <= total,
+        _ => false,
+    }
 }
