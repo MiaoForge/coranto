@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 coranto-core = { path = "../coranto-core" }
 coranto-db = { path = "../coranto-db" }
+coranto-guardrail = { path = "../coranto-guardrail" }
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

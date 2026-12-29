@@ -155,13 +155,113 @@ impl TrailerGuard {
     }
 }
 
+/// Splits text on `\n`, `\r\n`, bare `\r`, `\x0b`, `\x0c`, `\u{0085}`, `\u{2028}`, and `\u{2029}`.
+pub fn split_unicode_lines(input: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut chars = input.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        let is_break = matches!(
+            ch,
+            '\n' | '\r' | '\x0b' | '\x0c' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+        );
+        if is_break {
+            lines.push(&input[start..idx]);
+            if ch == '\r' {
+                if let Some(&(_, '\n')) = chars.peek() {
+                    let (_, nl) = chars.next().unwrap_or((idx + 1, '\n'));
+                    start = idx + 1 + nl.len_utf8();
+                    continue;
+                }
+            }
+            start = idx + ch.len_utf8();
+        }
+    }
+    if start < input.len() {
+        lines.push(&input[start..]);
+    }
+    lines
+}
+
+/// Returns the first Gate 2 violation when `text` is authored by an agent
+/// (unconditionally rejecting `Signed-off-by:` and unverified `Tested-by:`).
+pub fn check_agent_forbidden_trailers(text: &str) -> Result<(), GuardrailViolation> {
+    let actor = TrailerActor::Agent {
+        provider: "agent".to_owned(),
+    };
+    let result = TrailerGuard::new().check_text(text, &actor, None, None);
+    if let Some(violation) = result.violations.into_iter().next() {
+        return Err(violation);
+    }
+    Ok(())
+}
+
+/// Returns the canonical forbidden trailer label (`"Signed-off-by:"` or
+/// `"Tested-by:"`) if a single line introduces an agent-forbidden trailer after
+/// stripping invisible Unicode format chars, quote/diff prefixes, and
+/// normalizing Unicode dashes and fullwidth colons.
+pub fn forbidden_agent_trailer_in_line(line: &str) -> Option<&'static str> {
+    let (raw_key, _) = split_trailer_line(line)?;
+    match normalize_trailer_key(&raw_key).as_str() {
+        "signed-off-by" => Some("Signed-off-by:"),
+        "tested-by" => Some("Tested-by:"),
+        _ => None,
+    }
+}
+
+/// Checks a git `--trailer` operand (accepting either `:` or `=` as separator)
+/// against Gate 2 forbidden agent trailer rules.
+pub fn check_agent_trailer_spec(raw: &str) -> Result<(), GuardrailViolation> {
+    let sanitized = sanitize_trailer_text(raw);
+    let candidate = if let Some((key, val)) = sanitized.split_once([':', '=']) {
+        format!("{key}: {val}")
+    } else {
+        sanitized
+    };
+    check_agent_forbidden_trailers(&candidate)
+}
+
+/// Strips any `Signed-off-by:` or `Tested-by:` trailer lines (including folded
+/// continuation lines and obfuscated quote/diff/Unicode variants) from `text`,
+/// returning `(cleaned_text, stripped_any)`.
+pub fn strip_agent_forbidden_trailers(text: &str) -> (String, bool) {
+    let lines = split_unicode_lines(text);
+    let mut kept = Vec::new();
+    let mut stripped_any = false;
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if forbidden_agent_trailer_in_line(line).is_some() {
+            stripped_any = true;
+            i += 1;
+            // Also drop RFC 822 folded continuation lines belonging to this trailer.
+            while i < lines.len() {
+                let next = lines[i];
+                if (next.starts_with(' ') || next.starts_with('\t')) && !next.trim().is_empty() {
+                    if split_trailer_line(next).is_some() {
+                        break;
+                    }
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        kept.push(line);
+        i += 1;
+    }
+
+    (kept.join("\n").trim_end().to_owned(), stripped_any)
+}
+
 /// Parses RFC 822 / git-style `Key: Value` trailer lines across the entire input
 /// text (including embedded body lines, quoted/diff-added lines, and RFC 822
-/// folded continuations), normalizing Unicode invisible characters, dashes, and
-/// fullwidth colons before matching.
+/// folded continuations), normalizing Unicode invisible characters, dashes,
+/// fullwidth colons, and Unicode line breaks before matching.
 pub fn parse_trailers(text: &str) -> Vec<ParsedTrailer> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
+    let lines = split_unicode_lines(text);
     let mut out: Vec<ParsedTrailer> = Vec::new();
     let mut i = 0usize;
 
@@ -268,6 +368,9 @@ fn is_invisible_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'

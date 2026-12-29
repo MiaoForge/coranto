@@ -1,6 +1,9 @@
 use coranto_core::{
     EnsembleFindingCategory, EnsembleFindingDto, EnsembleFindingSeverity, EnsembleStance,
 };
+use coranto_guardrail::{check_agent_forbidden_trailers, validate_relative_repo_path};
+
+use crate::error::EnsembleProviderError;
 
 /// Unnormalized finding returned by an Ensemble provider (e.g., Codex, OMP, AGY).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,8 +70,42 @@ pub fn normalize_severity(raw: &str) -> EnsembleFindingSeverity {
     }
 }
 
-/// Normalizes a single provider finding into the shared `EnsembleFindingDto` contract.
-pub fn normalize_finding(raw: RawEnsembleFinding) -> EnsembleFindingDto {
+/// Validates a raw provider finding against shared Gate 2 trailer rules and
+/// repository-relative `file_path` rules, returning the cleaned relative path.
+pub fn validate_raw_finding(raw: &RawEnsembleFinding) -> Result<String, EnsembleProviderError> {
+    let file_path = validate_relative_repo_path(&raw.file_path).map_err(|reason| {
+        EnsembleProviderError::InvalidOutput(format!(
+            "provider `{}` emitted invalid finding file_path `{}`: {reason}",
+            raw.provider, raw.file_path
+        ))
+    })?;
+
+    for (field, value) in [
+        ("title", Some(raw.title.as_str())),
+        ("rationale", Some(raw.rationale.as_str())),
+        ("evidence_snippet", raw.evidence_snippet.as_deref()),
+        ("evidence_symbol", raw.evidence_symbol.as_deref()),
+        ("suggested_patch", raw.suggested_patch.as_deref()),
+    ] {
+        if let Some(text) = value {
+            if let Err(violation) = check_agent_forbidden_trailers(text) {
+                return Err(EnsembleProviderError::InvalidOutput(format!(
+                    "provider `{}` finding `{}` violated Gate 2 in `{field}`: {violation}",
+                    raw.provider, raw.id
+                )));
+            }
+        }
+    }
+
+    Ok(file_path)
+}
+
+/// Validates and normalizes a single provider finding into the shared
+/// `EnsembleFindingDto` contract.
+pub fn normalize_finding(
+    raw: RawEnsembleFinding,
+) -> Result<EnsembleFindingDto, EnsembleProviderError> {
+    let file_path = validate_raw_finding(&raw)?;
     let category = normalize_category(&raw.category);
     let severity = normalize_severity(&raw.severity);
 
@@ -79,10 +116,10 @@ pub fn normalize_finding(raw: RawEnsembleFinding) -> EnsembleFindingDto {
     let raw_category = normalize_optional_text(Some(raw.category));
     let raw_severity = normalize_optional_text(Some(raw.severity));
 
-    EnsembleFindingDto {
+    Ok(EnsembleFindingDto {
         id: raw.id.trim().to_owned(),
         provider: raw.provider.trim().to_owned(),
-        file_path: raw.file_path.trim().to_owned(),
+        file_path,
         hunk_index: raw.hunk_index,
         start_line,
         end_line,
@@ -96,11 +133,13 @@ pub fn normalize_finding(raw: RawEnsembleFinding) -> EnsembleFindingDto {
         suggested_patch,
         raw_category,
         raw_severity,
-    }
+    })
 }
 
-/// Normalizes a slice of raw provider findings preserving input order.
-pub fn normalize_findings(raw_findings: Vec<RawEnsembleFinding>) -> Vec<EnsembleFindingDto> {
+/// Validates and normalizes a slice of raw provider findings preserving input order.
+pub fn normalize_findings(
+    raw_findings: Vec<RawEnsembleFinding>,
+) -> Result<Vec<EnsembleFindingDto>, EnsembleProviderError> {
     raw_findings.into_iter().map(normalize_finding).collect()
 }
 

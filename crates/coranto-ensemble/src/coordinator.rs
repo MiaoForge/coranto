@@ -99,10 +99,17 @@ impl EnsembleCoordinator {
                             for finding in &mut findings {
                                 finding.provider = provider_name.clone();
                             }
-                            ProviderTaskResult {
-                                status: EnsembleProviderStatus::Completed,
-                                findings,
-                                error: None,
+                            match normalize_findings(findings) {
+                                Ok(normalized) => ProviderTaskResult {
+                                    status: EnsembleProviderStatus::Completed,
+                                    findings: normalized,
+                                    error: None,
+                                },
+                                Err(err) => ProviderTaskResult {
+                                    status: EnsembleProviderStatus::Failed,
+                                    findings: Vec::new(),
+                                    error: Some(err.to_string()),
+                                },
                             }
                         }
                         Err(err) => ProviderTaskResult {
@@ -120,7 +127,7 @@ impl EnsembleCoordinator {
 
         let mut indexed_outcomes: Vec<(usize, EnsembleProviderOutcomeDto)> =
             Vec::with_capacity(self.providers.len());
-        let mut raw_findings = Vec::new();
+        let mut normalized = Vec::new();
 
         while let Some(joined) = join_set.join_next_with_id().await {
             match joined {
@@ -129,7 +136,7 @@ impl EnsembleCoordinator {
                     let finding_count =
                         u32::try_from(task_result.findings.len()).unwrap_or(u32::MAX);
                     if task_result.status == EnsembleProviderStatus::Completed {
-                        raw_findings.extend(task_result.findings);
+                        normalized.extend(task_result.findings);
                     }
                     indexed_outcomes.push((
                         idx,
@@ -179,7 +186,6 @@ impl EnsembleCoordinator {
             .iter()
             .any(|o| o.status != EnsembleProviderStatus::Completed);
 
-        let normalized = normalize_findings(raw_findings);
         let raw_finding_count = u32::try_from(normalized.len()).unwrap_or(u32::MAX);
         let spatial_clusters = if self.proximity_lines == crate::clustering::DEFAULT_PROXIMITY_LINES
         {
@@ -232,6 +238,6 @@ impl EnsembleCoordinator {
 
 struct ProviderTaskResult {
     status: EnsembleProviderStatus,
-    findings: Vec<crate::normalize::RawEnsembleFinding>,
+    findings: Vec<coranto_core::EnsembleFindingDto>,
     error: Option<String>,
 }

@@ -717,3 +717,31 @@ async fn coordinator_mounts_authenticated_coranto_mcp_server_in_session_new() {
     assert!(parse_loopback_mcp_url("http://example.com:3737/api/v1/mcp/rpc").is_err());
     assert!(parse_loopback_mcp_url("http://user@127.0.0.1:3737/api/v1/mcp/rpc").is_err());
 }
+
+#[test]
+fn gate2_trailer_check_and_strip_use_shared_strict_normalization() {
+    use coranto_mcp::{check_no_forbidden_trailers, strip_forbidden_trailers};
+
+    for payload in [
+        "+Signed-off-by: Diff <d@example.org>",
+        "> Signed-off-by: Quoted <q@example.org>",
+        "\"Signed-off-by\": KeyQuoted <k@example.org>",
+        "Signed\u{2010}off\u{2010}by: UnicodeDash <u@example.org>",
+        "Signed\u{200B}-off-by\u{FF1A} ZeroWidthFullwidth <z@example.org>",
+        "S\u{200C}i\u{200D}g\u{FEFF}n\u{00AD}ed-off-by: Mixed <m@example.org>",
+        "Tested-by: Bot <b@example.org>",
+        "> Tested-by: QuotedBot <b@example.org>",
+        "+Tested\u{2010}by\u{FF1A} DiffBot <b@example.org>",
+    ] {
+        assert!(
+            check_no_forbidden_trailers("body", payload).is_err(),
+            "expected Gate 2 rejection for {payload:?}"
+        );
+        let (cleaned, stripped) = strip_forbidden_trailers(&format!("Keep this line.\n{payload}"));
+        assert!(
+            stripped,
+            "expected strip_forbidden_trailers to strip {payload:?}"
+        );
+        assert_eq!(cleaned, "Keep this line.");
+    }
+}

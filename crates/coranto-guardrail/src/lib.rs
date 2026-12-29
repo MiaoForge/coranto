@@ -7,16 +7,23 @@ pub mod readiness;
 pub mod trailer;
 
 pub use audit::{redact_json_secrets, AuditActor, AuditRecorder};
+pub use command::{git_helper_subcommand, is_dangerous_git_config_key};
 pub use error::{GuardrailError, GuardrailViolation};
-pub use path::{ensure_confined_path, WorktreePolicy};
+pub use path::{
+    ensure_confined_path, ensure_confined_path_no_dangling, validate_relative_repo_path,
+    WorktreePolicy,
+};
 pub use permission::{
-    CommandInvocation, FileOperation, GuardrailPermissionHandler, PermissionDecision,
-    PermissionPolicyEngine, PermissionRequest,
+    decode_acp_raw_input, resolve_acp_command_fields, CommandInvocation, DecodedAcpInput,
+    FileOperation, GuardrailPermissionHandler, PermissionDecision, PermissionPolicyEngine,
+    PermissionRequest,
 };
 pub use readiness::{
     AgentLaunchGuard, LaunchReadinessError, SandboxBackend, SandboxProof, WorktreeConfinement,
 };
 pub use trailer::{
-    parse_trailers, ParsedTrailer, ProofSource, TrailerActor, TrailerCheckResult, TrailerGuard,
-    VerifiedBuildProof, WorktreeSnapshot,
+    check_agent_forbidden_trailers, check_agent_trailer_spec, forbidden_agent_trailer_in_line,
+    parse_trailers, split_unicode_lines, strip_agent_forbidden_trailers, ParsedTrailer,
+    ProofSource, TrailerActor, TrailerCheckResult, TrailerGuard, VerifiedBuildProof,
+    WorktreeSnapshot,
 };

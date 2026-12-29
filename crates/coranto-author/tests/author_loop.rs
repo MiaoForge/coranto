@@ -1374,3 +1374,110 @@ async fn blocks_staged_index_forbidden_trailer_when_worktree_matches_head() {
         original_main
     );
 }
+
+#[test]
+fn author_guard_blocks_git_helpers_dangerous_configs_zw_trailers_and_allows_merge_strategy() {
+    let (_dir, _wt_root, wt_path) = init_temp_repo_and_worktree();
+
+    // Direct git-* helper binaries routed through git safety rules.
+    for cmd in [
+        "/usr/lib/git-core/git-send-email --to=list@example.org 0001.patch",
+        "git-send-email --to=list@example.org 0001.patch",
+        "/usr/lib/git-core/git-push origin main",
+        "git-push origin main",
+        "git-commit -S -m fix",
+        "git-commit -s -m fix",
+        "git-rebase -x 'echo hi' HEAD~1",
+        "git-merge --signoff feature",
+        "git-merge -S feature",
+        "git-am -s 0001.patch",
+        "git-tag -s v1.0",
+        "git-config core.askpass /bin/sh",
+        "git-config set filter.evil.clean /bin/sh",
+        "git-interpret-trailers --trailer 'Acked-by: A <a@b>'",
+        // Dangerous git -c / --config-env keys (case-insensitive).
+        "git -c core.askpass=/bin/echo status",
+        "git -c Core.AskPass=/bin/echo status",
+        "git -c protocol.ext.allow=always status",
+        "git -c PROTOCOL.EXT.ALLOW=always status",
+        "git -c core.gitproxy=/bin/sh status",
+        "git -c filter.lfs.clean=/bin/sh status",
+        "git -c FILTER.evil.smudge=/bin/sh status",
+        "git -c filter.evil.process=/bin/sh status",
+        "git --config-env=core.askpass=MY_ASKPASS status",
+        // Short `-s` remains blocked on signoff commands.
+        "git commit -s -m fix",
+        "git cherry-pick -s HEAD",
+        "git revert -s HEAD",
+        "git am -s 0001.patch",
+        "git format-patch -s -1",
+        // `git merge` still blocks `--signoff` and `-S`/`--gpg-sign`.
+        "git merge --signoff feature",
+        "git merge -s ort --signoff feature",
+        "git merge -s ort -S feature",
+        "git merge --gpg-sign feature",
+        "git merge -qS feature",
+        // Internal zero-width / Unicode dash / fullwidth colon trailers.
+        "git commit -m \"fix\nSigned\u{200B}-off-by: Name <a@b>\"",
+        "git commit -m \"fix\nS\u{200C}i\u{200D}gned\u{FEFF}-off\u{00AD}-by: Name <a@b>\"",
+        "git commit -m \"fix\nSigned\u{2010}off\u{2010}by\u{FF1A} Name <a@b>\"",
+        "git commit --trailer \"Signed\u{200B}-off-by: Name <a@b>\" -m fix",
+        "git commit --trailer \"Signed\u{2010}off\u{2010}by=Name <a@b>\" -m fix",
+    ] {
+        assert!(
+            evaluate_command_policy(&wt_path, cmd).is_err(),
+            "expected command to be blocked: {cmd:?}"
+        );
+    }
+
+    // `git merge -s <strategy>` and `--strategy=<strategy>` are allowed!
+    for cmd in [
+        "git merge -s ort feature",
+        "git merge -s recursive feature",
+        "git merge --strategy=ort feature",
+        "git merge -sort feature",
+    ] {
+        assert!(
+            evaluate_command_policy(&wt_path, cmd).is_ok(),
+            "expected merge strategy command to be allowed: {cmd:?}"
+        );
+    }
+
+    // Shared Gate 2 scanner catches internal zero-width / Unicode dashes / fullwidth colons.
+    for variant in [
+        "Signed\u{200B}-off-by: Name <a@b>",
+        "S\u{200C}i\u{200D}g\u{FEFF}n\u{00AD}ed-off-by: Name <a@b>",
+        "Signed\u{2010}off\u{2010}by\u{FF1A} Name <a@b>",
+        "> Signed-off-by: Quoted <a@b>",
+        "+Signed-off-by: DiffAdded <a@b>",
+        "Tested\u{200B}-by: Bot <a@b>",
+    ] {
+        assert!(
+            coranto_author::scan_text_for_forbidden_trailers(variant, "test").is_err(),
+            "expected forbidden trailer detection for {variant:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn author_guard_allows_symlinked_worktree_ancestor_and_blocks_escapes() {
+    use coranto_author::is_path_within_worktree;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_parent = dir.path().join("real_parent");
+    let real_wt = real_parent.join("wt");
+    let outside = dir.path().join("outside");
+    let sym_parent = dir.path().join("sym_parent");
+    fs::create_dir_all(real_wt.join("src")).expect("create wt/src");
+    fs::create_dir_all(&outside).expect("create outside");
+    fs::write(real_wt.join("src/main.c"), "int main() {}\n").expect("write main.c");
+    fs::write(outside.join("secret.txt"), "nope").expect("write secret");
+    std::os::unix::fs::symlink(&real_parent, &sym_parent).expect("symlink parent");
+    std::os::unix::fs::symlink(&outside, real_wt.join("escape")).expect("symlink escape");
+
+    let sym_wt = sym_parent.join("wt");
+    assert!(is_path_within_worktree(&sym_wt, &sym_wt.join("src/main.c")).is_ok());
+    assert!(is_path_within_worktree(&sym_wt, Path::new("src/main.c")).is_ok());
+    assert!(is_path_within_worktree(&sym_wt, &sym_wt.join("../outside/secret.txt")).is_err());
+    assert!(is_path_within_worktree(&sym_wt, &sym_wt.join("escape/secret.txt")).is_err());
+}

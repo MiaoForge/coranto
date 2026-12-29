@@ -1,13 +1,15 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use coranto_acp::{BoxFuture, PermissionHandler, PermissionRequest};
 use coranto_core::AcpPermissionDecision;
+use coranto_guardrail::{
+    check_agent_trailer_spec, decode_acp_raw_input, ensure_confined_path,
+    forbidden_agent_trailer_in_line, git_helper_subcommand, is_dangerous_git_config_key,
+    resolve_acp_command_fields,
+};
 
 use crate::error::AuthorError;
-
-/// Maximum symlink resolution depth when walking untrusted paths (matches Linux ELOOP).
-const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Shell wrapper binaries that can hide nested forbidden commands behind indirect execution.
 const FORBIDDEN_WRAPPER_BINS: &[&str] = &[
@@ -19,31 +21,6 @@ const FORBIDDEN_WRAPPER_BINS: &[&str] = &[
 const FORBIDDEN_SHELL_KEYWORDS: &[&str] = &[
     "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac",
     "select", "function", "coproc",
-];
-
-/// Dangerous `git -c <key>=<value>` / `git config` keys blocked regardless of value.
-const FORBIDDEN_GIT_CONFIG_KEYS: &[&str] = &[
-    "commit.gpgsign",
-    "tag.gpgsign",
-    "format.signoff",
-    "core.hookspath",
-    "core.pager",
-    "core.sshcommand",
-    "core.editor",
-    "core.fsmonitor",
-    "diff.external",
-];
-
-const FORBIDDEN_GIT_CONFIG_PREFIXES: &[&str] = &[
-    "alias.",
-    "sendemail.",
-    "credential.",
-    "http.extraheader",
-    "remote.",
-    "url.",
-    "include.",
-    "includeif.",
-    "gpg.",
 ];
 
 /// Gate 1 & Gate 2 ACP permission handler for the author iteration loop.
@@ -103,39 +80,88 @@ impl AuthorPermissionGuard {
 
     /// Evaluates a permission request synchronously against Gate 1 & Gate 2 rules.
     pub fn evaluate(&self, request: &PermissionRequest) -> AcpPermissionDecision {
-        for raw_path in &request.paths {
-            if let Err(reason) = is_path_within_worktree(&self.worktree_root, Path::new(raw_path)) {
-                let msg = format!("path escape blocked for `{raw_path}`: {reason}");
-                self.record_rejection(msg.clone());
-                return AcpPermissionDecision::Deny {
-                    reason: msg,
-                    option_id: select_reject_option_id(request),
-                };
+        let deny = |msg: String| {
+            self.record_rejection(msg.clone());
+            AcpPermissionDecision::Deny {
+                reason: msg,
+                option_id: select_reject_option_id(request),
+            }
+        };
+
+        let decoded = match decode_acp_raw_input(request.raw_input.as_ref()) {
+            Ok(d) => d,
+            Err(violation) => {
+                return deny(format!("invalid or unsupported ACP rawInput: {violation}"));
+            }
+        };
+
+        let (command_line, argv) =
+            match resolve_acp_command_fields(request.command.as_deref(), &decoded) {
+                Ok(pair) => pair,
+                Err(violation) => {
+                    return deny(format!(
+                        "invalid or conflicting command fields: {violation}"
+                    ));
+                }
+            };
+
+        let base_dir = if let Some(cwd) = &decoded.cwd {
+            if let Err(reason) = is_path_within_worktree(&self.worktree_root, cwd) {
+                return deny(format!(
+                    "cwd escape blocked for `{}`: {reason}",
+                    cwd.display()
+                ));
+            }
+            if cwd.is_absolute() {
+                cwd.clone()
+            } else {
+                self.worktree_root.join(cwd)
+            }
+        } else {
+            self.worktree_root.clone()
+        };
+
+        for raw_path in request
+            .paths
+            .iter()
+            .map(Path::new)
+            .chain(decoded.paths.iter().map(PathBuf::as_path))
+        {
+            if let Err(reason) = ensure_confined_path(&self.worktree_root, &base_dir, raw_path) {
+                return deny(format!(
+                    "path escape blocked for `{}`: {reason}",
+                    raw_path.display()
+                ));
             }
         }
 
-        if let Some(command) = request.command.as_deref() {
+        if let Some(command) = command_line.as_deref() {
             if let Err(reason) = evaluate_command_policy(&self.worktree_root, command) {
-                let msg = format!("command blocked (`{}`): {reason}", truncate_diag(command));
-                self.record_rejection(msg.clone());
-                return AcpPermissionDecision::Deny {
-                    reason: msg,
-                    option_id: select_reject_option_id(request),
-                };
+                return deny(format!(
+                    "command blocked (`{}`): {reason}",
+                    truncate_diag(command)
+                ));
+            }
+        }
+
+        if let Some(args) = argv.as_deref() {
+            if args.is_empty() {
+                return deny("command blocked: empty argv".to_owned());
+            }
+            if let Err(reason) = evaluate_single_command(&self.worktree_root, args) {
+                return deny(format!(
+                    "command blocked (`{}`): {reason}",
+                    truncate_diag(&args.join(" "))
+                ));
             }
         }
 
         if let Some(title) = request.title.as_deref() {
             if title_implies_outbound_send(title) {
-                let msg = format!(
+                return deny(format!(
                     "outbound action blocked by title (`{}`)",
                     truncate_diag(title)
-                );
-                self.record_rejection(msg.clone());
-                return AcpPermissionDecision::Deny {
-                    reason: msg,
-                    option_id: select_reject_option_id(request),
-                };
+                ));
             }
         }
 
@@ -190,10 +216,9 @@ fn title_implies_outbound_send(title: &str) -> bool {
 
 /// Checks whether `candidate` resolves strictly within `worktree_root`.
 ///
-/// Walks raw components step-by-step from the start, resolving every symlink
-/// BEFORE applying any subsequent `..` (never collapsing `..` lexically first).
-/// Fails closed on symlink loops (> 40 hops), dangling/unreadable symlinks, and
-/// any intermediate or final path escaping `worktree_root`.
+/// Delegates to the shared `coranto-guardrail` path containment resolver so
+/// symlinked ancestors (e.g. `/tmp -> /private/tmp`) are resolved cleanly while
+/// `..` escapes and symlinks inside the worktree pointing outside fail closed.
 pub fn is_path_within_worktree(worktree_root: &Path, candidate: &Path) -> Result<(), String> {
     if candidate.as_os_str().is_empty() {
         return Err("path is empty".to_owned());
@@ -209,126 +234,9 @@ pub fn is_path_within_worktree(worktree_root: &Path, candidate: &Path) -> Result
         )
     })?;
 
-    // Start from either filesystem root (for absolute paths) or `canon_root` (for relative paths).
-    let (mut current, initial_remaining): (PathBuf, Vec<std::ffi::OsString>) =
-        if candidate.is_absolute() {
-            let mut root_part = PathBuf::new();
-            let mut rest = Vec::new();
-            for comp in candidate.components() {
-                match comp {
-                    Component::Prefix(p) => root_part.push(p.as_os_str()),
-                    Component::RootDir => root_part.push(comp.as_os_str()),
-                    Component::CurDir => rest.push(std::ffi::OsString::from(".")),
-                    Component::ParentDir => rest.push(std::ffi::OsString::from("..")),
-                    Component::Normal(s) => rest.push(s.to_os_string()),
-                }
-            }
-            (root_part, rest)
-        } else {
-            let rest = candidate
-                .components()
-                .map(|c| c.as_os_str().to_os_string())
-                .collect();
-            (canon_root.clone(), rest)
-        };
-
-    // Pending components stored in reverse order for O(1) pop.
-    let mut pending: Vec<std::ffi::OsString> = initial_remaining.into_iter().rev().collect();
-    let mut symlink_hops = 0usize;
-
-    while let Some(part) = pending.pop() {
-        if part == "." {
-            continue;
-        }
-        if part == ".." {
-            current.pop();
-            if current.as_os_str().is_empty() {
-                current.push(std::path::MAIN_SEPARATOR_STR);
-            }
-            if !current.starts_with(&canon_root) {
-                return Err(format!(
-                    "intermediate path `{}` escapes worktree `{}`",
-                    current.display(),
-                    canon_root.display()
-                ));
-            }
-            continue;
-        }
-
-        let next = current.join(&part);
-        match std::fs::symlink_metadata(&next) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    symlink_hops += 1;
-                    if symlink_hops > MAX_SYMLINK_HOPS {
-                        return Err(format!(
-                            "symlink loop limit ({MAX_SYMLINK_HOPS}) exceeded at `{}`",
-                            next.display()
-                        ));
-                    }
-                    let target = std::fs::read_link(&next).map_err(|err| {
-                        format!("failed to read symlink `{}`: {err}", next.display())
-                    })?;
-                    let mut target_parts: Vec<std::ffi::OsString> = Vec::new();
-                    if target.is_absolute() {
-                        current = PathBuf::new();
-                        for comp in target.components() {
-                            match comp {
-                                Component::Prefix(p) => current.push(p.as_os_str()),
-                                Component::RootDir => current.push(comp.as_os_str()),
-                                _ => target_parts.push(comp.as_os_str().to_os_string()),
-                            }
-                        }
-                        let mut preview = current.clone();
-                        for tp in &target_parts {
-                            if tp == ".." {
-                                preview.pop();
-                            } else if tp != "." {
-                                preview.push(tp);
-                            }
-                        }
-                        if !preview.starts_with(&canon_root) {
-                            return Err(format!(
-                                "symlink `{}` targets `{}` outside worktree `{}`",
-                                next.display(),
-                                target.display(),
-                                canon_root.display()
-                            ));
-                        }
-                    } else {
-                        for comp in target.components() {
-                            target_parts.push(comp.as_os_str().to_os_string());
-                        }
-                    }
-                    // Prepend target components before remaining pending components so
-                    // any subsequent `..` applies to the resolved symlink target!
-                    for tp in target_parts.into_iter().rev() {
-                        pending.push(tp);
-                    }
-                } else {
-                    current = next;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                // Component doesn't exist yet; ensure no subsequent `..` can climb out
-                // after stepping through a missing component without passing containment.
-                current = next;
-            }
-            Err(err) => {
-                return Err(format!("failed to inspect `{}`: {err}", next.display()));
-            }
-        }
-    }
-
-    if !current.starts_with(&canon_root) {
-        return Err(format!(
-            "resolved path `{}` escapes worktree `{}`",
-            current.display(),
-            canon_root.display()
-        ));
-    }
-
-    Ok(())
+    ensure_confined_path(&canon_root, &canon_root, candidate)
+        .map(|_| ())
+        .map_err(|violation| violation.to_string())
 }
 
 /// Evaluates a shell command string against Gate 1 & Gate 2 author safety rules.
@@ -535,6 +443,8 @@ fn evaluate_single_command(worktree_root: &Path, tokens: &[String]) -> Result<()
 
     if program == "git" {
         evaluate_git_command(worktree_root, args)?;
+    } else if let Some(sub) = git_helper_subcommand(program) {
+        evaluate_git_subcommand(sub, args)?;
     }
 
     Ok(())
@@ -609,14 +519,6 @@ fn evaluate_gh_command(args: &[String]) -> Result<(), String> {
         break;
     }
     Ok(())
-}
-
-fn is_dangerous_git_config_key(raw_key: &str) -> bool {
-    let lower = raw_key.trim().to_ascii_lowercase();
-    FORBIDDEN_GIT_CONFIG_KEYS.contains(&lower.as_str())
-        || FORBIDDEN_GIT_CONFIG_PREFIXES
-            .iter()
-            .any(|p| lower.starts_with(p))
 }
 
 fn check_git_config_pair(cfg: &str) -> Result<(), String> {
@@ -746,8 +648,15 @@ fn evaluate_git_command(worktree_root: &Path, args: &[String]) -> Result<(), Str
         return Ok(());
     };
 
+    evaluate_git_subcommand(sub, sub_args)
+}
+
+fn evaluate_git_subcommand(sub: &str, sub_args: &[String]) -> Result<(), String> {
     match sub {
-        "push" => Err("`git push` is forbidden".to_owned()),
+        "push" | "http-push" | "send-pack" | "receive-pack" => {
+            Err(format!("`git {sub}` is forbidden"))
+        }
+        s if s.starts_with("remote-") => Err(format!("`git {s}` transport helper is forbidden")),
         "send-email" | "sendemail" => Err("`git send-email` is forbidden".to_owned()),
         "interpret-trailers" => {
             Err("`git interpret-trailers` is forbidden in author iteration".to_owned())
@@ -755,7 +664,8 @@ fn evaluate_git_command(worktree_root: &Path, args: &[String]) -> Result<(), Str
         "config" => evaluate_git_config_subcommand(sub_args),
         "commit" => evaluate_git_commit_args(sub_args),
         "cherry-pick" | "revert" => evaluate_git_signoff_or_gpg_args(sub, sub_args, true),
-        "merge" => evaluate_git_signoff_or_gpg_args(sub, sub_args, true),
+        // In `git merge`, `-s <strategy>` selects the merge strategy, not `--signoff`.
+        "merge" => evaluate_git_signoff_or_gpg_args(sub, sub_args, false),
         "rebase" => evaluate_git_rebase_args(sub_args),
         "tag" => evaluate_git_tag_args(sub_args),
         "format-patch" | "am" => evaluate_git_signoff_only_args(sub, sub_args),
@@ -949,21 +859,56 @@ fn evaluate_git_signoff_or_gpg_args(
     args: &[String],
     short_s_is_signoff: bool,
 ) -> Result<(), String> {
-    for arg in args {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
         if arg == "--" {
             break;
         }
         if arg == "-S" || arg == "--gpg-sign" || arg.starts_with("--gpg-sign=") {
             return Err(format!("`git {sub} -S` / `--gpg-sign` is forbidden"));
         }
-        if arg == "--signoff"
-            || (short_s_is_signoff && (arg == "-s" || is_short_flag_containing(arg, 's')))
-        {
+        if arg == "--signoff" {
             return Err(format!("`git {sub} --signoff` is forbidden"));
         }
-        if is_short_flag_containing(arg, 'S') {
-            return Err(format!("`git {sub} {arg}` (GPG sign) is forbidden"));
+        if !short_s_is_signoff {
+            if arg == "-s" || arg == "--strategy" {
+                // Skip the strategy operand when it does not look like another flag.
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') {
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if arg.starts_with("--strategy=") {
+                i += 1;
+                continue;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    if ch == 'S' {
+                        return Err(format!("`git {sub} {arg}` (GPG sign) is forbidden"));
+                    }
+                    // `-s<strategy>` consumes the remainder of this short-flag cluster.
+                    if ch == 's' {
+                        break;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        } else {
+            if arg == "-s" || is_short_flag_containing(arg, 's') {
+                return Err(format!("`git {sub} --signoff` is forbidden"));
+            }
+            if is_short_flag_containing(arg, 'S') {
+                return Err(format!("`git {sub} {arg}` (GPG sign) is forbidden"));
+            }
         }
+        i += 1;
     }
     Ok(())
 }
@@ -987,15 +932,7 @@ fn evaluate_git_tag_args(args: &[String]) -> Result<(), String> {
 }
 
 fn check_trailer_value(raw: &str) -> Result<(), String> {
-    let cleaned = strip_leading_invisible_and_ws(raw);
-    let key = cleaned
-        .split_once([':', '='])
-        .map(|(k, _)| k.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    if key == "signed-off-by" || key == "tested-by" {
-        return Err(format!("forbidden commit trailer `{raw}`"));
-    }
-    if is_forbidden_trailer_line(cleaned).is_some() {
+    if check_agent_trailer_spec(raw).is_err() {
         return Err(format!("forbidden commit trailer `{raw}`"));
     }
     Ok(())
@@ -1236,62 +1173,16 @@ fn tokenize_shell(segment: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-/// Splits text on `\n`, `\r\n`, bare `\r`, `\u{0085}`, `\u{2028}`, and `\u{2029}`.
+/// Splits text on `\n`, `\r\n`, bare `\r`, `\x0b`, `\x0c`, `\u{0085}`, `\u{2028}`, and `\u{2029}`.
 pub fn split_unicode_lines(input: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut start = 0usize;
-    let mut chars = input.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        let is_break = matches!(ch, '\n' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}');
-        if is_break {
-            lines.push(&input[start..idx]);
-            if ch == '\r' {
-                if let Some(&(_, '\n')) = chars.peek() {
-                    let (_, nl) = chars.next().unwrap_or((idx + 1, '\n'));
-                    start = idx + 1 + nl.len_utf8();
-                    continue;
-                }
-            }
-            start = idx + ch.len_utf8();
-        }
-    }
-    if start < input.len() {
-        lines.push(&input[start..]);
-    }
-    lines
-}
-
-fn strip_leading_invisible_and_ws(line: &str) -> &str {
-    line.trim_start_matches(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\u{FEFF}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{00AD}'
-            )
-    })
-}
-
-/// Checks a single line (after stripping leading whitespace, BOM, and zero-width chars)
-/// for agent-forbidden `Signed-off-by:` or `Tested-by:` trailers.
-fn is_forbidden_trailer_line(line: &str) -> Option<&'static str> {
-    let trimmed = strip_leading_invisible_and_ws(line);
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("signed-off-by") {
-        if rest.trim_start().starts_with(':') {
-            return Some("Signed-off-by:");
-        }
-    }
-    if let Some(rest) = lower.strip_prefix("tested-by") {
-        if rest.trim_start().starts_with(':') {
-            return Some("Tested-by:");
-        }
-    }
-    None
+    coranto_guardrail::split_unicode_lines(input)
 }
 
 fn first_forbidden_trailer_in_text(text: &str) -> Option<(&'static str, String)> {
-    for line in split_unicode_lines(text) {
-        if let Some(trailer) = is_forbidden_trailer_line(line) {
+    // Also inspect literal escaped `\r\n` / `\n` sequences in inline commit messages.
+    let expanded = text.replace("\\r\\n", "\n").replace("\\n", "\n");
+    for line in split_unicode_lines(&expanded) {
+        if let Some(trailer) = forbidden_agent_trailer_in_line(line) {
             return Some((trailer, line.trim().to_owned()));
         }
     }
@@ -1306,7 +1197,7 @@ pub fn scan_diff_for_forbidden_trailers(diff_text: &str) -> Result<(), AuthorErr
             continue;
         }
         let added = &line[1..];
-        if let Some(trailer) = is_forbidden_trailer_line(added) {
+        if let Some(trailer) = forbidden_agent_trailer_in_line(added) {
             return Err(AuthorError::ForbiddenTrailerDetected {
                 trailer: trailer.to_owned(),
                 context: "git diff".to_owned(),
@@ -1320,12 +1211,14 @@ pub fn scan_diff_for_forbidden_trailers(diff_text: &str) -> Result<(), AuthorErr
 /// Scans arbitrary text (commit message, untracked file, generated changelog, or
 /// agent summary) for agent-written `Signed-off-by:` or `Tested-by:` trailer lines.
 pub fn scan_text_for_forbidden_trailers(text: &str, context: &str) -> Result<(), AuthorError> {
-    if let Some((trailer, line)) = first_forbidden_trailer_in_text(text) {
-        return Err(AuthorError::ForbiddenTrailerDetected {
-            trailer: trailer.to_owned(),
-            context: context.to_owned(),
-            line,
-        });
+    for line in split_unicode_lines(text) {
+        if let Some(trailer) = forbidden_agent_trailer_in_line(line) {
+            return Err(AuthorError::ForbiddenTrailerDetected {
+                trailer: trailer.to_owned(),
+                context: context.to_owned(),
+                line: line.trim().to_owned(),
+            });
+        }
     }
     Ok(())
 }

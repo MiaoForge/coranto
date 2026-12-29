@@ -1,5 +1,59 @@
 use super::*;
 use crate::trailer::{TrailerActor, TrailerGuard};
+
+/// Dangerous `git -c <key>=<value>` / `git config` keys blocked across all
+/// agent workflows regardless of value (matched case-insensitively).
+const FORBIDDEN_GIT_CONFIG_KEYS: &[&str] = &[
+    "commit.gpgsign",
+    "tag.gpgsign",
+    "format.signoff",
+    "core.hookspath",
+    "core.pager",
+    "core.sshcommand",
+    "core.editor",
+    "core.fsmonitor",
+    "core.askpass",
+    "core.gitproxy",
+    "diff.external",
+    "protocol.ext.allow",
+];
+
+const FORBIDDEN_GIT_CONFIG_PREFIXES: &[&str] = &[
+    "alias.",
+    "sendemail.",
+    "credential.",
+    "http.extraheader",
+    "remote.",
+    "url.",
+    "include.",
+    "includeif.",
+    "gpg.",
+    "filter.",
+];
+
+/// Returns `true` when `raw_key` matches a dangerous Git configuration key or
+/// prefix (trimmed, ASCII case-insensitive).
+pub fn is_dangerous_git_config_key(raw_key: &str) -> bool {
+    let lower = raw_key.trim().to_ascii_lowercase();
+    FORBIDDEN_GIT_CONFIG_KEYS.contains(&lower.as_str())
+        || FORBIDDEN_GIT_CONFIG_PREFIXES
+            .iter()
+            .any(|p| lower.starts_with(p))
+}
+
+/// Maps a `git-<subcmd>` helper binary basename (e.g. `git-send-email`) to its
+/// canonical Git subcommand name (e.g. `send-email`).
+pub fn git_helper_subcommand(program_basename: &str) -> Option<&str> {
+    let sub = program_basename.strip_prefix("git-")?;
+    if sub.is_empty() {
+        return None;
+    }
+    if sub == "sendemail" {
+        Some("send-email")
+    } else {
+        Some(sub)
+    }
+}
 fn check_git_commit_message(msg: &str, raw_display: &str) -> Result<(), GuardrailViolation> {
     // Also inspect literal `\n` / `\r` sequences in case a single-quoted message
     // contains escaped line breaks alongside restricted trailers.
@@ -178,8 +232,9 @@ pub(super) fn inspect(ctx: Context<'_>, tool: &str, args: &[String]) -> Checked 
                 _ => Err(deny()),
             }
         }
-        "git-commit" => "commit",
-        "git-tag" => "tag",
+        tool if git_helper_subcommand(tool).is_some() => {
+            git_helper_subcommand(tool).ok_or_else(deny)?
+        }
         _ => loop {
             match rest {
                 ["--no-pager" | "-P" | "--no-optional-locks", tail @ ..] => rest = tail,

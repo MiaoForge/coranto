@@ -38,81 +38,17 @@ pub fn validate_provider_for_binding(
     Ok(raw.to_owned())
 }
 
-/// Invisible Unicode format characters stripped before scanning for trailers so
-/// zero-width spaces or bidi controls cannot disguise `Signed-off-by:` / `Tested-by:`.
-fn is_invisible_format_char(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{FEFF}'
-    )
-}
-
 /// Validates a repository-relative file path supplied by an agent tool call.
 ///
-/// Rejects empty paths, NUL bytes, control characters, backslashes, absolute
-/// paths, Windows drive prefixes, `.` alone, and `..` traversal components.
+/// Delegates to the shared `coranto-guardrail` validator so MCP tools and
+/// Ensemble findings enforce identical containment rules.
 pub fn validate_relative_path(raw: &str) -> Result<String, McpError> {
-    if raw.trim().is_empty() {
-        return Err(McpError::InvalidArgument {
+    coranto_guardrail::validate_relative_repo_path(raw).map_err(|reason| {
+        McpError::InvalidArgument {
             field: "file_path",
-            reason: "file_path must not be empty".to_owned(),
-        });
-    }
-    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(McpError::InvalidArgument {
-            field: "file_path",
-            reason: "file_path must not contain NUL or control bytes".to_owned(),
-        });
-    }
-    if raw.starts_with('/') || raw.contains('\\') {
-        return Err(McpError::InvalidArgument {
-            field: "file_path",
-            reason: "file_path must be a clean POSIX repository-relative path".to_owned(),
-        });
-    }
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(McpError::InvalidArgument {
-            field: "file_path",
-            reason: "file_path must not include a drive prefix".to_owned(),
-        });
-    }
-
-    let mut clean_segments = Vec::new();
-    for seg in raw.split('/') {
-        if seg.is_empty() {
-            return Err(McpError::InvalidArgument {
-                field: "file_path",
-                reason: "file_path must not contain empty path segments".to_owned(),
-            });
+            reason,
         }
-        if seg == ".." {
-            return Err(McpError::InvalidArgument {
-                field: "file_path",
-                reason: "file_path must not contain `..` traversal segments".to_owned(),
-            });
-        }
-        if seg == "." {
-            continue;
-        }
-        clean_segments.push(seg);
-    }
-
-    if clean_segments.is_empty() {
-        return Err(McpError::InvalidArgument {
-            field: "file_path",
-            reason: "file_path must point to a file".to_owned(),
-        });
-    }
-
-    Ok(clean_segments.join("/"))
+    })
 }
 
 /// Validates a 1-based inclusive line range.
@@ -149,58 +85,32 @@ pub fn validate_non_empty(field: &'static str, value: &str) -> Result<String, Mc
     Ok(value.to_owned())
 }
 
-/// Returns the forbidden trailer key if `raw_line` introduces `Signed-off-by:`
-/// or `Tested-by:` outside of a quoted `>` line.
-fn forbidden_trailer_in_line(raw_line: &str) -> Option<&'static str> {
-    let stripped: String = raw_line
-        .chars()
-        .filter(|&c| !is_invisible_format_char(c))
-        .collect();
-    let trimmed = stripped.trim_start();
-    if trimmed.starts_with('>') {
-        return None;
-    }
-    let (key, _val) = trimmed.split_once(':')?;
-    let normalized = key.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "signed-off-by" => Some("Signed-off-by:"),
-        "tested-by" => Some("Tested-by:"),
-        _ => None,
-    }
-}
-
-/// Scans `text` for unquoted agent-written `Signed-off-by:` or `Tested-by:` trailers.
+/// Scans `text` for agent-written `Signed-off-by:` or `Tested-by:` trailers
+/// using the shared strict Gate 2 normalizer in `coranto-guardrail` (covering
+/// `>` quotes, `+` diff prefixes, quoted keys, zero-width characters, Unicode
+/// dashes, fullwidth colons, and Unicode line breaks).
 pub fn check_no_forbidden_trailers(field: &'static str, text: &str) -> Result<(), McpError> {
-    let normalized = text.replace("\r\n", "\n");
-    for raw_line in normalized.split([
-        '\n', '\r', '\x0b', '\x0c', '\u{0085}', '\u{2028}', '\u{2029}',
-    ]) {
-        if let Some(trailer) = forbidden_trailer_in_line(raw_line) {
-            return Err(McpError::ForbiddenTrailer {
-                field,
-                trailer: trailer.to_owned(),
-            });
-        }
+    if let Err(violation) = coranto_guardrail::check_agent_forbidden_trailers(text) {
+        let trailer = match violation {
+            coranto_guardrail::GuardrailViolation::AgentSignedOffByForbidden { .. } => {
+                "Signed-off-by:"
+            }
+            coranto_guardrail::GuardrailViolation::TestedByRejected { .. } => "Tested-by:",
+            _ => "forbidden-trailer:",
+        };
+        return Err(McpError::ForbiddenTrailer {
+            field,
+            trailer: trailer.to_owned(),
+        });
     }
     Ok(())
 }
 
-/// Removes any unquoted `Signed-off-by:` or `Tested-by:` lines from `text`,
-/// returning `(cleaned_text, stripped_any)`.
+/// Removes any agent-written `Signed-off-by:` or `Tested-by:` lines (including
+/// quoted, diff-added, Unicode-obfuscated, and folded continuation lines) from
+/// `text`, returning `(cleaned_text, stripped_any)`.
 pub fn strip_forbidden_trailers(text: &str) -> (String, bool) {
-    let normalized = text.replace("\r\n", "\n");
-    let mut kept = Vec::new();
-    let mut stripped_any = false;
-    for raw_line in normalized.split([
-        '\n', '\r', '\x0b', '\x0c', '\u{0085}', '\u{2028}', '\u{2029}',
-    ]) {
-        if forbidden_trailer_in_line(raw_line).is_some() {
-            stripped_any = true;
-            continue;
-        }
-        kept.push(raw_line);
-    }
-    (kept.join("\n").trim_end().to_owned(), stripped_any)
+    coranto_guardrail::strip_agent_forbidden_trailers(text)
 }
 
 /// Wraps plain-text Mailing List prose to at most 72 columns per line while

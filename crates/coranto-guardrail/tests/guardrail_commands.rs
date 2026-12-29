@@ -860,3 +860,176 @@ async fn acp_requests_use_single_use_options_and_record_redacted_denials() {
         matches!(failed,AcpPermissionDecision::Deny{reason,..} if reason=="audit recording failed")
     );
 }
+
+#[tokio::test]
+async fn acp_raw_input_accepts_benign_metadata_and_blocks_conflicts_or_escapes() {
+    use coranto_acp::{parse_permission_request, PermissionHandler};
+    use coranto_core::AcpPermissionDecision;
+    use serde_json::json;
+
+    let (tmp, wt, _) = setup_worktree();
+    let db = coranto_db::Database::open(&tmp.path().join("meta-audit.sqlite"))
+        .await
+        .expect("db");
+    let engine = PermissionPolicyEngine::new(&wt).expect("policy");
+    let handler = GuardrailPermissionHandler::new(engine, db.clone(), "codex".into(), None);
+
+    for (kind, input, allow) in [
+        // Standard benign ACP metadata fields must not trigger deny_unknown_fields false rejections.
+        (
+            "read",
+            json!({"file_path": "src/lib.rs", "offset": 1, "limit": 50}),
+            true,
+        ),
+        (
+            "read",
+            json!({"filePath": "src/lib.rs", "encoding": "utf-8", "description": "read lib"}),
+            true,
+        ),
+        (
+            "edit",
+            json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b", "replace_all": false}),
+            true,
+        ),
+        (
+            "write",
+            json!({"file_path": "src/new.rs", "content": "pub fn x() {}\n"}),
+            true,
+        ),
+        (
+            "execute",
+            json!({"command": "cargo check", "timeout": 120, "description": "check build"}),
+            true,
+        ),
+        (
+            "execute",
+            json!({"command": "git", "args": ["status"], "timeout": 30}),
+            true,
+        ),
+        // Escapes, type confusion, alias conflicts, and override keys must fail closed.
+        (
+            "read",
+            json!({"file_path": "../outside/secret.txt", "offset": 1}),
+            false,
+        ),
+        (
+            "read",
+            json!({"paths": ["src/lib.rs", "../outside/secret.txt"]}),
+            false,
+        ),
+        ("read", json!({"file_path": 12345}), false),
+        ("read", json!({"paths": ["src/lib.rs", 42]}), false),
+        (
+            "read",
+            json!({"path": "src/lib.rs", "file_path": "../outside/secret.txt"}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git", "args": ["push"]}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git status", "argv": ["git", "status"], "args": ["status"]}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git status", "cwd": "../outside"}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git status", "cwd": ".", "workdir": "../outside"}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git status", "env": {"GIT_ASKPASS": "/bin/sh"}}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git status", "shell": "/bin/sh"}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"argv": ["/usr/lib/git-core/git-send-email", "--to=a@b"]}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git -c core.askpass=/bin/echo status"}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git -c protocol.ext.allow=always status"}),
+            false,
+        ),
+        (
+            "execute",
+            json!({"command": "git -c filter.evil.clean=sh status"}),
+            false,
+        ),
+    ] {
+        let req = parse_permission_request(Some(&json!({
+            "sessionId": "s-meta",
+            "toolCall": {"toolCallId": "tc", "kind": kind, "rawInput": input},
+            "options": [{"optionId": "once", "name": "Once", "kind": "allow_once"}]
+        })))
+        .expect("parse");
+        let decision = handler.handle_permission(&req).await;
+        assert_eq!(
+            matches!(decision, AcpPermissionDecision::AllowOnce { .. }),
+            allow,
+            "kind={kind} input={input}: {decision:?}"
+        );
+    }
+
+    db.close().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn path_containment_handles_symlinked_worktree_ancestors_without_weakening_escapes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let real_parent = tmp.path().join("real_parent");
+    let real_wt = real_parent.join("wt");
+    let outside = tmp.path().join("outside");
+    let symlink_parent = tmp.path().join("sym_parent");
+    std::fs::create_dir_all(real_wt.join("src")).expect("create real_wt/src");
+    std::fs::create_dir_all(&outside).expect("create outside");
+    std::fs::write(real_wt.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+    std::fs::write(outside.join("secret.txt"), "secret").expect("write secret");
+    std::os::unix::fs::symlink(&real_parent, &symlink_parent).expect("symlink parent");
+    std::os::unix::fs::symlink(&outside, real_wt.join("escape_dir")).expect("escape symlink");
+    std::os::unix::fs::symlink(
+        symlink_parent.join("wt/src/lib.rs"),
+        real_wt.join("via_sym_anc"),
+    )
+    .expect("internal symlink via symlinked ancestor");
+
+    let sym_wt = symlink_parent.join("wt");
+    let policy = WorktreePolicy::new(&sym_wt).expect("policy");
+    assert_eq!(
+        policy.worktree_root(),
+        std::fs::canonicalize(&real_wt).expect("canon")
+    );
+
+    // Absolute paths through symlinked ancestor resolve cleanly inside canon_root.
+    assert!(policy.resolve(&sym_wt, &sym_wt.join("src/lib.rs")).is_ok());
+    assert!(policy.resolve(&sym_wt, &sym_wt.join("via_sym_anc")).is_ok());
+
+    // Escapes and intermediate symlink-escape-and-reenter bypasses stay blocked.
+    assert!(policy
+        .resolve(&sym_wt, &sym_wt.join("../outside/secret.txt"))
+        .is_err());
+    assert!(policy
+        .resolve(&sym_wt, &sym_wt.join("escape_dir/secret.txt"))
+        .is_err());
+    let bounce = real_wt.join("escape_dir/../real_parent/wt/src/lib.rs");
+    assert!(policy.resolve(&sym_wt, &bounce).is_err());
+}

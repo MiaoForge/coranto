@@ -181,15 +181,224 @@ impl PermissionPolicyEngine {
     }
 }
 
-/// Only fields whose semantics the policy understands may supply tool input.
-/// A title or human-readable description is never an authorization source.
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    command: Option<String>,
-    argv: Option<Vec<String>>,
-    cwd: Option<PathBuf>,
-    path: Option<PathBuf>,
+/// Dangerous execution or environment override keys inside ACP `rawInput`
+/// that cannot be safely authorized by path/command inspection alone.
+const FORBIDDEN_RAW_INPUT_KEYS: &[&str] = &[
+    "env",
+    "environment",
+    "shell",
+    "executable",
+    "program",
+    "bin",
+    "binary",
+];
+
+/// Security-relevant fields extracted from an ACP tool call's `rawInput`.
+///
+/// Benign metadata fields emitted by real ACP providers (such as `content`,
+/// `old_string`, `new_string`, `offset`, `limit`, `timeout`, `description`)
+/// are ignored, while known command/path/cwd fields are strictly typed and
+/// alias conflicts or dangerous execution override keys fail closed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DecodedAcpInput {
+    pub command: Option<String>,
+    pub argv: Option<Vec<String>>,
+    pub args: Option<Vec<String>>,
+    pub cwd: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
+}
+
+/// Decodes and validates an ACP `toolCall.rawInput` JSON value using the
+/// shared Gate 1 rules. A title or human-readable description is never an
+/// authorization source.
+pub fn decode_acp_raw_input(
+    raw_input: Option<&serde_json::Value>,
+) -> Result<DecodedAcpInput, GuardrailViolation> {
+    let invalid = |reason: &str| GuardrailViolation::InvalidRequest {
+        reason: reason.to_owned(),
+    };
+    let Some(value) = raw_input else {
+        return Ok(DecodedAcpInput::default());
+    };
+    let Some(obj) = value.as_object() else {
+        return Err(invalid("ACP rawInput must be a JSON object"));
+    };
+
+    for &key in FORBIDDEN_RAW_INPUT_KEYS {
+        if let Some(val) = obj.get(key) {
+            if !val.is_null() {
+                return Err(invalid(&format!(
+                    "unsupported execution override field `{key}` in ACP rawInput"
+                )));
+            }
+        }
+    }
+
+    let command = parse_optional_string(obj, "command", invalid)?;
+    let cmd_alias = parse_optional_string(obj, "cmd", invalid)?;
+    let resolved_command = match (command, cmd_alias) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(invalid("conflicting `command` and `cmd` in ACP rawInput"));
+        }
+        (Some(a), _) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+
+    let argv = parse_optional_string_vec(obj, "argv", invalid)?;
+    let args = parse_optional_string_vec(obj, "args", invalid)?;
+    if argv.is_some() && args.is_some() {
+        return Err(invalid("conflicting `argv` and `args` in ACP rawInput"));
+    }
+
+    let mut cwd: Option<PathBuf> = None;
+    for key in ["cwd", "workdir", "working_dir", "workingDirectory"] {
+        if let Some(val) = parse_optional_string(obj, key, invalid)? {
+            let candidate = PathBuf::from(val);
+            if let Some(existing) = &cwd {
+                if existing != &candidate {
+                    return Err(invalid(
+                        "conflicting working directory fields in ACP rawInput",
+                    ));
+                }
+            } else {
+                cwd = Some(candidate);
+            }
+        }
+    }
+
+    let path_primary = parse_optional_string(obj, "path", invalid)?;
+    let file_path = parse_optional_string(obj, "file_path", invalid)?;
+    let file_path_camel = parse_optional_string(obj, "filePath", invalid)?;
+    if let (Some(a), Some(b)) = (&path_primary, &file_path) {
+        if a != b {
+            return Err(invalid(
+                "conflicting `path` and `file_path` in ACP rawInput",
+            ));
+        }
+    }
+    if let (Some(a), Some(b)) = (&path_primary, &file_path_camel) {
+        if a != b {
+            return Err(invalid("conflicting `path` and `filePath` in ACP rawInput"));
+        }
+    }
+    if let (Some(a), Some(b)) = (&file_path, &file_path_camel) {
+        if a != b {
+            return Err(invalid(
+                "conflicting `file_path` and `filePath` in ACP rawInput",
+            ));
+        }
+    }
+
+    let mut paths = Vec::new();
+    for p in [path_primary, file_path, file_path_camel]
+        .into_iter()
+        .flatten()
+    {
+        paths.push(PathBuf::from(p));
+    }
+    if let Some(arr) = parse_optional_string_vec(obj, "paths", invalid)? {
+        for p in arr {
+            paths.push(PathBuf::from(p));
+        }
+    }
+    for key in [
+        "old_path",
+        "new_path",
+        "source_path",
+        "dest_path",
+        "target_path",
+    ] {
+        if let Some(p) = parse_optional_string(obj, key, invalid)? {
+            paths.push(PathBuf::from(p));
+        }
+    }
+
+    Ok(DecodedAcpInput {
+        command: resolved_command,
+        argv,
+        args,
+        cwd,
+        paths,
+    })
+}
+
+/// Merges top-level `request.command` with decoded `rawInput` command/argv/args,
+/// failing closed on conflicts or ambiguous combinations.
+pub fn resolve_acp_command_fields(
+    req_command: Option<&str>,
+    decoded: &DecodedAcpInput,
+) -> Result<(Option<String>, Option<Vec<String>>), GuardrailViolation> {
+    let invalid = |reason: &str| GuardrailViolation::InvalidRequest {
+        reason: reason.to_owned(),
+    };
+    if let (Some(a), Some(b)) = (req_command, decoded.command.as_deref()) {
+        if a != b {
+            return Err(invalid(
+                "conflicting command between top-level and rawInput",
+            ));
+        }
+    }
+    let cmd = req_command.or(decoded.command.as_deref());
+    if decoded.argv.is_some() && decoded.args.is_some() {
+        return Err(invalid("conflicting `argv` and `args` in ACP rawInput"));
+    }
+    if let Some(argv) = &decoded.argv {
+        return Ok((cmd.map(str::to_owned), Some(argv.clone())));
+    }
+    if let Some(args) = &decoded.args {
+        if let Some(c) = cmd {
+            if c.trim().is_empty() || c.chars().any(char::is_whitespace) {
+                return Err(invalid(
+                    "ambiguous `command` with whitespace combined with `args`",
+                ));
+            }
+            let mut argv = Vec::with_capacity(args.len() + 1);
+            argv.push(c.to_owned());
+            argv.extend(args.iter().cloned());
+            return Ok((None, Some(argv)));
+        }
+        return Ok((None, Some(args.clone())));
+    }
+    Ok((cmd.map(str::to_owned), None))
+}
+
+fn parse_optional_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    invalid: impl Fn(&str) -> GuardrailViolation,
+) -> Result<Option<String>, GuardrailViolation> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid(&format!(
+            "ACP rawInput field `{key}` must be a string"
+        ))),
+    }
+}
+
+fn parse_optional_string_vec(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    invalid: impl Fn(&str) -> GuardrailViolation,
+) -> Result<Option<Vec<String>>, GuardrailViolation> {
+    match obj.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(invalid(&format!(
+                        "ACP rawInput field `{key}` must contain only strings"
+                    )));
+                };
+                out.push(s.to_owned());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(invalid(&format!(
+            "ACP rawInput field `{key}` must be an array of strings"
+        ))),
+    }
 }
 
 /// Adapter for ACP callbacks. Return only single-use grants and never
@@ -240,21 +449,19 @@ impl GuardrailPermissionHandler {
         let invalid = || GuardrailViolation::InvalidRequest {
             reason: "missing, conflicting or unsupported ACP input".into(),
         };
-        let input: Input = match &req.raw_input {
-            Some(value) => serde_json::from_value(value.clone()).map_err(|_| invalid())?,
-            None => Input::default(),
-        };
+        let input = decode_acp_raw_input(req.raw_input.as_ref())?;
+        let (command_line, argv) = resolve_acp_command_fields(req.command.as_deref(), &input)?;
         let mut paths: Vec<PathBuf> = req.paths.iter().map(PathBuf::from).collect();
-        paths.extend(input.path);
+        paths.extend(input.paths);
         let mut requests = Vec::new();
         let operation = match req.kind.as_deref() {
             Some("execute") => {
-                if matches!((&req.command, &input.command), (Some(a), Some(b)) if a != b) {
+                if command_line.is_none() && argv.is_none() {
                     return Err(invalid());
                 }
                 requests.push(PermissionRequest::Command(CommandInvocation {
-                    command_line: req.command.clone().or(input.command),
-                    argv: input.argv,
+                    command_line,
+                    argv,
                     cwd: input
                         .cwd
                         .clone()
@@ -263,16 +470,12 @@ impl GuardrailPermissionHandler {
                 // Extra locations may include output paths.
                 FileOperation::Write
             }
-            Some(kind)
-                if req.command.is_none() && input.command.is_none() && input.argv.is_none() =>
-            {
-                match kind {
-                    "read" => FileOperation::Read,
-                    "edit" | "write" => FileOperation::Write,
-                    "delete" => FileOperation::Delete,
-                    _ => return Err(invalid()),
-                }
-            }
+            Some(kind) if command_line.is_none() && argv.is_none() => match kind {
+                "read" => FileOperation::Read,
+                "edit" | "write" => FileOperation::Write,
+                "delete" => FileOperation::Delete,
+                _ => return Err(invalid()),
+            },
             _ => return Err(invalid()),
         };
         for path in paths {
