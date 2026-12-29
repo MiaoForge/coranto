@@ -444,7 +444,8 @@ export function App() {
     if (!selectedItemId || !orderedItems.some((i) => i.id === selectedItemId)) {
       const first = orderedItems[0];
       if (first) {
-        setSelectedItemId(first.id);
+        // Newly listed PRs need an explicit click. Legacy queues retain auto-selection.
+        setSelectedItemId(first.detail_pending !== undefined ? null : first.id);
       }
     }
   }, [orderedItems, selectedItemId, setSelectedItemId]);
@@ -454,16 +455,35 @@ export function App() {
     [orderedItems, selectedItemId],
   );
 
+  const pendingDetail = selectedItem?.detail_pending === true;
+  const openQuery = useQuery({
+    queryKey: ["open-pr", selectedItemId, selectedItem?.latest_revision, selectedItem?.updated_at],
+    enabled: authenticated && pendingDetail,
+    retry: false,
+    gcTime: 0,
+    queryFn: async ({signal}) => {
+      const id = selectedItemId ?? "";
+      const detail = await apiClient.openItem(id,signal);
+      queryClient.setQueryData(queryKeys.itemDetail(id), detail);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.itemDiscussion(id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.itemDiff(id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.inbox }),
+      ]);
+      return detail;
+    },
+  });
+
   const detailQuery = useQuery({
     queryKey: queryKeys.itemDetail(selectedItemId ?? ""),
     queryFn: () => apiClient.getItemDetail(selectedItemId ?? ""),
-    enabled: authenticated && selectedItemId !== null,
+    enabled: authenticated && !pendingDetail && selectedItemId !== null,
   });
 
   const discussionQuery = useQuery({
     queryKey: queryKeys.itemDiscussion(selectedItemId ?? ""),
     queryFn: () => apiClient.getItemDiscussion(selectedItemId ?? ""),
-    enabled: authenticated && selectedItemId !== null,
+    enabled: authenticated && !pendingDetail && selectedItemId !== null,
   });
 
   const activePatchIndex = useUiStore((s) => s.activePatchIndex);
@@ -487,7 +507,7 @@ export function App() {
         activeDiffRevision ?? undefined,
       ),
     enabled:
-      authenticated && selectedItemId !== null && activeDiffRevision !== null,
+      authenticated && !pendingDetail && selectedItemId !== null && activeDiffRevision !== null,
   });
 
   const activeRepoId = selectedItem?.repo_id ?? null;
@@ -1330,7 +1350,20 @@ export function App() {
             onRefresh={handleRefresh}
           />
 
-          <MainCanvas
+          {pendingDetail ? (
+            <main className="flex-1 min-w-0 rounded-xl border border-black/10 bg-white/70 grid place-items-center">
+              <div role="status" className="space-y-3 text-center max-w-lg px-6">
+                <div className="text-ui-meta text-[#606067]">{selectedItem?.repo_slug} · #{selectedItem?.pr_number}</div>
+                <h2 className="font-semibold">{selectedItem?.title}</h2>
+                {openQuery.isError ? (
+                  <>
+                    <p className="text-[#CF222E] break-words">{openQuery.error.message}</p>
+                    <button className="text-[#0071E3]" onClick={() => void openQuery.refetch()}>重试加载</button>
+                  </>
+                ) : <p className="text-[#606067]">正在加载讨论和 Diff…</p>}
+              </div>
+            </main>
+          ) : <MainCanvas
             emptyState={!reposQuery.isSuccess || orderedItems.length ? undefined
               : !repos.length ? "setup"
               : scope.some((repo) => recent[repo.id]?.status === "failed") ? "failed"
@@ -1398,7 +1431,7 @@ export function App() {
             onDeleteRecipe={handleDeleteRecipe}
             onAttachBuildToReply={handleAttachBuildToReply}
             isAttachingBuildToReply={attachingBuildItemId === selectedItemId}
-          />
+          />}
         </>
       )}
 
