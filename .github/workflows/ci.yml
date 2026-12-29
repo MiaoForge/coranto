@@ -4,9 +4,8 @@ on:
   push:
     branches:
       - main
+  # Stacked pull requests target the preceding branch until it lands.
   pull_request:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
