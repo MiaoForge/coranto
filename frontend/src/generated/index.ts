@@ -60,6 +60,7 @@ export type { EnsembleClusterDecisionRequest } from "./EnsembleClusterDecisionRe
 export type { EnsembleClusterDecisionResponse } from "./EnsembleClusterDecisionResponse";
 export type { EnsembleClusterDto } from "./EnsembleClusterDto";
 export type { EnsembleClusterKind } from "./EnsembleClusterKind";
+export type { EnsembleDiffTruncationDto } from "./EnsembleDiffTruncationDto";
 export type { EnsembleFindingCategory } from "./EnsembleFindingCategory";
 export type { EnsembleFindingDto } from "./EnsembleFindingDto";
 export type { EnsembleFindingSeverity } from "./EnsembleFindingSeverity";

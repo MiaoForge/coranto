@@ -281,6 +281,7 @@ async fn agent_mcp_end_to_end_persists_audit_streams_ws_and_handles_reversible_d
             worktree_path: Some(wt_dir),
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
             prompt: "Review locking".to_owned(),
             started_at: 200,
             resource_guard: Some(Box::new(lease)),
@@ -935,6 +936,7 @@ async fn stdio_http_bridge_forwards_emit_review_comment_to_loopback_mcp_rpc() {
             worktree_path: Some(wt_dir),
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
             prompt: "Review via bridge".to_owned(),
             started_at: 300,
             resource_guard: Some(Box::new(lease)),
@@ -1217,7 +1219,11 @@ async fn mcp_sink_and_suggestion_decision_redact_secrets_in_audit_log() {
     let (_dir, handle, origin, cookie, csrf, _wt) = setup_daemon(None, false).await;
     let addr = handle.addr();
 
-    let sink = SqliteMcpEventSink::new(handle.db().clone(), EventBus::new());
+    let sink = SqliteMcpEventSink::new(
+        handle.db().clone(),
+        EventBus::new(),
+        Arc::new(corantod::ensemble_acp::EnsembleMcpRegistry::new()),
+    );
     let comment = AgentReviewCommentDto {
         suggestion_id: "sug-secret-1".to_owned(),
         session_id: "sess-1".to_owned(),
@@ -1313,6 +1319,144 @@ async fn mcp_sink_and_suggestion_decision_redact_secrets_in_audit_log() {
             coranto_db::sha256_hex(&row.payload_json)
         );
     }
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn single_agent_run_rejects_ensemble_provider_and_mounts_bounded_contexts() {
+    use coranto_acp::MockAcpHandle;
+    use std::sync::Mutex;
+
+    struct RecordingFactory {
+        handles: Mutex<Vec<MockAcpHandle>>,
+    }
+    struct DenyPerm;
+    impl coranto_acp::PermissionHandler for DenyPerm {
+        fn handle_permission<'a>(
+            &'a self,
+            _req: &'a coranto_acp::PermissionRequest,
+        ) -> coranto_acp::BoxFuture<'a, coranto_core::AcpPermissionDecision> {
+            Box::pin(async {
+                coranto_core::AcpPermissionDecision::Deny {
+                    reason: "mock".to_owned(),
+                    option_id: None,
+                }
+            })
+        }
+    }
+    impl coranto_mcp::AgentTransportFactory for RecordingFactory {
+        fn connect<'a>(
+            &'a self,
+            _provider: AgentProviderChoice,
+            _worktree_path: Option<&'a std::path::Path>,
+            _cancel: &'a tokio_util::sync::CancellationToken,
+        ) -> coranto_acp::BoxFuture<
+            'a,
+            Result<coranto_mcp::ConnectedAcpClient, coranto_mcp::McpError>,
+        > {
+            let transport =
+                MockAcpTransport::new("sess-ctx").with_steps(vec![MockPromptStep::TextChunk {
+                    text: "done".to_owned(),
+                    is_thought: false,
+                }]);
+            let (client, handle) = coranto_acp::AcpClient::from_mock(
+                transport,
+                Arc::new(DenyPerm),
+                coranto_acp::AcpClientConfig::default(),
+            );
+            self.handles.lock().unwrap().push(handle);
+            Box::pin(async move { Ok(coranto_mcp::ConnectedAcpClient::new(client, None)) })
+        }
+    }
+
+    let factory = Arc::new(RecordingFactory {
+        handles: Mutex::new(Vec::new()),
+    });
+    let (_dir, handle, origin, cookie, csrf, wt_path) =
+        setup_daemon(Some(factory.clone()), true).await;
+    let addr = handle.addr();
+
+    // Reject `provider: "ensemble"` on single-agent endpoint with HTTP 400.
+    let ens_body = serde_json::to_string(&StartAgentRunRequest {
+        prompt: "Review".to_owned(),
+        provider: AgentProviderChoice::Ensemble,
+        contexts: vec![AgentContextAttachment::CurrentDiff],
+        revision: Some("v3".to_owned()),
+    })
+    .expect("ens body");
+    let bad_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-1/agent/runs",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&ens_body),
+    )
+    .await;
+    assert_eq!(bad_resp.status, 400, "{}", bad_resp.body);
+    let bad_json: Value = serde_json::from_str(&bad_resp.body).expect("json");
+    assert_eq!(bad_json["code"], "invalid_provider");
+
+    // Seed a source file inside the ready worktree for RepoSymbolIndex context.
+    let wt_dir = wt_path.expect("wt path");
+    std::fs::write(wt_dir.join("sample.rs"), "pub fn demo_symbol_marker() {}\n")
+        .expect("write sample.rs");
+
+    let run_body = serde_json::to_string(&StartAgentRunRequest {
+        prompt: "Check mounted contexts".to_owned(),
+        provider: AgentProviderChoice::Codex,
+        contexts: vec![
+            AgentContextAttachment::CurrentDiff,
+            AgentContextAttachment::WorktreeLogs,
+            AgentContextAttachment::InterVersionDiff,
+            AgentContextAttachment::RepoSymbolIndex,
+        ],
+        revision: Some("v3".to_owned()),
+    })
+    .expect("run body");
+    let ok_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-1/agent/runs",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&run_body),
+    )
+    .await;
+    assert_eq!(ok_resp.status, 202, "{}", ok_resp.body);
+
+    let prompt_text = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(h) = factory.handles.lock().unwrap().first() {
+                if let Some(frame) = h
+                    .recorded_frames()
+                    .into_iter()
+                    .find(|f| f.get("method").and_then(Value::as_str) == Some("session/prompt"))
+                {
+                    return frame["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected session/prompt frame");
+
+    assert!(prompt_text.contains("### Mounted context: current_diff"));
+    assert!(prompt_text.contains("### Mounted context: worktree_logs"));
+    assert!(prompt_text.contains("no build/verification runs recorded"));
+    assert!(prompt_text.contains("### Mounted context: repo_symbol_index"));
+    assert!(prompt_text.contains("demo_symbol_marker"));
 
     handle.shutdown().await.expect("shutdown");
 }

@@ -695,6 +695,49 @@ export function EnsemblePanel({
 
         {latestRun && result && (
           <>
+            {result.diff_truncation?.truncated && (
+              <div
+                role="status"
+                aria-label="部分 Diff 提示"
+                className="px-3.5 py-2.5 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/35 text-[12px] text-[#8A4B00] flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div>
+                    <span className="font-semibold">部分 Diff 审查（未覆盖全部改动）：</span>
+                    本次提示仅包含{" "}
+                    <span className="font-mono-code tabular-nums">
+                      {result.diff_truncation.included_bytes.toLocaleString()}
+                    </span>{" "}
+                    /{" "}
+                    <span className="font-mono-code tabular-nums">
+                      {result.diff_truncation.total_bytes.toLocaleString()}
+                    </span>{" "}
+                    字节，已省略{" "}
+                    <span className="font-mono-code tabular-nums">
+                      {result.diff_truncation.omitted_file_count}
+                    </span>{" "}
+                    个文件或其中的部分 hunk；未包含的改动未经本次聚合评审检查。
+                  </div>
+                  {(result.diff_truncation.omitted_files?.length ?? 0) > 0 && (
+                    <div className="text-[11.5px] font-mono-code break-all opacity-90">
+                      省略文件：{(result.diff_truncation.omitted_files ?? []).join(", ")}
+                      {result.diff_truncation.omitted_file_count >
+                        (result.diff_truncation.omitted_files?.length ?? 0) && (
+                        <span>
+                          {" "}
+                          (+
+                          {result.diff_truncation.omitted_file_count -
+                            (result.diff_truncation.omitted_files?.length ?? 0)}{" "}
+                          more)
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             {result.partial_degradation && (
               <div
                 role="status"

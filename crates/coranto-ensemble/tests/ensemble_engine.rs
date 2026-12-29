@@ -1199,6 +1199,7 @@ async fn ensemble_audit_redacts_secrets_in_summary_votes_and_decisions() {
         single_provider_count: 1,
         low_signal_noise_count: 0,
         raw_finding_count: 1,
+        diff_truncation: None,
     };
     let cluster = EnsembleClusterDto {
         cluster_id: "cl-1".to_owned(),
@@ -1277,4 +1278,80 @@ async fn ensemble_audit_redacts_secrets_in_summary_votes_and_decisions() {
             coranto_db::sha256_hex(&row.payload_json)
         );
     }
+}
+
+#[test]
+fn diff_budget_truncates_cleanly_at_file_hunk_and_utf8_boundaries() {
+    use coranto_ensemble::{prepare_bounded_ensemble_diff, MAX_DIFF_PROMPT_BYTES};
+
+    let small = "diff --git a/a.rs b/a.rs\n@@ -1,1 +1,1 @@\n+fn ok() {}\n";
+    let unbounded = prepare_bounded_ensemble_diff(small, MAX_DIFF_PROMPT_BYTES);
+    assert!(!unbounded.truncation.truncated);
+    assert_eq!(unbounded.truncation.included_bytes as usize, small.len());
+    assert_eq!(unbounded.truncation.total_bytes as usize, small.len());
+    assert_eq!(unbounded.truncation.omitted_file_count, 0);
+    assert!(unbounded.prompt_disclosure().is_none());
+
+    // Build a multi-file diff with multibyte UTF-8 text exceeding the byte cap.
+    let file_a = format!(
+        "diff --git a/src/alpha.rs b/src/alpha.rs\n@@ -1,1 +1,1 @@\n+let a = \"{}\";\n",
+        "中".repeat(60)
+    );
+    let file_b = format!(
+        "diff --git a/src/beta.rs b/src/beta.rs\n@@ -1,1 +1,1 @@\n+let b = \"{}\";\n@@ -10,1 +10,1 @@\n+let b2 = \"{}\";\n",
+        "b".repeat(40),
+        "c".repeat(200)
+    );
+    let file_c = "diff --git a/src/gamma.rs b/src/gamma.rs\n@@ -1,1 +1,1 @@\n+fn gamma() {}\n";
+    let full = format!("{file_a}{file_b}{file_c}");
+
+    let budget = file_a.len() + 100;
+    let bounded = prepare_bounded_ensemble_diff(&full, budget);
+    assert!(bounded.truncation.truncated);
+    assert!(bounded.truncation.included_bytes <= budget as u64);
+    assert_eq!(bounded.truncation.total_bytes, full.len() as u64);
+    assert!(bounded.included_diff.contains("src/alpha.rs"));
+    // Beta and gamma must both be disclosed as omitted / partially omitted.
+    assert!(bounded
+        .truncation
+        .omitted_files
+        .contains(&"src/beta.rs".to_owned()));
+    assert!(bounded
+        .truncation
+        .omitted_files
+        .contains(&"src/gamma.rs".to_owned()));
+    assert_eq!(bounded.truncation.omitted_file_count, 2);
+    // Clean hunk boundary: partial second hunk body of beta must not leak in.
+    assert!(!bounded.included_diff.contains("let b2 ="));
+    let disclosure = bounded.prompt_disclosure().expect("disclosure banner");
+    assert!(disclosure.contains("PARTIAL DIFF"));
+    assert!(disclosure.contains("src/beta.rs"));
+    assert!(disclosure.contains("src/gamma.rs"));
+    assert!(disclosure.contains("Do NOT claim full-diff coverage"));
+}
+
+#[tokio::test]
+async fn coordinator_records_diff_truncation_metadata_on_result_and_audit() {
+    use coranto_ensemble::MAX_DIFF_PROMPT_BYTES;
+
+    let large_diff = format!(
+        "diff --git a/src/first.rs b/src/first.rs\n@@ -1,1 +1,1 @@\n+{}\n\
+         diff --git a/src/second.rs b/src/second.rs\n@@ -1,1 +1,1 @@\n+{}\n",
+        "a".repeat(MAX_DIFF_PROMPT_BYTES / 2),
+        "b".repeat(MAX_DIFF_PROMPT_BYTES),
+    );
+    let req = EnsembleReviewRequest {
+        run_id: "ens-trunc-1".to_owned(),
+        item_id: "item-trunc".to_owned(),
+        revision: "v1".to_owned(),
+        diff_text: large_diff.clone(),
+    };
+    let coord = EnsembleCoordinator::new(Vec::new(), Duration::from_secs(5));
+    let res = coord.run(&req, CancellationToken::new()).await;
+    let trunc = res.diff_truncation.expect("diff_truncation populated");
+    assert!(trunc.truncated);
+    assert_eq!(trunc.total_bytes, large_diff.len() as u64);
+    assert!(trunc.included_bytes < trunc.total_bytes);
+    assert_eq!(trunc.omitted_file_count, 1);
+    assert_eq!(trunc.omitted_files, vec!["src/second.rs".to_owned()]);
 }

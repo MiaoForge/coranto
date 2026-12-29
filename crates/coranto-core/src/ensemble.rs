@@ -252,6 +252,21 @@ pub struct EnsembleProviderOutcomeDto {
     pub error: Option<String>,
 }
 
+/// Metadata disclosing whether part of a large diff was omitted from the
+/// Ensemble review prompt due to the per-prompt byte budget.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct EnsembleDiffTruncationDto {
+    pub truncated: bool,
+    #[ts(type = "number")]
+    pub included_bytes: u64,
+    #[ts(type = "number")]
+    pub total_bytes: u64,
+    #[ts(type = "number")]
+    pub omitted_file_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_files: Vec<String>,
+}
+
 /// Complete output of a concurrent Multi-Agent Ensemble fan-out and adjudication run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct EnsembleRunResultDto {
@@ -271,6 +286,9 @@ pub struct EnsembleRunResultDto {
     pub low_signal_noise_count: u32,
     #[ts(type = "number")]
     pub raw_finding_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub diff_truncation: Option<EnsembleDiffTruncationDto>,
 }
 
 /// Request payload for `POST /api/v1/items/:item_id/ensemble/run`.
