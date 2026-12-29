@@ -7,6 +7,8 @@ mod shell;
 use crate::{ensure_confined_path, path::is_worktree_git_entry, GuardrailViolation};
 use std::path::{Path, PathBuf};
 
+pub use git::{git_helper_subcommand, is_dangerous_git_config_key};
+
 type Checked = Result<(), GuardrailViolation>;
 
 fn forbidden(raw: &str, rule: &str, reason: &str) -> GuardrailViolation {
@@ -120,7 +122,10 @@ fn check_argv(ctx: Context<'_>, args: &[String]) -> Checked {
         | "ksh" | "mksh" | "zsh" | "csh" | "tcsh" | "fish" | "busybox" | "export" | "unset" => {
             shell::wrapper(ctx.nested()?, name, args)
         }
-        "git" | "git-tag" | "git-commit" | "gh" | "b4" => git::inspect(ctx, name, args),
+        name if name == "git" || git_helper_subcommand(name).is_some() => {
+            git::inspect(ctx, name, args)
+        }
+        "gh" | "b4" => git::inspect(ctx, name, args),
         "python" | "python3" if matches!(args, [m, p, ..] if m == "-m" && p == "pytest") => {
             build::inspect("pytest", &args[2..], ctx.root, ctx.cwd, ctx.raw)
         }

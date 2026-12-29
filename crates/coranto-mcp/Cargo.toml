@@ -12,6 +12,7 @@ path = "src/bin/coranto-mcp-stdio.rs"
 [dependencies]
 coranto-acp = { path = "../coranto-acp" }
 coranto-core = { path = "../coranto-core" }
+coranto-guardrail = { path = "../coranto-guardrail" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

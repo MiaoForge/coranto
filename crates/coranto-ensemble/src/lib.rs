@@ -30,6 +30,6 @@ pub use coordinator::{EnsembleCoordinator, EnsembleReviewRequest};
 pub use error::{EnsembleError, EnsembleProviderError};
 pub use normalize::{
     has_concrete_evidence, is_evidence_free_style, normalize_category, normalize_finding,
-    normalize_findings, normalize_severity, RawEnsembleFinding,
+    normalize_findings, normalize_severity, validate_raw_finding, RawEnsembleFinding,
 };
 pub use provider::{BoxFuture, EnsembleProvider};

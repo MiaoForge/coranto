@@ -16,7 +16,12 @@ use coranto_core::{
 };
 use coranto_db::Database;
 use coranto_ensemble::{
-    BoxFuture, EnsembleProvider, EnsembleProviderError, EnsembleReviewRequest, RawEnsembleFinding,
+    validate_raw_finding, BoxFuture, EnsembleProvider, EnsembleProviderError,
+    EnsembleReviewRequest, RawEnsembleFinding,
+};
+use coranto_guardrail::{
+    decode_acp_raw_input, resolve_acp_command_fields, AuditActor, AuditRecorder,
+    GuardrailViolation, WorktreePolicy,
 };
 use coranto_sandbox::{probe_sandbox, PreparedSandbox, SandboxConfig, SandboxSpec};
 use coranto_worktree::ActiveWorktreeLeases;
@@ -28,44 +33,220 @@ const MAX_DIFF_PROMPT_CHARS: usize = 64_000;
 
 /// Read-only permission policy attached to every live Ensemble ACP review.
 ///
-/// Permits in-worktree inspection while hard-refusing path escapes, mutating
-/// shell commands, `git send-email`, `git push`, and `git commit` (including `-S`).
+/// Shares Gate 1 path containment, `rawInput` decoding, and audit recording
+/// with `coranto-guardrail`, permits only read-only inspection inside the
+/// active worktree, and fails closed on write/edit/delete/unknown tool kinds,
+/// conflicting or escaping `rawInput` fields, mutating shell commands,
+/// `git send-email`, `git push`, and `git commit` (including `-S`).
 pub struct ReadOnlyReviewPermissionHandler {
     worktree_root: PathBuf,
+    db: Option<Database>,
+    provider: String,
+    item_id: Option<String>,
 }
 
 impl ReadOnlyReviewPermissionHandler {
     pub fn new(worktree_root: impl Into<PathBuf>) -> Self {
         Self {
             worktree_root: worktree_root.into(),
+            db: None,
+            provider: "ensemble".to_owned(),
+            item_id: None,
         }
     }
 
-    fn evaluate(&self, request: &PermissionRequest) -> AcpPermissionDecision {
-        if let Some(cmd) = request.command.as_deref() {
-            if is_forbidden_review_command(cmd, &self.worktree_root) {
-                return AcpPermissionDecision::Deny {
-                    reason: format!("blocked disallowed command during read-only review: `{cmd}`"),
-                    option_id: None,
-                };
-            }
+    /// Creates a read-only Ensemble permission handler that persists every
+    /// denial to SQLite `audit_log` via `coranto-guardrail::AuditRecorder`.
+    pub fn with_audit(
+        worktree_root: impl Into<PathBuf>,
+        db: Database,
+        provider: String,
+        item_id: Option<String>,
+    ) -> Self {
+        Self {
+            worktree_root: worktree_root.into(),
+            db: Some(db),
+            provider,
+            item_id,
         }
-        for raw_path in &request.paths {
-            if !is_path_within_worktree(raw_path, &self.worktree_root) {
-                return AcpPermissionDecision::Deny {
-                    reason: format!("blocked path outside isolated review worktree: `{raw_path}`"),
-                    option_id: None,
-                };
+    }
+
+    fn evaluate_with_violation(
+        &self,
+        request: &PermissionRequest,
+    ) -> Result<AcpPermissionDecision, GuardrailViolation> {
+        let invalid = |reason: String| GuardrailViolation::InvalidRequest { reason };
+
+        // Fail closed on any write/mutating/unknown tool kind.
+        let kind = match request.kind.as_deref() {
+            Some("read") => "read",
+            Some("execute") => "execute",
+            Some(other) => {
+                return Err(invalid(format!(
+                    "disallowed tool kind `{other}` during read-only ensemble review"
+                )));
             }
-        }
-        let option_id = request
-            .options
+            None => {
+                return Err(invalid(
+                    "missing tool kind during read-only ensemble review".to_owned(),
+                ));
+            }
+        };
+
+        let decoded = decode_acp_raw_input(request.raw_input.as_ref())?;
+        let (command_line, argv) =
+            resolve_acp_command_fields(request.command.as_deref(), &decoded)?;
+
+        let all_paths: Vec<PathBuf> = request
+            .paths
             .iter()
-            .find(|opt| opt.kind.eq_ignore_ascii_case("allow_once"))
-            .map(|opt| opt.option_id.clone());
-        AcpPermissionDecision::AllowOnce {
+            .map(PathBuf::from)
+            .chain(decoded.paths.iter().cloned())
+            .collect();
+
+        if kind == "execute" && command_line.is_none() && argv.is_none() {
+            return Err(invalid(
+                "missing command or argv for execute tool call".to_owned(),
+            ));
+        }
+        if kind == "read" && command_line.is_none() && argv.is_none() && all_paths.is_empty() {
+            return Err(invalid(
+                "missing path or command for read tool call".to_owned(),
+            ));
+        }
+
+        // Validate `cwd` and all paths through the shared `coranto-guardrail`
+        // policy whenever paths or a working directory override are supplied.
+        let mut policy_cache: Option<WorktreePolicy> = None;
+        let mut effective_cwd: Option<PathBuf> = None;
+
+        if let Some(cwd) = &decoded.cwd {
+            let policy =
+                WorktreePolicy::new(&self.worktree_root).map_err(|err| invalid(err.to_string()))?;
+            let resolved_cwd = policy.resolve_read_only(policy.worktree_root(), cwd)?;
+            effective_cwd = Some(resolved_cwd);
+            policy_cache = Some(policy);
+        }
+
+        if !all_paths.is_empty() {
+            let policy = match policy_cache.take() {
+                Some(p) => p,
+                None => WorktreePolicy::new(&self.worktree_root)
+                    .map_err(|err| invalid(err.to_string()))?,
+            };
+            let base = effective_cwd.as_deref().unwrap_or(policy.worktree_root());
+            for path in &all_paths {
+                policy.resolve_read_only(base, path)?;
+            }
+            policy_cache = Some(policy);
+        }
+
+        let cmd_root = effective_cwd.as_deref().unwrap_or(&self.worktree_root);
+        let check_root = policy_cache
+            .as_ref()
+            .map_or(self.worktree_root.as_path(), WorktreePolicy::worktree_root);
+
+        if let Some(cmd) = command_line.as_deref() {
+            if is_forbidden_review_command(cmd, cmd_root, check_root) {
+                return Err(GuardrailViolation::ForbiddenCommand {
+                    command: cmd.to_owned(),
+                    matched_rule: "ensemble_read_only".to_owned(),
+                    reason: "blocked disallowed command during read-only review".to_owned(),
+                });
+            }
+        }
+        if let Some(args) = argv.as_deref() {
+            if is_forbidden_review_argv(args, cmd_root, check_root) {
+                return Err(GuardrailViolation::ForbiddenCommand {
+                    command: args.join(" "),
+                    matched_rule: "ensemble_read_only".to_owned(),
+                    reason: "blocked disallowed argv during read-only review".to_owned(),
+                });
+            }
+        }
+
+        // Preserve single-use grants only; never escalate to allow_always.
+        let option_id = if request.options.is_empty() {
+            None
+        } else {
+            let opt = request
+                .options
+                .iter()
+                .find(|opt| {
+                    opt.kind.eq_ignore_ascii_case("allow_once") && !opt.option_id.trim().is_empty()
+                })
+                .filter(|opt| {
+                    request
+                        .options
+                        .iter()
+                        .filter(|o| o.option_id == opt.option_id)
+                        .count()
+                        == 1
+                })
+                .ok_or_else(|| invalid("missing unambiguous allow_once option".to_owned()))?;
+            Some(opt.option_id.clone())
+        };
+
+        Ok(AcpPermissionDecision::AllowOnce {
             option_id,
             reason: Some("allowed in read-only ensemble review".to_owned()),
+        })
+    }
+
+    #[cfg(test)]
+    fn evaluate(&self, request: &PermissionRequest) -> AcpPermissionDecision {
+        match self.evaluate_with_violation(request) {
+            Ok(decision) => decision,
+            Err(violation) => AcpPermissionDecision::Deny {
+                reason: violation.to_string(),
+                option_id: None,
+            },
+        }
+    }
+
+    async fn decide(&self, request: &PermissionRequest) -> AcpPermissionDecision {
+        match self.evaluate_with_violation(request) {
+            Ok(decision) => decision,
+            Err(violation) => {
+                if let Some(db) = &self.db {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let summary = serde_json::json!({
+                        "handler": "ensemble_read_only",
+                        "tool_call_id": request.tool_call_id,
+                        "kind": request.kind,
+                        "command": request.command,
+                        "path_count": request.paths.len(),
+                        "has_raw_input": request.raw_input.is_some(),
+                    });
+                    if let Err(err) = AuditRecorder::new()
+                        .record_permission_denial(
+                            db,
+                            ts,
+                            &AuditActor::Agent {
+                                provider: self.provider.clone(),
+                            },
+                            self.item_id.as_deref(),
+                            &violation,
+                            summary,
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            provider = %self.provider,
+                            item_id = ?self.item_id,
+                            error = %err,
+                            "failed to persist read-only ensemble permission denial to audit_log"
+                        );
+                    }
+                }
+                AcpPermissionDecision::Deny {
+                    reason: violation.to_string(),
+                    option_id: None,
+                }
+            }
         }
     }
 }
@@ -75,22 +256,12 @@ impl PermissionHandler for ReadOnlyReviewPermissionHandler {
         &'a self,
         request: &'a PermissionRequest,
     ) -> coranto_acp::BoxFuture<'a, AcpPermissionDecision> {
-        let decision = self.evaluate(request);
-        Box::pin(async move { decision })
+        Box::pin(async move { self.decide(request).await })
     }
 }
 
-fn is_forbidden_review_command(cmd: &str, worktree_root: &Path) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-
-    // Fail-closed: reject control characters and ALL shell quoting, escaping,
-    // substitution, redirection, glob, and subshell metacharacters so quoting
-    // tricks like `git 'push'`, `'git' push`, or `git p\ush` can never bypass
-    // the allowlist.
-    if trimmed.chars().any(|c| {
+fn has_disallowed_shell_char(text: &str) -> bool {
+    text.chars().any(|c| {
         c.is_control()
             || matches!(
                 c,
@@ -110,7 +281,33 @@ fn is_forbidden_review_command(cmd: &str, worktree_root: &Path) -> bool {
                     | ']'
                     | '~'
             )
+    })
+}
+
+fn is_forbidden_review_argv(args: &[String], base_dir: &Path, worktree_root: &Path) -> bool {
+    if args.is_empty() {
+        return true;
+    }
+    if args.iter().any(|tok| {
+        tok.is_empty() || has_disallowed_shell_char(tok) || tok.contains([';', '&', '|'])
     }) {
+        return true;
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    !is_allowed_read_only_tokens(&refs, base_dir, worktree_root)
+}
+
+fn is_forbidden_review_command(cmd: &str, base_dir: &Path, worktree_root: &Path) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    // Fail-closed: reject control characters and ALL shell quoting, escaping,
+    // substitution, redirection, glob, and subshell metacharacters so quoting
+    // tricks like `git 'push'`, `'git' push`, or `git p\ush` can never bypass
+    // the allowlist.
+    if has_disallowed_shell_char(trimmed) {
         return true;
     }
 
@@ -120,7 +317,8 @@ fn is_forbidden_review_command(cmd: &str, worktree_root: &Path) -> bool {
 
     // Every segment must independently pass the strict read-only allowlist.
     for segment in segments {
-        if !is_allowed_read_only_segment(segment, worktree_root) {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        if !is_allowed_read_only_tokens(&tokens, base_dir, worktree_root) {
             return true;
         }
     }
@@ -164,24 +362,25 @@ fn split_command_segments(cmd: &str) -> Option<Vec<&str>> {
     Some(segments)
 }
 
-fn is_allowed_read_only_segment(segment: &str, worktree_root: &Path) -> bool {
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
+fn is_allowed_read_only_tokens(tokens: &[&str], base_dir: &Path, worktree_root: &Path) -> bool {
     let Some(&raw_exe) = tokens.first() else {
         return false;
     };
 
     // Permit only bare executable names (reject path-qualified binaries such
-    // as `/tmp/git` or `./git` that could spoof an allowlisted command).
+    // as `/tmp/git`, `./git`, or `/usr/lib/git-core/git-send-email`).
     if raw_exe.contains('/') {
         return false;
     }
 
     match raw_exe {
-        "git" => is_allowed_git_segment(&tokens[1..], worktree_root),
+        "git" => is_allowed_git_segment(&tokens[1..], base_dir, worktree_root),
         "cat" | "head" | "tail" | "wc" | "ls" | "stat" | "file" => {
-            is_allowed_viewer_segment(raw_exe, &tokens[1..], worktree_root, false)
+            is_allowed_viewer_segment(raw_exe, &tokens[1..], base_dir, worktree_root, false)
         }
-        "rg" | "grep" => is_allowed_viewer_segment(raw_exe, &tokens[1..], worktree_root, true),
+        "rg" | "grep" => {
+            is_allowed_viewer_segment(raw_exe, &tokens[1..], base_dir, worktree_root, true)
+        }
         _ => false,
     }
 }
@@ -276,7 +475,7 @@ fn is_allowed_git_post_flag(token: &str, expect_digits: &mut bool) -> bool {
     false
 }
 
-fn is_allowed_git_segment(args: &[&str], worktree_root: &Path) -> bool {
+fn is_allowed_git_segment(args: &[&str], base_dir: &Path, worktree_root: &Path) -> bool {
     const ALLOWED_SUBCOMMANDS: &[&str] = &[
         "status",
         "diff",
@@ -328,14 +527,14 @@ fn is_allowed_git_segment(args: &[&str], worktree_root: &Path) -> bool {
         }
 
         if after_double_dash {
-            if !is_path_within_worktree(token, worktree_root) {
+            if !is_path_within_worktree(token, base_dir, worktree_root) {
                 return false;
             }
             continue;
         }
 
         // Reject absolute path operands escaping the worktree or `..` traversal.
-        if token.starts_with('/') && !is_path_within_worktree(token, worktree_root) {
+        if token.starts_with('/') && !is_path_within_worktree(token, base_dir, worktree_root) {
             return false;
         }
         if Path::new(token)
@@ -397,6 +596,7 @@ fn is_allowed_viewer_flag(exe: &str, token: &str, expect_digits: &mut bool) -> b
 fn is_allowed_viewer_segment(
     exe: &str,
     args: &[&str],
+    base_dir: &Path,
     worktree_root: &Path,
     is_search: bool,
 ) -> bool {
@@ -434,7 +634,7 @@ fn is_allowed_viewer_segment(
             }
             continue;
         }
-        if !is_path_within_worktree(token, worktree_root) {
+        if !is_path_within_worktree(token, base_dir, worktree_root) {
             return false;
         }
     }
@@ -442,7 +642,7 @@ fn is_allowed_viewer_segment(
     !expect_digits
 }
 
-fn is_path_within_worktree(raw_path: &str, worktree: &Path) -> bool {
+fn is_path_within_worktree(raw_path: &str, base_dir: &Path, worktree: &Path) -> bool {
     let p = Path::new(raw_path);
     if raw_path.is_empty() || raw_path.contains('\0') {
         return false;
@@ -450,67 +650,15 @@ fn is_path_within_worktree(raw_path: &str, worktree: &Path) -> bool {
     if p.components().any(|c| matches!(c, Component::ParentDir)) {
         return false;
     }
-
-    let Ok(canon_wt) = std::fs::canonicalize(worktree) else {
+    let Ok(policy) = WorktreePolicy::new(worktree) else {
         return false;
     };
-
-    let candidate = if p.is_relative() {
-        canon_wt.join(p)
+    let base = if base_dir == worktree {
+        policy.worktree_root()
     } else {
-        p.to_path_buf()
+        base_dir
     };
-
-    // Walk components strictly using symlink_metadata so relative symlinks
-    // inside the worktree pointing outside (or dangling symlinks) fail closed.
-    let mut cursor = PathBuf::new();
-    let mut missing_tail = Vec::new();
-    let mut seen_missing = false;
-
-    for component in candidate.components() {
-        match component {
-            Component::Prefix(prefix) => cursor.push(prefix.as_os_str()),
-            Component::RootDir => cursor.push(component.as_os_str()),
-            Component::CurDir => continue,
-            Component::ParentDir => return false,
-            Component::Normal(seg) => {
-                if seen_missing {
-                    missing_tail.push(seg.to_os_string());
-                    continue;
-                }
-                let next = cursor.join(seg);
-                match std::fs::symlink_metadata(&next) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            let Ok(target) = std::fs::canonicalize(&next) else {
-                                // Dangling or inaccessible symlink: fail closed.
-                                return false;
-                            };
-                            if !target.starts_with(&canon_wt) {
-                                return false;
-                            }
-                            cursor = target;
-                        } else {
-                            cursor = next;
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        seen_missing = true;
-                        missing_tail.push(seg.to_os_string());
-                    }
-                    Err(_) => return false,
-                }
-            }
-        }
-    }
-
-    let Ok(mut resolved) = std::fs::canonicalize(&cursor) else {
-        return false;
-    };
-    for seg in missing_tail {
-        resolved.push(seg);
-    }
-    resolved.starts_with(&canon_wt)
+    policy.resolve_read_only(base, p).is_ok()
 }
 
 /// Bridges `coranto-sandbox` (`bwrap` or Landlock) into `coranto-acp::SandboxWrapper`
@@ -759,8 +907,11 @@ impl AcpEnsembleProvider {
         )?);
         let permission_hook = PermissionPolicyHook::new(
             "ensemble_read_only",
-            Arc::new(ReadOnlyReviewPermissionHandler::new(
+            Arc::new(ReadOnlyReviewPermissionHandler::with_audit(
                 wt_isolation.worktree_path(),
+                self.db.clone(),
+                self.driver.kind().as_str().to_owned(),
+                Some(request.item_id.clone()),
             )),
         );
         let gate = LiveExecutionGate::new()
@@ -1000,9 +1151,9 @@ pub fn parse_findings_from_response(
         StructuredFindingsEnvelope::Array(findings) => findings,
     };
 
-    Ok(items
-        .into_iter()
-        .map(|f| RawEnsembleFinding {
+    let mut validated = Vec::with_capacity(items.len());
+    for f in items {
+        let mut raw = RawEnsembleFinding {
             id: f.id,
             provider: provider_name.to_owned(),
             file_path: f.file_path,
@@ -1017,8 +1168,11 @@ pub fn parse_findings_from_response(
             evidence_snippet: f.evidence_snippet,
             evidence_symbol: f.evidence_symbol,
             suggested_patch: f.suggested_patch,
-        })
-        .collect())
+        };
+        raw.file_path = validate_raw_finding(&raw)?;
+        validated.push(raw);
+    }
+    Ok(validated)
 }
 
 fn extract_json_payload(raw: &str) -> &str {
@@ -1261,6 +1415,199 @@ mod tests {
         assert!(matches!(
             handler.evaluate(&safe_read),
             AcpPermissionDecision::AllowOnce { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_only_handler_denies_write_kinds_checks_raw_input_and_records_audit_log() {
+        use coranto_core::{ItemRole, ProtocolKind, TriageState};
+        use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
+        use coranto_db::{ItemRecord, RepositoryRecord};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("ens-audit.db"))
+            .await
+            .expect("open db");
+        let mut tx = db.begin().await.expect("begin");
+        upsert_repository_tx(
+            &mut tx,
+            &RepositoryRecord {
+                id: "repo-151".to_owned(),
+                slug: "repo-151".to_owned(),
+                display_name: "Repo 151".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                local_git_path: None,
+                pinned_slot: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("repo");
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: "item-151".to_owned(),
+                repo_id: "repo-151".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                external_id: "pr:151".to_owned(),
+                role: ItemRole::ToReview,
+                title: "issue 151".to_owned(),
+                author_name: "Alice".to_owned(),
+                author_email: None,
+                latest_revision: "abc123".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 100,
+                updated_at: 100,
+            },
+        )
+        .await
+        .expect("item");
+        tx.commit().await.expect("commit");
+        let wt_dir = dir.path().join("wt");
+        std::fs::create_dir_all(wt_dir.join("src")).expect("create src");
+        std::fs::write(wt_dir.join("src/lib.rs"), "pub fn ok() {}\n").expect("write lib.rs");
+
+        let handler = ReadOnlyReviewPermissionHandler::with_audit(
+            &wt_dir,
+            db.clone(),
+            "codex".to_owned(),
+            Some("item-151".to_owned()),
+        );
+
+        // Non-read / write / unknown tool kinds must fail closed even with in-worktree paths.
+        for kind in [
+            Some("edit"),
+            Some("write"),
+            Some("delete"),
+            Some("apply_patch"),
+            Some("move"),
+            Some("create"),
+            Some("unknown"),
+            None,
+        ] {
+            let req = PermissionRequest {
+                session_id: "sess-151".to_owned(),
+                tool_call_id: "tc-kind".to_owned(),
+                title: Some("mutate".to_owned()),
+                kind: kind.map(str::to_owned),
+                command: None,
+                paths: vec!["src/lib.rs".to_owned()],
+                raw_input: Some(serde_json::json!({"file_path": "src/lib.rs", "content": "bad"})),
+                options: Vec::new(),
+            };
+            assert!(
+                matches!(
+                    handler.handle_permission(&req).await,
+                    AcpPermissionDecision::Deny { .. }
+                ),
+                "expected kind {kind:?} to be denied in read-only ensemble review"
+            );
+        }
+
+        // Hidden escape, conflict, or command in raw_input must fail closed.
+        for (kind, cmd, raw_input) in [
+            (
+                "read",
+                None,
+                serde_json::json!({"file_path": "/etc/passwd", "offset": 1}),
+            ),
+            (
+                "read",
+                None,
+                serde_json::json!({"path": "src/lib.rs", "file_path": "../outside"}),
+            ),
+            (
+                "read",
+                None,
+                serde_json::json!({"command": "git push origin main"}),
+            ),
+            (
+                "execute",
+                Some("git status"),
+                serde_json::json!({"command": "git push origin main"}),
+            ),
+            (
+                "execute",
+                Some("git status"),
+                serde_json::json!({"argv": ["git", "push"]}),
+            ),
+            (
+                "execute",
+                None,
+                serde_json::json!({"command": "git", "args": ["status"], "cwd": "/etc"}),
+            ),
+            (
+                "execute",
+                None,
+                serde_json::json!({"command": "git status", "env": {"TOKEN": "super_secret_val"}}),
+            ),
+        ] {
+            let req = PermissionRequest {
+                session_id: "sess-151".to_owned(),
+                tool_call_id: "tc-raw".to_owned(),
+                title: Some("check".to_owned()),
+                kind: Some(kind.to_owned()),
+                command: cmd.map(str::to_owned),
+                paths: Vec::new(),
+                raw_input: Some(raw_input.clone()),
+                options: Vec::new(),
+            };
+            assert!(
+                matches!(
+                    handler.handle_permission(&req).await,
+                    AcpPermissionDecision::Deny { .. }
+                ),
+                "expected raw_input {raw_input} to be denied"
+            );
+        }
+
+        // Benign read with metadata in raw_input succeeds.
+        let ok_read = PermissionRequest {
+            session_id: "sess-151".to_owned(),
+            tool_call_id: "tc-ok".to_owned(),
+            title: Some("read".to_owned()),
+            kind: Some("read".to_owned()),
+            command: None,
+            paths: Vec::new(),
+            raw_input: Some(
+                serde_json::json!({"file_path": "src/lib.rs", "offset": 1, "limit": 20}),
+            ),
+            options: Vec::new(),
+        };
+        assert!(matches!(
+            handler.handle_permission(&ok_read).await,
+            AcpPermissionDecision::AllowOnce { .. }
+        ));
+
+        // All 15 denials must be persisted to audit_log without leaking sensitive raw_input values.
+        let rows = db.list_audit_logs().await.expect("list audit logs");
+        assert_eq!(rows.len(), 15);
+        assert!(rows.iter().all(|r| r.event_type == "permission_denied"));
+        assert!(rows
+            .iter()
+            .all(|r| !r.payload_json.contains("super_secret_val")));
+        assert!(rows
+            .iter()
+            .all(|r| r.item_id.as_deref() == Some("item-151")));
+
+        db.close().await;
+    }
+
+    #[test]
+    fn parse_findings_from_response_rejects_gate2_trailers_and_bad_paths() {
+        let bad_path_json = r#"{"findings":[{"id":"f-1","file_path":"/etc/passwd","start_line":1,"title":"t","rationale":"r"}]}"#;
+        assert!(matches!(
+            parse_findings_from_response("codex", bad_path_json),
+            Err(EnsembleProviderError::InvalidOutput(_))
+        ));
+
+        let bad_trailer_json = r#"{"findings":[{"id":"f-2","file_path":"src/lib.rs","start_line":1,"title":"t","rationale":"ok\n> Signed\u200b-off-by: Bot <b@e>"}]}"#;
+        assert!(matches!(
+            parse_findings_from_response("codex", bad_trailer_json),
+            Err(EnsembleProviderError::InvalidOutput(_))
         ));
     }
 

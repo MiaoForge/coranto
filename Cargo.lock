@@ -326,6 +326,7 @@ dependencies = [
  "coranto-acp",
  "coranto-cli",
  "coranto-core",
+ "coranto-guardrail",
  "coranto-sandbox",
  "coranto-worktree",
  "hex",
@@ -395,6 +396,7 @@ version = "0.1.0"
 dependencies = [
  "coranto-core",
  "coranto-db",
+ "coranto-guardrail",
  "serde",
  "serde_json",
  "sqlx",
@@ -460,6 +462,7 @@ version = "0.1.0"
 dependencies = [
  "coranto-acp",
  "coranto-core",
+ "coranto-guardrail",
  "serde",
  "serde_json",
  "tempfile",
@@ -580,6 +583,7 @@ dependencies = [
  "coranto-db",
  "coranto-ensemble",
  "coranto-github",
+ "coranto-guardrail",
  "coranto-mail",
  "coranto-mcp",
  "coranto-outbound-github",

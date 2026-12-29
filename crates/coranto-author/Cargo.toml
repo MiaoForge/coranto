@@ -9,6 +9,7 @@ rust-version.workspace = true
 coranto-acp = { path = "../coranto-acp" }
 coranto-cli = { path = "../coranto-cli" }
 coranto-core = { path = "../coranto-core" }
+coranto-guardrail = { path = "../coranto-guardrail" }
 coranto-sandbox = { path = "../coranto-sandbox" }
 coranto-worktree = { path = "../coranto-worktree" }
 hex.workspace = true

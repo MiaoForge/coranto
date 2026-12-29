@@ -25,6 +25,7 @@ coranto-core = { path = "../coranto-core" }
 coranto-db = { path = "../coranto-db" }
 coranto-ensemble = { path = "../coranto-ensemble" }
 coranto-github = { path = "../coranto-github" }
+coranto-guardrail = { path = "../coranto-guardrail" }
 coranto-mail = { path = "../coranto-mail" }
 coranto-mcp = { path = "../coranto-mcp" }
 coranto-outbound-github = { path = "../coranto-outbound-github" }

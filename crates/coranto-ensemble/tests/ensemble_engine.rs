@@ -411,7 +411,7 @@ fn spatial_clustering_enforces_exact_plus_minus_three_and_hunk_file_boundaries()
         ),
     ];
 
-    let normalized = coranto_ensemble::normalize_findings(raw);
+    let normalized = coranto_ensemble::normalize_findings(raw).expect("normalize");
     let clusters = cluster_findings(normalized);
 
     assert_eq!(clusters.len(), 7);
@@ -516,7 +516,7 @@ fn adjudication_separates_consensus_disagreement_single_and_downranks_style_nois
         ),
     ];
 
-    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw));
+    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw).expect("normalize"));
     let adjudicated = adjudicate_clusters_rule_based(&clusters);
 
     assert_eq!(adjudicated.len(), 4);
@@ -609,7 +609,7 @@ async fn custom_adjudicator_failure_falls_back_to_rule_based() {
             (Some("x"), None),
         ),
     ];
-    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw));
+    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw).expect("normalize"));
     let out = adjudicate_clusters(&clusters, &FailingAdjudicator).await;
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].adjudicator, RuleBasedAdjudicator::NAME);
@@ -856,7 +856,8 @@ async fn spoofed_provider_names_cannot_self_promote_to_consensus() {
             (Some("verify_token"), None),
         ),
     ];
-    let direct_clusters = cluster_findings(coranto_ensemble::normalize_findings(raw));
+    let direct_clusters =
+        cluster_findings(coranto_ensemble::normalize_findings(raw).expect("normalize"));
     let direct_adj = adjudicate_clusters_rule_based(&direct_clusters);
     assert_eq!(direct_adj[0].kind, EnsembleClusterKind::SingleProvider);
     assert_eq!(direct_adj[0].agreeing_providers.len(), 1);
@@ -897,7 +898,7 @@ fn evidence_free_style_suggestion_is_downranked_regardless_of_category() {
         ),
     ];
 
-    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw));
+    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw).expect("normalize"));
     let adjudicated = adjudicate_clusters_rule_based(&clusters);
 
     assert_eq!(adjudicated.len(), 2);
@@ -962,7 +963,7 @@ async fn panicking_custom_adjudicator_falls_back_to_rule_based() {
             (Some("y"), None),
         ),
     ];
-    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw));
+    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw).expect("normalize"));
 
     let out_async = adjudicate_clusters(&clusters, &AsyncPanicAdjudicator).await;
     assert_eq!(out_async.len(), 1);
@@ -1024,7 +1025,7 @@ fn self_contradiction_confidence_and_distinct_provider_dominant_category_and_dir
         ),
     ];
 
-    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw));
+    let clusters = cluster_findings(coranto_ensemble::normalize_findings(raw).expect("normalize"));
     let adjudicated = adjudicate_clusters_rule_based(&clusters);
 
     let self_contra = adjudicated
@@ -1047,11 +1048,88 @@ fn self_contradiction_confidence_and_distinct_provider_dominant_category_and_dir
         ("src/dir.rs", 0, 10, 10),
         ("correctness", "medium", EnsembleStance::Defect),
         (Some("g"), None),
-    ));
+    ))
+    .expect("normalize");
     dto.start_line = 25;
     dto.end_line = 20;
     let direct = cluster_findings_with_distance(vec![dto], DEFAULT_PROXIMITY_LINES);
     assert_eq!(direct.len(), 1);
     assert_eq!(direct[0].start_line, 20);
     assert_eq!(direct[0].end_line, 25);
+}
+
+#[test]
+fn normalize_finding_rejects_gate2_trailers_and_invalid_file_paths() {
+    for bad_path in [
+        "",
+        "   ",
+        "/etc/passwd",
+        "C:\\Windows\\System32\\cmd.exe",
+        "C:relative.rs",
+        "../outside.rs",
+        "src/../../secret.rs",
+        "src\\windows\\path.rs",
+        "src/file\0.rs",
+        ".",
+        "src//double.rs",
+    ] {
+        let mut f = finding_at(
+            "codex",
+            "bad-path",
+            ("src/ok.rs", 0, 1, 1),
+            ("correctness", "high", EnsembleStance::Defect),
+            (Some("code"), None),
+        );
+        f.file_path = bad_path.to_owned();
+        let err = coranto_ensemble::normalize_finding(f)
+            .expect_err(&format!("expected invalid path rejection for {bad_path:?}"));
+        assert!(matches!(
+            err,
+            coranto_ensemble::EnsembleProviderError::InvalidOutput(_)
+        ));
+    }
+
+    for payload in [
+        "Signed-off-by: Bot <bot@example.org>",
+        "+Signed-off-by: Diff <bot@example.org>",
+        "> Signed-off-by: Quoted <bot@example.org>",
+        "Signed\u{2010}off\u{2010}by: Dash <bot@example.org>",
+        "Signed\u{200B}-off-by\u{FF1A} ZeroWidth <bot@example.org>",
+        "Tested-by: Bot <bot@example.org>",
+    ] {
+        for field in ["title", "rationale", "evidence_snippet", "suggested_patch"] {
+            let mut f = finding_at(
+                "codex",
+                "bad-trailer",
+                ("src/ok.rs", 0, 1, 1),
+                ("correctness", "high", EnsembleStance::Defect),
+                (Some("code"), None),
+            );
+            match field {
+                "title" => f.title = payload.to_owned(),
+                "rationale" => f.rationale = payload.to_owned(),
+                "evidence_snippet" => f.evidence_snippet = Some(payload.to_owned()),
+                "suggested_patch" => f.suggested_patch = Some(payload.to_owned()),
+                _ => unreachable!(),
+            }
+            let err = coranto_ensemble::normalize_finding(f).expect_err(&format!(
+                "expected Gate 2 rejection in `{field}` for {payload:?}"
+            ));
+            assert!(matches!(
+                err,
+                coranto_ensemble::EnsembleProviderError::InvalidOutput(_)
+            ));
+        }
+    }
+
+    // Valid relative path with `./` prefix normalizes cleanly.
+    let ok = coranto_ensemble::normalize_finding(finding_at(
+        "codex",
+        "good-1",
+        ("./src/ok.rs", 0, 3, 5),
+        ("correctness", "high", EnsembleStance::Defect),
+        (Some("check()"), None),
+    ))
+    .expect("valid finding accepted");
+    assert_eq!(ok.file_path, "src/ok.rs");
 }
