@@ -496,6 +496,7 @@ async fn fetches_ingests_full_pr_and_resyncs_preserving_local_state() {
             id: "draft-gh".to_owned(),
             item_id: sum_v1.item_id.clone(),
             protocol: ProtocolKind::GithubPr,
+            draft_kind: coranto_db::DraftKind::Reply,
             target_revision: Some("sha-v1".to_owned()),
             target_message_id: None,
             reply_to_addr: None,

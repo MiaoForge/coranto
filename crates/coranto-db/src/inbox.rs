@@ -5,7 +5,7 @@ use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
 use crate::error::DbError;
 use crate::models::{
-    DraftRecord, FileViewedStateRecord, ItemRecord, RepositoryRecord, SubscriptionRecord,
+    DraftKind, DraftRecord, FileViewedStateRecord, ItemRecord, RepositoryRecord, SubscriptionRecord,
 };
 use crate::search::sanitize_fts_query;
 
@@ -432,7 +432,7 @@ pub async fn list_all_drafts_tx(
 ) -> Result<Vec<DraftRecord>, DbError> {
     let rows = sqlx::query(
         r#"
-        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+        SELECT id, item_id, protocol, draft_kind, target_revision, target_message_id, reply_to_addr,
                subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
                trim_context, trailers_json, updated_at
         FROM drafts
@@ -445,11 +445,13 @@ pub async fn list_all_drafts_tx(
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let protocol_raw: String = row.try_get("protocol")?;
+        let draft_kind_raw: String = row.try_get("draft_kind")?;
         let trim_context: i64 = row.try_get("trim_context")?;
         out.push(DraftRecord {
             id: row.try_get("id")?,
             item_id: row.try_get("item_id")?,
             protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+            draft_kind: DraftKind::from_str(&draft_kind_raw).map_err(DbError::InvalidData)?,
             target_revision: row.try_get("target_revision")?,
             target_message_id: row.try_get("target_message_id")?,
             reply_to_addr: row.try_get("reply_to_addr")?,

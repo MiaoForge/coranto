@@ -576,31 +576,13 @@ pub async fn update_agent_suggestion_decision_handler(
 ) -> Result<Json<UpdateAgentSuggestionResponse>, HttpError> {
     require_mutation_auth(&state, &headers)?;
 
-    let rows = sqlx::query(
-        r#"
-        SELECT payload_json
-        FROM audit_log
-        WHERE event_type = ?1
-        ORDER BY id DESC
-        "#,
-    )
-    .bind(AuditEventKind::AiSuggestion.as_str())
-    .fetch_all(state.db.pool())
-    .await
-    .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
-
-    let mut matched: Option<AgentReviewCommentDto> = None;
-    for row in rows {
-        let payload_json: String = row
-            .try_get("payload_json")
-            .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
-        if let Ok(comment) = serde_json::from_str::<AgentReviewCommentDto>(&payload_json) {
-            if comment.suggestion_id == suggestion_id {
-                matched = Some(comment);
-                break;
-            }
-        }
-    }
+    let matched = state
+        .db
+        .find_latest_ai_suggestion_by_id(&suggestion_id)
+        .await
+        .map_err(|err| HttpError::internal("db_error", err.to_string()))?
+        .and_then(|row| serde_json::from_str::<AgentReviewCommentDto>(&row.payload_json).ok())
+        .filter(|comment| comment.suggestion_id == suggestion_id);
 
     let Some(comment) = matched else {
         return Err(HttpError::not_found(

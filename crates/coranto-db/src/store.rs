@@ -7,7 +7,7 @@ use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
 use crate::error::DbError;
 use crate::models::{
-    AuditLogRecord, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
+    AuditLogRecord, DraftKind, DraftRecord, FileViewedStateRecord, ItemRecord, MailMessageRecord,
     NewAuditLogEntry, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord, PrRecord,
     RepositoryRecord, SubscriptionRecord,
 };
@@ -1218,13 +1218,14 @@ pub async fn upsert_draft_tx(
     sqlx::query(
         r#"
         INSERT INTO drafts (
-          id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+          id, item_id, protocol, draft_kind, target_revision, target_message_id, reply_to_addr,
           subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
           trim_context, trailers_json, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
         ON CONFLICT(id) DO UPDATE SET
           item_id = excluded.item_id,
           protocol = excluded.protocol,
+          draft_kind = excluded.draft_kind,
           target_revision = excluded.target_revision,
           target_message_id = excluded.target_message_id,
           reply_to_addr = excluded.reply_to_addr,
@@ -1242,6 +1243,7 @@ pub async fn upsert_draft_tx(
     .bind(&draft.id)
     .bind(&draft.item_id)
     .bind(draft.protocol.as_str())
+    .bind(draft.draft_kind.as_str())
     .bind(&draft.target_revision)
     .bind(&draft.target_message_id)
     .bind(&draft.reply_to_addr)
@@ -1265,7 +1267,7 @@ pub async fn get_draft_tx(
 ) -> Result<Option<DraftRecord>, DbError> {
     let row = sqlx::query(
         r#"
-        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+        SELECT id, item_id, protocol, draft_kind, target_revision, target_message_id, reply_to_addr,
                subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
                trim_context, trailers_json, updated_at
         FROM drafts
@@ -1281,7 +1283,7 @@ pub async fn get_draft_tx(
 pub async fn get_draft(pool: &SqlitePool, draft_id: &str) -> Result<Option<DraftRecord>, DbError> {
     let row = sqlx::query(
         r#"
-        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+        SELECT id, item_id, protocol, draft_kind, target_revision, target_message_id, reply_to_addr,
                subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
                trim_context, trailers_json, updated_at
         FROM drafts
@@ -1296,11 +1298,13 @@ pub async fn get_draft(pool: &SqlitePool, draft_id: &str) -> Result<Option<Draft
 
 fn draft_from_row(row: sqlx::sqlite::SqliteRow) -> Result<DraftRecord, DbError> {
     let protocol_raw: String = row.try_get("protocol")?;
+    let draft_kind_raw: String = row.try_get("draft_kind")?;
     let trim_context: i64 = row.try_get("trim_context")?;
     Ok(DraftRecord {
         id: row.try_get("id")?,
         item_id: row.try_get("item_id")?,
         protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+        draft_kind: DraftKind::from_str(&draft_kind_raw).map_err(DbError::InvalidData)?,
         target_revision: row.try_get("target_revision")?,
         target_message_id: row.try_get("target_message_id")?,
         reply_to_addr: row.try_get("reply_to_addr")?,
@@ -1421,60 +1425,101 @@ pub async fn list_audit_logs(pool: &SqlitePool) -> Result<Vec<AuditLogRecord>, D
     Ok(out)
 }
 
+/// Looks up the latest `ai_suggestion` audit row matching `suggestion_id` via
+/// the partial JSON expression index (`LIMIT 1`), avoiding full-table scans.
+pub async fn find_latest_ai_suggestion_by_id(
+    pool: &SqlitePool,
+    suggestion_id: &str,
+) -> Result<Option<AuditLogRecord>, DbError> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, created_at, actor, event_type, item_id, payload_sha256, payload_json
+        FROM audit_log
+        WHERE event_type = ?1
+          AND json_valid(payload_json) = 1
+          AND json_extract(payload_json, '$.suggestion_id') = ?2
+        ORDER BY id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(AuditEventKind::AiSuggestion.as_str())
+    .bind(suggestion_id)
+    .fetch_optional(pool)
+    .await?;
+
+    match row {
+        Some(row) => Ok(Some(AuditLogRecord {
+            id: row.try_get("id")?,
+            created_at: row.try_get("created_at")?,
+            actor: row.try_get("actor")?,
+            event_type: row.try_get("event_type")?,
+            item_id: row.try_get("item_id")?,
+            payload_sha256: row.try_get("payload_sha256")?,
+            payload_json: row.try_get("payload_json")?,
+        })),
+        None => Ok(None),
+    }
+}
+
 pub async fn get_latest_draft_for_item(
     pool: &SqlitePool,
     item_id: &str,
 ) -> Result<Option<DraftRecord>, DbError> {
+    get_latest_draft_for_item_by_kind(pool, item_id, DraftKind::Reply).await
+}
+
+pub async fn get_latest_draft_for_item_by_kind(
+    pool: &SqlitePool,
+    item_id: &str,
+    draft_kind: DraftKind,
+) -> Result<Option<DraftRecord>, DbError> {
     let row = sqlx::query(
         r#"
-        SELECT id, item_id, protocol, target_revision, target_message_id, reply_to_addr,
+        SELECT id, item_id, protocol, draft_kind, target_revision, target_message_id, reply_to_addr,
                subject, to_json, cc_json, review_decision, body_text, inline_comments_json,
                trim_context, trailers_json, updated_at
         FROM drafts
-        WHERE item_id = ?1
+        WHERE item_id = ?1 AND draft_kind = ?2
         ORDER BY updated_at DESC, id ASC
         LIMIT 1
         "#,
     )
     .bind(item_id)
+    .bind(draft_kind.as_str())
     .fetch_optional(pool)
     .await?;
 
-    match row {
-        Some(row) => {
-            let protocol_raw: String = row.try_get("protocol")?;
-            let trim_context: i64 = row.try_get("trim_context")?;
-            Ok(Some(DraftRecord {
-                id: row.try_get("id")?,
-                item_id: row.try_get("item_id")?,
-                protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
-                target_revision: row.try_get("target_revision")?,
-                target_message_id: row.try_get("target_message_id")?,
-                reply_to_addr: row.try_get("reply_to_addr")?,
-                subject: row.try_get("subject")?,
-                to_json: row.try_get("to_json")?,
-                cc_json: row.try_get("cc_json")?,
-                review_decision: row.try_get("review_decision")?,
-                body_text: row.try_get("body_text")?,
-                inline_comments_json: row.try_get("inline_comments_json")?,
-                trim_context: trim_context != 0,
-                trailers_json: row.try_get("trailers_json")?,
-                updated_at: row.try_get("updated_at")?,
-            }))
-        }
-        None => Ok(None),
-    }
+    row.map(draft_from_row).transpose()
 }
 
-/// Atomically deletes only the currently displayed/latest draft for `item_id`
+/// Atomically deletes only the currently displayed/latest reply draft for `item_id`
 /// (matching `get_latest_draft_for_item` ordering) and records a
 /// `human_draft_edit` entry in `audit_log` when a row was deleted.
 ///
-/// Any older merged draft rows for `item_id` remain intact and surface on the
-/// next `get_latest_draft_for_item` read.
+/// Cover letter drafts, author iteration drafts, and any older merged reply
+/// draft rows for `item_id` remain intact.
 pub async fn delete_latest_draft_for_item_with_audit(
     pool: &SqlitePool,
     item_id: &str,
+    actor: &str,
+    now_unix_secs: i64,
+    audit_payload_for_draft: impl FnOnce(&str) -> String,
+) -> Result<(Option<String>, Option<i64>), DbError> {
+    delete_latest_draft_for_item_by_kind_with_audit(
+        pool,
+        item_id,
+        DraftKind::Reply,
+        actor,
+        now_unix_secs,
+        audit_payload_for_draft,
+    )
+    .await
+}
+
+pub async fn delete_latest_draft_for_item_by_kind_with_audit(
+    pool: &SqlitePool,
+    item_id: &str,
+    draft_kind: DraftKind,
     actor: &str,
     now_unix_secs: i64,
     audit_payload_for_draft: impl FnOnce(&str) -> String,
@@ -1484,12 +1529,13 @@ pub async fn delete_latest_draft_for_item_with_audit(
         r#"
         SELECT id
         FROM drafts
-        WHERE item_id = ?1
+        WHERE item_id = ?1 AND draft_kind = ?2
         ORDER BY updated_at DESC, id ASC
         LIMIT 1
         "#,
     )
     .bind(item_id)
+    .bind(draft_kind.as_str())
     .fetch_optional(&mut *tx)
     .await?;
 

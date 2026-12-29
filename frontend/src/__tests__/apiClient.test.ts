@@ -401,4 +401,64 @@ describe("WebSocket helpers", () => {
     expect(onAuthExpired).toHaveBeenCalledTimes(1);
     expect(ctorSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("decodes structured reply draft fields and dismissed_inline_ids in state export", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonResponse({
+        schema_version: 1,
+        repositories: [],
+        subscriptions: [],
+        drafts: [
+          {
+            id: "reply-draft:item-ml",
+            item_id: "item-ml",
+            protocol: "mailing_list",
+            target_revision: "v2",
+            to_json: "[]",
+            cc_json: "[]",
+            body_text: "> old\n\nManual\n\nThanks",
+            quote_block: "> old",
+            manual_body: "Manual",
+            closing_note: "Thanks",
+            inline_comments_json: "[]",
+            dismissed_inline_ids: ["thread:T1", "thread:T2"],
+            trim_context: true,
+            trailers_json: "[]",
+            updated_at: 200,
+          },
+          {
+            id: "reply-draft:legacy",
+            item_id: "item-legacy",
+            protocol: "github_pr",
+            to_json: "[]",
+            cc_json: "[]",
+            body_text: "Legacy",
+            inline_comments_json: "[]",
+            trim_context: false,
+            trailers_json: "[]",
+            updated_at: 100,
+          },
+        ],
+        viewed_files: [],
+        triage_overrides: [],
+        role_overrides: [],
+        build_recipes: [],
+      }),
+    );
+
+    const client = new CorantoApiClient();
+    const exported = await client.exportState();
+    expect(exported.drafts[0]).toMatchObject({
+      quote_block: "> old",
+      manual_body: "Manual",
+      closing_note: "Thanks",
+      dismissed_inline_ids: ["thread:T1", "thread:T2"],
+    });
+    expect(exported.drafts[1]).toMatchObject({
+      quote_block: "",
+      manual_body: "",
+      closing_note: "",
+      dismissed_inline_ids: [],
+    });
+  });
 });

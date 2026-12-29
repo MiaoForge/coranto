@@ -135,11 +135,45 @@ pub struct PrDiffRecord {
     pub updated_at: i64,
 }
 
+/// Logical category separating mutually incompatible draft payloads stored in
+/// the shared `drafts` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DraftKind {
+    #[default]
+    Reply,
+    CoverLetter,
+    AuthorIteration,
+}
+
+impl DraftKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Reply => "reply",
+            Self::CoverLetter => "cover_letter",
+            Self::AuthorIteration => "author_iteration",
+        }
+    }
+}
+
+impl std::str::FromStr for DraftKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "reply" => Ok(Self::Reply),
+            "cover_letter" => Ok(Self::CoverLetter),
+            "author_iteration" => Ok(Self::AuthorIteration),
+            other => Err(format!("unknown draft_kind `{other}`")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DraftRecord {
     pub id: String,
     pub item_id: String,
     pub protocol: ProtocolKind,
+    pub draft_kind: DraftKind,
     pub target_revision: Option<String>,
     pub target_message_id: Option<String>,
     pub reply_to_addr: Option<String>,

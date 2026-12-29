@@ -12,7 +12,7 @@ use coranto_core::{
     SeriesReorderResponse,
 };
 use coranto_db::store::append_audit_log_tx;
-use coranto_db::{DbError, DraftRecord, ItemRecord, NewAuditLogEntry, WorktreeRecord};
+use coranto_db::{DbError, DraftKind, DraftRecord, ItemRecord, NewAuditLogEntry, WorktreeRecord};
 use coranto_series::{
     format_patches_to_dir, list_series_commits, probe_tools, reorder_series_commits,
     run_checkpatch, run_get_maintainer, run_series_preflight, validate_cover_letter_draft,
@@ -146,7 +146,13 @@ async fn load_cover_letter_draft(
     item: &ItemRecord,
 ) -> Result<CoverLetterDraftDto, HttpError> {
     let draft_id = cover_letter_draft_id(&item.id);
-    let Some(row) = state.db.get_draft(&draft_id).await.map_err(map_db_err)? else {
+    let Some(row) = state
+        .db
+        .get_draft(&draft_id)
+        .await
+        .map_err(map_db_err)?
+        .filter(|d| d.draft_kind == DraftKind::CoverLetter)
+    else {
         return Ok(CoverLetterDraftDto {
             subject: item.title.clone(),
             version: 1,
@@ -324,6 +330,7 @@ pub async fn save_cover_letter_handler(
         id: draft_id.clone(),
         item_id: item.id.clone(),
         protocol: ProtocolKind::MailingList,
+        draft_kind: DraftKind::CoverLetter,
         target_revision: Some(format!("v{}", draft_dto.version)),
         target_message_id: None,
         reply_to_addr: None,

@@ -196,19 +196,19 @@ impl ApprovalTokenStore {
         if stored_consumed.is_some() {
             return Err(ApprovalError::AlreadyConsumed);
         }
-        if stored_action != action_kind.as_str() {
-            return Err(ApprovalError::PayloadMismatch);
+        if stored_expires <= now_unix_secs {
+            return Err(ApprovalError::ExpiredToken);
         }
         if let Some(expected_item) = expected_item_id {
             if stored_item_id.as_deref() != Some(expected_item) {
-                return Err(ApprovalError::PayloadMismatch);
+                return Err(ApprovalError::ItemMismatch);
             }
+        }
+        if stored_action != action_kind.as_str() {
+            return Err(ApprovalError::ActionMismatch);
         }
         if !bool::from(stored_sha.as_bytes().ct_eq(payload_sha256.as_bytes())) {
             return Err(ApprovalError::PayloadMismatch);
-        }
-        if stored_expires <= now_unix_secs {
-            return Err(ApprovalError::ExpiredToken);
         }
         Ok(token_id)
     }

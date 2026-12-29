@@ -16,7 +16,7 @@ use coranto_core::{
 };
 use coranto_db::inbox::get_inbox_item_summary_tx;
 use coranto_db::store::{append_audit_log_tx, get_draft_tx, upsert_draft_tx};
-use coranto_db::{DbError, DraftRecord, MailMessageRecord, NewAuditLogEntry};
+use coranto_db::{DbError, DraftKind, DraftRecord, MailMessageRecord, NewAuditLogEntry};
 use serde_json::json;
 
 use crate::error::HttpError;
@@ -391,12 +391,16 @@ pub async fn author_iterate_handler(
 
     // Non-destructive draft merge inside a single SQLite transaction.
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
-    let existing = get_draft_tx(&mut tx, &draft_id).await.map_err(map_db_err)?;
+    let existing = get_draft_tx(&mut tx, &draft_id)
+        .await
+        .map_err(map_db_err)?
+        .filter(|d| d.draft_kind == DraftKind::AuthorIteration);
     let draft = match existing {
         Some(prev) => DraftRecord {
             id: prev.id,
             item_id: prev.item_id,
             protocol: prev.protocol,
+            draft_kind: DraftKind::AuthorIteration,
             target_revision: Some(output.version_bump.next_revision.clone()),
             target_message_id: prev.target_message_id,
             reply_to_addr: prev.reply_to_addr,
@@ -421,6 +425,7 @@ pub async fn author_iterate_handler(
             id: draft_id.clone(),
             item_id: item.id.clone(),
             protocol: item.protocol,
+            draft_kind: DraftKind::AuthorIteration,
             target_revision: Some(output.version_bump.next_revision.clone()),
             target_message_id: None,
             reply_to_addr: None,
