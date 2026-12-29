@@ -51,6 +51,13 @@ def stage(root: Path, out: Path, tag: str) -> None:
             raise ValueError(f"Expected exactly one {tag} {kind} package, got {matches}")
         packages[prefix + suffix] = required(matches[0])
 
+    notes = root / "docs/release"
+    stem = f"releasenote-{tag}"
+    packages[stem + ".md"] = required(notes / f"{stem}.md")
+    for translation in notes.glob(f"{stem}-*.md"):
+        if re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]+)*", translation.stem[len(stem) + 1:]):
+            packages[translation.name] = required(translation)
+
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
         raise ValueError(f"Refusing to mix artifacts in {out}")

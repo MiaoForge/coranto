@@ -1,23 +1,57 @@
-name: Prepare release
+name: Publish release
 
 on:
-  push:
-    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    types: [closed]
+  # Native auto-merge enabled by GITHUB_TOKEN may suppress the closed event.
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: publish-coranto
   cancel-in-progress: false
 
 jobs:
-  packages:
-    uses: ./.github/workflows/linux-packages.yml
+  candidate:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'pull_request' ||
+       (github.event.pull_request.merged && startsWith(github.head_ref, 'release/')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      sha: ${{ steps.select.outputs.sha }}
+      tag: ${{ steps.select.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: main
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release_candidate.py >> "$GITHUB_OUTPUT"
 
-  draft:
-    name: Attach checked Linux packages to a draft
-    needs: packages
+  packages:
+    needs: candidate
+    if: needs.candidate.outputs.sha != ''
+    uses: ./.github/workflows/linux-packages.yml
+    with:
+      revision: ${{ needs.candidate.outputs.sha }}
+      tag: ${{ needs.candidate.outputs.tag }}
+
+  publish:
+    needs: [candidate, packages]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -26,19 +60,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ needs.candidate.outputs.sha }}
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           name: linux-x86_64
           path: assets
-      - name: Check tagged revision and stage release for human review
+      - name: Publish checked assets at the merged revision
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.candidate.outputs.tag }}
         run: |
           set -euo pipefail
           git merge-base --is-ancestor HEAD origin/main
-          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+          test -z "$(git tag --list "$TAG")"
           (cd assets && sha256sum --check --strict SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-            --title "Coranto $GITHUB_REF_NAME" \
-            --notes-file "docs/release/releasenote-$GITHUB_REF_NAME.md" assets/*
+          notes="docs/release/releasenote-$TAG.md"
+          cmp "$notes" "assets/releasenote-$TAG.md"
+          gh release create "$TAG" --target "$(git rev-parse HEAD)" \
+            --title "Coranto $TAG" --notes-file "$notes" assets/*

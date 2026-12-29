@@ -111,10 +111,17 @@ python3 .github/scripts/linux_release.py --stage target/release-assets
 .github/scripts/check_linux_packages.sh target/release-assets
 ```
 
-For a release, align the workspace, desktop, Tauri and frontend versions and add
-`docs/release/releasenote-vX.Y.Z.md`. Pushing the matching stable tag on a commit
-reachable from `main` prepares a draft with the checked assets. Review the draft
-and install the packages on target systems before publishing manually.
+### Publish a stable release
+
+Open a PR from `release/vX.Y.Z` to `main` titled `chore: prepare vX.Y.Z release`.
+Align the workspace, desktop, Tauri and frontend versions and include the user-facing
+changes in `docs/release/releasenote-vX.Y.Z.md`. Merging this PR authorizes publication.
+
+After CI and the packaging rehearsal pass, the release workflow rebuilds the exact
+merged revision and publishes it automatically once the package checks pass.
+The English notes become the release body. The downloads include the notes and
+matching translations such as `releasenote-vX.Y.Z-zh.md`. Existing tags are skipped.
+A half-hourly check covers missed merge events for the current version on `main`.
 
 At runtime, the desktop shell resolves `corantod` from `CORANTO_DAEMON_BIN`,
 a sibling `corantod` or `corantod-<target>` sidecar, or `PATH`. It resolves
