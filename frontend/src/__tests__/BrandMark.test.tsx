@@ -38,7 +38,7 @@ describe("BrandMark assets and integration", () => {
   it("renders the Coranto brand icon in IconRail and AuthGate", () => {
     const { container } = render(
       <>
-        <IconRail hasSyncFailure={false} isSyncing={false} />
+        <IconRail worktreeBuildStatus="idle" />
         <AuthGate onSignIn={vi.fn().mockResolvedValue(undefined)} />
       </>,
     );

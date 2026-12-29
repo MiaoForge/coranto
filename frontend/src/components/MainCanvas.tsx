@@ -1,8 +1,11 @@
 import {
+  FolderGit2,
   GitPullRequest,
+  HardDrive,
   Mail,
   PanelLeft,
   RefreshCw,
+  Terminal,
 } from "lucide-react";
 import type {
   BuildRecipeDto,
@@ -14,6 +17,8 @@ import type {
   NavigationTargetDto,
   VerificationRunDto,
   WorktreeDto,
+  WorktreeListResponse,
+  WorktreeStatus,
 } from "../generated";
 import {
   WORKSPACE_TABS,
@@ -39,6 +44,8 @@ interface MainCanvasProps {
   recipes: ReadonlyArray<BuildRecipeDto>;
   buildRuns: ReadonlyArray<VerificationRunDto>;
   worktree: WorktreeDto | null;
+  worktreeList: WorktreeListResponse | null;
+  availableItems: ReadonlyArray<InboxItemSummaryDto>;
   isDetailLoading: boolean;
   isDiscussionLoading: boolean;
   isDiffLoading: boolean;
@@ -86,6 +93,48 @@ function formatDate(unixSecs: number): string {
   });
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  return idx === 0 ? `${Math.round(value)} B` : `${value.toFixed(1)} ${units[idx]}`;
+}
+
+function worktreeStatusMeta(status: WorktreeStatus): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case "ready":
+      return {
+        label: "就绪",
+        className: "bg-[#34C759]/12 text-[#1A7F37]",
+      };
+    case "preparing":
+      return {
+        label: "准备中",
+        className: "bg-[#0071E3]/10 text-[#0058B3]",
+      };
+    case "removing":
+      return {
+        label: "移除中",
+        className: "bg-[#FF9500]/12 text-[#8A4B00]",
+      };
+    case "error":
+      return {
+        label: "异常",
+        className: "bg-[#FF3B30]/12 text-[#CF222E]",
+      };
+  }
+}
+
 export function MainCanvas({
   selectedItem,
   detail,
@@ -95,6 +144,8 @@ export function MainCanvas({
   recipes,
   buildRuns,
   worktree,
+  worktreeList,
+  availableItems,
   isDetailLoading,
   isDiscussionLoading,
   isDiffLoading,
@@ -130,6 +181,7 @@ export function MainCanvas({
   const clearReplyTarget = useUiStore((s) => s.clearReplyTarget);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
   const openSettings = useUiStore((s) => s.openSettings);
+  const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
 
   const latestBuildRun = buildRuns[0] ?? null;
   const currentReplyAttachments = selectedItem
@@ -217,7 +269,138 @@ export function MainCanvas({
 
       <div className="flex-1 overflow-y-auto">
         <div className="w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-28">
-          {!selectedItem ? (
+          {!selectedItem && activeTab === "build" ? (
+            <section
+              aria-label="本地 Worktree 与构建总览"
+              className="max-w-[920px] space-y-6 pt-2"
+            >
+              <div className="pb-4 hairline-b flex items-start justify-between gap-4">
+                <div>
+                  <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[#1D1D1F] flex items-center gap-2">
+                    <Terminal className="w-5 h-5 text-[#6E6E73]" />
+                    本地 Worktree 与构建总览
+                  </h1>
+                  <p className="mt-1 text-[12.5px] text-[#6E6E73]">
+                    查看已准备的隔离 detached worktree 与磁盘占用汇总；选择具体条目即可运行构建配方与内嵌终端。
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="p-4 rounded-[11px] bg-[#FAFAFC] border border-black/[0.06] flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-[9px] bg-white border border-black/[0.06] flex items-center justify-center shrink-0">
+                    <FolderGit2 className="w-4 h-4 text-[#0071E3]" />
+                  </div>
+                  <div>
+                    <div className="text-[11.5px] text-[#6E6E73]">已准备 Worktree</div>
+                    <div className="text-[18px] font-semibold text-[#1D1D1F] font-mono-code">
+                      {worktreeList?.disk_summary.worktree_count ?? 0}
+                    </div>
+                  </div>
+                </div>
+                <div className="p-4 rounded-[11px] bg-[#FAFAFC] border border-black/[0.06] flex items-center gap-3">
+                  <div className="w-9 h-9 rounded-[9px] bg-white border border-black/[0.06] flex items-center justify-center shrink-0">
+                    <HardDrive className="w-4 h-4 text-[#6E6E73]" />
+                  </div>
+                  <div>
+                    <div className="text-[11.5px] text-[#6E6E73]">磁盘占用汇总</div>
+                    <div className="text-[18px] font-semibold text-[#1D1D1F] font-mono-code">
+                      {formatBytes(worktreeList?.disk_summary.total_disk_bytes ?? 0)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {(worktreeList?.worktrees.length ?? 0) === 0 ? (
+                <div className="p-6 rounded-[12px] bg-[#FAFAFC] border border-dashed border-black/[0.10] text-center space-y-2.5">
+                  <p className="text-[14px] font-medium text-[#1D1D1F]">
+                    当前尚无已准备的本地 Worktree
+                  </p>
+                  <p className="text-[12.5px] text-[#6E6E73] max-w-[460px] mx-auto leading-[1.6]">
+                    从左侧队列选择一条补丁系列或 PR 即可准备隔离 Worktree、运行构建验证并打开内嵌调试终端。
+                  </p>
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium text-[#1D1D1F] bg-white border border-black/[0.10] hover:bg-[#F5F5F7] transition-colors cursor-pointer"
+                      onClick={() => openSettings("repositories")}
+                    >
+                      配置仓库与订阅
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <h2 className="text-[12px] font-semibold text-[#6E6E73] uppercase tracking-[0.04em]">
+                    本地 Worktree 列表 ({worktreeList!.worktrees.length})
+                  </h2>
+                  {worktreeList!.worktrees.map((wt) => {
+                    const matchedItem = availableItems.find((i) => i.id === wt.item_id);
+                    const badge = worktreeStatusMeta(wt.status);
+                    const content = (
+                      <>
+                        <div className="min-w-0 space-y-1 text-left">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span
+                              className={`px-2 py-0.5 rounded-[5px] text-[11px] font-medium shrink-0 ${badge.className}`}
+                            >
+                              {badge.label}
+                            </span>
+                            <span className="font-medium text-[13px] text-[#1D1D1F] truncate">
+                              {matchedItem ? matchedItem.title : wt.item_id}
+                            </span>
+                            {matchedItem && (
+                              <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
+                                {wt.item_id}
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
+                            {wt.path}
+                          </div>
+                          <div className="text-[11px] text-[#86868B] flex flex-wrap items-center gap-x-2">
+                            <span>版本 {wt.applied_revision.slice(0, 12)}</span>
+                            <span>· {formatBytes(wt.disk_bytes)}</span>
+                            {wt.active_leases > 0 && (
+                              <span>· 活跃租约 {wt.active_leases}</span>
+                            )}
+                          </div>
+                        </div>
+                        {matchedItem && (
+                          <span className="text-[11.5px] font-medium text-[#0071E3] shrink-0">
+                            打开构建 →
+                          </span>
+                        )}
+                      </>
+                    );
+                    if (matchedItem) {
+                      return (
+                        <button
+                          key={wt.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedItemId(wt.item_id);
+                            setActiveTab("build");
+                          }}
+                          className="w-full px-4 py-3 rounded-[10px] bg-white border border-black/[0.075] hover:border-[#0071E3]/40 shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex items-center justify-between gap-4 transition-colors cursor-pointer"
+                        >
+                          {content}
+                        </button>
+                      );
+                    }
+                    return (
+                      <div
+                        key={wt.id}
+                        className="w-full px-4 py-3 rounded-[10px] bg-white border border-black/[0.06] flex items-center justify-between gap-4"
+                      >
+                        {content}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : !selectedItem ? (
             <div className="pt-20 text-center">
               <BrandLogo className="h-9 w-auto mx-auto mb-5 opacity-95" />
               <p className="text-[15px] font-medium text-[#1D1D1F]">

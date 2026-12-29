@@ -21,7 +21,7 @@ import {
 import { AuthGate } from "./components/AuthGate";
 import { BrandAppIcon } from "./components/BrandMark";
 import { CommandPalette } from "./components/CommandPalette";
-import { IconRail } from "./components/IconRail";
+import { IconRail, type WorktreeBuildStatus } from "./components/IconRail";
 import { MainCanvas } from "./components/MainCanvas";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { SeriesPrepModal } from "./components/SeriesPrepModal";
@@ -940,15 +940,46 @@ export function App() {
     notifySuccess("已导出 JSON 备份");
   };
 
-  const hasSyncFailure = tiles.some(
-    (tile) => tile.sync_status === "failed" || tile.failing_checks_count > 0,
-  );
+  const worktreeBuildStatus: WorktreeBuildStatus = useMemo(() => {
+    const worktrees = worktreesQuery.data?.worktrees ?? [];
+    const runs = buildsQuery.data?.runs ?? [];
+    const latestRun = runs[0] ?? null;
+    if (
+      worktrees.some((wt) => wt.status === "error") ||
+      latestRun?.status === "failed" ||
+      latestRun?.status === "error"
+    ) {
+      return "failed";
+    }
+    if (
+      prepareWorktreeMutation.isPending ||
+      startBuildMutation.isPending ||
+      worktrees.some(
+        (wt) => wt.status === "preparing" || wt.status === "removing",
+      ) ||
+      runs.some((run) => run.status === "running")
+    ) {
+      return "running";
+    }
+    if (
+      worktrees.some((wt) => wt.status === "ready") ||
+      latestRun?.status === "passed"
+    ) {
+      return "ready";
+    }
+    return "idle";
+  }, [
+    buildsQuery.data?.runs,
+    prepareWorktreeMutation.isPending,
+    startBuildMutation.isPending,
+    worktreesQuery.data?.worktrees,
+  ]);
   const isSyncing =
     syncMutation.isPending || tiles.some((tile) => tile.sync_status === "running");
 
   return (
     <div className="ambient-wash flex h-full w-full overflow-hidden p-2 gap-2">
-      <IconRail hasSyncFailure={hasSyncFailure} isSyncing={isSyncing} />
+      <IconRail worktreeBuildStatus={worktreeBuildStatus} />
 
       {settingsOpen ? (
         <SettingsPage
@@ -989,6 +1020,8 @@ export function App() {
             recipes={recipesQuery.data ?? []}
             buildRuns={buildsQuery.data?.runs ?? []}
             worktree={activeWorktree}
+            worktreeList={worktreesQuery.data ?? null}
+            availableItems={orderedItems}
             isDetailLoading={detailQuery.isLoading}
             isDiscussionLoading={discussionQuery.isLoading}
             isDiffLoading={diffQuery.isLoading}
