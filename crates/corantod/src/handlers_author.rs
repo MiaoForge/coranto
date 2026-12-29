@@ -7,12 +7,13 @@ use axum::http::HeaderMap;
 use axum::Json;
 use coranto_acp::AcpClient;
 use coranto_author::{
-    collect_b4_trailers, run_author_iteration, AuthorError, AuthorIterationInput,
-    AuthorPermissionGuard, B4TrailersConfig, VerifyHook,
+    collect_b4_trailers, prepare_author_worktree, run_author_iteration_with_prepared, AuthorError,
+    AuthorIterationInput, AuthorPermissionGuard, B4TrailersConfig, VerifyHook,
 };
 use coranto_core::{
     AuditEventKind, AuthorFeedbackSelectionDto, AuthorIterationRequest, AuthorIterationResultDto,
     B4TrailersUpdateRequest, B4TrailersUpdateResponse, ItemRole, ProtocolKind, TrailerProvenance,
+    WorktreeStatus,
 };
 use coranto_db::inbox::get_inbox_item_summary_tx;
 use coranto_db::store::{append_audit_log_tx, get_draft_tx, upsert_draft_tx};
@@ -104,6 +105,10 @@ fn map_author_err(err: AuthorError) -> HttpError {
             "b4_trailers_failed",
             format!("b4 trailers -u failed (exit_code={exit_code:?}): {detail}"),
         ),
+        AuthorError::Worktree(
+            w @ (coranto_worktree::WorktreeError::WorktreeBusy { .. }
+            | coranto_worktree::WorktreeError::WorktreeRemoving { .. }),
+        ) => HttpError::conflict("worktree_busy", w.to_string()),
         AuthorError::Worktree(w) => HttpError::conflict("worktree_error", w.to_string()),
         AuthorError::Cancelled => HttpError::conflict("cancelled", "author operation cancelled"),
         AuthorError::Acp(e) => HttpError::internal("acp_error", e.to_string()),
@@ -234,6 +239,13 @@ pub async fn author_iterate_handler(
             )
         })?;
 
+    if wt.status != WorktreeStatus::Ready {
+        return Err(HttpError::conflict(
+            "worktree_not_ready",
+            format!("worktree `{}` is not ready (status={})", wt.id, wt.status),
+        ));
+    }
+
     let checklist = build_author_checklist(&state, &item).await?;
     let entry_map: HashMap<&str, _> = checklist
         .entries
@@ -305,13 +317,31 @@ pub async fn author_iterate_handler(
     };
 
     let wt_path = PathBuf::from(&wt.path);
-    let guard = AuthorPermissionGuard::new(&wt_path).map_err(map_author_err)?;
+    let wt_root = state.worktrees.root().to_path_buf();
+    let cancel = state.shutdown.child_token();
+
+    // Validate containment, acquire exclusive guard, verify `.git` integrity,
+    // and check cleanliness BEFORE spawning any external author ACP client.
+    let prepared = prepare_author_worktree(
+        &wt.id,
+        &wt_root,
+        &wt_path,
+        &state.git_bin,
+        state.cli_timeout,
+        state.worktrees.leases(),
+        &state.cli_runner,
+        cancel.clone(),
+    )
+    .await
+    .map_err(map_author_err)?;
+
+    let canon_wt_path = prepared.worktree_path().to_path_buf();
+    let guard = AuthorPermissionGuard::new(&canon_wt_path).map_err(map_author_err)?;
     let mut client = state
         .author_agent_factory
-        .open_client(&wt_path, guard.clone())
+        .open_client(&canon_wt_path, guard.clone())
         .map_err(map_author_err)?;
 
-    let wt_root = state.worktrees.root().to_path_buf();
     let sandbox = state.sandbox_config.clone();
 
     let verify_hook: VerifyHook = state.author_verify_hook.clone();
@@ -322,7 +352,7 @@ pub async fn author_iterate_handler(
         current_commit_index,
         worktree_id: wt.id.clone(),
         worktree_root: wt_root,
-        worktree_path: wt_path,
+        worktree_path: canon_wt_path,
         selected_feedback,
         extra_instruction: req.extra_instruction,
         git_bin: state.git_bin.clone(),
@@ -331,13 +361,13 @@ pub async fn author_iterate_handler(
         cli_timeout: state.cli_timeout,
     };
 
-    let output = match run_author_iteration(
+    let output = match run_author_iteration_with_prepared(
+        prepared,
         &input,
         &mut client,
         &guard,
-        state.worktrees.leases(),
         &state.cli_runner,
-        state.shutdown.child_token(),
+        cancel,
     )
     .await
     {
@@ -542,6 +572,13 @@ pub async fn b4_trailers_update_handler(
                 ),
             )
         })?;
+
+    if wt.status != WorktreeStatus::Ready {
+        return Err(HttpError::conflict(
+            "worktree_not_ready",
+            format!("worktree `{}` is not ready (status={})", wt.id, wt.status),
+        ));
+    }
 
     let messages = state
         .db

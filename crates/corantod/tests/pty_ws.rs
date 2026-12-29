@@ -863,3 +863,276 @@ async fn pty_ws_stalled_stdin_does_not_block_session_ttl_expiry() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn pty_defaults_to_worktree_root_and_holds_worktree_lease_until_close() {
+    use coranto_core::{ItemRole, ProtocolKind, TriageState, WorktreeListResponse, WorktreeStatus};
+    use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
+    use coranto_db::{ItemRecord, RepositoryRecord};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wt_root = tmp.path().join("custom-wt-root");
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "dev@example.org"],
+        vec!["config", "user.name", "Dev"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+    }
+    fs::create_dir_all(repo_dir.join("sub")).expect("mkdir sub");
+    fs::write(repo_dir.join("sub").join("file.txt"), "hi\n").expect("write file");
+    for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git commit");
+        assert!(out.status.success());
+    }
+    let head_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .expect("rev-parse")
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    // Configure custom worktree_root with pty_root left as None (#104).
+    let handle = start_server(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        allow_non_loopback: false,
+        static_dir: tmp.path().join("no-static"),
+        bootstrap_secret: Some("pty-test-secret".to_owned()),
+        session_ttl: Duration::from_secs(60),
+        db_path: Some(tmp.path().join("coranto.db")),
+        worktree_root: Some(wt_root.clone()),
+        pty_root: None,
+        pty_shell: Some(PathBuf::from("/bin/sh")),
+        pty_max_sessions: 4,
+        pty_kill_grace: Duration::from_millis(150),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    assert_eq!(
+        handle.pty_manager().root(),
+        handle.worktrees().root(),
+        "pty_root must default to resolved worktree_root"
+    );
+
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{addr}");
+    let cookie = create_session_cookie(addr, &host, &origin).await;
+    let session_resp = send_http(
+        addr,
+        "GET",
+        "/api/v1/auth/session",
+        &[("Host", &host), ("Origin", &origin), ("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    let session_json: serde_json::Value = serde_json::from_str(&session_resp.body).expect("json");
+    let csrf = session_json["csrf_token"]
+        .as_str()
+        .expect("csrf")
+        .to_owned();
+
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-pty".to_owned(),
+            slug: "org/pty-repo".to_owned(),
+            display_name: "PTY Repo".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+    )
+    .await
+    .expect("repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-pty-1".to_owned(),
+            repo_id: "repo-pty".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:1".to_owned(),
+            role: ItemRole::ToReview,
+            title: "PTY lease test".to_owned(),
+            author_name: "Dev".to_owned(),
+            author_email: None,
+            latest_revision: head_sha.clone(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+    )
+    .await
+    .expect("item");
+    tx.commit().await.expect("commit");
+
+    let wt_path = wt_root.join("org_pty-repo-test").join("item-pty-1");
+    let wt_prep = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pty-1/worktree",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(wt_prep.status, 200, "prepare failed: {}", wt_prep.body);
+    let wt_dto: coranto_core::WorktreeDto =
+        serde_json::from_str(&wt_prep.body).expect("worktree dto");
+    let _ = wt_path;
+    let wt_sub_dir = PathBuf::from(&wt_dto.path).join("sub");
+    assert!(wt_sub_dir.is_dir());
+
+    // Open PTY in a subdirectory inside the prepared worktree (#104 + #159).
+    let encoded_cwd = wt_sub_dir.to_string_lossy().replace('/', "%2F");
+    let req = ws_request(
+        addr,
+        &format!("/api/v1/pty/ws?cwd={encoded_cwd}"),
+        &host,
+        Some(&origin),
+        Some(&cookie),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("connect pty ws");
+    match recv_frame(&mut ws).await {
+        PtyServerFrame::Ready { cwd, .. } => {
+            assert_eq!(
+                fs::canonicalize(&cwd).expect("canon cwd"),
+                fs::canonicalize(&wt_sub_dir).expect("canon sub")
+            );
+        }
+        other => panic!("expected Ready frame, got {other:?}"),
+    }
+
+    // GET /api/v1/worktrees reports active_leases == 1.
+    let list_resp = send_http(
+        addr,
+        "GET",
+        "/api/v1/worktrees",
+        &[("Host", &host), ("Origin", &origin), ("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(list_resp.status, 200);
+    let list: WorktreeListResponse = serde_json::from_str(&list_resp.body).expect("list json");
+    assert_eq!(list.worktrees[0].active_leases, 1);
+    assert_eq!(list.worktrees[0].status, WorktreeStatus::Ready);
+
+    // DELETE and recreate:true must fail with 409 Conflict while PTY is open.
+    let del_resp = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt_dto.id),
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_resp.status, 409, "delete body: {}", del_resp.body);
+    assert!(del_resp.body.contains("worktree_busy"));
+
+    let recreate_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pty-1/worktree",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(r#"{"recreate":true}"#),
+    )
+    .await;
+    assert_eq!(
+        recreate_resp.status, 409,
+        "recreate body: {}",
+        recreate_resp.body
+    );
+    assert!(recreate_resp.body.contains("worktree_busy"));
+
+    // Close PTY cleanly and verify active_leases drops to 0.
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&PtyClientFrame::Close)
+            .expect("close json")
+            .into(),
+    ))
+    .await
+    .expect("send close");
+    let _ = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, WsMessage::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+
+    let list_after = send_http(
+        addr,
+        "GET",
+        "/api/v1/worktrees",
+        &[("Host", &host), ("Origin", &origin), ("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    let after: WorktreeListResponse = serde_json::from_str(&list_after.body).expect("list after");
+    assert_eq!(
+        after.worktrees[0].active_leases, 0,
+        "lease must be released immediately on PTY close"
+    );
+
+    // PTY connection must be rejected when an exclusive guard is held on the worktree.
+    let guard = handle
+        .worktrees()
+        .try_begin_exclusive(&wt_dto.id, std::path::Path::new(&wt_dto.path))
+        .expect("acquire exclusive");
+    let req_busy = ws_request(
+        addr,
+        &format!("/api/v1/pty/ws?cwd={encoded_cwd}"),
+        &host,
+        Some(&origin),
+        Some(&cookie),
+    );
+    let (mut ws_busy, _) = tokio_tungstenite::connect_async(req_busy)
+        .await
+        .expect("connect busy pty");
+    match recv_frame(&mut ws_busy).await {
+        PtyServerFrame::Error { code, .. } => assert_eq!(code, "worktree_busy"),
+        other => panic!("expected worktree_busy error frame, got {other:?}"),
+    }
+    drop(guard);
+
+    handle.shutdown().await.expect("shutdown");
+}

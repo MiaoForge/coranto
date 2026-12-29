@@ -10,7 +10,7 @@ use coranto_core::{
     AuthorVerificationOutcomeDto, AuthorVersionBumpDto, ProtocolKind, TrailerProvenance,
 };
 use coranto_sandbox::{SandboxConfig, SandboxSpec};
-use coranto_worktree::ActiveWorktreeLeases;
+use coranto_worktree::{ActiveWorktreeLeases, ExclusiveWorktreeGuard};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +23,9 @@ use crate::version::{compute_version_bump, generate_changelog};
 
 /// Well-known git empty tree SHA used when scanning an initial commit (`pre_head == None`).
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Maximum duration allowed for each best-effort rollback git command.
+const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Hardened git `-c` overrides passed to every host-side git invocation so
 /// attacker-controlled repository configs can never trigger `fsmonitor`, hooks,
@@ -355,41 +358,51 @@ pub fn build_author_prompt(
     prompt
 }
 
-/// Runs the complete local author iteration loop strictly inside the detached worktree:
-/// 1. Validates worktree containment, acquires `WorktreeLease`, pins trusted pre-agent
-///    git metadata, and rejects dirty worktrees before invoking the agent.
-/// 2. Drives `client` (`AcpClient`) with `guard` enforcing Gate 1 & Gate 2 permissions.
-/// 3. Immediately verifies/restores `<worktree>/.git` and runs ALL post-agent read-only
-///    git inspection commands sandboxed with pinned `--git-dir`/`--work-tree` and hardened
-///    `-c` overrides (never reading attacker-controlled `.git`).
-/// 4. Fails closed if `.git` was tampered with, any forbidden action was attempted, or any
-///    agent-written `Signed-off-by:`/`Tested-by:` is detected, rolling back agent commits.
-/// 5. Executes the configured `VerifyHook` inside `coranto-sandbox`.
-/// 6. Computes the version bump and changelog without ever pushing or sending.
-pub async fn run_author_iteration(
-    input: &AuthorIterationInput,
-    client: &mut AcpClient,
-    guard: &AuthorPermissionGuard,
+/// Validated and exclusively locked detached worktree prepared before spawning
+/// an author ACP client.
+pub struct PreparedAuthorWorktree {
+    _guard: ExclusiveWorktreeGuard,
+    canon_wt: PathBuf,
+    trusted_git: TrustedGitMetadata,
+    pre_head: Option<String>,
+}
+
+impl PreparedAuthorWorktree {
+    /// Returns the canonicalized detached worktree path covered by this lock.
+    pub fn worktree_path(&self) -> &Path {
+        &self.canon_wt
+    }
+}
+
+/// Validates worktree containment, acquires an exclusive worktree guard, pins
+/// trusted pre-agent `.git` metadata, verifies the worktree is clean, and
+/// captures `pre_head` BEFORE spawning any external author ACP client.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_author_worktree(
+    worktree_id: &str,
+    worktree_root: &Path,
+    worktree_path: &Path,
+    git_bin: &Path,
+    cli_timeout: Duration,
     leases: &ActiveWorktreeLeases,
     runner: &CliRunner,
     cancel: CancellationToken,
-) -> Result<AuthorIterationOutput, AuthorError> {
+) -> Result<PreparedAuthorWorktree, AuthorError> {
     if cancel.is_cancelled() {
         return Err(AuthorError::Cancelled);
     }
 
-    let isolation = WorktreeIsolation::new(&input.worktree_root, &input.worktree_path)?;
+    let isolation = WorktreeIsolation::new(worktree_root, worktree_path).map_err(|err| {
+        AuthorError::InvalidWorktree {
+            path: worktree_path.to_path_buf(),
+            reason: err.to_string(),
+        }
+    })?;
     let canon_wt = isolation.worktree_path().to_path_buf();
-    if canon_wt != guard.worktree_root() {
-        return Err(AuthorError::InvalidWorktree {
-            path: canon_wt,
-            reason: "AuthorPermissionGuard worktree root does not match target worktree".to_owned(),
-        });
-    }
 
-    // Hold WorktreeLease across cleanliness check, metadata pinning, agent edits,
-    // sandboxed diff scanning, rollback, verification, and commit inspection.
-    let _lease = leases.acquire(&input.worktree_id, &canon_wt)?;
+    // Hold an exclusive worktree guard across cleanliness check, metadata pinning,
+    // agent edits, sandboxed diff scanning, rollback, verification, and commit inspection.
+    let guard = leases.try_acquire_exclusive(worktree_id, &canon_wt)?;
 
     // Capture and pin trusted `.git` metadata BEFORE invoking the agent.
     let trusted_git = capture_trusted_git_metadata(&canon_wt)?;
@@ -397,11 +410,11 @@ pub async fn run_author_iteration(
     // Reject dirty worktrees BEFORE invoking the agent so rollback (`git reset --hard`)
     // can never discard pre-existing human edits.
     let pre_status = run_git_pinned_checked(
-        &input.git_bin,
+        git_bin,
         &canon_wt,
         &trusted_git,
         &["status", "--porcelain", "--untracked-files=all"],
-        input.cli_timeout,
+        cli_timeout,
         runner,
         cancel.clone(),
         "git status cleanliness check",
@@ -413,15 +426,86 @@ pub async fn run_author_iteration(
 
     // Fail closed if `git rev-parse` errors for any reason other than an unborn initial branch.
     let pre_head = git_head_sha_pinned(
-        &input.git_bin,
+        git_bin,
         &canon_wt,
         &trusted_git,
         None,
+        cli_timeout,
+        runner,
+        cancel,
+    )
+    .await?;
+
+    Ok(PreparedAuthorWorktree {
+        _guard: guard,
+        canon_wt,
+        trusted_git,
+        pre_head,
+    })
+}
+
+/// Runs the complete local author iteration loop strictly inside the detached worktree:
+/// 1. Validates worktree containment, acquires an exclusive worktree guard, pins trusted
+///    pre-agent git metadata, and rejects dirty worktrees before invoking the agent.
+/// 2. Drives `client` (`AcpClient`) with `guard` enforcing Gate 1 & Gate 2 permissions.
+/// 3. Immediately verifies/restores `<worktree>/.git` and runs ALL post-agent read-only
+///    git inspection commands sandboxed with pinned `--git-dir`/`--work-tree` and hardened
+///    `-c` overrides (never reading attacker-controlled `.git`).
+/// 4. Fails closed if `.git` was tampered with, any forbidden action was attempted, any
+///    agent-written `Signed-off-by:`/`Tested-by:` is detected, ACP errors, or cancellation
+///    occurs — unconditionally rolling back to `pre_head` + `git clean -fd`.
+/// 5. Executes the configured `VerifyHook` inside `coranto-sandbox`.
+/// 6. Computes the version bump and changelog without ever pushing or sending.
+pub async fn run_author_iteration(
+    input: &AuthorIterationInput,
+    client: &mut AcpClient,
+    guard: &AuthorPermissionGuard,
+    leases: &ActiveWorktreeLeases,
+    runner: &CliRunner,
+    cancel: CancellationToken,
+) -> Result<AuthorIterationOutput, AuthorError> {
+    let prepared = prepare_author_worktree(
+        &input.worktree_id,
+        &input.worktree_root,
+        &input.worktree_path,
+        &input.git_bin,
         input.cli_timeout,
+        leases,
         runner,
         cancel.clone(),
     )
     .await?;
+    run_author_iteration_with_prepared(prepared, input, client, guard, runner, cancel).await
+}
+
+/// Variant of [`run_author_iteration`] consuming a [`PreparedAuthorWorktree`]
+/// validated and locked before spawning the external ACP client.
+pub async fn run_author_iteration_with_prepared(
+    prepared: PreparedAuthorWorktree,
+    input: &AuthorIterationInput,
+    client: &mut AcpClient,
+    guard: &AuthorPermissionGuard,
+    runner: &CliRunner,
+    cancel: CancellationToken,
+) -> Result<AuthorIterationOutput, AuthorError> {
+    let PreparedAuthorWorktree {
+        _guard: _exclusive_guard,
+        canon_wt,
+        trusted_git,
+        pre_head,
+    } = prepared;
+
+    if canon_wt != guard.worktree_root() {
+        return Err(AuthorError::InvalidWorktree {
+            path: canon_wt,
+            reason: "AuthorPermissionGuard worktree root does not match target worktree".to_owned(),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(AuthorError::Cancelled);
+    }
+
+    let cleanup_timeout = input.cli_timeout.min(ROLLBACK_TIMEOUT);
 
     let prompt_text = build_author_prompt(
         &input.item_id,
@@ -467,16 +551,51 @@ pub async fn run_author_iteration(
         })
     });
 
-    client
+    if let Err(err) = client
         .initialize("coranto-author", env!("CARGO_PKG_VERSION"))
-        .await?;
-    let session = client
+        .await
+    {
+        client.shutdown().await;
+        if let Some(t) = event_task {
+            let _ = t.await;
+        }
+        rollback_with_fallback_post_head(
+            &input.git_bin,
+            &canon_wt,
+            &trusted_git,
+            pre_head.as_deref(),
+            cleanup_timeout,
+            runner,
+        )
+        .await;
+        return Err(err.into());
+    }
+    let session = match client
         .session_new(SessionNewParams {
             cwd: canon_wt.display().to_string(),
             mcp_servers: Vec::new(),
             model: None,
         })
-        .await?;
+        .await
+    {
+        Ok(session) => session,
+        Err(err) => {
+            client.shutdown().await;
+            if let Some(t) = event_task {
+                let _ = t.await;
+            }
+            rollback_with_fallback_post_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                cleanup_timeout,
+                runner,
+            )
+            .await;
+            return Err(err.into());
+        }
+    };
 
     let prompt_res = tokio::select! {
         res = client.session_prompt(SessionPromptParams::text(&session.session_id, prompt_text)) => res,
@@ -486,7 +605,15 @@ pub async fn run_author_iteration(
             if let Some(t) = event_task {
                 let _ = t.await;
             }
-            let _ = verify_or_restore_git_metadata(&canon_wt, &trusted_git);
+            rollback_with_fallback_post_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                cleanup_timeout,
+                runner,
+            )
+            .await;
             return Err(AuthorError::Cancelled);
         }
     };
@@ -498,7 +625,21 @@ pub async fn run_author_iteration(
     };
 
     // Layer 1: Immediately verify/restore `<worktree>/.git` BEFORE any post-agent git command!
-    let tamper_reason = verify_or_restore_git_metadata(&canon_wt, &trusted_git)?;
+    let tamper_reason = match verify_or_restore_git_metadata(&canon_wt, &trusted_git) {
+        Ok(reason) => reason,
+        Err(err) => {
+            rollback_with_fallback_post_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                cleanup_timeout,
+                runner,
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     let mut rejected_actions = guard.rejected_actions();
     for d in event_denials {
@@ -518,7 +659,7 @@ pub async fn run_author_iteration(
         trusted: &trusted_git,
     };
 
-    let post_head = git_head_sha_pinned(
+    let post_head = match git_head_sha_pinned(
         &input.git_bin,
         &canon_wt,
         &trusted_git,
@@ -527,16 +668,31 @@ pub async fn run_author_iteration(
         runner,
         cancel.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(head) => head,
+        Err(err) => {
+            rollback_with_fallback_post_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                cleanup_timeout,
+                runner,
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     if !rejected_actions.is_empty() {
-        rollback_agent_commits_if_changed(
+        rollback_worktree_to_pre_head(
             &input.git_bin,
             &canon_wt,
             &trusted_git,
             pre_head.as_deref(),
             post_head.as_deref(),
-            input.cli_timeout,
+            cleanup_timeout,
             runner,
         )
         .await;
@@ -545,7 +701,19 @@ pub async fn run_author_iteration(
         });
     }
 
-    prompt_res?;
+    if let Err(err) = prompt_res {
+        rollback_worktree_to_pre_head(
+            &input.git_bin,
+            &canon_wt,
+            &trusted_git,
+            pre_head.as_deref(),
+            post_head.as_deref(),
+            cleanup_timeout,
+            runner,
+        )
+        .await;
+        return Err(err.into());
+    }
 
     // Gate 2: fail closed on forbidden trailers in summary, diff, new commits (including
     // initial commit when pre_head == None), and ALL untracked files.
@@ -573,14 +741,14 @@ pub async fn run_author_iteration(
             &trusted_git,
             pre_head.as_deref(),
             post_head.as_deref(),
-            input.cli_timeout,
+            cleanup_timeout,
             runner,
         )
         .await;
         return Err(err);
     }
 
-    let verification = run_verify_hook(
+    let verification = match run_verify_hook(
         &input.verify_hook,
         &input.sandbox,
         &input.worktree_root,
@@ -588,14 +756,44 @@ pub async fn run_author_iteration(
         runner,
         cancel.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            rollback_worktree_to_pre_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                post_head.as_deref(),
+                cleanup_timeout,
+                runner,
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     // Reapply `.git` integrity check and Gate 2 forbidden-trailer scan after the
     // verification hook runs, because the hook executes with in-worktree write access.
     let mut post_head = post_head;
     if verification.is_some() {
-        let post_hook_tamper = verify_or_restore_git_metadata(&canon_wt, &trusted_git)?;
-        post_head = git_head_sha_pinned(
+        let post_hook_tamper = match verify_or_restore_git_metadata(&canon_wt, &trusted_git) {
+            Ok(reason) => reason,
+            Err(err) => {
+                rollback_with_fallback_post_head(
+                    &input.git_bin,
+                    &canon_wt,
+                    &trusted_git,
+                    pre_head.as_deref(),
+                    cleanup_timeout,
+                    runner,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        post_head = match git_head_sha_pinned(
             &input.git_bin,
             &canon_wt,
             &trusted_git,
@@ -604,7 +802,22 @@ pub async fn run_author_iteration(
             runner,
             cancel.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(head) => head,
+            Err(err) => {
+                rollback_with_fallback_post_head(
+                    &input.git_bin,
+                    &canon_wt,
+                    &trusted_git,
+                    pre_head.as_deref(),
+                    cleanup_timeout,
+                    runner,
+                )
+                .await;
+                return Err(err);
+            }
+        };
 
         if let Some(reason) = post_hook_tamper {
             rollback_worktree_to_pre_head(
@@ -613,7 +826,7 @@ pub async fn run_author_iteration(
                 &trusted_git,
                 pre_head.as_deref(),
                 post_head.as_deref(),
-                input.cli_timeout,
+                cleanup_timeout,
                 runner,
             )
             .await;
@@ -639,7 +852,7 @@ pub async fn run_author_iteration(
                 &trusted_git,
                 pre_head.as_deref(),
                 post_head.as_deref(),
-                input.cli_timeout,
+                cleanup_timeout,
                 runner,
             )
             .await;
@@ -649,7 +862,7 @@ pub async fn run_author_iteration(
         }
     }
 
-    let modified_files = collect_modified_files(
+    let modified_files = match collect_modified_files(
         &input.git_bin,
         &sandbox_ctx,
         pre_head.as_deref(),
@@ -658,7 +871,23 @@ pub async fn run_author_iteration(
         runner,
         cancel,
     )
-    .await?;
+    .await
+    {
+        Ok(files) => files,
+        Err(err) => {
+            rollback_worktree_to_pre_head(
+                &input.git_bin,
+                &canon_wt,
+                &trusted_git,
+                pre_head.as_deref(),
+                post_head.as_deref(),
+                cleanup_timeout,
+                runner,
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     let head_changed = match (pre_head.as_deref(), post_head.as_deref()) {
         (Some(pre), Some(post)) => pre != post,
@@ -666,7 +895,7 @@ pub async fn run_author_iteration(
         _ => false,
     };
     let new_head_sha = if head_changed || input.protocol == ProtocolKind::GithubPr {
-        post_head
+        post_head.clone()
     } else {
         None
     };
@@ -684,7 +913,19 @@ pub async fn run_author_iteration(
         verification.as_ref(),
         &agent_summary,
     );
-    scan_text_for_forbidden_trailers(&changelog_text, "generated changelog")?;
+    if let Err(err) = scan_text_for_forbidden_trailers(&changelog_text, "generated changelog") {
+        rollback_worktree_to_pre_head(
+            &input.git_bin,
+            &canon_wt,
+            &trusted_git,
+            pre_head.as_deref(),
+            post_head.as_deref(),
+            cleanup_timeout,
+            runner,
+        )
+        .await;
+        return Err(err);
+    }
 
     Ok(AuthorIterationOutput {
         item_id: input.item_id.clone(),
@@ -828,69 +1069,45 @@ async fn run_git_sandboxed_checked(
     Ok(out)
 }
 
-async fn rollback_agent_commits_if_changed(
+async fn rollback_with_fallback_post_head(
     git_bin: &Path,
     worktree_path: &Path,
     trusted: &TrustedGitMetadata,
     pre_head: Option<&str>,
-    post_head: Option<&str>,
     timeout: Duration,
     runner: &CliRunner,
 ) {
-    // Always re-restore `.git` gitfile before running rollback git commands.
+    // Re-restore `.git` gitfile before inspecting HEAD or resetting so a tampered
+    // `.git` cannot hijack cleanup.
     if let Err(err) = verify_or_restore_git_metadata(worktree_path, trusted) {
         eprintln!("coranto-author: failed to restore `.git` before rollback: {err}");
     }
-    let fresh = CancellationToken::new();
-    match (pre_head, post_head) {
-        (Some(pre), Some(post)) if pre != post => {
-            let spec = build_pinned_git_spec(
-                git_bin,
-                worktree_path,
-                trusted,
-                &["reset", "--hard", pre],
-                timeout,
-            );
-            match runner.run_with_cancel(&spec, fresh).await {
-                Ok(out) if out.success() => {}
-                Ok(out) => {
-                    eprintln!(
-                        "coranto-author: failed to roll back HEAD from {post} to {pre} (exit {:?}): {}",
-                        out.exit_code,
-                        out.stderr_lossy().trim()
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "coranto-author: error rolling back HEAD from {post} to {pre}: {err}"
-                    );
-                }
-            }
-        }
-        (None, Some(post)) => {
-            let spec = build_pinned_git_spec(
-                git_bin,
-                worktree_path,
-                trusted,
-                &["update-ref", "-d", "HEAD"],
-                timeout,
-            );
-            match runner.run_with_cancel(&spec, fresh).await {
-                Ok(out) if out.success() => {}
-                Ok(out) => {
-                    eprintln!(
-                        "coranto-author: failed to delete unborn HEAD commit {post} (exit {:?}): {}",
-                        out.exit_code,
-                        out.stderr_lossy().trim()
-                    );
-                }
-                Err(err) => {
-                    eprintln!("coranto-author: error deleting unborn HEAD commit {post}: {err}");
-                }
-            }
-        }
-        _ => {}
-    }
+    let post_head = if pre_head.is_none() {
+        git_head_sha_pinned(
+            git_bin,
+            worktree_path,
+            trusted,
+            None,
+            timeout,
+            runner,
+            CancellationToken::new(),
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    rollback_worktree_to_pre_head(
+        git_bin,
+        worktree_path,
+        trusted,
+        pre_head,
+        post_head.as_deref(),
+        timeout,
+        runner,
+    )
+    .await;
 }
 
 async fn rollback_worktree_to_pre_head(

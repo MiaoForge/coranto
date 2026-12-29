@@ -1481,3 +1481,248 @@ fn author_guard_allows_symlinked_worktree_ancestor_and_blocks_escapes() {
     assert!(is_path_within_worktree(&sym_wt, &sym_wt.join("../outside/secret.txt")).is_err());
     assert!(is_path_within_worktree(&sym_wt, &sym_wt.join("escape/secret.txt")).is_err());
 }
+
+#[tokio::test]
+async fn author_iteration_rolls_back_tracked_and_untracked_edits_on_gate1_acp_error_and_cancel() {
+    use coranto_acp::MockRpcFault;
+    use coranto_worktree::WorktreeError;
+
+    // 1. Exclusive guard blocks run_author_iteration and collect_b4_trailers against shared lease (#157).
+    {
+        let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+        let leases = ActiveWorktreeLeases::new();
+        let _shared = leases
+            .acquire("wt-busy", &wt_path)
+            .expect("acquire shared lease");
+        let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+        let (mut client, _handle) = AcpClient::from_mock(
+            MockAcpTransport::new("busy-test"),
+            Arc::new(guard.clone()),
+            AcpClientConfig::default(),
+        );
+        let input = AuthorIterationInput {
+            item_id: "ml-busy".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            current_revision: "v1".to_owned(),
+            current_commit_index: None,
+            worktree_id: "wt-busy".to_owned(),
+            worktree_root: wt_root.clone(),
+            worktree_path: wt_path.clone(),
+            selected_feedback: sample_feedback(),
+            extra_instruction: None,
+            git_bin: "git".into(),
+            verify_hook: VerifyHook::None,
+            sandbox: SandboxConfig::default(),
+            cli_timeout: Duration::from_secs(10),
+        };
+        let err = run_author_iteration(
+            &input,
+            &mut client,
+            &guard,
+            &leases,
+            &CliRunner::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("shared lease must block exclusive author iteration");
+        assert!(matches!(
+            err,
+            AuthorError::Worktree(WorktreeError::WorktreeBusy { .. })
+        ));
+
+        let b4_err = collect_b4_trailers(
+            &B4TrailersConfig::new("b4".into(), "git".into(), Duration::from_secs(10)),
+            &CliRunner::new(),
+            &leases,
+            "wt-busy",
+            &wt_root,
+            &wt_path,
+            None,
+            Some(1),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("shared lease must block exclusive b4 trailers");
+        assert!(matches!(
+            b4_err,
+            AuthorError::Worktree(WorktreeError::WorktreeBusy { .. })
+        ));
+    }
+
+    // 2. Gate 1 block rolls back uncommitted tracked edits AND untracked files (#158).
+    {
+        let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+        let original = fs::read_to_string(wt_path.join("main.c")).expect("orig main.c");
+        let wt_cb = wt_path.clone();
+        let transport = MockAcpTransport::new("gate1-rollback")
+            .with_on_prompt(Arc::new(move || {
+                fs::write(wt_cb.join("main.c"), "int dirty(void) { return 42; }\n")
+                    .expect("dirty tracked");
+                fs::write(wt_cb.join("untracked.tmp"), "leftover\n").expect("untracked file");
+            }))
+            .with_steps(vec![MockPromptStep::RequestPermission {
+                request_id: "perm-push".to_owned(),
+                tool_call_id: "tc-push".to_owned(),
+                title: "push".to_owned(),
+                command: "git push origin main".to_owned(),
+                paths: Vec::new(),
+            }]);
+
+        let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+        let (mut client, _handle) = AcpClient::from_mock(
+            transport,
+            Arc::new(guard.clone()),
+            AcpClientConfig::default(),
+        );
+        let input = AuthorIterationInput {
+            item_id: "ml-gate1".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            current_revision: "v1".to_owned(),
+            current_commit_index: None,
+            worktree_id: "wt-gate1".to_owned(),
+            worktree_root: wt_root,
+            worktree_path: wt_path.clone(),
+            selected_feedback: sample_feedback(),
+            extra_instruction: None,
+            git_bin: "git".into(),
+            verify_hook: VerifyHook::None,
+            sandbox: SandboxConfig::default(),
+            cli_timeout: Duration::from_secs(10),
+        };
+        let err = run_author_iteration(
+            &input,
+            &mut client,
+            &guard,
+            &ActiveWorktreeLeases::new(),
+            &CliRunner::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("Gate 1 must block git push");
+        assert!(matches!(err, AuthorError::GateBlocked { .. }));
+        assert_eq!(
+            fs::read_to_string(wt_path.join("main.c")).expect("read main.c"),
+            original
+        );
+        assert!(
+            !wt_path.join("untracked.tmp").exists(),
+            "untracked file must be removed on Gate 1 rollback"
+        );
+    }
+
+    // 3. ACP prompt error rolls back uncommitted tracked edits AND untracked files (#158).
+    {
+        let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+        let original = fs::read_to_string(wt_path.join("main.c")).expect("orig main.c");
+        let wt_cb = wt_path.clone();
+        let mut transport =
+            MockAcpTransport::new("acp-err-rollback").with_on_prompt(Arc::new(move || {
+                fs::write(wt_cb.join("main.c"), "int broken(void) { return -1; }\n")
+                    .expect("dirty tracked");
+                fs::write(wt_cb.join("err_untracked.tmp"), "leftover\n").expect("untracked");
+            }));
+        transport.prompt_fault = MockRpcFault::RpcError {
+            code: -32000,
+            message: "agent crashed".to_owned(),
+        };
+
+        let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+        let (mut client, _handle) = AcpClient::from_mock(
+            transport,
+            Arc::new(guard.clone()),
+            AcpClientConfig::default(),
+        );
+        let input = AuthorIterationInput {
+            item_id: "ml-acp-err".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            current_revision: "v1".to_owned(),
+            current_commit_index: None,
+            worktree_id: "wt-acp-err".to_owned(),
+            worktree_root: wt_root,
+            worktree_path: wt_path.clone(),
+            selected_feedback: sample_feedback(),
+            extra_instruction: None,
+            git_bin: "git".into(),
+            verify_hook: VerifyHook::None,
+            sandbox: SandboxConfig::default(),
+            cli_timeout: Duration::from_secs(10),
+        };
+        let err = run_author_iteration(
+            &input,
+            &mut client,
+            &guard,
+            &ActiveWorktreeLeases::new(),
+            &CliRunner::new(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("ACP error must fail");
+        assert!(matches!(err, AuthorError::Acp(_)));
+        assert_eq!(
+            fs::read_to_string(wt_path.join("main.c")).expect("read main.c"),
+            original
+        );
+        assert!(
+            !wt_path.join("err_untracked.tmp").exists(),
+            "untracked file must be removed on ACP error rollback"
+        );
+    }
+
+    // 4. Cancellation rolls back uncommitted tracked edits AND untracked files (#158).
+    {
+        let (_dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+        let original = fs::read_to_string(wt_path.join("main.c")).expect("orig main.c");
+        let cancel = CancellationToken::new();
+        let cancel_cb = cancel.clone();
+        let wt_cb = wt_path.clone();
+        let transport = MockAcpTransport::new("cancel-rollback")
+            .with_on_prompt(Arc::new(move || {
+                fs::write(wt_cb.join("main.c"), "int partial(void) { return 7; }\n")
+                    .expect("dirty tracked");
+                fs::write(wt_cb.join("cancel_untracked.tmp"), "leftover\n").expect("untracked");
+                cancel_cb.cancel();
+            }))
+            .with_steps(vec![MockPromptStep::WaitForCancel]);
+
+        let guard = AuthorPermissionGuard::new(&wt_path).expect("guard");
+        let (mut client, _handle) = AcpClient::from_mock(
+            transport,
+            Arc::new(guard.clone()),
+            AcpClientConfig::default(),
+        );
+        let input = AuthorIterationInput {
+            item_id: "ml-cancel".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            current_revision: "v1".to_owned(),
+            current_commit_index: None,
+            worktree_id: "wt-cancel".to_owned(),
+            worktree_root: wt_root,
+            worktree_path: wt_path.clone(),
+            selected_feedback: sample_feedback(),
+            extra_instruction: None,
+            git_bin: "git".into(),
+            verify_hook: VerifyHook::None,
+            sandbox: SandboxConfig::default(),
+            cli_timeout: Duration::from_secs(10),
+        };
+        let err = run_author_iteration(
+            &input,
+            &mut client,
+            &guard,
+            &ActiveWorktreeLeases::new(),
+            &CliRunner::new(),
+            cancel,
+        )
+        .await
+        .expect_err("cancellation must return Cancelled");
+        assert!(matches!(err, AuthorError::Cancelled));
+        assert_eq!(
+            fs::read_to_string(wt_path.join("main.c")).expect("read main.c"),
+            original
+        );
+        assert!(
+            !wt_path.join("cancel_untracked.tmp").exists(),
+            "untracked file must be removed on cancellation rollback"
+        );
+    }
+}

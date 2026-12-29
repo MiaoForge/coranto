@@ -1442,3 +1442,194 @@ async fn build_recipe_and_run_audit_logs_redact_inline_secrets() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn build_endpoints_reject_out_of_root_and_symlinked_worktree_paths() {
+    let dir = new_var_tmp_dir();
+    let (outside_repo, head_sha) = init_pr_repo(dir.path());
+    let handle = start_test_daemon(dir.path()).await;
+    seed_pr_item(&handle, &outside_repo, &head_sha).await;
+
+    let wt_root = handle.worktrees().root().to_path_buf();
+    fs::create_dir_all(wt_root.join("repo-seg")).expect("mkdir repo-seg");
+    let symlink_wt = wt_root.join("repo-seg").join("sym-wt");
+    std::os::unix::fs::symlink(&outside_repo, &symlink_wt).expect("symlink wt");
+
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    coranto_db::worktree::upsert_worktree_tx(
+        &mut tx,
+        &coranto_db::WorktreeRecord {
+            id: "wt-escape".to_owned(),
+            item_id: "item-pr-1".to_owned(),
+            repo_id: "repo-llvm".to_owned(),
+            path: outside_repo.display().to_string(),
+            base_commit: head_sha.clone(),
+            applied_revision: head_sha.clone(),
+            status: coranto_core::WorktreeStatus::Ready,
+            disk_bytes: 0,
+            last_used_at: 100,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("upsert escaped wt");
+    tx.commit().await.expect("commit");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+    let create_recipe = send_http(
+        addr,
+        "POST",
+        "/api/v1/repos/repo-llvm/recipes",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(
+            &serde_json::to_string(&CreateBuildRecipeRequest {
+                name: "unit".to_owned(),
+                kind: BuildRecipeKind::Test,
+                steps: vec![BuildRecipeStepDto {
+                    id: "s1".to_owned(),
+                    name: "ok".to_owned(),
+                    program: "true".to_owned(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    timeout_secs: 10,
+                    continue_on_error: false,
+                }],
+                enabled: true,
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(create_recipe.status, 201, "{}", create_recipe.body);
+    let recipe: BuildRecipeDto = serde_json::from_str(&create_recipe.body).expect("recipe");
+
+    let start_body = serde_json::to_string(&StartBuildRequest {
+        recipe_id: recipe.id.clone(),
+    })
+    .expect("start body");
+
+    // 1. Out-of-root stored worktree path rejected by POST /items/:id/builds.
+    let out_of_root_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr-1/builds",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&start_body),
+    )
+    .await;
+    assert_eq!(
+        out_of_root_resp.status, 400,
+        "out-of-root build must fail: {}",
+        out_of_root_resp.body
+    );
+    assert!(out_of_root_resp.body.contains("worktree_path_escape"));
+
+    // 2. Symlinked stored worktree path rejected by POST /items/:id/builds.
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    coranto_db::worktree::upsert_worktree_tx(
+        &mut tx,
+        &coranto_db::WorktreeRecord {
+            id: "wt-escape".to_owned(),
+            item_id: "item-pr-1".to_owned(),
+            repo_id: "repo-llvm".to_owned(),
+            path: symlink_wt.display().to_string(),
+            base_commit: head_sha.clone(),
+            applied_revision: head_sha.clone(),
+            status: coranto_core::WorktreeStatus::Ready,
+            disk_bytes: 0,
+            last_used_at: 101,
+            created_at: 100,
+            updated_at: 101,
+        },
+    )
+    .await
+    .expect("upsert symlink wt");
+    tx.commit().await.expect("commit");
+
+    let symlink_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-pr-1/builds",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&start_body),
+    )
+    .await;
+    assert_eq!(
+        symlink_resp.status, 400,
+        "symlink build must fail: {}",
+        symlink_resp.body
+    );
+    assert!(symlink_resp.body.contains("worktree_path_escape"));
+
+    // 3. hydrate_run_dto must NOT run git on out-of-root or symlinked stored worktree paths.
+    for (run_id, bad_path) in [
+        ("run-out-of-root", outside_repo.display().to_string()),
+        ("run-symlink", symlink_wt.display().to_string()),
+    ] {
+        let mut tx = handle.db().begin().await.expect("begin tx");
+        insert_verification_run_tx(
+            &mut tx,
+            &VerificationRunRecord {
+                id: run_id.to_owned(),
+                item_id: "item-pr-1".to_owned(),
+                repo_id: "repo-llvm".to_owned(),
+                recipe_id: Some(recipe.id.clone()),
+                recipe_name: "unit".to_owned(),
+                worktree_id: Some("wt-escape".to_owned()),
+                worktree_path: bad_path,
+                revision: head_sha.clone(),
+                git_head_sha: head_sha.clone(),
+                worktree_tree_digest: "deadbeef".to_owned(),
+                post_tree_digest: Some("deadbeef".to_owned()),
+                worktree_mutated_during_run: false,
+                status: VerificationRunStatus::Passed,
+                source: VerificationSource::DaemonRecipeRunner,
+                started_at: 100,
+                completed_at: Some(105),
+                summary_text: "ok".to_owned(),
+                failure_attribution: None,
+            },
+        )
+        .await
+        .expect("insert run");
+        tx.commit().await.expect("commit");
+
+        let get_resp = send_http(
+            addr,
+            "GET",
+            &format!("/api/v1/builds/{run_id}"),
+            &[("Origin", &origin), ("Cookie", &cookie)],
+            None,
+        )
+        .await;
+        assert_eq!(get_resp.status, 200, "{}", get_resp.body);
+        let dto: VerificationRunDto = serde_json::from_str(&get_resp.body).expect("run dto");
+        assert!(
+            dto.current_tree_digest.is_none(),
+            "escaped path `{}` must not be fingerprinted",
+            dto.worktree_path
+        );
+        assert!(
+            !dto.tested_by_eligible,
+            "escaped path `{}` must not be Tested-by eligible",
+            dto.worktree_path
+        );
+    }
+
+    handle.shutdown().await.expect("shutdown");
+}

@@ -604,3 +604,234 @@ async fn author_iterate_blocks_non_authored_without_confirm_and_rejects_git_push
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn author_endpoints_reject_non_ready_busy_dirty_and_out_of_root_before_spawning_acp() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAuthorFactory {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl AuthorAgentFactory for CountingAuthorFactory {
+        fn open_client(
+            &self,
+            _worktree_path: &Path,
+            _guard: AuthorPermissionGuard,
+        ) -> Result<AcpClient, AuthorError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(AuthorError::InvalidConfig(
+                "factory must not be called when validation fails".to_owned(),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (repo_dir, wt_root, wt_path) = setup_repo_and_worktree(dir.path());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let factory: Arc<dyn AuthorAgentFactory> = Arc::new(CountingAuthorFactory {
+        calls: Arc::clone(&calls),
+    });
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        bootstrap_secret: Some("secret-157".to_owned()),
+        db_path: Some(dir.path().join("coranto.db")),
+        worktree_root: Some(wt_root),
+        author_agent_factory: Some(factory),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    seed_authored_ml_item(&handle, &repo_dir, &wt_path, ItemRole::Authored).await;
+    let origin = format!("http://127.0.0.1:{}", handle.addr().port());
+    let (cookie, csrf) = authenticate(&handle).await;
+    let req_body = serde_json::to_string(&AuthorIterationRequest {
+        selected_feedback_ids: Vec::new(),
+        extra_instruction: Some("fix probe".to_owned()),
+        explicit_confirm: false,
+    })
+    .expect("json");
+    let b4_body = serde_json::to_string(&B4TrailersUpdateRequest::default()).expect("b4 json");
+
+    // 1. Non-Ready status rejects BOTH author/iterate and b4/trailers/update with 409 worktree_not_ready.
+    for bad_status in [
+        WorktreeStatus::Preparing,
+        WorktreeStatus::Error,
+        WorktreeStatus::Removing,
+    ] {
+        let mut tx = handle.db().begin().await.expect("begin");
+        upsert_worktree_tx(
+            &mut tx,
+            &WorktreeRecord {
+                id: "wt-1".to_owned(),
+                item_id: "ml-authored-1".to_owned(),
+                repo_id: "repo-linux".to_owned(),
+                path: wt_path.display().to_string(),
+                base_commit: "deadbeef".to_owned(),
+                applied_revision: "v3".to_owned(),
+                status: bad_status,
+                disk_bytes: 1024,
+                last_used_at: 1_700_000_100,
+                created_at: 1_700_000_100,
+                updated_at: 1_700_000_100,
+            },
+        )
+        .await
+        .expect("wt");
+        tx.commit().await.expect("commit");
+
+        let (s1, b1, _) = send_http(
+            handle.addr(),
+            "POST",
+            "/api/v1/items/ml-authored-1/author/iterate",
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            &req_body,
+        )
+        .await;
+        assert_eq!(s1, 409, "status={bad_status}: {b1}");
+        assert!(b1.contains("worktree_not_ready"), "{b1}");
+
+        let (s2, b2, _) = send_http(
+            handle.addr(),
+            "POST",
+            "/api/v1/items/ml-authored-1/author/trailers/update",
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            &b4_body,
+        )
+        .await;
+        assert_eq!(s2, 409, "status={bad_status}: {b2}");
+        assert!(b2.contains("worktree_not_ready"), "{b2}");
+    }
+
+    // Restore Ready status.
+    let mut tx = handle.db().begin().await.expect("begin");
+    upsert_worktree_tx(
+        &mut tx,
+        &WorktreeRecord {
+            id: "wt-1".to_owned(),
+            item_id: "ml-authored-1".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            path: wt_path.display().to_string(),
+            base_commit: "deadbeef".to_owned(),
+            applied_revision: "v3".to_owned(),
+            status: WorktreeStatus::Ready,
+            disk_bytes: 1024,
+            last_used_at: 1_700_000_100,
+            created_at: 1_700_000_100,
+            updated_at: 1_700_000_100,
+        },
+    )
+    .await
+    .expect("wt ready");
+    tx.commit().await.expect("commit");
+
+    // 2. Shared lease blocks BOTH author/iterate and b4/trailers/update with 409 worktree_busy.
+    let shared_lease = handle
+        .worktrees()
+        .leases()
+        .acquire("wt-1", &wt_path)
+        .expect("acquire shared lease");
+    let (sb1, bb1, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &req_body,
+    )
+    .await;
+    assert_eq!(sb1, 409, "{bb1}");
+    assert!(bb1.contains("worktree_busy"), "{bb1}");
+
+    let (sb2, bb2, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/trailers/update",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &b4_body,
+    )
+    .await;
+    assert_eq!(sb2, 409, "{bb2}");
+    assert!(bb2.contains("worktree_busy"), "{bb2}");
+    drop(shared_lease);
+
+    // 3. Dirty worktree fails with 409 dirty_worktree BEFORE spawning ACP client.
+    fs::write(wt_path.join("driver.c"), "int dirty(void) { return 9; }\n").expect("dirty");
+    let (sd, bd, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &req_body,
+    )
+    .await;
+    assert_eq!(sd, 409, "{bd}");
+    assert!(bd.contains("dirty_worktree"), "{bd}");
+    run_git(&wt_path, &["checkout", "--", "driver.c"]);
+
+    // 4. Out-of-root worktree path fails with 400 invalid_worktree BEFORE spawning ACP client.
+    let mut tx = handle.db().begin().await.expect("begin");
+    upsert_worktree_tx(
+        &mut tx,
+        &WorktreeRecord {
+            id: "wt-1".to_owned(),
+            item_id: "ml-authored-1".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            path: repo_dir.display().to_string(),
+            base_commit: "deadbeef".to_owned(),
+            applied_revision: "v3".to_owned(),
+            status: WorktreeStatus::Ready,
+            disk_bytes: 1024,
+            last_used_at: 1_700_000_100,
+            created_at: 1_700_000_100,
+            updated_at: 1_700_000_100,
+        },
+    )
+    .await
+    .expect("wt out-of-root");
+    tx.commit().await.expect("commit");
+
+    let (so, bo, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &req_body,
+    )
+    .await;
+    assert_eq!(so, 400, "{bo}");
+    assert!(bo.contains("invalid_worktree"), "{bo}");
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "author ACP factory must never be invoked when pre-validation fails"
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}

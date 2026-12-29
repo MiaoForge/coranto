@@ -5,7 +5,9 @@ pub mod mbox;
 pub mod path;
 
 pub use error::WorktreeError;
-pub use leases::{normalize_lease_path, ActiveWorktreeLeases, RemovalGuard, WorktreeLease};
+pub use leases::{
+    normalize_lease_path, ActiveWorktreeLeases, ExclusiveWorktreeGuard, RemovalGuard, WorktreeLease,
+};
 pub use manager::{
     PrepareMailWorktreeRequest, PreparePrWorktreeRequest, PreparedWorktree, RemovalOutcome,
     RemoveWorktreeRequest, WorktreeConfig, WorktreeManager,
