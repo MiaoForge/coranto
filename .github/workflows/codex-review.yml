@@ -30,7 +30,7 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
-       github.event.workflow_run.pull_requests[0].base.ref == 'main') ||
+       github.event.workflow_run.pull_requests[0].number != null) ||
       (github.event.issue.pull_request && github.event.comment.user.id == 199175422)
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -72,7 +72,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          numbers=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&per_page=100" |
+          numbers=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
             jq -c '[.[][] | .number]')
           echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
         shell: bash
