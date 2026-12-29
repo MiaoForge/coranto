@@ -100,6 +100,10 @@ The workflow uploads a seven-day artifact with Debian, RPM and AppImage desktop
 packages, a standalone server archive and SHA-256 checksums. Packaging changes
 also run this job on pull requests. Neither path creates a release.
 
+A successful run on `main` seeds the Rust release dependency cache for both the
+sidecars and the desktop shell. PR builds can restore it. Run **Linux packages**
+on `main` to warm a cold cache. Each run builds and checks fresh installers.
+
 For a local build, use a clean checkout with Rust, Node.js 22, pnpm, Python 3.11+
 and the Linux dependencies listed in `.github/workflows/linux-packages.yml`.
 
