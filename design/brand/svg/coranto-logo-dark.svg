@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 280" width="960" height="280">
+  <g transform="translate(24, 12) scale(0.5)">
+  <defs>
+    <linearGradient id="gTL_light_on_dark" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#DCD9CE"/>
+      <stop offset="45%" stop-color="#F7F6F1"/>
+      <stop offset="100%" stop-color="#EAE8DF"/>
+    </linearGradient>
+    <linearGradient id="gNib_light_on_dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B9B5A8"/>
+      <stop offset="32%" stop-color="#EAE8DF"/>
+      <stop offset="100%" stop-color="#F7F6F1"/>
+    </linearGradient>
+    <linearGradient id="gBL_light_on_dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F7F6F1"/>
+      <stop offset="72%" stop-color="#EAE8DF"/>
+      <stop offset="100%" stop-color="#DCD9CE"/>
+    </linearGradient>
+    <linearGradient id="gBR_light_on_dark" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#B9B5A8"/>
+      <stop offset="40%" stop-color="#EAE8DF"/>
+      <stop offset="100%" stop-color="#F7F6F1"/>
+    </linearGradient>
+    <linearGradient id="gTw_light_on_dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B9B5A8"/>
+      <stop offset="50%" stop-color="#F7F6F1"/>
+      <stop offset="100%" stop-color="#DCD9CE"/>
+    </linearGradient>
+  </defs>
+  <!-- Upper-right fountain-pen nib fold -->
+  <path d="M 284 116 L 356 188 L 384 244 L 316 228 L 244 156 Z" fill="url(#gNib_light_on_dark)"/>
+  <circle cx="336" cy="198" r="7.5" fill="#18191C"/>
+  <line x1="341" y1="203" x2="384" y2="244" stroke="#18191C" stroke-width="4.5" stroke-linecap="round"/>
+
+  <!-- Lower-right 90-degree folded tail -->
+  <path d="M 244 356 L 322 278 L 362 318 L 284 396 Z" fill="url(#gBR_light_on_dark)"/>
+
+  <!-- Left vertical ribbon twist -->
+  <path d="M 128 216 C 118 232 118 280 128 296 L 168 256 Z" fill="url(#gTw_light_on_dark)"/>
+
+  <!-- Upper-left diagonal ribbon -->
+  <path d="M 128 216 L 228 116 L 284 116 Q 268 118 256 130 L 168 256 Z" fill="url(#gTL_light_on_dark)"/>
+
+  <!-- Lower-left diagonal ribbon -->
+  <path d="M 128 296 L 228 396 L 284 396 Q 268 394 256 382 L 168 256 Z" fill="url(#gBL_light_on_dark)"/>
+
+  <!-- Flat minimalist vermilion dot -->
+  <circle cx="300" cy="212" r="22" fill="#D9432E"/>
+</g>
+  <text x="278" y="176" fill="#F4F3EF" font-family="Inter, -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="112" font-weight="500" letter-spacing="-2.5">Coranto</text>
+</svg>

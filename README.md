@@ -1,3 +1,11 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/brand/svg/coranto-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="design/brand/svg/coranto-logo-light.svg" />
+    <img alt="Coranto" src="design/brand/svg/coranto-logo-light.svg" height="56" />
+  </picture>
+</p>
+
 # Coranto
 
 [简体中文](README-zh.md) | [PRD (中文)](docs/PRD-zh.md) | [Contributor Guidelines](AGENTS.md)

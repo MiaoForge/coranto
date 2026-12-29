@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
-import { GitMerge, Lock } from "lucide-react";
+import { Lock } from "lucide-react";
+import { BrandAppIcon } from "./BrandMark";
 
 interface AuthGateProps {
   onSignIn: (bootstrapSecret: string) => Promise<void>;
@@ -36,9 +37,10 @@ export function AuthGate({ onSignIn }: AuthGateProps) {
         className="raycast-glass animate-pop w-full max-w-[400px] rounded-[14px] p-6"
       >
         <div className="flex items-center gap-2.5 mb-3">
-          <div className="w-[30px] h-[30px] rounded-[8px] bg-[#1D1D1F] text-white flex items-center justify-center">
-            <GitMerge className="w-3.5 h-3.5" />
-          </div>
+          <BrandAppIcon
+            className="w-[34px] h-[34px] rounded-[9px] shadow-[0_2px_6px_rgba(0,0,0,0.16)] shrink-0"
+            aria-label="Coranto"
+          />
           <div>
             <h2 className="text-[15px] font-semibold text-[#1D1D1F]">
               连接本地 corantod

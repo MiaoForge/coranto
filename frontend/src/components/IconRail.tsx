@@ -1,6 +1,5 @@
 import {
   Archive,
-  GitMerge,
   GitPullRequest,
   Inbox,
   Keyboard,
@@ -12,6 +11,7 @@ import {
 } from "lucide-react";
 import type { InboxView } from "../generated";
 import { useUiStore } from "../store/uiStore";
+import { BrandAppIcon } from "./BrandMark";
 
 interface IconRailProps {
   hasSyncFailure: boolean;
@@ -51,13 +51,11 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
       className="w-[46px] shrink-0 flex flex-col items-center justify-between py-1.5 select-none"
     >
       <div className="flex flex-col items-center gap-2">
-        <div
-          className="w-[30px] h-[30px] rounded-[8px] bg-[#1D1D1F] text-white flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.16)] mb-2"
+        <BrandAppIcon
+          className="w-[30px] h-[30px] rounded-[8px] shadow-[0_2px_6px_rgba(0,0,0,0.16)] mb-2"
           title="Coranto"
           aria-label="Coranto"
-        >
-          <GitMerge className="w-3.5 h-3.5" />
-        </div>
+        />
 
         {VIEW_ITEMS.map(({ view, label, Icon }) => {
           const active = !showArchived && selectedView === view;
