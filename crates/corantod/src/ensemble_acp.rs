@@ -4,12 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coranto_acp::{
-    default_drivers, find_executable_in_path, AcpClient, AcpClientConfig, AcpError,
-    GenericAcpDriver, LiveExecutionGate, McpEnvVar, McpServerSpec, PermissionHandler,
-    PermissionMode, PermissionPolicyHook, PermissionRequest, ProviderDriver, ProviderLaunchRequest,
-    SandboxBackend as AcpSandboxBackend, SandboxProof, SandboxWrapper, SandboxedCommand,
-    SessionNewParams, SessionPromptParams, WorktreeIsolation,
+    default_drivers, resolve_effective_path, resolve_provider_executable, AcpClient,
+    AcpClientConfig, AcpError, GenericAcpDriver, LiveExecutionGate, McpEnvVar, McpServerSpec,
+    PermissionHandler, PermissionMode, PermissionPolicyHook, PermissionRequest, ProviderDriver,
+    ProviderLaunchRequest, SandboxBackend as AcpSandboxBackend, SandboxProof, SandboxWrapper,
+    SandboxedCommand, SessionNewParams, SessionPromptParams, WorktreeIsolation,
+    DEFAULT_DISCOVERY_TIMEOUT,
 };
+use coranto_cli::CliRunner;
 use coranto_core::{
     AcpPermissionDecision, AcpSessionEvent, AgentProviderChoice, EnsembleStance, ProviderKind,
     SandboxBackendKind, WorktreeStatus,
@@ -232,31 +234,6 @@ impl Drop for EnsembleMcpSessionGuard {
             entry.token.clear();
         }
     }
-}
-
-fn resolve_provider_executable(executable: &str, path_env: &OsStr) -> Option<PathBuf> {
-    if executable.trim().is_empty() {
-        return None;
-    }
-    let path = Path::new(executable);
-    if path.is_absolute() {
-        if path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return None;
-        }
-        let meta = std::fs::metadata(path).ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 == 0 {
-                return None;
-            }
-        }
-        return Some(path.to_path_buf());
-    }
-    find_executable_in_path(executable, path_env)
 }
 
 /// Read-only permission policy attached to every live Ensemble ACP review.
@@ -900,19 +877,53 @@ struct SandboxLifetimeGuard {
 /// Bridges `coranto-sandbox` (`bwrap` or Landlock) into `coranto-acp::SandboxWrapper`
 /// while moving the allocated temp directory and RO credential mask file into
 /// `SandboxedCommand::guard` so they stay alive until the child process group is reaped.
-struct CorantoSandboxWrapper {
+pub(crate) struct CorantoSandboxWrapper {
     config: SandboxConfig,
     wt_root: PathBuf,
     temp_dir: Arc<TempDir>,
     canon_temp: PathBuf,
     backend: AcpSandboxBackend,
     probe: SandboxProbe,
+    read_only_worktree: bool,
+    writable_worktree: Option<PathBuf>,
+}
+
+fn tmp_program_parent_ro_bind(program: &OsStr, worktree: &Path) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let tmp_root = Path::new("/tmp");
+    if !tmp_root.is_dir() {
+        return None;
+    }
+    let canon_tmp = std::fs::canonicalize(tmp_root).ok()?;
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    if !canon_parent.is_dir()
+        || !canon_parent.starts_with(&canon_tmp)
+        || canon_parent == canon_tmp
+        || canon_parent.starts_with(worktree)
+        || worktree.starts_with(&canon_parent)
+    {
+        return None;
+    }
+    Some(canon_parent)
 }
 
 impl CorantoSandboxWrapper {
-    async fn try_new_async(
+    pub(crate) async fn try_new_async(
         config: SandboxConfig,
         wt_root: PathBuf,
+    ) -> Result<Self, EnsembleProviderError> {
+        Self::try_new_with_mode(config, wt_root, true, None).await
+    }
+
+    pub(crate) async fn try_new_with_mode(
+        config: SandboxConfig,
+        wt_root: PathBuf,
+        read_only_worktree: bool,
+        writable_worktree: Option<PathBuf>,
     ) -> Result<Self, EnsembleProviderError> {
         let probe_cfg = config.clone();
         let probe = tokio::task::spawn_blocking(move || probe_sandbox_cached(&probe_cfg))
@@ -933,7 +944,7 @@ impl CorantoSandboxWrapper {
             }
         };
         let temp_dir = tempfile::Builder::new()
-            .prefix("coranto-ens-")
+            .prefix("coranto-acp-")
             .tempdir()
             .map_err(|err| {
                 EnsembleProviderError::Unavailable(format!(
@@ -942,6 +953,11 @@ impl CorantoSandboxWrapper {
             })?;
         let canon_temp = std::fs::canonicalize(temp_dir.path())
             .unwrap_or_else(|_| temp_dir.path().to_path_buf());
+        let canon_wt = if read_only_worktree {
+            None
+        } else {
+            writable_worktree.map(|wt| std::fs::canonicalize(&wt).unwrap_or(wt))
+        };
         Ok(Self {
             config,
             wt_root,
@@ -949,15 +965,22 @@ impl CorantoSandboxWrapper {
             canon_temp,
             backend,
             probe,
+            read_only_worktree,
+            writable_worktree: canon_wt,
         })
     }
 }
 
 impl SandboxWrapper for CorantoSandboxWrapper {
     fn proof(&self) -> SandboxProof {
+        let mut writable_roots = Vec::with_capacity(2);
+        if let Some(ref wt) = self.writable_worktree {
+            writable_roots.push(wt.clone());
+        }
+        writable_roots.push(self.canon_temp.clone());
         SandboxProof {
             backend: self.backend,
-            writable_roots: vec![self.canon_temp.clone()],
+            writable_roots,
             credentials_stripped: true,
         }
     }
@@ -969,11 +992,17 @@ impl SandboxWrapper for CorantoSandboxWrapper {
         worktree: &Path,
     ) -> Result<SandboxedCommand, AcpError> {
         let temp_dir = Arc::clone(&self.temp_dir);
-        let prepared = SandboxSpec::new(self.config.clone(), &self.wt_root, worktree)
+        let mut spec = SandboxSpec::new(self.config.clone(), &self.wt_root, worktree)
             .with_probe(self.probe.clone())
-            .read_only_worktree(true)
+            .read_only_worktree(self.read_only_worktree)
             .temp_dir(temp_dir.path())
-            .cwd(worktree)
+            .cwd(worktree);
+        if self.backend == AcpSandboxBackend::Bubblewrap {
+            if let Some(ro_bin_dir) = tmp_program_parent_ro_bind(program, worktree) {
+                spec = spec.ro_bind(ro_bin_dir);
+            }
+        }
+        let prepared = spec
             .prepare(program.to_os_string(), args.iter().cloned())
             .map_err(|err| AcpError::ExecutionGateBlocked {
                 missing: vec!["sandbox_wrapper".to_owned()],
@@ -1161,7 +1190,8 @@ impl AcpEnsembleProvider {
             )));
         }
 
-        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        let cli_runner = CliRunner::new();
+        let path_env = resolve_effective_path(&cli_runner, DEFAULT_DISCOVERY_TIMEOUT).await;
         let resolved_bin = resolve_provider_executable(self.driver.executable(), &path_env)
             .ok_or_else(|| {
                 if self.driver.kind() == ProviderKind::GenericAcp {

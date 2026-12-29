@@ -47,12 +47,12 @@ use crate::handlers::{
     update_subscription_handler,
 };
 use crate::handlers_agent::{
-    build_mcp_components, list_agent_suggestions_handler, mcp_rpc_handler, start_agent_run_handler,
-    stop_agent_run_handler, translate_draft_handler, update_agent_suggestion_decision_handler,
+    build_mcp_components, list_agent_providers_handler, list_agent_suggestions_handler,
+    mcp_rpc_handler, start_agent_run_handler, stop_agent_run_handler, translate_draft_handler,
+    update_agent_suggestion_decision_handler,
 };
 use crate::handlers_author::{
-    author_iterate_handler, b4_trailers_update_handler, default_author_agent_factory,
-    AuthorAgentFactory,
+    author_iterate_handler, b4_trailers_update_handler, AuthorAgentFactory,
 };
 use crate::handlers_build::{
     cancel_build_handler, create_recipe_handler, delete_recipe_handler, get_build_run_handler,
@@ -135,6 +135,7 @@ pub struct AppState {
     pub cli_runner: CliRunner,
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
+    pub generic_acp_bin: Option<PathBuf>,
     pub cli_timeout: Duration,
     pub sandbox_config: coranto_sandbox::SandboxConfig,
     pub author_verify_hook: coranto_author::VerifyHook,
@@ -496,20 +497,29 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let builds = build_registry();
     let build_tasks = BuildTaskTracker::new();
-    let ensemble_mcp = Arc::new(crate::ensemble_acp::EnsembleMcpRegistry::new());
-    let (mcp_server, agent_coordinator) = build_mcp_components(
-        db.clone(),
-        events.clone(),
-        config.agent_transport_factory,
-        Arc::clone(&ensemble_mcp),
-    );
-    agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
-
     let state_dir = derive_state_dir(&db_path);
     let sandbox_config = coranto_sandbox::SandboxConfig {
         coranto_home: state_dir,
         ..coranto_sandbox::SandboxConfig::default()
     };
+    let generic_acp_bin = config.generic_acp_bin;
+    let agent_transport_factory = config.agent_transport_factory.unwrap_or_else(|| {
+        Arc::new(crate::agent_acp::SandboxedAcpTransportFactory::new(
+            db.clone(),
+            worktrees.root().to_path_buf(),
+            sandbox_config.clone(),
+            generic_acp_bin.clone(),
+            cli_runner.clone(),
+        ))
+    });
+    let ensemble_mcp = Arc::new(crate::ensemble_acp::EnsembleMcpRegistry::new());
+    let (mcp_server, agent_coordinator) = build_mcp_components(
+        db.clone(),
+        events.clone(),
+        Some(agent_transport_factory),
+        Arc::clone(&ensemble_mcp),
+    );
+    agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
 
     let ensemble_providers = if config.ensemble_providers.is_empty() {
         EnsembleProviderRegistry::with_default_acp_providers(
@@ -517,7 +527,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             worktrees.root().to_path_buf(),
             worktrees.leases().clone(),
             sandbox_config.clone(),
-            config.generic_acp_bin,
+            generic_acp_bin.clone(),
             agent_coordinator.mcp_bridge(),
             Arc::clone(&ensemble_mcp),
         )
@@ -525,6 +535,14 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         config.ensemble_providers
     };
     let ensemble_tasks = EnsembleTaskTracker::new();
+    let author_agent_factory = config.author_agent_factory.unwrap_or_else(|| {
+        Arc::new(crate::agent_acp::SandboxedAuthorAgentFactory::new(
+            worktrees.root().to_path_buf(),
+            sandbox_config.clone(),
+            generic_acp_bin.clone(),
+            cli_runner.clone(),
+        ))
+    });
     let state = AppState {
         bind_addr: local_addr,
         allowed_bind_ip,
@@ -539,12 +557,11 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         cli_runner: cli_runner.clone(),
         b4_bin: config.b4_bin,
         git_bin: config.git_bin,
+        generic_acp_bin,
         cli_timeout: config.cli_timeout,
         sandbox_config: sandbox_config.clone(),
         author_verify_hook: config.author_verify_hook,
-        author_agent_factory: config
-            .author_agent_factory
-            .unwrap_or_else(default_author_agent_factory),
+        author_agent_factory,
         db: db.clone(),
         approval_tokens: ApprovalTokenStore::new(db.clone()),
         outbound_mail,
@@ -743,6 +760,7 @@ pub fn build_router(state: AppState) -> Router {
             "/items/:item_id/agent/translate",
             post(translate_draft_handler),
         )
+        .route("/agent/providers", get(list_agent_providers_handler))
         .route("/agent/runs/:run_id/stop", post(stop_agent_run_handler))
         .route(
             "/agent/suggestions/:suggestion_id/decision",
@@ -1043,6 +1061,10 @@ mod tests {
         };
 
         let handle = start_server(config).await.expect("start server");
+        assert!(
+            handle.agent_coordinator().transport_factory().is_some(),
+            "default daemon must wire sandboxed local ACP transport factory"
+        );
         let expected_state_dir = std::fs::canonicalize(&custom_state).expect("canon state");
         assert_eq!(
             handle.sandbox_config().coranto_home.as_deref(),

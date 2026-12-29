@@ -404,4 +404,133 @@ describe("AgentBar", () => {
     });
     expect(useUiStore.getState().agentLiveProgress["item-1"]).toBeUndefined();
   });
+
+  it("displays discovered provider availability and allows selecting generic_acp", async () => {
+    const startCalls: unknown[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+
+      if (url.endsWith("/agent/providers") && method === "GET") {
+        return jsonResponse({
+          providers: [
+            {
+              kind: "codex",
+              display_name: "Codex",
+              executable: "codex",
+              installed: true,
+              resolved_path: "/usr/local/bin/codex",
+              version: "codex-cli 1.2.3",
+              auth_state: "unauthenticated",
+              auth_hint: "not logged in",
+              acp_capable: true,
+            },
+            {
+              kind: "omp",
+              display_name: "OMP",
+              executable: "omp",
+              installed: true,
+              resolved_path: "/usr/local/bin/omp",
+              version: "omp 0.9.0",
+              auth_state: "authenticated",
+              acp_capable: false,
+              detail: "version probe failed (exit 1)",
+            },
+            {
+              kind: "agy",
+              display_name: "Antigravity",
+              executable: "agy",
+              installed: false,
+              auth_state: "unknown",
+              acp_capable: false,
+              detail: "not found on PATH",
+            },
+            {
+              kind: "generic_acp",
+              display_name: "Generic ACP",
+              executable: "/opt/bin/custom-acp",
+              installed: true,
+              resolved_path: "/opt/bin/custom-acp",
+              version: "custom-acp 2.0.0",
+              auth_state: "unknown",
+              acp_capable: true,
+            },
+          ],
+        });
+      }
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "v3",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url.endsWith("/agent/runs") && method === "POST") {
+        startCalls.push(
+          typeof init?.body === "string" ? JSON.parse(init.body) : null,
+        );
+        return jsonResponse(
+          {
+            run_id: "run-generic",
+            session_id: "sess-generic",
+            item_id: "item-1",
+            revision: "v3",
+            provider: "generic_acp",
+            contexts: ["current_diff"],
+            prompt: "Run generic",
+            status: "running",
+            stage: "initializing",
+            progress_message: "Generic ACP starting…",
+            started_at: 1000,
+          },
+          202,
+        );
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderAgentBar();
+
+    const select = screen.getByRole("combobox", {
+      name: "选择 Coding Agent Provider",
+    });
+    expect(
+      await screen.findByRole("option", { name: "Codex (未登录)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "OMP (不可用)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "AGY (未安装)" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("option", { name: "Generic ACP" }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(select, "generic_acp");
+    await user.type(
+      screen.getByRole("textbox", { name: "Coding Agent 指令输入" }),
+      "Run generic",
+    );
+    await user.click(
+      screen.getByRole("button", { name: "发送给 Coding Agent" }),
+    );
+
+    await waitFor(() => {
+      expect(startCalls).toHaveLength(1);
+    });
+    expect(startCalls[0]).toEqual({
+      prompt: "Run generic",
+      provider: "generic_acp",
+      contexts: ["current_diff"],
+      revision: "v3",
+    });
+    expect(
+      await screen.findByText(/就绪 · custom-acp 2.0.0/),
+    ).toBeInTheDocument();
+  });
 });

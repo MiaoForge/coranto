@@ -35,6 +35,15 @@ pub enum McpError {
     #[error("no agent transport configured for provider `{0}`")]
     TransportUnavailable(String),
 
+    #[error("{0}")]
+    ProviderNotConfigured(String),
+
+    #[error("{0}")]
+    ProviderUnavailable(String),
+
+    #[error("{0}")]
+    SandboxUnavailable(String),
+
     #[error("prepared isolated worktree is required before starting an agent run")]
     WorktreeRequired,
 

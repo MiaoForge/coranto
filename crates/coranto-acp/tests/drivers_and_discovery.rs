@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coranto_acp::{
-    discover_providers, find_executable_in_path, login_shell_path_script, sanitize_diagnostic_text,
-    AcpError, AgyDriver, CodexDriver, DiscoveryConfig, GenericAcpDriver, OmpDriver, PermissionMode,
-    ProviderDriver, ProviderLaunchRequest,
+    discover_providers, find_executable_in_path, login_shell_path_script, merge_path_envs,
+    resolve_provider_executable, sanitize_diagnostic_text, AcpError, AgyDriver, CodexDriver,
+    DiscoveryConfig, GenericAcpDriver, OmpDriver, PermissionMode, ProviderDriver,
+    ProviderLaunchRequest,
 };
 use coranto_cli::CliRunner;
 use coranto_core::{ProviderAuthState, ProviderKind};
@@ -278,12 +279,191 @@ async fn discover_providers_bounds_hanging_probe_with_timeout() {
     assert_eq!(statuses.len(), 1);
     let codex = &statuses[0];
     assert!(codex.installed);
+    assert!(
+        !codex.acp_capable,
+        "timed-out version probe must mark acp_capable=false"
+    );
     assert_eq!(codex.auth_state, ProviderAuthState::Unknown);
     assert!(
         codex.detail.as_deref().unwrap_or("").contains("timed out"),
         "expected timeout detail, got: {:?}",
         codex.detail
     );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn discover_providers_sets_acp_capable_false_on_version_failure() {
+    let bin = tempfile::tempdir().expect("tempdir");
+    write_exec(
+        bin.path(),
+        "codex",
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "broken binary" >&2
+  exit 1
+fi
+exit 1
+"#,
+    );
+
+    let cfg = DiscoveryConfig {
+        probe_timeout: Duration::from_secs(2),
+        use_login_shell_path: false,
+        override_path: Some(OsString::from(bin.path())),
+        drivers: vec![Arc::new(CodexDriver::new())],
+        runner: CliRunner::new(),
+    };
+
+    let statuses = discover_providers(&cfg).await;
+    assert_eq!(statuses.len(), 1);
+    let codex = &statuses[0];
+    assert!(codex.installed);
+    assert!(!codex.acp_capable);
+    assert!(codex.version.is_none());
+    assert!(
+        codex
+            .detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("version probe failed"),
+        "expected failure detail, got: {:?}",
+        codex.detail
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn discover_providers_runs_probes_concurrently_preserving_order() {
+    let bin = tempfile::tempdir().expect("tempdir");
+    for name in ["codex", "omp", "agy"] {
+        write_exec(
+            bin.path(),
+            name,
+            &format!(
+                "#!/bin/sh\nsleep 0.25\nif [ \"$1\" = \"--version\" ]; then echo \"{name} 1.0\"; exit 0; fi\nexit 1\n"
+            ),
+        );
+    }
+
+    let cfg = DiscoveryConfig {
+        probe_timeout: Duration::from_secs(2),
+        use_login_shell_path: false,
+        override_path: Some(OsString::from(bin.path())),
+        drivers: vec![
+            Arc::new(CodexDriver::new()),
+            Arc::new(OmpDriver::new()),
+            Arc::new(AgyDriver::new()),
+        ],
+        runner: CliRunner::new(),
+    };
+
+    let started = std::time::Instant::now();
+    let statuses = discover_providers(&cfg).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses[0].kind, ProviderKind::Codex);
+    assert_eq!(statuses[1].kind, ProviderKind::Omp);
+    assert_eq!(statuses[2].kind, ProviderKind::Agy);
+    assert!(statuses.iter().all(|s| s.installed && s.acp_capable));
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "expected concurrent probes (< 1200ms vs ~1500ms serial), took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn discover_providers_handles_generic_acp_unconfigured_and_absolute_path() {
+    let bin = tempfile::tempdir().expect("tempdir");
+    let abs_bin = bin.path().join("my-custom-acp");
+    write_exec(
+        bin.path(),
+        "my-custom-acp",
+        "#!/bin/sh\necho \"custom-acp 2.0\"\nexit 0\n",
+    );
+
+    let cfg = DiscoveryConfig {
+        probe_timeout: Duration::from_secs(2),
+        use_login_shell_path: false,
+        override_path: Some(OsString::from("/nonexistent-empty-dir")),
+        drivers: vec![
+            Arc::new(GenericAcpDriver::new("Generic ACP", "")),
+            Arc::new(GenericAcpDriver::new(
+                "Generic ACP",
+                abs_bin.to_string_lossy().into_owned(),
+            )),
+        ],
+        runner: CliRunner::new(),
+    };
+
+    let statuses = discover_providers(&cfg).await;
+    assert_eq!(statuses.len(), 2);
+
+    let unconf = &statuses[0];
+    assert_eq!(unconf.kind, ProviderKind::GenericAcp);
+    assert!(!unconf.installed);
+    assert!(!unconf.acp_capable);
+    let detail = unconf.detail.as_deref().unwrap_or("");
+    assert!(detail.contains("--generic-acp-bin"), "detail={detail}");
+    assert!(
+        detail.contains("CORANTO_GENERIC_ACP_BIN"),
+        "detail={detail}"
+    );
+
+    let configured = &statuses[1];
+    assert_eq!(configured.kind, ProviderKind::GenericAcp);
+    assert!(configured.installed);
+    assert!(configured.acp_capable);
+    assert_eq!(configured.version.as_deref(), Some("custom-acp 2.0"));
+    assert_eq!(
+        configured.resolved_path.as_deref(),
+        Some(abs_bin.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
+fn merge_path_envs_and_resolve_provider_executable_preserve_safety() {
+    let merged = merge_path_envs(
+        OsString::from("/opt/login/bin:/usr/bin").as_os_str(),
+        OsString::from("/usr/bin:/custom/inherited/bin").as_os_str(),
+    );
+    let parts: Vec<std::path::PathBuf> = std::env::split_paths(&merged).collect();
+    assert_eq!(
+        parts,
+        vec![
+            std::path::PathBuf::from("/opt/login/bin"),
+            std::path::PathBuf::from("/usr/bin"),
+            std::path::PathBuf::from("/custom/inherited/bin"),
+        ]
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let non_exec = tmp.path().join("plain-file");
+    std::fs::write(&non_exec, "not executable").expect("write");
+    assert!(resolve_provider_executable(
+        &non_exec.to_string_lossy(),
+        OsString::from(tmp.path()).as_os_str()
+    )
+    .is_none());
+    assert!(
+        resolve_provider_executable("/tmp/../bin/sh", OsString::from(tmp.path()).as_os_str())
+            .is_none()
+    );
+
+    #[cfg(unix)]
+    {
+        write_exec(tmp.path(), "ok-bin", "#!/bin/sh\nexit 0\n");
+        let abs = tmp.path().join("ok-bin");
+        assert_eq!(
+            resolve_provider_executable(
+                &abs.to_string_lossy(),
+                OsString::from("/nonexistent").as_os_str()
+            ),
+            Some(abs)
+        );
+    }
 }
 
 #[test]
