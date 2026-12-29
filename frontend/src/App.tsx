@@ -314,6 +314,18 @@ export function App() {
               dedupeKey: "sync",
             });
           }
+        } else if (event.type === "build_step_log" && (event.payload.step_id === "clang-basic" || event.payload.step_id.startsWith("agent-check-"))) {
+          const {item_id, chunk} = event.payload;
+          const live = useUiStore.getState().agentLiveProgress[item_id];
+          if (live?.stage === "review_test" && (event.payload.step_id === "clang-basic" || event.payload.step_id === `agent-check-${live.runId}`)) {
+            const match = [...chunk.matchAll(/(?:^|[\r\n])\[(\d{1,7})\/(\d{1,7})\]/g)].at(-1);
+            if (event.payload.step_id === "clang-basic" && chunk.includes("Running Clang BasicTests")) {
+              setAgentLiveProgress(item_id, {...live, message: "正在运行 Clang BasicTests"});
+            } else if (match && Number(match[2]) >= Number(match[1])) {
+              const name = event.payload.step_id === "clang-basic" ? "正在构建 Clang BasicTests" : live.message.replace(/ · \d+\/\d+$/, "");
+              setAgentLiveProgress(item_id, {...live, message: `${name} · ${match[1]}/${match[2]}`});
+            }
+          }
         } else if (event.type === "agent_run_progress") {
           setAgentLiveProgress(event.payload.item_id, {
             runId: event.payload.run_id,

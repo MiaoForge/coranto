@@ -233,6 +233,9 @@ describe("AgentBar", () => {
     renderAgentBar();
     expect(await screen.findByText("正在分析…")).toBeVisible();
     expect(screen.queryByText("正在启动隔离会话…")).toBeNull();
+    expect(useUiStore.getState().agentLiveProgress["item-1"]).toMatchObject({
+      runId: "r", stage: "thinking", revision: "v3",
+    });
   });
 
   it.each(["failed", "completed"] as const)("shows the %s run even without structured suggestions", async (status) => {
@@ -244,7 +247,7 @@ describe("AgentBar", () => {
           active_runs: [{
             run_id: "run-1", session_id: "s1", item_id: "item-1", revision: "v3",
             provider: "codex", contexts: ["worktree_logs"], prompt: "Check edge cases",
-            review_steps: ["工作树已就绪", "验证失败 · 0/1"], session_mode: "session/resume", activity: ["git · completed"], status, stage: status, progress_message: "Done", started_at: 100, completed_at: 110,
+            review_steps: ["工作树已就绪", "验证失败 · 0/1", "合并冲突 · tests/a.py"], session_mode: "session/resume", activity: ["verify_cmake · completed", "git · completed", "git · failed · 缺少 Git 对象（退出码 128）"], status, stage: status, progress_message: "Done", started_at: 100, completed_at: 110,
             ...(status === "failed" ? { error: "Adapter disconnected" } : { response: "## Review\nNo findings" }),
           }],
         });
@@ -268,7 +271,10 @@ describe("AgentBar", () => {
       expect(screen.getByLabelText("独立评审进度")).toHaveTextContent("验证失败 · 0/1");
       expect(screen.getByText("原生会话已恢复")).toHaveAttribute("title", "session/resume");
       await user.click(screen.getByText(/运行过程/));
+      expect(screen.getByText("提交 CMake 验证计划 · 完成")).toBeVisible();
       expect(screen.getByText("git · 完成")).toBeVisible();
+      expect(screen.getByText("合并冲突 · tests/a.py")).toHaveClass("text-amber-800");
+      expect(screen.getByText("git · 失败 · 缺少 Git 对象（退出码 128）")).toBeVisible();
       await user.click(screen.getByRole("button", {name:"追问"}));
       await user.type(screen.getByRole("textbox"), "/new{Enter}");
       expect(screen.queryByText("No findings")).toBeNull();

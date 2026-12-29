@@ -782,6 +782,35 @@ describe("Coranto frontend shell (M1.5a)", () => {
     await waitFor(() => expect(screen.queryByLabelText("后台任务")).not.toBeInTheDocument());
   });
 
+  it("uses the latest Ninja counter only during the matching local build", async () => {
+    installFetchMock();
+    renderApp();
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
+    const ws = MockWebSocket.instances.at(-1)!;
+    const live = {runId: "local", stage: "review_test", revision: "abc", message: "准备中"};
+    act(() => useUiStore.getState().setAgentLiveProgress("test-item", live));
+    const log = (step_id = "clang-basic") => ws.emitMessage({type:"build_step_log",payload:{
+      run_id:"build", item_id:"test-item", step_index:0,step_id,
+      status:"running",stream:"stdout",timestamp:123,chunk:"[1/10] first\n[2/10] next\n",
+    }});
+    act(() => log());
+    const bar = within(screen.getByLabelText("后台任务")).getByRole("progressbar");
+    expect(bar).toHaveAttribute("value","2");
+    expect(bar).toHaveAttribute("max","10");
+    act(() => {
+      useUiStore.getState().setAgentLiveProgress("test-item", {...live,message:"Agent · 构建当前提交"});
+      log("agent-check-local");
+    });
+    expect(within(screen.getByLabelText("后台任务")).getByText(/构建当前提交/)).toBeInTheDocument();
+    expect(bar).toHaveAttribute("value","2");
+    act(() => {
+      useUiStore.getState().setAgentLiveProgress("test-item", {...live,stage:"review_merge"});
+      log();
+    });
+    expect(bar).not.toHaveAttribute("value");
+    act(() => useUiStore.getState().clearAgentLiveProgress("test-item"));
+  });
+
   it("keeps filters open across page size changes and sends structured search parameters", async () => {
     const user = userEvent.setup();
     const { inboxCalls } = installFetchMock();

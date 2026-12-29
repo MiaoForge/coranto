@@ -3,6 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { VerificationStrip } from "../components/VerificationStrip";
 import { apiClient } from "../api/client";
 import { decodeWsServerEvent } from "../api/decoders";
 import {
@@ -610,6 +611,18 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(
       screen.queryByRole("button", { name: "附加失败归因到回信草稿" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("distinguishes a local Agent command from a stale trusted build", () => {
+    render(<VerificationStrip latestRun={{
+      ...PASSED_INVALIDATED_RUN,
+      source: "agent_mcp_note",
+      invalidation_reason: "untrusted_verification_source",
+    }} onOpenBuildTab={vi.fn()} onJumpToStep={vi.fn()}/>);
+    const strip = screen.getByTestId("inline-verify-strip");
+    expect(strip).toHaveTextContent("退出码 0");
+    expect(strip).not.toHaveTextContent("已失效");
+    expect(strip).not.toHaveTextContent("工作树已变更");
   });
 
   it("shows invalidated Tested-by indicator and applies live WS BuildStepLog updates", async () => {

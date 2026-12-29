@@ -742,6 +742,7 @@ export function MainCanvas({
         {selectedItem && (
           <AgentBar
             ref={agentEditor}
+            buildRuns={buildRuns}
             minimized={showComment}
             modeSwitch={modeSwitch}
             key={`${selectedItem.id}:${activeRevision ?? selectedItem.latest_revision}`}

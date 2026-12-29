@@ -1,6 +1,6 @@
 import { activityLabel } from "../utils/agentConversation";
 import { CircleCheck, CircleAlert, Loader2, CornerDownRight, Sparkles, Terminal } from "lucide-react";
-import type { AgentReviewCommentDto, AgentRunDto } from "../generated";
+import type { AgentReviewCommentDto, AgentRunDto, VerificationRunDto } from "../generated";
 import { ReviewText } from "./ReviewText";
 
 const labels = {
@@ -9,7 +9,9 @@ const labels = {
 };
 
 function ReviewProgress({run}: {run: AgentRunDto}) {
-  const steps = run.review_steps;
+  const planned = run.review_steps?.some(step => /^基线 [0-9a-f]+ · /.test(step));
+  const steps = run.review_steps?.filter(step =>
+    !planned || !step.endsWith("等待 Agent 规划验证"));
   if (!steps) return null;
   return (
     <section aria-label="独立评审进度" className="rounded-xl border border-black/5 bg-[#F7F9FC] px-3 py-2.5 text-ui-sm">
@@ -17,13 +19,13 @@ function ReviewProgress({run}: {run: AgentRunDto}) {
       <ol className="space-y-1.5 text-[#495464]">
         {steps.map((step, index) => {
           const last = index === steps.length - 1;
-          const warning = /验证失败|验证异常|没有启用/.test(step) || (last && ["failed", "cancelled"].includes(run.status));
+          const warning = /验证失败|未全部通过|验证异常|验证未能|退出码 [1-9]|没有启用|合并冲突|未运行|未完成|不可用/.test(step) || (last && ["failed", "cancelled"].includes(run.status));
           const running = last && run.status === "running";
           return <li key={index} className="flex items-center gap-2">
             {warning ? <CircleAlert size={15} className="shrink-0 text-amber-700"/> :
               running ? <Loader2 size={15} className="shrink-0 animate-spin text-[#0071E3]"/> :
                 <CircleCheck size={15} className="shrink-0 text-emerald-700"/>}
-            <span className={warning ? "text-amber-800" : undefined}>{step}</span>
+            <span className={warning ? "break-all text-amber-800" : "break-all"}>{step}</span>
           </li>;
         })}
       </ol>
@@ -31,7 +33,9 @@ function ReviewProgress({run}: {run: AgentRunDto}) {
   );
 }
 
-export function AgentHistory({ comments, runs, disabled, restore, follow }: {
+export function AgentHistory({ comments, runs, disabled, restore, follow, builds, openLog }: {
+  builds: readonly VerificationRunDto[];
+  openLog: (id: string) => void;
   comments: AgentReviewCommentDto[];
   runs: AgentRunDto[];
   disabled: boolean;
@@ -64,8 +68,14 @@ export function AgentHistory({ comments, runs, disabled, restore, follow }: {
               <summary className="cursor-pointer hover:text-[#0062C4]">
                 <Terminal size={14} className="inline mx-1"/>运行过程 · {run.activity.length} 个事件
               </summary>
+              {builds.filter(build => build.source === "agent_mcp_note" &&
+                build.steps[0]?.step_id === `agent-check-${run.run_id}`).map(build =>
+                <button key={build.id} type="button" onClick={() => openLog(build.id)}
+                  className="block py-1 text-left text-[#0062C4] hover:underline">
+                  {build.recipe_name} · 查看日志
+                </button>)}
               <ol className="ml-3 mt-2 border-l border-black/10 pl-4 space-y-1 font-mono-code">
-                {run.activity.map((event, i) => <li key={i}>{activityLabel(event)}</li>)}
+                {run.activity.map((event, i) => <li key={i} className={event.includes(" · failed") ? "text-amber-800" : undefined}>{activityLabel(event)}</li>)}
               </ol>
             </details>
           ) : null}
