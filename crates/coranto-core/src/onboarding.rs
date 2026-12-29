@@ -93,3 +93,38 @@ pub struct InspectLocalRepoResponse {
     pub gh_lookup_note: Option<String>,
     pub discovered_mailing_lists: Vec<DiscoveredMailingListDto>,
 }
+
+/// Authenticated GitHub CLI (`gh`) account entry returned by `GET /api/v1/auth/github`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GithubAuthAccountDto {
+    pub host: String,
+    pub username: String,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// Response payload for `GET /api/v1/auth/github` and `POST /api/v1/auth/github/switch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GithubAuthStatusResponse {
+    pub gh_available: bool,
+    pub accounts: Vec<GithubAuthAccountDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub active_account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
+/// Request payload for `POST /api/v1/auth/github/switch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct SwitchGithubAccountRequest {
+    pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
+}

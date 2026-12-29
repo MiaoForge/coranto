@@ -70,8 +70,9 @@ use crate::handlers_ensemble::{
 };
 use crate::handlers_logs::{export_logs_handler, ingest_frontend_log_handler, list_logs_handler};
 use crate::handlers_onboarding::{
-    discover_onboarding_mailing_lists_handler, inspect_local_repo_handler,
-    list_repo_mailing_lists_handler, search_github_repos_handler,
+    discover_onboarding_mailing_lists_handler, get_github_auth_status_handler,
+    inspect_local_repo_handler, list_repo_mailing_lists_handler, search_github_repos_handler,
+    switch_github_account_handler,
 };
 use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handler};
 use crate::handlers_outbound_github::{
@@ -699,6 +700,8 @@ pub fn build_router(state: AppState) -> Router {
             "/auth/session",
             get(get_session_handler).post(create_session_handler),
         )
+        .route("/auth/github", get(get_github_auth_status_handler))
+        .route("/auth/github/switch", post(switch_github_account_handler))
         .route("/info", get(info_handler))
         .route("/confirm/check", post(confirm_check_handler))
         .route("/inbox", get(list_inbox_handler))

@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use coranto_core::{
     CreateRepositoryRequest, CreateSessionRequest, CreateSubscriptionRequest,
-    DiscoveredMailingListsResponse, GithubRepoSearchResponse, InspectLocalRepoRequest,
-    InspectLocalRepoResponse, ProtocolKind, RepositoryDto, SessionInfo, SubscriptionDto,
-    SubscriptionKind, UpdateSubscriptionRequest,
+    DiscoveredMailingListsResponse, GithubAuthStatusResponse, GithubRepoSearchResponse,
+    InspectLocalRepoRequest, InspectLocalRepoResponse, ProtocolKind, RepositoryDto, SessionInfo,
+    SubscriptionDto, SubscriptionKind, SwitchGithubAccountRequest, UpdateSubscriptionRequest,
 };
 use corantod::{start_server, DaemonConfig, DaemonHandle};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -680,6 +680,149 @@ async fn repo_mailing_lists_endpoint_reflects_subscription_state_and_skips_symli
         .expect("linux-riscv entry");
     assert!(!riscv3.subscribed);
     assert_eq!(riscv3.subscription_id.as_deref(), Some(sub.id.as_str()));
+
+    daemon.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn github_auth_status_and_switch_account_flow() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_file = temp.path().join("active-user");
+    fs::write(&state_file, "alice").expect("write active user");
+
+    let fake_gh = temp.path().join("fake-gh");
+    let script = format!(
+        r#"#!/bin/sh
+STATE_FILE="{}"
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  ACTIVE=$(cat "$STATE_FILE")
+  ALICE_ACTIVE="false"
+  BOB_ACTIVE="false"
+  if [ "$ACTIVE" = "alice" ]; then ALICE_ACTIVE="true"; fi
+  if [ "$ACTIVE" = "bob" ]; then BOB_ACTIVE="true"; fi
+  cat <<EOF
+github.com
+  ✓ Logged in to github.com account alice (/home/test/.config/gh/hosts.yml)
+  - Active account: $ALICE_ACTIVE
+  - Git operations protocol: https
+  - Token: gho_************************************
+  - Token scopes: 'gist', 'read:org', 'repo'
+
+  ✓ Logged in to github.com account bob (keyring)
+  - Active account: $BOB_ACTIVE
+  - Git operations protocol: ssh
+  - Token: gho_************************************
+  - Token scopes: 'repo'
+EOF
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "switch" ]; then
+  USER=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--user" ]; then
+      shift
+      USER="$1"
+    fi
+    shift
+  done
+  if [ "$USER" = "alice" ] || [ "$USER" = "bob" ]; then
+    printf "%s" "$USER" > "$STATE_FILE"
+    exit 0
+  fi
+  echo "unknown account" >&2
+  exit 1
+fi
+exit 1
+"#,
+        state_file.display()
+    );
+    fs::write(&fake_gh, script).expect("write fake gh");
+    fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).expect("chmod fake gh");
+
+    let (daemon, origin, cookie, csrf) = start_test_daemon(temp.path(), fake_gh).await;
+    let addr = daemon.addr();
+
+    // Unauthenticated rejected.
+    assert_eq!(
+        send_http(addr, "GET", "/api/v1/auth/github", &[], None)
+            .await
+            .status,
+        401
+    );
+
+    // Inspect initial status.
+    let status_resp = send_http(
+        addr,
+        "GET",
+        "/api/v1/auth/github",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status_resp.status, 200, "status body: {}", status_resp.body);
+    let status: GithubAuthStatusResponse =
+        serde_json::from_str(&status_resp.body).expect("decode status");
+    assert!(status.gh_available);
+    assert_eq!(status.active_account.as_deref(), Some("alice"));
+    assert_eq!(status.accounts.len(), 2);
+    assert!(status.accounts[0].active);
+    assert_eq!(status.accounts[0].protocol.as_deref(), Some("https"));
+    assert_eq!(status.accounts[0].scopes, vec!["gist", "read:org", "repo"]);
+    assert!(!status.accounts[1].active);
+    assert_eq!(status.accounts[1].username, "bob");
+
+    // Invalid username fails closed with 400.
+    let bad_body = serde_json::to_string(&SwitchGithubAccountRequest {
+        username: "../bad user".to_owned(),
+        host: None,
+    })
+    .expect("json");
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/github/switch",
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some(&bad_body),
+        )
+        .await
+        .status,
+        400
+    );
+
+    // Switch to bob.
+    let switch_body = serde_json::to_string(&SwitchGithubAccountRequest {
+        username: "bob".to_owned(),
+        host: Some("github.com".to_owned()),
+    })
+    .expect("json");
+    let switch_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/github/switch",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&switch_body),
+    )
+    .await;
+    assert_eq!(switch_resp.status, 200, "switch body: {}", switch_resp.body);
+    let updated: GithubAuthStatusResponse =
+        serde_json::from_str(&switch_resp.body).expect("decode updated");
+    assert_eq!(updated.active_account.as_deref(), Some("bob"));
+    assert!(updated
+        .accounts
+        .iter()
+        .any(|a| a.username == "bob" && a.active));
 
     daemon.shutdown().await.expect("shutdown");
 }

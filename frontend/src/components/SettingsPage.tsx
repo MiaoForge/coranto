@@ -1,8 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Check,
+  CheckCircle2,
   Database,
   Download,
   FolderGit2,
@@ -15,11 +16,15 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
   Server,
+  ShieldCheck,
+  SlidersHorizontal,
   Star,
   Trash2,
+  UserCheck,
   X,
 } from "lucide-react";
 import type {
@@ -37,7 +42,12 @@ import type {
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
-import { type SettingsSection, useUiStore } from "../store/uiStore";
+import {
+  type CodeFontFamilyPreset,
+  type SettingsSection,
+  type UiFontFamilyPreset,
+  useUiStore,
+} from "../store/uiStore";
 import { logger } from "../utils/logger";
 import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
 
@@ -79,49 +89,136 @@ const SUB_KINDS: ReadonlyArray<{ value: SubscriptionKind; label: string }> = [
   { value: "github_pr_number", label: "GitHub PR 编号" },
 ];
 
-const SETTINGS_NAV_ITEMS: ReadonlyArray<{
+type SettingsNavGroupId = "general" | "workspace" | "utility";
+
+interface SettingsNavItem {
   id: SettingsSection;
+  group: SettingsNavGroupId;
+  groupLabel: string;
   label: string;
   description: string;
+  keywords: ReadonlyArray<string>;
   Icon: typeof FolderGit2;
-}> = [
+}
+
+const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
+  {
+    id: "general",
+    group: "general",
+    groupLabel: "通用",
+    label: "常规",
+    description: "配置界面与代码排版字体、字号及默认工作台偏好。",
+    keywords: ["appearance", "font", "typography", "diff", "字体", "字号", "外观", "常规", "偏好"],
+    Icon: SlidersHorizontal,
+  },
+  {
+    id: "accounts",
+    group: "general",
+    groupLabel: "通用",
+    label: "账号与认证",
+    description: "查看当前本机 GitHub CLI (`gh`) 登录账号并快速切换默认访问身份。",
+    keywords: ["github", "gh", "account", "auth", "login", "账号", "认证", "切换", "身份"],
+    Icon: ShieldCheck,
+  },
+  {
+    id: "shortcuts",
+    group: "general",
+    groupLabel: "通用",
+    label: "快捷键",
+    description: "查看工作台与设置页面的键盘操作速查表。",
+    keywords: ["keyboard", "hotkey", "shortcut", "键盘", "快捷键"],
+    Icon: Keyboard,
+  },
   {
     id: "repositories",
+    group: "workspace",
+    groupLabel: "工作区与同步",
     label: "仓库接入",
     description: "管理 GitHub PR 与邮件列表仓库、本地路径及固定槽位。",
+    keywords: ["repo", "github", "git", "slot", "仓库", "接入", "槽位"],
     Icon: FolderGit2,
   },
   {
     id: "subscriptions",
+    group: "workspace",
+    groupLabel: "工作区与同步",
     label: "订阅规则",
     description: "配置 lei 查询、b4 mbox 与 GitHub PR 同步订阅。",
+    keywords: ["subscription", "lei", "b4", "mbox", "pr", "订阅", "邮件列表"],
     Icon: Radio,
   },
   {
     id: "data",
+    group: "workspace",
+    groupLabel: "工作区与同步",
     label: "数据与备份",
     description: "导出 Coranto 本地配置、草稿、已阅状态与状态覆盖记录。",
+    keywords: ["export", "backup", "json", "数据", "备份", "导出"],
     Icon: Database,
   },
   {
     id: "system",
+    group: "utility",
+    groupLabel: "维护与诊断",
     label: "守护进程与环境",
     description: "只读查看当前 corantod 连接状态、版本与运行时信息。",
+    keywords: ["daemon", "corantod", "version", "env", "守护进程", "环境", "版本"],
     Icon: Server,
   },
   {
     id: "logs",
+    group: "utility",
+    groupLabel: "维护与诊断",
     label: "运行日志与诊断",
     description: "检索脱敏后的守护进程与前端运行日志，并一键导出诊断包。",
+    keywords: ["log", "diagnostic", "debug", "日志", "诊断", "导出"],
     Icon: ScrollText,
   },
-  {
-    id: "shortcuts",
-    label: "快捷键",
-    description: "查看工作台与设置页面的键盘操作速查表。",
-    Icon: Keyboard,
-  },
 ];
+
+function SettingCard({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="rounded-[11px] bg-white border border-black/[0.075] shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
+      <div className="px-4 py-3 bg-[#FAFAFC]/80 border-b border-black/[0.06]">
+        <h2 className="text-[12.5px] font-semibold text-[#1D1D1F]">{title}</h2>
+        {description && (
+          <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">{description}</p>
+        )}
+      </div>
+      <div className="divide-y divide-black/[0.055]">{children}</div>
+    </div>
+  );
+}
+
+function SettingRow({
+  title,
+  description,
+  control,
+}: {
+  title: string;
+  description: string;
+  control: ReactNode;
+}) {
+  return (
+    <div className="px-4 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4">
+      <div className="min-w-0 space-y-0.5">
+        <div className="text-[13px] font-medium text-[#1D1D1F]">{title}</div>
+        <p className="text-[11.5px] text-[#6E6E73] leading-[1.45]">
+          {description}
+        </p>
+      </div>
+      <div className="shrink-0 flex items-center gap-2">{control}</div>
+    </div>
+  );
+}
 
 export function SettingsPage({
   repos,
@@ -138,10 +235,40 @@ export function SettingsPage({
   const section = useUiStore((s) => s.settingsSection);
   const setSettingsSection = useUiStore((s) => s.setSettingsSection);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const preferences = useUiStore((s) => s.preferences);
+  const updatePreferences = useUiStore((s) => s.updatePreferences);
+  const resetPreferences = useUiStore((s) => s.resetPreferences);
+  const notifySuccess = useUiStore((s) => s.notifySuccess);
   const notifyError = useUiStore((s) => s.notifyError);
   const authenticated = useUiStore((s) => s.authenticated);
   const wsConnected = useUiStore((s) => s.wsConnected);
   const queryClient = useQueryClient();
+
+  const [navSearch, setNavSearch] = useState("");
+  const [switchingGhUser, setSwitchingGhUser] = useState<string | null>(null);
+  const navSearchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      navSearchInputRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const [repoSlug, setRepoSlug] = useState("");
   const [repoName, setRepoName] = useState("");
@@ -181,6 +308,49 @@ export function SettingsPage({
     queryFn: () => apiClient.getInfo(),
     enabled: authenticated && section === "system",
   });
+
+  const githubAuthQuery = useQuery({
+    queryKey: queryKeys.githubAuth,
+    queryFn: () => apiClient.getGithubAuthStatus(),
+    enabled: authenticated && section === "accounts",
+    retry: false,
+  });
+
+  const handleSwitchGithubAccount = async (username: string, host: string) => {
+    setSwitchingGhUser(username);
+    try {
+      const updated = await apiClient.switchGithubAccount({ username, host });
+      queryClient.setQueryData(queryKeys.githubAuth, updated);
+      notifySuccess(`已切换 GitHub CLI 活跃账号为 ${username}`);
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : "切换 GitHub 账号失败");
+    } finally {
+      setSwitchingGhUser(null);
+    }
+  };
+
+  const handleRestoreDefaults = () => {
+    resetPreferences();
+    notifySuccess("已恢复常规偏好设置为默认值");
+  };
+
+  const filteredNavItems = useMemo(() => {
+    const q = navSearch.trim().toLowerCase();
+    if (!q) {
+      return SETTINGS_NAV_ITEMS;
+    }
+    return SETTINGS_NAV_ITEMS.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.groupLabel.toLowerCase().includes(q) ||
+        item.keywords.some((kw) => kw.toLowerCase().includes(q)),
+    );
+  }, [navSearch]);
+
+  const generalNavItems = filteredNavItems.filter((i) => i.group === "general");
+  const workspaceNavItems = filteredNavItems.filter((i) => i.group === "workspace");
+  const utilityNavItems = filteredNavItems.filter((i) => i.group === "utility");
 
   const logsQuery = useQuery({
     queryKey: queryKeys.logs({
@@ -467,7 +637,7 @@ export function SettingsPage({
       className="canvas-sheet relative flex-1 flex flex-col h-full min-w-0 overflow-hidden"
     >
       <header className="h-[52px] px-5 hairline-b flex items-center justify-between gap-3 shrink-0 bg-white/95 backdrop-blur-md">
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0">
           <button
             type="button"
             className="flex items-center gap-1.5 px-2.5 py-1.5 -ml-1.5 rounded-[7px] text-[12.5px] font-medium text-[#1D1D1F] bg-black/[0.045] hover:bg-black/[0.08] transition-colors cursor-pointer shrink-0"
@@ -477,53 +647,185 @@ export function SettingsPage({
             返回工作台
           </button>
           <span className="text-[#C7C7CC]">/</span>
-          <span className="text-[13.5px] font-semibold text-[#1D1D1F] truncate">
+          <span className="text-[13px] font-medium text-[#6E6E73] shrink-0">
             设置
           </span>
           <span className="text-[#C7C7CC]">/</span>
-          <span className="text-[13px] text-[#6E6E73] truncate">
+          <span className="text-[12.5px] text-[#86868B] hidden sm:inline shrink-0">
+            {activeNav.groupLabel}
+          </span>
+          <span className="text-[#C7C7CC] hidden sm:inline">/</span>
+          <span className="text-[13.5px] font-semibold text-[#1D1D1F] truncate">
             {activeNav.label}
           </span>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 text-[11.5px] text-[#86868B]">
-          <span>
-            <kbd className="kbd-hint">Esc</kbd> 返回
-          </span>
-          <span>
-            <kbd className="kbd-hint">⌘,</kbd> 切换
-          </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={handleRestoreDefaults}
+            title="恢复默认常规偏好设置"
+            className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-[7px] border border-black/[0.08] bg-white hover:bg-[#F5F5F7] text-[12px] font-medium text-[#424245] hover:text-[#1D1D1F] transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>恢复默认</span>
+          </button>
+          <div className="hidden md:flex items-center gap-2 text-[11.5px] text-[#86868B] px-1">
+            <span>
+              <kbd className="kbd-hint">Esc</kbd> 返回
+            </span>
+            <span>
+              <kbd className="kbd-hint">⌘,</kbd> 切换
+            </span>
+          </div>
+          <button
+            type="button"
+            aria-label="关闭设置"
+            title="关闭设置 (Esc)"
+            onClick={() => setSettingsOpen(false)}
+            className="w-[28px] h-[28px] rounded-[7px] flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.06] transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       </header>
 
       <div className="flex-1 flex min-h-0 overflow-hidden">
         <nav
           aria-label="设置导航"
-          className="w-[220px] shrink-0 hairline-r bg-[#FAFAFC] p-3 flex flex-col gap-1 overflow-y-auto"
+          className="w-[244px] shrink-0 hairline-r bg-[#FAFAFC] p-3 flex flex-col gap-3 overflow-y-auto"
         >
-          {SETTINGS_NAV_ITEMS.map(({ id, label, Icon }) => {
-            const active = section === id;
-            return (
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-[#86868B] absolute left-2.5 pointer-events-none" />
+            <input
+              ref={navSearchInputRef}
+              type="search"
+              aria-label="搜索设置"
+              value={navSearch}
+              onChange={(e) => setNavSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && filteredNavItems.length > 0) {
+                  setSettingsSection(filteredNavItems[0]!.id);
+                }
+              }}
+              placeholder="搜索设置…"
+              className="w-full h-[30px] pl-8 pr-8 rounded-[8px] bg-white border border-black/[0.08] text-[12px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3]/50 focus:ring-2 focus:ring-[#0071E3]/12 transition-all"
+            />
+            {navSearch.length > 0 ? (
               <button
-                key={id}
                 type="button"
-                aria-current={active ? "page" : undefined}
-                className={`w-full px-3 py-2 rounded-[8px] flex items-center gap-2.5 text-[13px] text-left transition-colors cursor-pointer ${
-                  active
-                    ? "bg-white text-[#1D1D1F] font-medium shadow-[0_1px_3px_rgba(15,23,42,0.08),0_0_0_0.5px_rgba(15,23,42,0.05)]"
-                    : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.035]"
-                }`}
-                onClick={() => setSettingsSection(id)}
+                aria-label="清空设置搜索"
+                onClick={() => setNavSearch("")}
+                className="absolute right-2 text-[#86868B] hover:text-[#1D1D1F] cursor-pointer"
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{label}</span>
+                <X className="w-3 h-3" />
               </button>
-            );
-          })}
+            ) : (
+              <kbd className="kbd-hint absolute right-2 pointer-events-none text-[10px]">
+                /
+              </kbd>
+            )}
+          </div>
+
+          {filteredNavItems.length === 0 ? (
+            <p className="px-2 py-4 text-[12px] text-[#86868B] text-center">
+              未找到匹配的设置项
+            </p>
+          ) : (
+            <>
+              {generalNavItems.length > 0 && (
+                <div className="space-y-1">
+                  <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[#86868B]">
+                    通用
+                  </div>
+                  {generalNavItems.map(({ id, label, Icon }) => {
+                    const active = section === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-current={active ? "page" : undefined}
+                        className={`w-full px-3 py-2 rounded-[8px] flex items-center gap-2.5 text-[13px] text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-white text-[#1D1D1F] font-medium shadow-[0_1px_3px_rgba(15,23,42,0.08),0_0_0_0.5px_rgba(15,23,42,0.05)]"
+                            : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.035]"
+                        }`}
+                        onClick={() => setSettingsSection(id)}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {workspaceNavItems.length > 0 && (
+                <div className="space-y-1">
+                  <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[#86868B]">
+                    工作区与同步
+                  </div>
+                  {workspaceNavItems.map(({ id, label, Icon }) => {
+                    const active = section === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-current={active ? "page" : undefined}
+                        className={`w-full px-3 py-2 rounded-[8px] flex items-center gap-2.5 text-[13px] text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-white text-[#1D1D1F] font-medium shadow-[0_1px_3px_rgba(15,23,42,0.08),0_0_0_0.5px_rgba(15,23,42,0.05)]"
+                            : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.035]"
+                        }`}
+                        onClick={() => setSettingsSection(id)}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="mt-auto pt-3 border-t border-black/[0.06] space-y-2">
+                {utilityNavItems.length > 0 && (
+                  <div className="space-y-1">
+                    <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[#86868B]">
+                      维护与诊断
+                    </div>
+                    {utilityNavItems.map(({ id, label, Icon }) => {
+                      const active = section === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-current={active ? "page" : undefined}
+                          className={`w-full px-3 py-2 rounded-[8px] flex items-center gap-2.5 text-[13px] text-left transition-colors cursor-pointer ${
+                            active
+                              ? "bg-white text-[#1D1D1F] font-medium shadow-[0_1px_3px_rgba(15,23,42,0.08),0_0_0_0.5px_rgba(15,23,42,0.05)]"
+                              : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.035]"
+                          }`}
+                          onClick={() => setSettingsSection(id)}
+                        >
+                          <Icon className="w-4 h-4 shrink-0" />
+                          <span className="truncate">{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="px-2.5 pt-1 flex items-center justify-between text-[11px] text-[#86868B]">
+                  <span>Coranto</span>
+                  <span className="font-mono-code">v0.1.0</span>
+                </div>
+              </div>
+            </>
+          )}
         </nav>
 
-        <div className="flex-1 overflow-y-auto p-6 lg:p-8 bg-white">
-          <div className="max-w-[780px] space-y-6">
+        <div className="flex-1 overflow-y-auto px-6 py-6 lg:px-10 lg:py-8 bg-white">
+          <div className="w-full max-w-[1160px] 2xl:max-w-[1320px] mx-auto space-y-6">
             <div className="pb-4 hairline-b">
               <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
                 {activeNav.label}
@@ -532,6 +834,296 @@ export function SettingsPage({
                 {activeNav.description}
               </p>
             </div>
+
+            {section === "general" && (
+              <section aria-label="常规设置" className="space-y-5">
+                <SettingCard
+                  title="外观与排版"
+                  description="调整界面与代码 Diff 视图使用的字体族和字号，更改会立即生效并保存在本地。"
+                >
+                  <SettingRow
+                    title="界面字体"
+                    description="用于导航、队列列表、讨论正文与设置页面的主要字体。"
+                    control={
+                      <select
+                        aria-label="界面字体"
+                        value={preferences.uiFontFamily}
+                        onChange={(e) =>
+                          updatePreferences({
+                            uiFontFamily: e.target.value as UiFontFamilyPreset,
+                          })
+                        }
+                        className="h-[32px] min-w-[180px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
+                      >
+                        <option value="system">系统默认 (SF Pro / PingFang)</option>
+                        <option value="inter">Inter</option>
+                        <option value="noto-sans">Noto Sans SC</option>
+                      </select>
+                    }
+                  />
+                  <SettingRow
+                    title="界面字号"
+                    description="控制应用全局基础排版缩放比例。"
+                    control={
+                      <select
+                        aria-label="界面字号"
+                        value={String(preferences.uiFontSize)}
+                        onChange={(e) =>
+                          updatePreferences({
+                            uiFontSize: Number(e.target.value) as 12 | 13 | 14 | 15,
+                          })
+                        }
+                        className="h-[32px] min-w-[120px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
+                      >
+                        <option value="12">12 px（紧凑）</option>
+                        <option value="13">13 px（默认）</option>
+                        <option value="14">14 px（舒适）</option>
+                        <option value="15">15 px（大号）</option>
+                      </select>
+                    }
+                  />
+                  <SettingRow
+                    title="代码与 Diff 字体"
+                    description="用于 Unified / Split Diff、补丁代码片段与终端预览的等宽字体。"
+                    control={
+                      <select
+                        aria-label="代码与 Diff 字体"
+                        value={preferences.codeFontFamily}
+                        onChange={(e) =>
+                          updatePreferences({
+                            codeFontFamily: e.target.value as CodeFontFamilyPreset,
+                          })
+                        }
+                        className="h-[32px] min-w-[180px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
+                      >
+                        <option value="sf-mono">SF Mono / JetBrains Mono</option>
+                        <option value="jetbrains-mono">JetBrains Mono</option>
+                        <option value="fira-code">Fira Code</option>
+                        <option value="system-mono">系统等宽 (ui-monospace)</option>
+                      </select>
+                    }
+                  />
+                  <SettingRow
+                    title="代码字号"
+                    description="控制代码 Diff 行与邮件等宽预览的字号大小。"
+                    control={
+                      <select
+                        aria-label="代码字号"
+                        value={String(preferences.codeFontSize)}
+                        onChange={(e) =>
+                          updatePreferences({
+                            codeFontSize: Number(e.target.value) as 11 | 12 | 13 | 14,
+                          })
+                        }
+                        className="h-[32px] min-w-[120px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
+                      >
+                        <option value="11">11 px</option>
+                        <option value="12">12 px（默认）</option>
+                        <option value="13">13 px</option>
+                        <option value="14">14 px</option>
+                      </select>
+                    }
+                  />
+                  <div className="px-4 py-3 bg-[#FAFAFC]/70">
+                    <div className="text-[11px] font-medium text-[#86868B] mb-1.5">
+                      排版预览
+                    </div>
+                    <div className="rounded-[8px] bg-white border border-black/[0.06] px-3 py-2 space-y-1">
+                      <div className="text-[#1D1D1F]">
+                        评审摘要：保持邮件正文在 72 列内换行，确保引用与补丁上下文清晰可读。
+                      </div>
+                      <div
+                        className="font-mono-code text-[#24292F]"
+                        style={{ fontSize: `${preferences.codeFontSize}px` }}
+                      >
+                        + fn verify_worktree_path(root: &amp;Path, leaf: &amp;Path) -&gt; Result&lt;PathBuf&gt;
+                      </div>
+                    </div>
+                  </div>
+                </SettingCard>
+
+                <SettingCard
+                  title="工作台偏好"
+                  description="定制默认 Diff 展示方式与收件箱队列密度。"
+                >
+                  <SettingRow
+                    title="默认 Diff 视图模式"
+                    description="切换进入改动标签页时默认采用的对比模式。"
+                    control={
+                      <div className="seg-track">
+                        <button
+                          type="button"
+                          aria-pressed={preferences.defaultDiffView === "unified"}
+                          onClick={() => updatePreferences({ defaultDiffView: "unified" })}
+                          className={`seg-btn text-[12px] py-1 px-3 ${
+                            preferences.defaultDiffView === "unified" ? "active" : ""
+                          }`}
+                        >
+                          Unified
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={preferences.defaultDiffView === "split"}
+                          onClick={() => updatePreferences({ defaultDiffView: "split" })}
+                          className={`seg-btn text-[12px] py-1 px-3 ${
+                            preferences.defaultDiffView === "split" ? "active" : ""
+                          }`}
+                        >
+                          Split
+                        </button>
+                      </div>
+                    }
+                  />
+                  <SettingRow
+                    title="紧凑队列列表"
+                    description="减小左侧收件箱条目的上下间距，在一屏内显示更多待评审 PR 与补丁。"
+                    control={
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="紧凑队列列表"
+                        aria-checked={preferences.compactQueueRows}
+                        onClick={() =>
+                          updatePreferences({
+                            compactQueueRows: !preferences.compactQueueRows,
+                          })
+                        }
+                        className={`relative inline-flex h-[22px] w-[38px] items-center rounded-full transition-colors cursor-pointer ${
+                          preferences.compactQueueRows
+                            ? "bg-[#0071E3]"
+                            : "bg-black/[0.14]"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-[18px] w-[18px] transform rounded-full bg-white shadow transition-transform ${
+                            preferences.compactQueueRows
+                              ? "translate-x-[18px]"
+                              : "translate-x-[2px]"
+                          }`}
+                        />
+                      </button>
+                    }
+                  />
+                </SettingCard>
+              </section>
+            )}
+
+            {section === "accounts" && (
+              <section aria-label="账号与认证" className="space-y-5">
+                <SettingCard
+                  title="GitHub CLI (`gh`) 账号"
+                  description="Coranto 通过本机系统 `gh` CLI 读取 GitHub PR 与提交批量评审。在此可查看当前活跃账号并一键切换。"
+                >
+                  <div className="px-4 py-3 flex items-center justify-between gap-3 bg-[#FAFAFC]/50">
+                    <div className="text-[12.5px] text-[#424245]">
+                      {githubAuthQuery.isLoading ? (
+                        <span className="inline-flex items-center gap-1.5 text-[#6E6E73]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          正在检测 `gh auth status`…
+                        </span>
+                      ) : githubAuthQuery.data?.active_account ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4 text-[#1A7F37]" />
+                          当前活跃账号：
+                          <strong className="font-mono-code text-[#1D1D1F]">
+                            {githubAuthQuery.data.active_account}
+                          </strong>
+                        </span>
+                      ) : (
+                        <span className="text-[#86868B]">
+                          未检测到活跃的 GitHub CLI 登录账号
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={githubAuthQuery.isFetching}
+                      onClick={() => void githubAuthQuery.refetch()}
+                      className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-[7px] border border-black/[0.08] bg-white hover:bg-[#F5F5F7] text-[12px] font-medium text-[#1D1D1F] transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${
+                          githubAuthQuery.isFetching ? "animate-spin" : ""
+                        }`}
+                      />
+                      刷新状态
+                    </button>
+                  </div>
+
+                  {githubAuthQuery.data?.error && (
+                    <div className="px-4 py-3 text-[12px] text-[#8A4B00] bg-[#FFF8EB]">
+                      {githubAuthQuery.data.error}
+                    </div>
+                  )}
+
+                  {githubAuthQuery.error && (
+                    <div
+                      role="alert"
+                      className="px-4 py-3 text-[12px] text-[#CF222E] bg-[#FFF3F2]"
+                    >
+                      {githubAuthQuery.error instanceof Error
+                        ? githubAuthQuery.error.message
+                        : "读取 GitHub CLI 登录状态失败"}
+                    </div>
+                  )}
+
+                  {!githubAuthQuery.isLoading &&
+                    (githubAuthQuery.data?.accounts.length ?? 0) === 0 && (
+                      <div className="px-4 py-5 text-[12.5px] text-[#6E6E73] space-y-1.5">
+                        <p>尚未在本地 `gh` CLI 中检测到已登录的 GitHub 账号。</p>
+                        <p className="text-[11.5px] text-[#86868B]">
+                          请在终端运行{" "}
+                          <code className="font-mono-code px-1.5 py-0.5 rounded bg-black/[0.05] text-[#1D1D1F]">
+                            gh auth login
+                          </code>{" "}
+                          完成登录后点击右上角刷新状态。
+                        </p>
+                      </div>
+                    )}
+
+                  {(githubAuthQuery.data?.accounts ?? []).map((acct) => (
+                    <SettingRow
+                      key={`${acct.host}:${acct.username}`}
+                      title={acct.username}
+                      description={[
+                        acct.host,
+                        acct.protocol ? `协议: ${acct.protocol}` : null,
+                        acct.scopes.length > 0
+                          ? `权限: ${acct.scopes.join(", ")}`
+                          : null,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                      control={
+                        acct.active ? (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#34C759]/12 text-[#1A7F37] text-[11.5px] font-medium">
+                            <UserCheck className="w-3.5 h-3.5" />
+                            当前使用中
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={switchingGhUser !== null}
+                            onClick={() =>
+                              void handleSwitchGithubAccount(
+                                acct.username,
+                                acct.host,
+                              )
+                            }
+                            className="h-[30px] px-3 rounded-[7px] bg-[#1D1D1F] hover:bg-[#0071E3] text-white text-[12px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            {switchingGhUser === acct.username && (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            )}
+                            设为当前账号
+                          </button>
+                        )
+                      }
+                    />
+                  ))}
+                </SettingCard>
+              </section>
+            )}
 
             {section === "repositories" && (
               <section className="space-y-4">

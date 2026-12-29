@@ -75,6 +75,8 @@ import type {
   GetReplyDraftResponse,
   GithubDiffSide,
   GithubHeadFreshnessDto,
+  GithubAuthAccountDto,
+  GithubAuthStatusResponse,
   GithubRepoSearchItemDto,
   GithubRepoSearchResponse,
   GithubReviewDecision,
@@ -3012,6 +3014,38 @@ export function decodeGithubRepoSearchResponse(
   return {
     query: reqString(obj, "query", label),
     items: reqArray(obj.items, `${label}.items`, decodeGithubRepoSearchItem),
+  };
+}
+
+function decodeGithubAuthAccount(
+  value: unknown,
+  label: string,
+): GithubAuthAccountDto {
+  const obj = asRecord(value, label);
+  return {
+    host: reqString(obj, "host", label),
+    username: reqString(obj, "username", label),
+    active: reqBoolean(obj, "active", label),
+    protocol: optString(obj, "protocol", label),
+    scopes: reqArray(obj.scopes ?? [], `${label}.scopes`, (entry, l) => {
+      if (typeof entry !== "string") {
+        throw new Error(`${l}: expected string`);
+      }
+      return entry;
+    }),
+  };
+}
+
+export function decodeGithubAuthStatusResponse(
+  value: unknown,
+): GithubAuthStatusResponse {
+  const label = "GithubAuthStatusResponse";
+  const obj = asRecord(value, label);
+  return {
+    gh_available: reqBoolean(obj, "gh_available", label),
+    accounts: reqArray(obj.accounts, `${label}.accounts`, decodeGithubAuthAccount),
+    active_account: optString(obj, "active_account", label),
+    error: optString(obj, "error", label),
   };
 }
 

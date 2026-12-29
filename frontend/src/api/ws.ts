@@ -10,6 +10,7 @@ import { logger } from "../utils/logger";
 
 export const queryKeys = {
   session: ["auth-session"] as const,
+  githubAuth: ["auth-github"] as const,
   info: ["daemon-info"] as const,
   logs: (params: { level: string; q: string }) =>
     ["daemon-logs", params.level, params.q] as const,
