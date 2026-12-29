@@ -917,6 +917,29 @@ async fn fts5_cross_protocol_search_ranking_sync_and_safe_queries() {
         "path:line phrase should match pr_record body"
     );
 
+    // Title and author matches must return highlighted non-empty snippets (#136).
+    let title_hits = db.search("timer", 10).await.expect("title query");
+    let title_hit = title_hits
+        .iter()
+        .find(|h| h.item_id == "pr-item")
+        .expect("title hit for pr-item");
+    assert!(
+        !title_hit.snippet.is_empty() && title_hit.snippet.contains('['),
+        "expected highlighted title snippet, got {:?}",
+        title_hit.snippet
+    );
+
+    let author_hits = db.search("palmer", 10).await.expect("author query");
+    let author_hit = author_hits
+        .iter()
+        .find(|h| h.item_id == "ml-item")
+        .expect("author hit for ml-item");
+    assert!(
+        !author_hit.snippet.is_empty() && author_hit.snippet.contains('['),
+        "expected highlighted author snippet, got {:?}",
+        author_hit.snippet
+    );
+
     // Delete item cleans up ALL child FTS rows (no orphans even with default recursive_triggers=OFF).
     let mut del_tx = db.begin().await.expect("begin del");
     delete_item_tx(&mut del_tx, "pr-item")

@@ -387,3 +387,51 @@ pub async fn list_verification_run_steps(
     .await?;
     rows.into_iter().map(step_from_row).collect()
 }
+
+/// Reconciles `verification_runs` (and child `verification_run_steps`) left in
+/// `running` status by an unclean daemon exit, transitioning them to `error`
+/// while preserving all captured logs and setting `completed_at` and an
+/// explicit interruption reason.
+pub async fn reconcile_interrupted_verification_runs(
+    pool: &SqlitePool,
+    now_unix_secs: i64,
+) -> Result<u64, DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let reason = "interrupted by daemon restart";
+
+    sqlx::query(
+        r#"
+        UPDATE verification_run_steps
+        SET status = 'error',
+            completed_at = COALESCE(completed_at, ?1)
+        WHERE status = 'running'
+          AND run_id IN (SELECT id FROM verification_runs WHERE status = 'running')
+        "#,
+    )
+    .bind(now_unix_secs)
+    .execute(&mut *tx)
+    .await?;
+
+    let runs_updated = sqlx::query(
+        r#"
+        UPDATE verification_runs
+        SET status = 'error',
+            worktree_mutated_during_run = 1,
+            completed_at = COALESCE(completed_at, ?1),
+            summary_text = CASE
+              WHEN TRIM(summary_text) = '' THEN ?2
+              ELSE summary_text || ' (' || ?2 || ')'
+            END,
+            failure_attribution = COALESCE(NULLIF(TRIM(failure_attribution), ''), ?2)
+        WHERE status = 'running'
+        "#,
+    )
+    .bind(now_unix_secs)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    tx.commit().await?;
+    Ok(runs_updated)
+}

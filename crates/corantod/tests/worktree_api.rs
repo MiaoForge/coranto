@@ -1425,3 +1425,241 @@ async fn merged_item_retains_both_worktrees_and_allows_independent_prepare_and_d
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn delete_repo_rejects_prepared_worktree_active_lease_and_running_sync() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    let db_path = tmp.path().join("coranto.db");
+    let (_base_sha, pr_sha) = init_test_repo(&repo_dir);
+
+    let ready_flag = tmp.path().join("sync-ready");
+    let release_fifo = tmp.path().join("sync-release");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&release_fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+
+    let mock_gh = tmp.path().join("mock-gh.sh");
+    fs::write(
+        &mock_gh,
+        format!(
+            "#!/bin/sh\necho ready > \"{ready}\"\ncat \"{release}\" > /dev/null\necho '[]'\n",
+            ready = ready_flag.display(),
+            release = release_fifo.display()
+        ),
+    )
+    .expect("write mock gh");
+    let mut perms = fs::metadata(&mock_gh).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_gh, perms).expect("chmod");
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path),
+        worktree_root: Some(wt_root),
+        gh_bin: mock_gh,
+        static_dir: tmp.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+
+    let mut tx = handle.db().begin().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-wt".to_owned(),
+            slug: "org/repo-wt".to_owned(),
+            display_name: "RepoWT".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo wt");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-sync".to_owned(),
+            slug: "org/repo-sync".to_owned(),
+            display_name: "RepoSync".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo sync");
+    coranto_db::inbox::insert_subscription_tx(
+        &mut tx,
+        &coranto_db::SubscriptionRecord {
+            id: "sub-sync".to_owned(),
+            repo_id: "repo-sync".to_owned(),
+            kind: "github_pr_query".to_owned(),
+            query: "is:open".to_owned(),
+            enabled: true,
+            last_synced_at: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("sub sync");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-wt".to_owned(),
+            repo_id: "repo-wt".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:1".to_owned(),
+            role: ItemRole::ToReview,
+            title: "WT item".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: None,
+            latest_revision: pr_sha.clone(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("item wt");
+    tx.commit().await.expect("commit");
+
+    // 1. Prepare a worktree; DELETE repo must return 409 and preserve the worktree row.
+    let wt_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-wt/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(wt_resp.status, 200, "{}", wt_resp.body);
+    let wt: WorktreeDto = serde_json::from_str(&wt_resp.body).expect("wt dto");
+
+    let del_with_wt = send_http(
+        addr,
+        "DELETE",
+        "/api/v1/repos/repo-wt",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_with_wt.status, 409, "{}", del_with_wt.body);
+    assert!(handle
+        .db()
+        .get_worktree(&wt.id)
+        .await
+        .expect("get wt")
+        .is_some());
+
+    // 2. Active lease returns 409 repo_has_active_worktree_lease.
+    let lease = handle
+        .worktrees()
+        .leases()
+        .acquire(&wt.id, Path::new(&wt.path))
+        .expect("acquire lease");
+    let del_with_lease = send_http(
+        addr,
+        "DELETE",
+        "/api/v1/repos/repo-wt",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_with_lease.status, 409, "{}", del_with_lease.body);
+    assert!(del_with_lease
+        .body
+        .contains("repo_has_active_worktree_lease"));
+    drop(lease);
+
+    // 3. In-flight sync returns 409 repo_sync_in_progress until sync finishes.
+    let origin_sync = origin.clone();
+    let cookie_sync = cookie.clone();
+    let csrf_sync = csrf.clone();
+    let sync_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/api/v1/repos/repo-sync/sync",
+            &[
+                ("Cookie", &cookie_sync),
+                ("Origin", &origin_sync),
+                ("X-Coranto-Csrf", &csrf_sync),
+            ],
+            None,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !ready_flag.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("wait sync ready");
+
+    let del_during_sync = send_http(
+        addr,
+        "DELETE",
+        "/api/v1/repos/repo-sync",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_during_sync.status, 409, "{}", del_during_sync.body);
+    assert!(del_during_sync.body.contains("repo_sync_in_progress"));
+
+    // Release FIFO barrier and await sync completion.
+    fs::write(&release_fifo, "go\n").expect("release fifo");
+    let sync_resp = sync_task.await.expect("join sync");
+    assert_eq!(sync_resp.status, 200, "{}", sync_resp.body);
+
+    let del_after_sync = send_http(
+        addr,
+        "DELETE",
+        "/api/v1/repos/repo-sync",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del_after_sync.status, 204, "{}", del_after_sync.body);
+
+    handle.shutdown().await.expect("shutdown");
+}

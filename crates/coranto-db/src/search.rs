@@ -49,7 +49,7 @@ pub async fn search_fts(
           protocol,
           title,
           author,
-          snippet(search_index_fts, 6, '[', ']', '...', 24) AS snippet,
+          snippet(search_index_fts, -1, '[', ']', '...', 24) AS snippet,
           bm25(search_index_fts, 0.0, 0.0, 0.0, 0.0, 3.0, 1.5, 1.0) AS score
         FROM search_index_fts
         WHERE search_index_fts MATCH ?1

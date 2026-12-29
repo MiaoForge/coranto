@@ -286,6 +286,34 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         Database::open(&db_path).await?
     };
 
+    let startup_now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+    match coranto_db::build::reconcile_interrupted_verification_runs(db.pool(), startup_now).await {
+        Ok(n) if n > 0 => {
+            tracing::warn!(
+                reconciled = n,
+                "reconciled interrupted build runs on startup"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            db.close().await;
+            return Err(err.into());
+        }
+    }
+    match coranto_db::ensemble::reconcile_interrupted_ensemble_runs(db.pool(), startup_now).await {
+        Ok(n) if n > 0 => {
+            tracing::warn!(
+                reconciled = n,
+                "reconciled interrupted ensemble runs on startup"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            db.close().await;
+            return Err(err.into());
+        }
+    }
+
     let listener = match TcpListener::bind(config.bind_addr).await {
         Ok(listener) => listener,
         Err(source) => {

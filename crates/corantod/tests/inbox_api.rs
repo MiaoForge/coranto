@@ -573,6 +573,65 @@ async fn inbox_interleaves_protocols_filters_searches_and_aggregates_author_chec
     assert_eq!(fts_gh.total, 1);
     assert_eq!(fts_gh.items[0].id, "gh-authored");
 
+    // Title and author FTS queries must yield highlighted non-empty snippets (#136).
+    let ml_title_q = fts_ml.items[0]
+        .title
+        .split_whitespace()
+        .find(|w| w.len() >= 4 && w.bytes().all(|b| b.is_ascii_alphabetic()))
+        .expect("ml title token")
+        .to_owned();
+    let fts_title: InboxListResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "GET",
+            &format!("/api/v1/inbox?q={ml_title_q}"),
+            &auth,
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("fts title");
+    let title_row = fts_title
+        .items
+        .iter()
+        .find(|i| i.id == "ml-authored")
+        .expect("ml-authored title match");
+    let title_snip = title_row.search_snippet.as_deref().unwrap_or("");
+    assert!(
+        !title_snip.is_empty() && title_snip.contains('['),
+        "expected highlighted title snippet, got {title_snip:?}"
+    );
+
+    let ml_author_q = fts_ml.items[0]
+        .author_name
+        .split_whitespace()
+        .find(|w| w.len() >= 3 && w.bytes().all(|b| b.is_ascii_alphabetic()))
+        .expect("ml author token")
+        .to_owned();
+    let fts_author: InboxListResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "GET",
+            &format!("/api/v1/inbox?q={ml_author_q}"),
+            &auth,
+            None,
+        )
+        .await
+        .body,
+    )
+    .expect("fts author");
+    let author_row = fts_author
+        .items
+        .iter()
+        .find(|i| i.id == "ml-authored")
+        .expect("ml-authored author match");
+    let author_snip = author_row.search_snippet.as_deref().unwrap_or("");
+    assert!(
+        !author_snip.is_empty() && author_snip.contains('['),
+        "expected highlighted author snippet, got {author_snip:?}"
+    );
+
     let fts_punct: InboxListResponse = serde_json::from_str(
         &send_http(addr, "GET", "/api/v1/inbox?q=!!!%20%22*", &auth, None)
             .await
@@ -2330,6 +2389,43 @@ JSON
     assert_eq!(export_role.role_overrides.len(), 1);
     assert_eq!(export_role.role_overrides[0].item_id, item_id);
     assert_eq!(export_role.role_overrides[0].role, ItemRole::ToReview);
+
+    // Reverting back to the upstream-derived role (`authored`) clears the override
+    // state so `export.role_overrides` becomes empty and DELETE /repos/:id succeeds (#134).
+    let revert_role: TriageMutationResponse = serde_json::from_str(
+        &send_http(
+            addr,
+            "PATCH",
+            &format!("/api/v1/items/{item_id}/role"),
+            &mut_auth,
+            Some(r#"{"role":"authored"}"#),
+        )
+        .await
+        .body,
+    )
+    .expect("revert role");
+    assert_eq!(revert_role.item.role, ItemRole::Authored);
+    let export_after_revert: StateExportDto = serde_json::from_str(
+        &send_http(addr, "GET", "/api/v1/export", &auth, None)
+            .await
+            .body,
+    )
+    .expect("export after revert");
+    assert!(
+        export_after_revert.role_overrides.is_empty(),
+        "reverted role must not remain in export.role_overrides: {:?}",
+        export_after_revert.role_overrides
+    );
+    // Keep `gh_repo` alive for the subsequent `sub-leg-gh` checks below; verify
+    // `repo_has_local_user_state_tx` now returns false directly after revert.
+    let mut check_tx = handle.db().begin().await.expect("begin check_tx");
+    assert!(
+        !coranto_db::inbox::repo_has_local_user_state_tx(&mut check_tx, &gh_repo.id)
+            .await
+            .expect("check state after revert"),
+        "reverted role override must no longer block repo delete"
+    );
+    check_tx.commit().await.expect("commit check_tx");
 
     // An auto-matched Authored item with NO human role edit/draft/viewed/triage
     // must NOT block DELETE /repos/:id.
