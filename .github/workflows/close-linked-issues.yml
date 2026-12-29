@@ -1,0 +1,47 @@
+name: Close linked issues
+
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+  # Merges made with GITHUB_TOKEN may not generate a closed workflow run or
+  # automatically close issues referenced with closing keywords.
+  workflow_run:
+    workflows: [CI, Codex review]
+    types: [completed]
+  schedule:
+    - cron: '11,26,41,56 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview eligible issues without closing them
+        type: boolean
+        default: true
+
+concurrency:
+  group: close-linked-issues
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  close-linked-issues:
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_run' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.pull_request.merged &&
+       github.event.pull_request.base.ref == 'main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+      - name: Close issues referenced by merged PRs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/close_linked_issues.py
