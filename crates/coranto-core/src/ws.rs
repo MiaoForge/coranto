@@ -6,6 +6,7 @@ use crate::domain::{ItemRole, TriageState};
 use crate::ensemble::EnsembleRunStatus;
 use crate::inbox::SyncStatus;
 use crate::mcp::{AgentBuildNoteDto, AgentProviderChoice, AgentReviewCommentDto, AgentRunStatus};
+use crate::outbound::{GithubReviewSubmissionStatus, OutboundMailDeliveryStatus};
 
 /// Typed client-to-daemon WebSocket messages sent over `GET /api/v1/ws`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -150,6 +151,20 @@ pub enum WsServerEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         error_message: Option<String>,
+        #[ts(type = "number")]
+        updated_at: i64,
+    },
+    OutboundMailUpdated {
+        item_id: String,
+        delivery_id: String,
+        status: OutboundMailDeliveryStatus,
+        #[ts(type = "number")]
+        updated_at: i64,
+    },
+    GithubReviewSubmitted {
+        item_id: String,
+        submission_id: String,
+        status: GithubReviewSubmissionStatus,
         #[ts(type = "number")]
         updated_at: i64,
     },

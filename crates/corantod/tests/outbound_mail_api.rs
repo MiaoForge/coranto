@@ -1637,6 +1637,34 @@ printf 'Result: 250 OK\n'
     let calls = fs::read_to_string(&calls_log).expect("calls log");
     assert_eq!(calls.lines().count(), 4, "unexpected calls:\n{calls}");
 
+    // 5a. Resume preflight recovers the original payload from audit_log and computes the exact unsent subset.
+    let preflight_resp = send_http(
+        addr,
+        "POST",
+        &format!(
+            "/api/v1/outbound/mail/deliveries/{}/resume/preflight",
+            partial.delivery.id
+        ),
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(preflight_resp.status, 200, "{}", preflight_resp.body);
+    let preflight_dto: coranto_core::ResumeOutboundMailPreflightResponse =
+        serde_json::from_str(&preflight_resp.body).expect("resume preflight json");
+    assert!(preflight_dto.ok);
+    assert_eq!(preflight_dto.delivery_id, partial.delivery.id);
+    assert_eq!(preflight_dto.original_payload, series);
+    assert_eq!(preflight_dto.unsent_payload, unsent_subset);
+    assert_eq!(
+        preflight_dto.payload_sha256,
+        coranto_approval::canonical_payload_sha256(&unsent_subset)
+    );
+
     // 5. Attempting to resume a non-PartialFailure delivery (Sent) returns 409 delivery_not_resumable.
     let sent_resume_resp = send_http(
         addr,

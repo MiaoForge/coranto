@@ -3,9 +3,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   CheckCircle2,
+  ExternalLink,
   Lock,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Trash2,
 } from "lucide-react";
@@ -18,11 +20,26 @@ import type {
   ItemDiffResponse,
   ItemDiscussionResponse,
   MailTrailer,
+  OutboundMailDeliveryDto,
+  OutboundMailTransport,
+  OutboundPayloadDto,
+  PreSendValidationOptionsDto,
   SaveReplyDraftRequest,
+  SendOutboundMailResponse,
+  SubmitGithubPrReviewResponse,
   VerificationRunDto,
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
+import {
+  OutboundConfirmModal,
+  type OutboundConfirmExecutionInput,
+  type OutboundPreflightSnapshot,
+} from "./OutboundConfirmModal";
+import {
+  GithubReviewHistory,
+  MailDeliveryHistory,
+} from "./OutboundHistorySection";
 import { useMarginStore } from "../store/marginStore";
 import { type ReplyTarget, useUiStore } from "../store/uiStore";
 import {
@@ -66,7 +83,29 @@ const EMPTY_MARGIN_DRAFTS: MarginCommentDraft[] = [];
 const EMPTY_ID_LIST: string[] = [];
 const EMPTY_MESSAGES: DiscussionMessageDto[] = [];
 const EMPTY_BUILD_RUNS: VerificationRunDto[] = [];
+const EMPTY_MAIL_DELIVERIES: OutboundMailDeliveryDto[] = [];
 const AUTOSAVE_DELAY_MS = 350;
+
+interface ReplyConfirmSession {
+  mode: "send" | "resume";
+  snapshotKey: string;
+  payload: OutboundPayloadDto;
+  originalPayload?: OutboundPayloadDto;
+  options: PreSendValidationOptionsDto;
+  preflight: OutboundPreflightSnapshot;
+  previewText?: string | null;
+  transport: OutboundMailTransport;
+  resumeDeliveryId?: string;
+}
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
 
 function marginDraftSeenKey(draft: MarginCommentDraft): string {
   return `${draft.id}:${draft.updatedAt}:${draft.body}`;
@@ -158,6 +197,20 @@ export function ReplyTab({
     queryKey: queryKeys.itemBuilds(item.id),
     queryFn: () => apiClient.listItemBuilds(item.id),
     enabled: isML && authenticated && buildRunsProp === undefined,
+    retry: false,
+  });
+
+  const mailDeliveriesQuery = useQuery({
+    queryKey: queryKeys.outboundMailDeliveries(item.id),
+    queryFn: () => apiClient.listItemOutboundMailDeliveries(item.id),
+    enabled: isML && authenticated,
+    retry: false,
+  });
+
+  const githubSubmissionsQuery = useQuery({
+    queryKey: queryKeys.outboundGithubSubmissions(item.id),
+    queryFn: () => apiClient.listItemGithubReviewSubmissions(item.id),
+    enabled: !isML && authenticated,
     retry: false,
   });
 
@@ -254,6 +307,17 @@ export function ReplyTab({
     snapshotKey: string;
     result: DraftDryRunResponse;
   } | null>(null);
+  const [confirmSession, setConfirmSession] =
+    useState<ReplyConfirmSession | null>(null);
+  const [sendPreflightLoading, setSendPreflightLoading] = useState(false);
+  const [resumingDeliveryId, setResumingDeliveryId] = useState<string | null>(
+    null,
+  );
+  const [lastMailOutcome, setLastMailOutcome] =
+    useState<SendOutboundMailResponse | null>(null);
+  const [lastGithubOutcome, setLastGithubOutcome] =
+    useState<SubmitGithubPrReviewResponse | null>(null);
+  const [staleHeadBanner, setStaleHeadBanner] = useState<string | null>(null);
 
   const skipNextAutosaveRef = useRef(true);
   const mlHeadersTouchedRef = useRef(false);
@@ -261,6 +325,7 @@ export function ReplyTab({
   const trailerIdentityTouchedRef = useRef(false);
   const seenMarginDraftKeysRef = useRef<Set<string>>(new Set());
   const dryRunReqIdRef = useRef(0);
+  const confirmReqIdRef = useRef(0);
   const latestPayloadRef = useRef<SaveReplyDraftRequest | null>(null);
   const isDirtyRef = useRef(false);
   const hydratedRef = useRef(false);
@@ -865,6 +930,26 @@ export function ReplyTab({
   const snapshotKey = useMemo(() => JSON.stringify(payload), [payload]);
   latestPayloadRef.current = payload;
 
+  // Gate 3: any edit to the draft/headers/decision/trailers immediately
+  // invalidates any open send confirmation so a stale preflight or token can
+  // never be used for modified content.
+  useEffect(() => {
+    setConfirmSession((prev) => {
+      if (!prev || prev.mode !== "send") {
+        return prev;
+      }
+      return prev.snapshotKey === snapshotKey ? prev : null;
+    });
+  }, [snapshotKey]);
+
+  const currentValidationOptions = useMemo<PreSendValidationOptionsDto>(
+    () => ({
+      allow_human_signed_off_by: false,
+      allow_human_tested_by: includeTestedBy,
+    }),
+    [includeTestedBy],
+  );
+
   // Execute a serialized PUT snapshot for `item.id` at an ALREADY assigned
   // `gen` so an older in-flight PUT resolving during a debounce window never
   // clears `dirty` or drops pending edits.
@@ -1009,6 +1094,8 @@ export function ReplyTab({
       setReviewDecision("comment");
     }
     setDryRunState(null);
+    setConfirmSession(null);
+    setStaleHeadBanner(null);
     skipNextAutosaveRef.current = false;
   };
 
@@ -1018,7 +1105,9 @@ export function ReplyTab({
     const gen = beginDraftDelete(item.id, payload);
     const marginSnapshot = marginDraftsRef.current;
     dryRunReqIdRef.current += 1;
+    confirmReqIdRef.current += 1;
     setDryRunState(null);
+    setConfirmSession(null);
     setSaveError(null);
     void enqueueDraftOperation(item.id, async () => {
       try {
@@ -1107,6 +1196,211 @@ export function ReplyTab({
         setSaveState("error");
         setSaveError(err instanceof Error ? err.message : "Dry-run 校验失败");
       }
+    });
+  };
+
+  const handleOpenSendConfirm = () => {
+    if (
+      isStaleDraft ||
+      draftQuery.isError ||
+      hasUncertainPrLocations ||
+      sendPreflightLoading
+    ) {
+      return;
+    }
+    cancelPendingDraftSave(item.id);
+    isDirtyRef.current = false;
+    const snapshot = payload;
+    const keyAtStart = snapshotKey;
+    const optionsAtStart = currentValidationOptions;
+    const gen = recordDraftEdit(item.id, snapshot);
+    const reqId = confirmReqIdRef.current + 1;
+    confirmReqIdRef.current = reqId;
+    setSendPreflightLoading(true);
+    setSaveState("saving");
+    setSaveError(null);
+    setStaleHeadBanner(null);
+
+    void enqueueDraftOperation(item.id, async () => {
+      try {
+        const saved = await apiClient.saveReplyDraft(item.id, snapshot);
+        if (isLatestDraftGeneration(item.id, gen)) {
+          markDraftSaved(item.id, gen);
+          setSaveState("saved");
+          queryClient.setQueryData(queryKeys.itemDraft(item.id), {
+            draft: saved.draft,
+          });
+        }
+        const dr = await apiClient.dryRunReplyDraft(item.id, {
+          options: optionsAtStart,
+          draft: snapshot,
+        });
+        if (confirmReqIdRef.current !== reqId) {
+          return;
+        }
+        setDryRunState({ snapshotKey: keyAtStart, result: dr });
+        if (JSON.stringify(latestPayloadRef.current) !== keyAtStart) {
+          setConfirmSession(null);
+          return;
+        }
+        if (
+          dr.payload.kind === "github_pr_review" &&
+          /^[0-9a-f]{40}$/i.test(activeRevision) &&
+          dr.payload.head_sha.toLowerCase() !== activeRevision.toLowerCase()
+        ) {
+          setStaleHeadBanner(
+            `PR HEAD SHA 已变更：当前草稿针对 ${dr.payload.head_sha.slice(0, 12)}，最新 HEAD 为 ${activeRevision.slice(0, 12)}。请先迁移并核对草稿后再提交。`,
+          );
+          return;
+        }
+        setConfirmSession({
+          mode: "send",
+          snapshotKey: keyAtStart,
+          payload: dr.payload,
+          options: optionsAtStart,
+          preflight: {
+            ok: dr.ok,
+            payload_sha256: dr.payload_sha256,
+            dry_run_audit_id: dr.dry_run_audit_id,
+            errors: dr.errors,
+            warnings: dr.warnings,
+          },
+          previewText: dr.preview_text,
+          transport: "git_send_email",
+        });
+      } catch (err) {
+        if (confirmReqIdRef.current !== reqId) {
+          return;
+        }
+        setSaveState("error");
+        setSaveError(
+          err instanceof Error ? err.message : "预检失败，无法进入发送确认",
+        );
+      } finally {
+        if (confirmReqIdRef.current === reqId) {
+          setSendPreflightLoading(false);
+        }
+      }
+    });
+  };
+
+  const handleOpenResumeConfirm = async (delivery: OutboundMailDeliveryDto) => {
+    setResumingDeliveryId(delivery.id);
+    setSaveError(null);
+    const options: PreSendValidationOptionsDto = {
+      allow_human_signed_off_by: false,
+      allow_human_tested_by: includeTestedBy,
+    };
+    try {
+      const res = await apiClient.resumeOutboundMailPreflight(delivery.id, {
+        options,
+      });
+      setConfirmSession({
+        mode: "resume",
+        snapshotKey,
+        payload: res.unsent_payload,
+        originalPayload: res.original_payload,
+        options,
+        preflight: {
+          ok: res.ok,
+          payload_sha256: res.payload_sha256,
+          dry_run_audit_id: res.dry_run_audit_id,
+          errors: res.errors,
+          warnings: res.warnings,
+        },
+        transport: res.transport,
+        resumeDeliveryId: delivery.id,
+      });
+    } catch (err) {
+      setSaveError(
+        err instanceof Error ? err.message : "准备续发预检失败，请稍后重试",
+      );
+    } finally {
+      setResumingDeliveryId(null);
+    }
+  };
+
+  const handleExecuteConfirmedOutbound = async ({
+    approvalToken,
+    transport,
+  }: OutboundConfirmExecutionInput): Promise<void> => {
+    const session = confirmSession;
+    if (!session) {
+      throw new Error("确认会话已失效，请重新预检");
+    }
+
+    if (session.mode === "resume") {
+      if (!session.resumeDeliveryId || !session.originalPayload) {
+        throw new Error("缺少原始载荷或投递记录 ID，无法续发");
+      }
+      try {
+        const res = await apiClient.resumeOutboundMail(
+          session.resumeDeliveryId,
+          {
+            approval_token: approvalToken,
+            transport: session.transport,
+            payload: session.originalPayload,
+            options: session.options,
+          },
+        );
+        setLastMailOutcome(res);
+        setConfirmSession(null);
+      } finally {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.outboundMailDeliveries(item.id),
+        });
+      }
+      return;
+    }
+
+    if (session.payload.kind === "github_pr_review") {
+      try {
+        const res = await apiClient.submitGithubPrReview({
+          approval_token: approvalToken,
+          payload: session.payload,
+          options: session.options,
+        });
+        setLastGithubOutcome(res);
+        if (!res.head_freshness.is_fresh) {
+          setStaleHeadBanner(
+            res.head_freshness.warning ??
+              `PR HEAD SHA 已变更（提交目标 ${res.head_freshness.payload_head_sha.slice(0, 12)}）。请刷新并确认最新状态。`,
+          );
+        }
+        setConfirmSession(null);
+      } finally {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.outboundGithubSubmissions(item.id),
+        });
+      }
+      return;
+    }
+
+    try {
+      const res = await apiClient.sendOutboundMail({
+        approval_token: approvalToken,
+        transport,
+        payload: session.payload,
+        options: session.options,
+      });
+      setLastMailOutcome(res);
+      setConfirmSession(null);
+    } finally {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.outboundMailDeliveries(item.id),
+      });
+    }
+  };
+
+  const handleRecheckStaleHead = () => {
+    setStaleHeadBanner(
+      "检测到 PR HEAD SHA 已更新。正在刷新最新 PR 详情与 Diff，请确认行内评论位置并重新预检。",
+    );
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDetail(item.id),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDiff(item.id),
     });
   };
 
@@ -1199,6 +1493,14 @@ export function ReplyTab({
     dryRunState && dryRunState.snapshotKey === snapshotKey
       ? dryRunState.result
       : null;
+  const visibleConfirmSession =
+    confirmSession &&
+    (confirmSession.mode === "resume" ||
+      confirmSession.snapshotKey === snapshotKey)
+      ? confirmSession
+      : null;
+  const mailDeliveries = mailDeliveriesQuery.data ?? EMPTY_MAIL_DELIVERIES;
+  const githubSubmissions = githubSubmissionsQuery.data ?? [];
 
   if (!queueSettled || (draftQuery.isLoading && !hydrated)) {
     return (
@@ -1237,6 +1539,26 @@ export function ReplyTab({
 
   return (
     <div className="space-y-4">
+      {staleHeadBanner && (
+        <div
+          role="alert"
+          className="w-full max-w-[1040px] rounded-[10px] border border-[#FF9500]/40 bg-[#FFF8EB] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px] text-[#8A4B00]"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{staleHeadBanner}</span>
+          </div>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[6px] bg-white border border-[#FF9500]/35 text-[11.5px] font-medium text-[#8A4B00] hover:bg-[#FFFDF7] cursor-pointer shrink-0"
+            onClick={handleRecheckStaleHead}
+          >
+            <RefreshCw className="w-3 h-3" />
+            刷新 HEAD
+          </button>
+        </div>
+      )}
+
       {isStaleDraft && (
         <div
           role="alert"
@@ -1521,15 +1843,24 @@ export function ReplyTab({
 
               <button
                 type="button"
+                disabled={isStaleDraft || sendPreflightLoading}
+                className="w-full py-2 px-3 rounded-[8px] bg-[#0071E3] hover:bg-[#0062C4] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                onClick={handleOpenSendConfirm}
+              >
+                <Send className="w-4 h-4" />
+                {sendPreflightLoading ? "预检中…" : "预检并发送回信"}
+              </button>
+              <button
+                type="button"
                 disabled={isStaleDraft}
-                className="w-full py-2 px-3 rounded-[8px] bg-[#1D1D1F] hover:bg-[#0071E3] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                className="w-full py-2 px-3 rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 onClick={handleRunDryRun}
               >
                 <ShieldCheck className="w-4 h-4" />
                 Dry-Run 校验与预览
               </button>
               <p className="text-[10.5px] text-[#86868B] text-center">
-                M1 只读演练：不会向外部发送任何邮件
+                发送前强制经过 Gate 3 人工确认与 SHA-256 单次授权
               </p>
             </div>
           </aside>
@@ -1743,15 +2074,30 @@ export function ReplyTab({
               </button>
             </div>
 
-            <button
-              type="button"
-              disabled={isStaleDraft || hasUncertainPrLocations}
-              className="px-4 py-2 rounded-[8px] bg-[#1D1D1F] hover:bg-[#0071E3] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              onClick={handleRunDryRun}
-            >
-              <ShieldCheck className="w-4 h-4" />
-              Dry-Run 校验与预览
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={isStaleDraft || hasUncertainPrLocations}
+                className="px-4 py-2 rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                onClick={handleRunDryRun}
+              >
+                <ShieldCheck className="w-4 h-4" />
+                Dry-Run 校验与预览
+              </button>
+              <button
+                type="button"
+                disabled={
+                  isStaleDraft ||
+                  hasUncertainPrLocations ||
+                  sendPreflightLoading
+                }
+                className="px-4 py-2 rounded-[8px] bg-[#0071E3] hover:bg-[#0062C4] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                onClick={handleOpenSendConfirm}
+              >
+                <Send className="w-4 h-4" />
+                {sendPreflightLoading ? "预检中…" : "预检并提交 Review"}
+              </button>
+            </div>
           </div>
         </section>
       )}
@@ -1826,6 +2172,162 @@ export function ReplyTab({
             {visibleDryRun.preview_text}
           </pre>
         </section>
+      )}
+
+      {isML && lastMailOutcome && (
+        <section
+          aria-label="最近一次发信结果"
+          className={`w-full max-w-[1040px] rounded-[12px] border p-4 space-y-2.5 text-[12px] ${
+            lastMailOutcome.delivery.status === "sent"
+              ? "border-[#34C759]/30 bg-[#F2FBF4]"
+              : "border-[#FF9500]/35 bg-[#FFF8EB]"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
+              {lastMailOutcome.delivery.status === "sent" ? (
+                <CheckCircle2 className="w-4 h-4 text-[#1A7F37]" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-[#9A5B00]" />
+              )}
+              <span>
+                投递状态：{lastMailOutcome.delivery.status}（
+                {lastMailOutcome.delivery.sent_count}/
+                {lastMailOutcome.delivery.total_messages} 已发送 ·{" "}
+                {lastMailOutcome.delivery.transport === "b4_send"
+                  ? "b4 send"
+                  : "git send-email"}
+                ）
+              </span>
+            </div>
+            <span className="font-mono-code text-[11px] text-[#6E6E73]">
+              {lastMailOutcome.delivery.id}
+            </span>
+          </div>
+          {lastMailOutcome.delivery.error_summary && (
+            <p className="text-[#7C1D24]">
+              {lastMailOutcome.delivery.error_summary}
+            </p>
+          )}
+          <ul className="space-y-1 font-mono-code text-[11.5px]">
+            {lastMailOutcome.delivery.messages.map((m) => (
+              <li
+                key={m.id}
+                className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[#1D1D1F]"
+              >
+                <span className="text-[#6E6E73]">{m.label}</span>
+                <span>[{m.status}]</span>
+                <span>{m.subject}</span>
+                {m.message_id && (
+                  <span className="text-[#6E6E73]">({m.message_id})</span>
+                )}
+                {m.error_message && (
+                  <span className="text-[#CF222E]">— {m.error_message}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {!isML && lastGithubOutcome && (
+        <section
+          aria-label="最近一次 GitHub Review 提交结果"
+          className={`w-full max-w-[1040px] rounded-[12px] border p-4 space-y-1.5 text-[12px] ${
+            lastGithubOutcome.submission.status === "submitted"
+              ? "border-[#34C759]/30 bg-[#F2FBF4]"
+              : "border-[#FF9500]/35 bg-[#FFF8EB]"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-[#1D1D1F]">
+              {lastGithubOutcome.submission.status === "submitted" ? (
+                <CheckCircle2 className="w-4 h-4 text-[#1A7F37]" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-[#9A5B00]" />
+              )}
+              <span>
+                GitHub Review 已处理：{lastGithubOutcome.submission.repo_slug} #
+                {lastGithubOutcome.submission.pr_number} ·{" "}
+                {lastGithubOutcome.submission.status}（
+                {lastGithubOutcome.submission.decision}）
+              </span>
+            </div>
+            {lastGithubOutcome.submission.github_html_url &&
+              isSafeHttpUrl(lastGithubOutcome.submission.github_html_url) && (
+                <a
+                  href={lastGithubOutcome.submission.github_html_url}
+                  target="_blank"
+                  rel="noreferrer noopener"
+                  className="inline-flex items-center gap-1 text-[#0071E3] hover:underline"
+                >
+                  <span>打开 GitHub Review</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+          </div>
+          {lastGithubOutcome.submission.error_message && (
+            <p className="text-[#7C1D24]">
+              {lastGithubOutcome.submission.error_message}
+            </p>
+          )}
+        </section>
+      )}
+
+      {authenticated &&
+        (isML ? (
+          <MailDeliveryHistory
+            deliveries={mailDeliveries}
+            isLoading={mailDeliveriesQuery.isLoading}
+            isError={mailDeliveriesQuery.isError}
+            errorMessage={
+              mailDeliveriesQuery.error instanceof Error
+                ? mailDeliveriesQuery.error.message
+                : null
+            }
+            resumingDeliveryId={resumingDeliveryId}
+            defaultExpandedId={lastMailOutcome?.delivery.id ?? null}
+            onRefresh={() => void mailDeliveriesQuery.refetch()}
+            onResumeDelivery={(delivery) =>
+              void handleOpenResumeConfirm(delivery)
+            }
+          />
+        ) : (
+          <GithubReviewHistory
+            submissions={githubSubmissions}
+            isLoading={githubSubmissionsQuery.isLoading}
+            isError={githubSubmissionsQuery.isError}
+            errorMessage={
+              githubSubmissionsQuery.error instanceof Error
+                ? githubSubmissionsQuery.error.message
+                : null
+            }
+            onRefresh={() => void githubSubmissionsQuery.refetch()}
+          />
+        ))}
+
+      {visibleConfirmSession && (
+        <OutboundConfirmModal
+          open={true}
+          title={
+            visibleConfirmSession.mode === "resume"
+              ? "确认继续发送未成功补丁 (Resume)"
+              : isML
+                ? "确认发送 Mailing List 回信"
+                : "确认提交 GitHub PR Review"
+          }
+          payload={visibleConfirmSession.payload}
+          options={visibleConfirmSession.options}
+          preflight={visibleConfirmSession.preflight}
+          previewText={visibleConfirmSession.previewText}
+          initialTransport={visibleConfirmSession.transport}
+          allowTransportChoice={false}
+          isResume={visibleConfirmSession.mode === "resume"}
+          resumeDeliveryId={visibleConfirmSession.resumeDeliveryId ?? null}
+          onClose={() => setConfirmSession(null)}
+          onExecute={handleExecuteConfirmedOutbound}
+          onRecheckStaleHead={!isML ? handleRecheckStaleHead : undefined}
+        />
       )}
     </div>
   );

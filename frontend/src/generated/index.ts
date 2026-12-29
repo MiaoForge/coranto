@@ -135,6 +135,8 @@ export type { RangeDiffEntryStatus } from "./RangeDiffEntryStatus";
 export type { RangeDiffResponse } from "./RangeDiffResponse";
 export type { ReplyDraftDto } from "./ReplyDraftDto";
 export type { RepositoryDto } from "./RepositoryDto";
+export type { ResumeOutboundMailPreflightRequest } from "./ResumeOutboundMailPreflightRequest";
+export type { ResumeOutboundMailPreflightResponse } from "./ResumeOutboundMailPreflightResponse";
 export type { ResumeOutboundMailRequest } from "./ResumeOutboundMailRequest";
 export type { SandboxBackendKind } from "./SandboxBackendKind";
 export type { SandboxDiagnosticsDto } from "./SandboxDiagnosticsDto";

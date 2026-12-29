@@ -4,6 +4,7 @@ use axum::Json;
 use coranto_approval::ApprovalError;
 use coranto_core::{
     GithubReviewSubmissionDto, SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse,
+    WsServerEvent,
 };
 use coranto_outbound_github::{record_to_dto, GithubOutboundError, SubmitGithubReviewParams};
 
@@ -141,6 +142,13 @@ pub async fn submit_github_pr_review_handler(
         )
         .await
         .map_err(map_github_outbound_error)?;
+
+    state.events.publish(WsServerEvent::GithubReviewSubmitted {
+        item_id: response.submission.item_id.clone(),
+        submission_id: response.submission.id.clone(),
+        status: response.submission.status,
+        updated_at: response.submission.updated_at,
+    });
 
     Ok((StatusCode::CREATED, Json(response)))
 }

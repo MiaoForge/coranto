@@ -533,4 +533,65 @@ describe("WebSocket helpers", () => {
       expect(dryRun.payload.target_revision).toBe("v2");
     }
   });
+
+  it("calls outbound history endpoints and invalidates queries on outbound WS events", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse([]))
+      .mockResolvedValueOnce(jsonResponse([]));
+
+    const client = new CorantoApiClient();
+    await client.listItemOutboundMailDeliveries("ml-1");
+    await client.listItemGithubReviewSubmissions("pr-1");
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      1,
+      "/api/v1/items/ml-1/outbound/mail/deliveries",
+      expect.objectContaining({ method: "GET", credentials: "same-origin" }),
+    );
+    expect(fetchSpy).toHaveBeenNthCalledWith(
+      2,
+      "/api/v1/items/pr-1/outbound/github/submissions",
+      expect.objectContaining({ method: "GET", credentials: "same-origin" }),
+    );
+
+    const queryClient = new QueryClient();
+    const invSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const mailEv = parseWsServerEvent(
+      JSON.stringify({
+        type: "outbound_mail_updated",
+        payload: {
+          item_id: "ml-1",
+          delivery_id: "dlv-1",
+          status: "partial_failure",
+          updated_at: 123,
+        },
+      }),
+    );
+    expect(mailEv?.type).toBe("outbound_mail_updated");
+    if (mailEv) {
+      invalidateQueriesForWsEvent(queryClient, mailEv);
+    }
+    expect(invSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.outboundMailDeliveries("ml-1"),
+    });
+
+    const ghEv = parseWsServerEvent(
+      JSON.stringify({
+        type: "github_review_submitted",
+        payload: {
+          item_id: "pr-1",
+          submission_id: "ghsub-1",
+          status: "submitted",
+          updated_at: 124,
+        },
+      }),
+    );
+    expect(ghEv?.type).toBe("github_review_submitted");
+    if (ghEv) {
+      invalidateQueriesForWsEvent(queryClient, ghEv);
+    }
+    expect(invSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.outboundGithubSubmissions("pr-1"),
+    });
+  });
 });

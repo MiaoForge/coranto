@@ -91,6 +91,7 @@ pub use outbound::{
     OutboundMailDeliveryDto, OutboundMailDeliveryStatus, OutboundMailMessageRecordDto,
     OutboundMailMessageStatus, OutboundMailTransport, OutboundPayloadDto, PreSendCheckRequest,
     PreSendCheckResponse, PreSendIssueDto, PreSendIssueSeverity, PreSendValidationOptionsDto,
+    ResumeOutboundMailPreflightRequest, ResumeOutboundMailPreflightResponse,
     ResumeOutboundMailRequest, SendOutboundMailRequest, SendOutboundMailResponse,
     SubmitGithubPrReviewRequest, SubmitGithubPrReviewResponse, COMMIT_SHA_HEX_LEN,
 };
