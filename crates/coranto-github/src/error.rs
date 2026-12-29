@@ -48,7 +48,7 @@ pub enum GithubError {
     Timeout(String),
     #[error("GitHub CLI operation cancelled: {0}")]
     Cancelled(String),
-    #[error("GitHub CLI `{program}` failed (exit_code={exit_code:?}): {stderr}")]
+    #[error("GitHub CLI `{program}` failed (exit_code={}): {stderr}", .exit_code.map_or_else(|| "unknown".to_owned(), |n| n.to_string()))]
     CliFailed {
         program: String,
         exit_code: Option<i32>,

@@ -234,6 +234,7 @@ async fn inbox_interleaves_protocols_filters_searches_and_aggregates_author_chec
         &mut_auth,
         Some(
             &serde_json::to_string(&CreateRepositoryRequest {
+                managed: None,
                 slug: "linux-riscv".to_owned(),
                 display_name: "Linux RISC-V".to_owned(),
                 protocol: ProtocolKind::MailingList,
@@ -254,6 +255,7 @@ async fn inbox_interleaves_protocols_filters_searches_and_aggregates_author_chec
         &mut_auth,
         Some(
             &serde_json::to_string(&CreateRepositoryRequest {
+                managed: None,
                 slug: "llvm/llvm-project".to_owned(),
                 display_name: "LLVM".to_owned(),
                 protocol: ProtocolKind::GithubPr,
@@ -770,6 +772,7 @@ JSON
             &mut_auth,
             Some(
                 &serde_json::to_string(&CreateRepositoryRequest {
+                    managed: None,
                     slug: "linux-riscv".to_owned(),
                     display_name: "Linux RISC-V".to_owned(),
                     protocol: ProtocolKind::MailingList,
@@ -796,6 +799,7 @@ JSON
         &mut_auth,
         Some(
             &serde_json::to_string(&CreateRepositoryRequest {
+                managed: None,
                 slug: "linux-riscv".to_owned(),
                 display_name: "Dup".to_owned(),
                 protocol: ProtocolKind::MailingList,
@@ -816,6 +820,7 @@ JSON
         &mut_auth,
         Some(
             &serde_json::to_string(&CreateRepositoryRequest {
+                managed: None,
                 slug: "example/coranto".to_owned(),
                 display_name: "Coranto".to_owned(),
                 protocol: ProtocolKind::GithubPr,
@@ -837,6 +842,7 @@ JSON
             &mut_auth,
             Some(
                 &serde_json::to_string(&CreateRepositoryRequest {
+                    managed: None,
                     slug: "example/coranto".to_owned(),
                     display_name: "Coranto".to_owned(),
                     protocol: ProtocolKind::GithubPr,
@@ -1084,6 +1090,7 @@ async fn triage_mutations_persist_across_restart_broadcast_ws_and_export_cleanly
             &mut_auth,
             Some(
                 &serde_json::to_string(&CreateRepositoryRequest {
+                    managed: None,
                     slug: "qemu/qemu".to_owned(),
                     display_name: "QEMU".to_owned(),
                     protocol: ProtocolKind::MailingList,
@@ -1484,6 +1491,7 @@ async fn delete_repo_protects_local_user_state_and_allows_empty_repo() {
             &mut_auth,
             Some(
                 &serde_json::to_string(&CreateRepositoryRequest {
+                    managed: None,
                     slug: "linux/kernel".to_owned(),
                     display_name: "Kernel".to_owned(),
                     protocol: ProtocolKind::MailingList,
@@ -1576,6 +1584,7 @@ async fn delete_repo_protects_local_user_state_and_allows_empty_repo() {
             &mut_auth,
             Some(
                 &serde_json::to_string(&CreateRepositoryRequest {
+                    managed: None,
                     slug: "example/empty".to_owned(),
                     display_name: "Empty".to_owned(),
                     protocol: ProtocolKind::GithubPr,
@@ -1691,6 +1700,7 @@ async fn snoozed_expiration_boundary_is_consistent_across_inbox_and_tiles() {
 
     let (active, active_total) = db
         .query_inbox(&coranto_db::InboxQueryParams {
+            filters: Default::default(),
             view: coranto_core::InboxView::All,
             repo_id: None,
             triage: coranto_core::InboxTriageFilter::Active,
@@ -1703,6 +1713,7 @@ async fn snoozed_expiration_boundary_is_consistent_across_inbox_and_tiles() {
         .expect("active");
     let (snoozed, snoozed_total) = db
         .query_inbox(&coranto_db::InboxQueryParams {
+            filters: Default::default(),
             view: coranto_core::InboxView::All,
             repo_id: None,
             triage: coranto_core::InboxTriageFilter::Snoozed,
@@ -1747,6 +1758,7 @@ async fn repo_and_subscription_use_stable_ids_and_pure_insert_update() {
             &mut_auth,
             Some(
                 &serde_json::to_string(&CreateRepositoryRequest {
+                    managed: None,
                     slug: "linux-riscv".to_owned(),
                     display_name: "Linux".to_owned(),
                     protocol: ProtocolKind::MailingList,
@@ -3279,6 +3291,7 @@ async fn github_pr_query_allows_negation_filters_and_rejects_control_chars() {
     ];
 
     let repo_body = serde_json::to_string(&CreateRepositoryRequest {
+        managed: None,
         slug: "example/neg".to_owned(),
         display_name: "Neg".to_owned(),
         protocol: ProtocolKind::GithubPr,
@@ -3411,6 +3424,12 @@ async fn background_sync_survives_client_disconnect_and_supports_async_202() {
     std::fs::write(&gate_flag, "1").expect("gate flag");
     let mock_gh = dir.path().join("mock-gh-bg");
     let script = r#"#!/bin/sh
+case "$*" in
+  *CorantoSearch*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}}}'; exit 0 ;;
+  *CorantoOpenPrs*)
+    echo '{"data":{"viewer":{"login":"me"},"repository":{"pullRequests":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}'
+    exit 0 ;;
+esac
 if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
   echo '[]'
   exit 0
@@ -3449,6 +3468,7 @@ JSON
     let mut ws = open_ws(addr, &origin, &cookie).await;
 
     let repo_body = serde_json::to_string(&CreateRepositoryRequest {
+        managed: None,
         slug: "example/bg".to_owned(),
         display_name: "BG".to_owned(),
         protocol: ProtocolKind::GithubPr,
@@ -3498,7 +3518,7 @@ JSON
     // Release mock gh; background task must finish and emit SyncCompleted(Succeeded).
     drop(gate_tx);
     let mut completed = false;
-    for _ in 0..8 {
+    for _ in 0..16 {
         if let WsServerEvent::SyncCompleted {
             repo_id,
             status,
@@ -3518,6 +3538,7 @@ JSON
     let (rows, total) = handle
         .db()
         .query_inbox(&coranto_db::InboxQueryParams {
+            filters: Default::default(),
             view: coranto_core::InboxView::All,
             repo_id: Some(repo.id.clone()),
             triage: coranto_core::InboxTriageFilter::All,
@@ -3530,6 +3551,42 @@ JSON
         .expect("query");
     assert_eq!(total, 1);
     assert_eq!(rows[0].title, "Detached PR");
+
+    // Block the mock before its first response and stop via the real HTTP route.
+    let _hold = tokio::net::unix::pipe::OpenOptions::new()
+        .open_sender(&gate_fifo)
+        .unwrap();
+    std::fs::write(&gate_flag, "1").unwrap();
+    let blocked = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/subscriptions/{}/sync?async=true", sub.id),
+        &mut_auth,
+        None,
+    )
+    .await;
+    assert_eq!(blocked.status, 202);
+    let mut line = String::new();
+    tokio::io::AsyncBufReadExt::read_line(&mut ready_rx, &mut line)
+        .await
+        .unwrap();
+    let stop_url = format!("/api/v1/repos/{}/sync/stop", repo.id);
+    let denied = send_http(addr, "POST", &stop_url, &[], None).await;
+    assert!(matches!(denied.status, 401 | 403));
+    let stopped = send_http(addr, "POST", &stop_url, &mut_auth, None).await;
+    assert_eq!(stopped.status, 200);
+    loop {
+        if let WsServerEvent::SyncCompleted { status, .. } = next_ws_event(&mut ws).await {
+            assert_eq!(status, SyncStatus::Cancelled);
+            break;
+        }
+    }
+    assert!(handle
+        .db()
+        .get_inbox_item_summary(&rows[0].id)
+        .await
+        .unwrap()
+        .is_some());
 
     // 2. Also verify HTTP `?async=true` returns 202 Accepted immediately with status=running.
     let async_resp = send_http(

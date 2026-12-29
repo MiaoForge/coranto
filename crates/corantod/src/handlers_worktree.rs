@@ -475,6 +475,29 @@ pub(crate) async fn prepare_worktree(
                         "GitHub PR item has no head_sha or latest_revision",
                     )
                 })?;
+            if let Some(store) = crate::managed_git::ManagedGit::for_repo(
+                &repo,
+                &state.cli_runner,
+                &state.git_bin,
+                state.cli_timeout,
+                cancel.child_token(),
+            )
+            .map_err(|e| HttpError::bad_request("invalid_managed_repo", e.to_string()))?
+            {
+                let pr = pr_record
+                    .as_ref()
+                    .filter(|pr| pr.head_sha == commit_ref)
+                    .ok_or_else(|| HttpError::conflict("stale_pr", "PR 已更新，请同步后重试"))?;
+                store
+                    .prepare_pr(pr.pr_number, &commit_ref)
+                    .await
+                    .map_err(|e| match e {
+                        crate::managed_git::ManagedError::Stale => {
+                            HttpError::conflict("stale_pr", e.to_string())
+                        }
+                        _ => HttpError::service_unavailable("managed_pr_fetch", e.to_string()),
+                    })?;
+            }
             state
                 .worktrees
                 .prepare_github_pr_with_guard(

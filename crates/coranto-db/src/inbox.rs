@@ -11,9 +11,27 @@ use crate::models::{
 };
 use crate::search::sanitize_fts_query;
 
+#[derive(Debug, Clone, Default)]
+pub struct InboxFilters {
+    pub path: Option<String>,
+    pub labels: Vec<String>,
+    pub authors: Vec<String>,
+    pub repos: Vec<String>,
+    pub checks: Vec<String>,
+    pub draft: Option<bool>,
+    pub conflict: Option<bool>,
+    pub review: Option<String>,
+    pub sort: Option<String>,
+    pub author: Option<String>,
+    pub path_item_ids_json: Option<String>,
+    pub open_only: bool,
+    pub pr_number: Option<u64>,
+}
+
 /// Filter and pagination parameters for unified inbox queries.
 #[derive(Debug, Clone)]
 pub struct InboxQueryParams {
+    pub filters: InboxFilters,
     pub view: InboxView,
     pub repo_id: Option<String>,
     pub triage: InboxTriageFilter,
@@ -26,6 +44,7 @@ pub struct InboxQueryParams {
 /// Denormalized unified inbox row returned from SQLite.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboxItemRow {
+    pub detail_pending: Option<bool>,
     pub id: String,
     pub repo_id: String,
     pub repo_slug: String,
@@ -689,7 +708,7 @@ pub async fn query_inbox(
         count_qb.push_bind(fts.clone());
         count_qb.push(" GROUP BY item_id) ");
     }
-    count_qb.push("SELECT COUNT(*) FROM items i INNER JOIN repositories r ON r.id = i.repo_id ");
+    count_qb.push("SELECT COUNT(*) FROM items i INNER JOIN repositories r ON r.id = i.repo_id LEFT JOIN pr_records pr ON pr.item_id=i.id LEFT JOIN pr_list_cache lc ON lc.item_id=i.id ");
     if fts_query.is_some() {
         count_qb.push("INNER JOIN fts_raw f ON f.item_id = i.id ");
     }
@@ -725,7 +744,7 @@ pub async fn query_inbox(
            i.id, i.repo_id, r.slug AS repo_slug, r.display_name AS repo_display_name, \
            i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email, \
            i.latest_revision, i.status, i.triage_state, i.snooze_until, \
-           pr.ci_summary, \
+           lc.detail_pending, lc.checks_state AS list_checks, pr.ci_summary, \
            pr.pr_number AS pr_number, \
            pr.is_draft AS pr_is_draft, \
            COALESCE(pr.mergeable, pr.mergeable_state) AS pr_mergeable, \
@@ -741,7 +760,7 @@ pub async fn query_inbox(
            COALESCE(chk.checks_running, 0) AS pr_checks_running, \
            CASE \
              WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id) \
-             ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) \
+             WHEN lc.detail_pending=1 THEN lc.comment_count ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) \
            END AS message_or_comment_count, ",
     );
     if fts_query.is_some() {
@@ -753,7 +772,7 @@ pub async fn query_inbox(
         "i.created_at, i.updated_at \
          FROM items i \
          INNER JOIN repositories r ON r.id = i.repo_id \
-         LEFT JOIN pr_records pr ON pr.item_id = i.id \
+         LEFT JOIN pr_records pr ON pr.item_id = i.id LEFT JOIN pr_list_cache lc ON lc.item_id=i.id \
          LEFT JOIN ( \
            SELECT \
              item_id, \
@@ -769,11 +788,19 @@ pub async fn query_inbox(
         qb.push("INNER JOIN fts_ranked f ON f.item_id = i.id AND f.rn = 1 ");
     }
     push_inbox_where(&mut qb, params);
-    if fts_query.is_some() {
-        qb.push(" ORDER BY f.score ASC, i.updated_at DESC, i.id ASC LIMIT ");
-    } else {
-        qb.push(" ORDER BY i.updated_at DESC, i.id ASC LIMIT ");
-    }
+    qb.push(match params.filters.sort.as_deref() {
+        Some("oldest") => " ORDER BY i.created_at ASC, i.id LIMIT ",
+        Some("smallest") => {
+            " ORDER BY (pr.additions+pr.deletions) ASC NULLS LAST,i.updated_at DESC,i.id LIMIT "
+        }
+        Some("created") => " ORDER BY i.created_at DESC, i.updated_at DESC, i.id LIMIT ",
+        Some("diff_size") => {
+            " ORDER BY coalesce(pr.additions+pr.deletions,0) DESC,i.updated_at DESC,i.id LIMIT "
+        }
+        Some("title") => " ORDER BY i.title COLLATE NOCASE, i.updated_at DESC,i.id LIMIT ",
+        _ if fts_query.is_some() => " ORDER BY f.score ASC, i.updated_at DESC, i.id ASC LIMIT ",
+        _ => " ORDER BY i.updated_at DESC, i.id ASC LIMIT ",
+    });
     qb.push_bind(limit);
     qb.push(" OFFSET ");
     qb.push_bind(offset);
@@ -797,7 +824,7 @@ pub async fn get_inbox_item_summary_tx(
           i.id, i.repo_id, r.slug AS repo_slug, r.display_name AS repo_display_name,
           i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email,
           i.latest_revision, i.status, i.triage_state, i.snooze_until,
-          pr.ci_summary,
+          lc.detail_pending, lc.checks_state AS list_checks, pr.ci_summary,
           pr.pr_number AS pr_number,
           pr.is_draft AS pr_is_draft,
           COALESCE(pr.mergeable, pr.mergeable_state) AS pr_mergeable,
@@ -813,14 +840,14 @@ pub async fn get_inbox_item_summary_tx(
           COALESCE(chk.checks_running, 0) AS pr_checks_running,
           CASE
             WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id)
-            ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
+            WHEN lc.detail_pending=1 THEN lc.comment_count ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
           END AS message_or_comment_count,
           NULL AS search_snippet,
           NULL AS search_score,
           i.created_at, i.updated_at
         FROM items i
         INNER JOIN repositories r ON r.id = i.repo_id
-        LEFT JOIN pr_records pr ON pr.item_id = i.id
+        LEFT JOIN pr_records pr ON pr.item_id = i.id LEFT JOIN pr_list_cache lc ON lc.item_id=i.id
         LEFT JOIN (
           SELECT
             item_id,
@@ -940,6 +967,12 @@ fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams
 
     match params.view {
         InboxView::All => {}
+        InboxView::Involved => {
+            sep(qb);
+            // Membership can overlap. EXISTS preserves one row and the requested
+            // ordering across all three personal scopes, including in COUNT.
+            qb.push("(EXISTS(SELECT 1 FROM pr_personal p WHERE p.repo_id=i.repo_id AND p.pr_number=pr.pr_number) OR (i.role IN ('authored','to_review') AND (i.protocol='mailing_list' OR i.synced_role IS NULL OR i.role<>i.synced_role OR lc.item_id IS NULL)))");
+        }
         InboxView::ToReview => {
             sep(qb);
             qb.push("i.role = 'to_review'");
@@ -954,6 +987,67 @@ fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams
         sep(qb);
         qb.push("i.repo_id = ");
         qb.push_bind(repo_id.clone());
+    }
+
+    if params.filters.open_only {
+        sep(qb);
+        qb.push("i.protocol = 'github_pr' AND i.status IN ('open','draft')");
+    }
+    if let Some(number) = params.filters.pr_number {
+        sep(qb);
+        qb.push("i.protocol = 'github_pr' AND i.external_id = ")
+            .push_bind(format!("pr:{number}"));
+    }
+    let f = &params.filters;
+    for author in f.author.iter().chain(&f.authors) {
+        sep(qb);
+        qb.push("instr(lower(i.author_name || ' ' || coalesce(i.author_email,'') || ' ' || coalesce(pr.author_login,'')), lower(")
+            .push_bind(author.clone()).push(")) > 0");
+    }
+    for repo in &f.repos {
+        sep(qb);
+        qb.push("instr(lower(r.slug || ' ' || r.display_name), lower(")
+            .push_bind(repo.clone())
+            .push("))>0");
+    }
+    if let Some(path) = &f.path {
+        sep(qb);
+        qb.push("(EXISTS (SELECT 1 FROM json_each(lc.paths_json) WHERE instr(lower(value),lower(")
+            .push_bind(path.clone())
+            .push("))>0) OR i.id IN (SELECT value FROM json_each(")
+            .push_bind(f.path_item_ids_json.clone())
+            .push(")))");
+    }
+    for label in &f.labels {
+        sep(qb);
+        qb.push("EXISTS (SELECT 1 FROM json_each(pr.labels_json) WHERE instr(lower(value),lower(")
+            .push_bind(label.clone())
+            .push("))>0)");
+    }
+    if let Some(draft) = f.draft {
+        sep(qb);
+        qb.push("pr.is_draft=").push_bind(draft);
+    }
+    if let Some(conflict) = f.conflict {
+        sep(qb);
+        qb.push("pr.item_id IS NOT NULL AND (upper(coalesce(pr.mergeable,pr.mergeable_state,''))='CONFLICTING')=").push_bind(conflict);
+    }
+    if let Some(review) = &f.review {
+        sep(qb);
+        qb.push("pr.item_id IS NOT NULL AND CASE WHEN pr.review_decision IN ('APPROVED','CHANGES_REQUESTED','REVIEW_REQUIRED') THEN lower(pr.review_decision) WHEN pr.approval_count>0 THEN 'approved' WHEN pr.review_requested_for_me OR i.role='to_review' THEN 'review_required' END=").push_bind(review.clone());
+    }
+    if !f.checks.is_empty() {
+        sep(qb);
+        qb.push("pr.item_id IS NOT NULL AND CASE WHEN lc.detail_pending=1 THEN lc.checks_state
+            WHEN EXISTS (SELECT 1 FROM pr_checks x WHERE x.item_id=i.id AND lower(x.conclusion) IN ('failure','error','timed_out','action_required','startup_failure') AND lower(x.status)='completed') THEN 'failing'
+            WHEN EXISTS (SELECT 1 FROM pr_checks x WHERE x.item_id=i.id AND lower(x.status)!='completed') THEN 'running'
+            WHEN EXISTS (SELECT 1 FROM pr_checks x WHERE x.item_id=i.id AND lower(x.conclusion) IN ('success','neutral','skipped')) THEN 'passing'
+            ELSE 'none' END IN (");
+        let mut vals = qb.separated(",");
+        for value in &f.checks {
+            vals.push_bind(value.clone());
+        }
+        qb.push(")");
     }
 
     match params.triage {
@@ -1062,6 +1156,8 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
     let status: String = row.try_get("status")?;
     let pr_number_opt: Option<i64> = row.try_get("pr_number")?;
     let is_pr = protocol == ProtocolKind::GithubPr && pr_number_opt.is_some();
+    let detail_pending: Option<bool> = row.try_get("detail_pending")?;
+    let pending = detail_pending == Some(true);
 
     let (
         pr_number,
@@ -1103,7 +1199,14 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
         let passed = non_neg_u64(row.try_get("pr_checks_passed")?);
         let failed = non_neg_u64(row.try_get("pr_checks_failed")?);
         let running = non_neg_u64(row.try_get("pr_checks_running")?);
-        let state = if total == 0 {
+        let state = if pending {
+            match row.try_get::<String, _>("list_checks")?.as_str() {
+                "passing" => PrChecksState::Passing,
+                "failing" => PrChecksState::Failing,
+                "running" => PrChecksState::Running,
+                _ => PrChecksState::None,
+            }
+        } else if total == 0 {
             PrChecksState::None
         } else if failed > 0 {
             PrChecksState::Failing
@@ -1130,8 +1233,8 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
             additions,
             deletions,
             Some(state),
-            Some(passed),
-            Some(total),
+            (!pending).then_some(passed),
+            (!pending).then_some(total),
             approvals,
             Some(requested_i64 != 0),
         )
@@ -1142,6 +1245,7 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
     };
 
     Ok(InboxItemRow {
+        detail_pending,
         id: row.try_get("id")?,
         repo_id: row.try_get("repo_id")?,
         repo_slug: row.try_get("repo_slug")?,

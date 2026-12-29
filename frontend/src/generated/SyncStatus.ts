@@ -3,4 +3,4 @@
 /**
  * Execution state for repository/subscription read-only sync.
  */
-export type SyncStatus = "idle" | "running" | "succeeded" | "failed";
+export type SyncStatus = "idle" | "running" | "succeeded" | "cancelled" | "failed";

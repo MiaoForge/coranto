@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use coranto_cli::{CliRunner, CliSpec, DEFAULT_KILL_GRACE};
+use coranto_core::inbox::{PrLabelDto, PrPageRequest};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +18,164 @@ const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_PAGES: usize = 20;
 /// Maximum allowed byte length for a GitHub PR `--search=<query>` argument.
 pub const MAX_PR_SEARCH_QUERY_LEN: usize = 1024;
+
+const OPEN_PRS_QUERY: &str = r#"query CorantoOpenPrs($owner: String!, $name: String!, $cursor: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 20, after: $cursor, states: [OPEN], orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount pageInfo { hasNextPage endCursor }
+      nodes { ...Listing }
+    }
+  }
+}"#;
+
+const SEARCH_PRS_QUERY: &str = r#"query CorantoSearch($search:String!, $cursor:String) {
+  viewer { login }
+  search(type: ISSUE, query: $search, first: 20, after: $cursor) {
+    totalCount: issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ...Listing }
+  }
+}"#;
+
+const LOOKUP_PR_QUERY: &str = r#"query CorantoLookup($owner:String!, $name:String!, $number:Int!) {
+  viewer { login }
+  repository(owner:$owner, name:$name) { pullRequest(number:$number) { ...Listing } }
+}"#;
+
+const LISTING_FRAGMENT: &str = r#"fragment Listing on PullRequest {
+  number title state isDraft updatedAt createdAt author { login ... on User { name } }
+  headRefOid baseRefOid baseRefName headRefName mergeable reviewDecision additions deletions
+  labels(first: 100) { nodes { name } }
+  reviewRequests(first: 100) { nodes { requestedReviewer { ... on User { login } } } }
+  comments { totalCount }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+  files(first: 100) { nodes { path } pageInfo { hasNextPage endCursor } }
+}"#;
+
+const LABELS_QUERY: &str = r#"query CorantoLabels($owner: String!, $name: String!, $term: String!) {
+  repository(owner: $owner, name: $name) {
+    labels(first: 100, query: $term, orderBy: {field: NAME, direction: ASC}) { nodes { name color } }
+  }
+}"#;
+
+fn search_expression(
+    repo: &GithubRepoSlug,
+    req: &PrPageRequest,
+) -> Result<Option<String>, GithubError> {
+    let bad = || GithubError::InvalidInput("invalid PR filter".into());
+    let mut terms = Vec::new();
+    if req.labels.len() > 10
+        || req
+            .cursor
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.len() > 2048 || s.chars().any(char::is_control))
+    {
+        return Err(bad());
+    }
+    for label in &req.labels {
+        if label.len() > 256 || label.trim().is_empty() || label.chars().any(char::is_control) {
+            return Err(bad());
+        }
+        terms.push(format!("label:{}", serde_json::to_string(label)?));
+    }
+    if let Some(text) = &req.text {
+        if text.chars().any(char::is_control) {
+            return Err(bad());
+        }
+        terms.push(format!("{} in:title", serde_json::to_string(text)?));
+    }
+    if let Some(author) = &req.author {
+        if author.is_empty()
+            || !author
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(bad());
+        }
+        terms.push(format!("author:{author}"));
+    }
+    if let Some(draft) = req.draft {
+        terms.push(format!("draft:{draft}"));
+    }
+    if let Some(review) = &req.review {
+        terms.push(
+            match review.as_str() {
+                "review_required" => "review:required",
+                "approved" => "review:approved",
+                "changes_requested" => "review:changes_requested",
+                _ => return Err(bad()),
+            }
+            .into(),
+        );
+    }
+    if let Some(checks) = &req.checks {
+        terms.push(
+            match checks.as_str() {
+                "passing" => "status:success",
+                "failing" => "status:failure",
+                "running" => "status:pending",
+                _ => return Err(bad()),
+            }
+            .into(),
+        );
+    }
+    let order = match req.sort.as_deref() {
+        None | Some("updated") => "updated-desc",
+        Some("created") => "created-desc",
+        Some("oldest") => "created-asc",
+        _ => return Err(bad()),
+    };
+    if terms.is_empty() || (terms.len() == 1 && req.labels.len() == 1) {
+        return Ok(None);
+    }
+    let q = format!(
+        "repo:{} is:pr is:open {} sort:{order}",
+        repo.full_name(),
+        terms.join(" ")
+    );
+    if q.len() > MAX_PR_SEARCH_QUERY_LEN {
+        return Err(bad());
+    }
+    Ok(Some(q))
+}
+
+const FILE_NAMES_QUERY: &str = r#"query CorantoFileNames($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid baseRefOid
+      files(first: 100, after: $cursor) { nodes { path } pageInfo { hasNextPage endCursor } }
+    }
+  }
+}"#;
+
+pub struct OpenPrPage {
+    pub limited: bool,
+    pub viewer: String,
+    pub entries: Vec<PrListing>,
+    pub total: usize,
+    pub next: Option<String>,
+}
+
+pub struct PrListing {
+    pub created_iso: String,
+    pub summary: PullRequestSummary,
+    pub author_name: Option<String>,
+    pub reviewers: Vec<String>,
+    pub labels: Vec<String>,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub created_at: i64,
+    pub mergeable: Option<String>,
+    pub review_decision: Option<String>,
+    pub additions: i64,
+    pub deletions: i64,
+    pub paths: Vec<String>,
+    pub checks: &'static str,
+    pub comments: i64,
+}
 
 const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -343,6 +502,263 @@ pub struct GhClient {
 impl GhClient {
     pub fn new(runner: CliRunner, config: GhConfig) -> Self {
         Self { runner, config }
+    }
+
+    pub async fn labels(
+        &self,
+        repo: &GithubRepoSlug,
+        term: &str,
+        cancel: CancellationToken,
+    ) -> Result<Vec<PrLabelDto>, GithubError> {
+        if term.len() > 256 || term.chars().any(char::is_control) {
+            return Err(GithubError::InvalidInput("invalid label query".into()));
+        }
+        let data = self
+            .run_graphql_query(
+                LABELS_QUERY,
+                &[
+                    GqlVar::Str("owner", repo.owner()),
+                    GqlVar::Str("name", repo.repo()),
+                    GqlVar::Str("term", term),
+                ],
+                cancel,
+            )
+            .await?;
+        Ok(serde_json::from_value(
+            data["repository"]["labels"]["nodes"].clone(),
+        )?)
+    }
+
+    pub async fn personal_pr_page(
+        &self,
+        repo: &GithubRepoSlug,
+        scope: &str,
+        before: Option<&str>,
+        cursor: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<OpenPrPage, GithubError> {
+        let filter = match scope {
+            "authored" => "author:@me",
+            "requested" => "review-requested:@me",
+            "involved" => "involves:@me",
+            _ => return Err(GithubError::InvalidInput("invalid personal scope".into())),
+        };
+        let date = before
+            .map(|d| format!(" created:<={d}"))
+            .unwrap_or_default();
+        let query = format!(
+            "repo:{} is:pr is:open {filter}{date} sort:created-desc",
+            repo.full_name()
+        );
+        self.fetch_page(
+            repo,
+            &PrPageRequest {
+                cursor,
+                ..Default::default()
+            },
+            Some(query),
+            cancel,
+        )
+        .await
+    }
+
+    /// Use the repository connection without search's 1,000-result ceiling when possible.
+    pub async fn open_pr_page(
+        &self,
+        repo: &GithubRepoSlug,
+        req: &PrPageRequest,
+        cancel: CancellationToken,
+    ) -> Result<OpenPrPage, GithubError> {
+        self.fetch_page(repo, req, search_expression(repo, req)?, cancel)
+            .await
+    }
+
+    async fn fetch_page(
+        &self,
+        repo: &GithubRepoSlug,
+        req: &PrPageRequest,
+        expression: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<OpenPrPage, GithubError> {
+        let mut vars = vec![
+            GqlVar::Str("owner", repo.owner()),
+            GqlVar::Str("name", repo.repo()),
+        ];
+        let mut query = if let Some(number) = req.number {
+            vars.push(GqlVar::Int("number", number.into()));
+            LOOKUP_PR_QUERY.to_owned()
+        } else if let Some(q) = &expression {
+            vars = vec![GqlVar::Str("search", q)];
+            SEARCH_PRS_QUERY.to_owned()
+        } else {
+            match req.sort.as_deref() {
+                Some("oldest") => OPEN_PRS_QUERY
+                    .replace("UPDATED_AT, direction: DESC", "CREATED_AT, direction: ASC"),
+                Some("created") => OPEN_PRS_QUERY.replace("UPDATED_AT", "CREATED_AT"),
+                _ => OPEN_PRS_QUERY.to_owned(),
+            }
+        };
+        // A single label can use the repository connection even for large
+        // projects. Only compound searches require GitHub's search index.
+        if req.number.is_none() && expression.is_none() {
+            if let [label] = req.labels.as_slice() {
+                vars.push(GqlVar::Str("label", label));
+                query = query
+                    .replace("$cursor: String)", "$cursor: String, $label: String!)")
+                    .replace("states: [OPEN]", "states: [OPEN], labels: [$label]");
+            }
+        }
+        if let Some(cursor) = &req.cursor {
+            if req.number.is_some() {
+                return Err(GithubError::InvalidInput("unexpected cursor".into()));
+            }
+            vars.push(GqlVar::Str("cursor", cursor));
+        }
+        let statement = format!("{query}\n{LISTING_FRAGMENT}");
+        let data = match self
+            .run_graphql_query(&statement, &vars, cancel.clone())
+            .await
+        {
+            // Large diffs can exceed the gateway's time budget. Retry once,
+            // preserving the same remote filters and cursor.
+            Err(GithubError::CliFailed { stderr, .. })
+                if req.number.is_none()
+                    && ["HTTP 502", "HTTP 503", "HTTP 504"]
+                        .iter()
+                        .any(|v| stderr.contains(v)) =>
+            {
+                self.run_graphql_query(
+                    &statement.replace("first: 20,", "first: 5,"),
+                    &vars,
+                    cancel.clone(),
+                )
+                .await?
+            }
+            result => result?,
+        };
+        let connection = if req.number.is_some() {
+            let node = &data["repository"]["pullRequest"];
+            let nodes: Vec<_> = node
+                .as_object()
+                .filter(|_| node["state"] == "OPEN")
+                .into_iter()
+                .collect();
+            serde_json::json!({"totalCount":nodes.len(),"nodes":nodes,"pageInfo":{"hasNextPage":false}})
+        } else if expression.is_some() {
+            data["search"].clone()
+        } else {
+            data["repository"]["pullRequests"].clone()
+        };
+        if connection.is_null() {
+            return Err(GithubError::NotFound(repo.full_name()));
+        }
+        let viewer = data
+            .pointer("/viewer/login")
+            .and_then(Value::as_str)
+            .ok_or_else(|| GithubError::ParseFailed("missing viewer".into()))?
+            .to_owned();
+        let total = connection["totalCount"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        let page: RawConnection<RawOpenPr> = serde_json::from_value(connection)?;
+        let next = if page.page_info.has_next_page {
+            Some(
+                page.page_info
+                    .end_cursor
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| GithubError::ParseFailed("missing PR cursor".into()))?,
+            )
+        } else {
+            None
+        };
+        let mut entries = Vec::new();
+        for mut node in page.nodes.into_iter().flatten() {
+            let mut paths = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            while let Some(files) = node.files.take() {
+                paths.extend(files.nodes.into_iter().flatten().map(|f| f.path));
+                if !files.page_info.has_next_page {
+                    break;
+                }
+                let cursor = files
+                    .page_info
+                    .end_cursor
+                    .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+                    .ok_or_else(|| GithubError::ParseFailed("invalid file cursor".into()))?;
+                let more = self
+                    .run_graphql_query(
+                        FILE_NAMES_QUERY,
+                        &[
+                            GqlVar::Str("owner", repo.owner()),
+                            GqlVar::Str("name", repo.repo()),
+                            GqlVar::Int("number", node.item.number),
+                            GqlVar::Str("cursor", &cursor),
+                        ],
+                        cancel.clone(),
+                    )
+                    .await?;
+                let pr = &more["repository"]["pullRequest"];
+                if pr["headRefOid"] != node.head_ref_oid || pr["baseRefOid"] != node.base_ref_oid {
+                    return Err(GithubError::ParseFailed(
+                        "PR changed during file pagination".into(),
+                    ));
+                }
+                node.files = Some(serde_json::from_value(pr["files"].clone())?);
+            }
+            let checks = match node
+                .commits
+                .pointer("/nodes/0/commit/statusCheckRollup/state")
+                .and_then(Value::as_str)
+            {
+                Some("SUCCESS") => "passing",
+                Some("FAILURE" | "ERROR") => "failing",
+                Some("PENDING" | "EXPECTED") => "running",
+                _ => "none",
+            };
+            entries.push(PrListing {
+                author_name: node.item.author.as_ref().and_then(|a| a.name.clone()),
+                summary: pr_summary(node.item)?,
+                reviewers: parse_review_requests(node.review_requests),
+                labels: parse_labels(node.labels),
+                base_ref: node.base_ref_name,
+                base_sha: node.base_ref_oid,
+                head_ref: node.head_ref_name,
+                head_sha: node.head_ref_oid,
+                created_at: parse_rfc3339_unix_secs(&node.created_at)?,
+                created_iso: node.created_at,
+                mergeable: node.mergeable,
+                review_decision: node.review_decision,
+                additions: node.additions,
+                deletions: node.deletions,
+                paths,
+                checks,
+                comments: node.comments["totalCount"].as_i64().unwrap_or_default(),
+            });
+        }
+        Ok(OpenPrPage {
+            viewer,
+            total: total.unwrap_or(entries.len()),
+            limited: expression.is_some() && total.is_some_and(|n| n > 1000),
+            entries,
+            next,
+        })
+    }
+
+    /// Reconcile a previously open PR without pulling its discussion or patch.
+    pub async fn pr_state(
+        &self,
+        repo: &GithubRepoSlug,
+        number: u64,
+        cancel: CancellationToken,
+    ) -> Result<String, GithubError> {
+        let data = self.run_graphql_query(
+            "query CorantoPrState($owner: String!, $name: String!, $number: Int!) { repository(owner:$owner,name:$name) { pullRequest(number:$number) { state } } }",
+            &[GqlVar::Str("owner",repo.owner()),GqlVar::Str("name",repo.repo()),GqlVar::Int("number",number)], cancel
+        ).await?;
+        data.pointer("/repository/pullRequest/state")
+            .and_then(Value::as_str)
+            .map(str::to_lowercase)
+            .ok_or_else(|| GithubError::NotFound(format!("{repo}#{number}")))
     }
 
     /// Lists pull requests using read-only `gh pr list`, optionally passing `--search <query>`.
@@ -851,21 +1267,47 @@ impl GhClient {
 
 fn parse_pr_list_output(bytes: &[u8]) -> Result<Vec<PullRequestSummary>, GithubError> {
     let raw_items: Vec<RawPrListItem> = serde_json::from_slice(bytes)?;
-    let mut out = Vec::with_capacity(raw_items.len());
-    for item in raw_items {
-        out.push(PullRequestSummary {
-            number: item.number,
-            title: item.title,
-            state: item.state,
-            is_draft: item.is_draft,
-            author_login: item
-                .author
-                .and_then(|a| a.login)
-                .unwrap_or_else(|| "ghost".to_owned()),
-            updated_at: parse_rfc3339_unix_secs(&item.updated_at)?,
-        });
-    }
-    Ok(out)
+    raw_items.into_iter().map(pr_summary).collect()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawOpenPr {
+    created_at: String,
+    head_ref_oid: String,
+    base_ref_oid: String,
+    head_ref_name: String,
+    base_ref_name: String,
+    mergeable: Option<String>,
+    review_decision: Option<String>,
+    additions: i64,
+    deletions: i64,
+    labels: RawOptionalNodes<RawLabel>,
+    files: Option<RawConnection<RawPath>>,
+    comments: Value,
+    commits: Value,
+    #[serde(flatten)]
+    item: RawPrListItem,
+    review_requests: RawOptionalNodes<RawReviewRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawPath {
+    path: String,
+}
+
+fn pr_summary(item: RawPrListItem) -> Result<PullRequestSummary, GithubError> {
+    Ok(PullRequestSummary {
+        number: item.number,
+        title: item.title,
+        state: item.state,
+        is_draft: item.is_draft,
+        author_login: item
+            .author
+            .and_then(|a| a.login)
+            .unwrap_or_else(|| "ghost".to_owned()),
+        updated_at: parse_rfc3339_unix_secs(&item.updated_at)?,
+    })
 }
 
 fn parse_labels(conn: RawOptionalNodes<RawLabel>) -> Vec<String> {
@@ -1461,8 +1903,37 @@ mod tests {
     }
 
     #[test]
+    fn page_filters_are_scoped_and_quoted() {
+        let repo = GithubRepoSlug::parse("acme/llvm").unwrap();
+        let mut req = PrPageRequest::default();
+        assert_eq!(search_expression(&repo, &req).unwrap(), None);
+        req.labels = vec!["clang:frontend".into()];
+        assert_eq!(search_expression(&repo, &req).unwrap(), None);
+        req.labels.push("a b".into());
+        req.sort = Some("oldest".into());
+        assert_eq!(
+            search_expression(&repo, &req).unwrap().unwrap(),
+            r#"repo:acme/llvm is:pr is:open label:"clang:frontend" label:"a b" sort:created-asc"#
+        );
+        req.author = Some("user repo:elsewhere".into());
+        assert!(search_expression(&repo, &req).is_err());
+    }
+
+    #[test]
     fn graphql_queries_use_exactly_their_declared_variables() {
         let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "CorantoOpenPrs",
+                OPEN_PRS_QUERY,
+                &["owner", "name", "cursor"],
+            ),
+            ("CorantoSearch", SEARCH_PRS_QUERY, &["search", "cursor"]),
+            (
+                "CorantoLookup",
+                LOOKUP_PR_QUERY,
+                &["owner", "name", "number"],
+            ),
+            ("CorantoLabels", LABELS_QUERY, &["owner", "name", "term"]),
             ("CorantoPrCore", PR_CORE_QUERY, &["owner", "name", "number"]),
             (
                 "CorantoPrSnapshot",

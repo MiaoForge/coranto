@@ -552,6 +552,7 @@ async fn repo_mailing_lists_endpoint_reflects_subscription_state_and_skips_symli
     let addr = daemon.addr();
 
     let create_repo = serde_json::to_string(&CreateRepositoryRequest {
+        managed: None,
         slug: "torvalds/linux".to_owned(),
         display_name: "Linux ML".to_owned(),
         protocol: ProtocolKind::MailingList,

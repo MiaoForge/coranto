@@ -485,7 +485,8 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         timeout: config.cli_timeout,
         github_logins: config.github_logins,
         mail_addresses: config.mail_addresses,
-    });
+    })
+    .with_git_bin(config.git_bin.clone());
     let github_review_submitter = GithubReviewSubmitter::new(
         GithubReviewSubmitConfig {
             gh_bin: config.gh_bin.clone(),
@@ -727,6 +728,18 @@ pub fn build_router(state: AppState) -> Router {
             "/repos/:repo_id/mailing-lists",
             get(list_repo_mailing_lists_handler),
         )
+        .route(
+            "/repos/:repo_id/pr-page",
+            post(crate::handlers::pr_page_handler),
+        )
+        .route(
+            "/repos/:repo_id/labels",
+            get(crate::handlers::labels_handler),
+        )
+        .route(
+            "/repos/:repo_id/sync/stop",
+            post(crate::handlers::stop_sync_handler),
+        )
         .route("/repos/:repo_id/sync", post(sync_repo_handler))
         .route(
             "/repos/:repo_id/recipes",
@@ -751,6 +764,10 @@ pub fn build_router(state: AppState) -> Router {
             post(sync_subscription_handler),
         )
         .route("/items/:item_id", get(get_item_detail_handler))
+        .route(
+            "/items/:item_id/open",
+            post(crate::handlers::open_item_handler),
+        )
         .route("/items/:item_id/checklist", get(get_item_checklist_handler))
         .route(
             "/items/:item_id/author/iterate",

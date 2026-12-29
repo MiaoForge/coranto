@@ -4,4 +4,4 @@ import type { ProtocolKind } from "./ProtocolKind";
 /**
  * Repository record returned by `/api/v1/repos`.
  */
-export type RepositoryDto = { id: string, slug: string, display_name: string, protocol: ProtocolKind, local_git_path?: string, pinned_slot?: number, created_at: number, updated_at: number, };
+export type RepositoryDto = { id: string, slug: string, display_name: string, protocol: ProtocolKind, local_git_path?: string, managed?: boolean, mainline?: string, pinned_slot?: number, created_at: number, updated_at: number, };

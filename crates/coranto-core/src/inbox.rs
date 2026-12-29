@@ -7,7 +7,7 @@ use ts_rs::TS;
 use crate::build::{BuildRecipeKind, BuildRecipeStepDto};
 use crate::domain::{FileLineRef, ItemRole, ProtocolKind, TriageState};
 
-/// Inbox view filter matching the left icon rail (`全部信箱 / 待我评审 / 我提交的`).
+/// Inbox view filter matching the left icon rail (`与我相关 / 全部信箱`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum InboxView {
@@ -15,6 +15,7 @@ pub enum InboxView {
     All,
     ToReview,
     Authored,
+    Involved,
 }
 
 impl InboxView {
@@ -23,6 +24,7 @@ impl InboxView {
             Self::All => "all",
             Self::ToReview => "to_review",
             Self::Authored => "authored",
+            Self::Involved => "involved",
         }
     }
 }
@@ -41,6 +43,7 @@ impl FromStr for InboxView {
             "all" => Ok(Self::All),
             "to_review" => Ok(Self::ToReview),
             "authored" => Ok(Self::Authored),
+            "involved" => Ok(Self::Involved),
             other => Err(format!("unknown inbox view `{other}`")),
         }
     }
@@ -150,6 +153,7 @@ pub enum SyncStatus {
     Idle,
     Running,
     Succeeded,
+    Cancelled,
     Failed,
 }
 
@@ -183,6 +187,12 @@ pub struct RepositoryDto {
     #[ts(optional)]
     pub local_git_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub managed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mainline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub pinned_slot: Option<i64>,
     #[ts(type = "number")]
@@ -200,6 +210,9 @@ pub struct CreateRepositoryRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub local_git_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub managed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub pinned_slot: Option<i64>,
@@ -314,6 +327,9 @@ pub enum PrChecksState {
 /// Unified queue row interleaving Mailing List series and GitHub PRs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct InboxItemSummaryDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub detail_pending: Option<bool>,
     pub id: String,
     pub repo_id: String,
     pub repo_slug: String,
@@ -736,4 +752,35 @@ pub struct StateExportDto {
     pub triage_overrides: Vec<ExportTriageOverrideDto>,
     pub role_overrides: Vec<ExportRoleOverrideDto>,
     pub build_recipes: Vec<ExportBuildRecipeDto>,
+}
+
+/// Structured remote scope. Never forward arbitrary GitHub search expressions.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrPageRequest {
+    pub labels: Vec<String>,
+    pub author: Option<String>,
+    pub draft: Option<bool>,
+    pub review: Option<String>,
+    pub checks: Option<String>,
+    pub text: Option<String>,
+    pub number: Option<u32>,
+    pub sort: Option<String>,
+    pub cursor: Option<String>,
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PrPageResponse {
+    pub next: Option<String>,
+    pub total: u32,
+    pub count: u32,
+    pub cached: bool,
+    pub limited: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PrLabelDto {
+    pub name: String,
+    pub color: String,
 }
