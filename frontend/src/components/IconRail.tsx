@@ -13,9 +13,10 @@ import type { InboxView } from "../generated";
 import { useUiStore } from "../store/uiStore";
 import { BrandAppIcon } from "./BrandMark";
 
+export type WorktreeBuildStatus = "idle" | "ready" | "running" | "failed";
+
 interface IconRailProps {
-  hasSyncFailure: boolean;
-  isSyncing: boolean;
+  worktreeBuildStatus: WorktreeBuildStatus;
 }
 
 const VIEW_ITEMS: ReadonlyArray<{
@@ -28,9 +29,10 @@ const VIEW_ITEMS: ReadonlyArray<{
   { view: "authored", label: "我提交的", Icon: Send },
 ];
 
-export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
+export function IconRail({ worktreeBuildStatus }: IconRailProps) {
   const selectedView = useUiStore((s) => s.selectedView);
   const showArchived = useUiStore((s) => s.showArchived);
+  const activeTab = useUiStore((s) => s.activeTab);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
   const setSelectedView = useUiStore((s) => s.setSelectedView);
   const toggleShowArchived = useUiStore((s) => s.toggleShowArchived);
@@ -40,11 +42,15 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
 
-  const statusDotClass = hasSyncFailure
-    ? "bg-[#FF3B30]"
-    : isSyncing
-      ? "bg-[#0071E3]"
-      : "bg-[#34C759]";
+  const statusDotClass =
+    worktreeBuildStatus === "failed"
+      ? "bg-[#FF3B30]"
+      : worktreeBuildStatus === "running"
+        ? "bg-[#0071E3]"
+        : worktreeBuildStatus === "ready"
+          ? "bg-[#34C759]"
+          : null;
+  const buildRailActive = !settingsOpen && activeTab === "build";
 
   return (
     <nav
@@ -112,18 +118,23 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
       <div className="flex flex-col items-center gap-1.5">
         <button
           type="button"
-          className="rail-btn"
+          className={`rail-btn ${buildRailActive ? "active" : ""}`}
           aria-label="本地 Worktree 构建状态"
-          title="构建与 Worktree（M2）"
+          aria-pressed={buildRailActive}
+          title="本地 Worktree 与构建状态"
           onClick={() => {
             setSettingsOpen(false);
             setActiveTab("build");
           }}
         >
           <Terminal className="w-[16px] h-[16px]" />
-          <span
-            className={`w-[7px] h-[7px] rounded-full ${statusDotClass} ring-2 ring-[#ECEEF2] absolute top-1.5 right-1.5`}
-          />
+          {statusDotClass && (
+            <span
+              data-testid="worktree-build-status-dot"
+              data-status={worktreeBuildStatus}
+              className={`w-[7px] h-[7px] rounded-full ${statusDotClass} ring-2 ring-[#ECEEF2] absolute top-1.5 right-1.5`}
+            />
+          )}
         </button>
 
         <button
