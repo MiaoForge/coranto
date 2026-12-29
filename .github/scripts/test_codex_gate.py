@@ -267,6 +267,26 @@ class SeverityFilterTest(unittest.TestCase):
         gate.main(56, refresh=True)
         self.assertIn("state=failure", api.call_args.args)
 
+    @patch.dict(gate.os.environ, GITHUB_REPOSITORY="org/repo")
+    @patch("codex_gate.api")
+    @patch("codex_gate.pages")
+    def test_stack_review_uses_own_context_and_rechecks_base(self, pages, api):
+        base = "pr/previous"
+        current = dict(state="open", base=dict(ref=base), head=dict(sha="head"))
+        self.review.update(has_any_findings=False, has_unresolved_findings=False)
+        snapshot = dict(headRefOid="head", state="OPEN", baseRefName=base,
+                        comments=dict(nodes=[self.summary()]), reviewThreads=dict(nodes=[]))
+        pages.return_value = [snapshot]
+        api.side_effect = [current, {}, {}]
+        gate.main(42)
+        self.assertIn("context=Codex Review Gate (PR #42)", api.call_args.args)
+        self.assertIn("state=success", api.call_args.args)
+        snapshot["baseRefName"] = "main"
+        api.side_effect = [current, dict(statuses=[]), {}]
+        gate.main(42, refresh=True)
+        self.assertIn("state=pending", api.call_args.args)
+        self.assertIn("context=Codex Review Gate (PR #42)", api.call_args.args)
+
     def test_two_current_p2_threads_and_unchanged_summary(self):
         threads = dict(first=finding_thread(), second=finding_thread())
         self.assertEqual(self.reconcile_threads(threads), ("success", ["first", "second"]))

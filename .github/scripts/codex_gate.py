@@ -265,8 +265,8 @@ def eligible(thread, sha, *, clean_review=True):
     )
 
 
-def current(pr, sha):
-    return pr["state"] == "OPEN" and pr["baseRefName"] == "main" and pr["headRefOid"] == sha
+def current(pr, sha, base):
+    return pr["state"] == "OPEN" and pr["baseRefName"] == base and pr["headRefOid"] == sha
 
 
 def pages(query, repo, number):
@@ -276,9 +276,9 @@ def pages(query, repo, number):
     return [page["data"]["repository"]["pullRequest"] for page in result]
 
 
-def review_status(repo, number, sha):
+def review_status(repo, number, sha, base="main"):
     snapshots = pages(QUERY, repo, number)
-    if not all(current(pr, sha) for pr in snapshots):
+    if not all(current(pr, sha, base) for pr in snapshots):
         return "pending", "Pull request changed during review", None
     status, description, mode = summary_state(
         [c for pr in snapshots for c in pr["comments"]["nodes"]], sha
@@ -286,7 +286,7 @@ def review_status(repo, number, sha):
     if mode == "stop":
         return status, description, None
     finding_snapshots = pages(FINDINGS, repo, number)
-    if not all(current(pr, sha) for pr in finding_snapshots):
+    if not all(current(pr, sha, base) for pr in finding_snapshots):
         return "pending", "Pull request changed during review", None
     threads = [t for pr in finding_snapshots for t in pr["reviewThreads"]["nodes"]]
     status, description = evaluate_findings(
@@ -295,8 +295,8 @@ def review_status(repo, number, sha):
     return status, description, "clean" if mode == "clean" else "minor"
 
 
-def reconcile(repo, number, sha):
-    status, description, policy = review_status(repo, number, sha)
+def reconcile(repo, number, sha, base="main"):
+    status, description, policy = review_status(repo, number, sha, base)
     if policy is None:
         return status, description
     for page in pages(THREADS, repo, number):
@@ -306,7 +306,7 @@ def reconcile(repo, number, sha):
             # Re-read replies and the head immediately before each mutation.
             args = ("-f", "id=" + item["id"])
             thread = api("graphql", "-f", "query=" + THREAD, *args)["data"]["node"]
-            if not current(thread["pullRequest"], sha):
+            if not current(thread["pullRequest"], sha, base):
                 return "pending", "Pull request changed during review"
             if not eligible(thread, sha, clean_review=policy == "clean"):
                 nodes = thread["comments"]["nodes"]
@@ -323,7 +323,7 @@ def reconcile(repo, number, sha):
             if not result["data"]["resolveReviewThread"]["thread"]["isResolved"]:
                 return "failure", "Could not resolve Codex review thread"
             print("Resolved Codex finding", item["id"])
-            status, description, policy = review_status(repo, number, sha)
+            status, description, policy = review_status(repo, number, sha, base)
             if policy is None:
                 return status, description
     return status, description
@@ -332,27 +332,31 @@ def reconcile(repo, number, sha):
 def main(number, *, refresh=False):
     repo = os.environ["GITHUB_REPOSITORY"]
     pr = api(f"repos/{repo}/pulls/{number}")
-    if pr["state"] != "open" or pr["base"]["ref"] != "main":
+    if pr["state"] != "open":
         return
     sha = pr["head"]["sha"]
+    base = pr["base"]["ref"]
+    # Commit statuses are shared across PRs with the same SHA. A stack
+    # review must never satisfy the protected main branch check.
+    context = "Codex Review Gate" if base == "main" else f"Codex Review Gate (PR #{number})"
 
     def publish(status, description):
         print(sha, status, description)
-        api(f"repos/{repo}/statuses/{sha}", "-f", "context=Codex Review Gate",
+        api(f"repos/{repo}/statuses/{sha}", "-f", f"context={context}",
             "-f", f"state={status}", "-f", f"description={description}")
 
     if refresh:
         # A human may have reopened a previously resolved thread. Do not
         # repeat automatic resolutions or churn unchanged commit statuses.
-        status, description, _ = review_status(repo, number, sha)
+        status, description, _ = review_status(repo, number, sha, base)
         combined = api(f"repos/{repo}/commits/{sha}/status?per_page=100")
-        previous = next((s for s in combined["statuses"] if s["context"] == "Codex Review Gate"), None)
+        previous = next((s for s in combined["statuses"] if s["context"] == context), None)
         if not previous or (previous["state"], previous["description"]) != (status, description):
             publish(status, description)
         return
 
     publish("pending", "Checking Codex review summary")
-    publish(*reconcile(repo, number, sha))
+    publish(*reconcile(repo, number, sha, base))
 
 
 if __name__ == "__main__":
