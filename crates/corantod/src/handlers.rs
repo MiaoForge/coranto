@@ -917,7 +917,7 @@ pub async fn mutate_triage_handler(
     };
 
     let updated_at = now_i64();
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let affected = update_item_triage_tx(&mut tx, &item_id, new_state, snooze_until, updated_at)
         .await
         .map_err(map_db_error)?;
@@ -982,7 +982,7 @@ pub async fn update_item_role_handler(
     require_mutation_auth(&state, &headers)?;
     let updated_at = now_i64();
 
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let affected = update_item_role_tx(&mut tx, &item_id, req.role, updated_at)
         .await
         .map_err(map_db_error)?;
@@ -1090,7 +1090,7 @@ pub async fn create_repo_handler(
         updated_at: now,
     };
 
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     insert_repository_tx(&mut tx, &record)
         .await
         .map_err(map_db_error)?;
@@ -1114,7 +1114,7 @@ pub async fn update_repo_handler(
     Json(req): Json<UpdateRepositoryRequest>,
 ) -> Result<Json<RepositoryDto>, HttpError> {
     require_mutation_auth(&state, &headers)?;
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let mut existing = get_repository_tx(&mut tx, &repo_id)
         .await
         .map_err(map_db_error)?
@@ -1172,7 +1172,7 @@ pub async fn delete_repo_handler(
     Path(repo_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
     require_mutation_auth(&state, &headers)?;
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     if get_repository_tx(&mut tx, &repo_id)
         .await
         .map_err(map_db_error)?
@@ -1276,7 +1276,7 @@ pub async fn create_subscription_handler(
     Json(req): Json<CreateSubscriptionRequest>,
 ) -> Result<(StatusCode, Json<SubscriptionDto>), HttpError> {
     require_mutation_auth(&state, &headers)?;
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let repo = get_repository_tx(&mut tx, &req.repo_id)
         .await
         .map_err(map_db_error)?
@@ -1327,7 +1327,7 @@ pub async fn update_subscription_handler(
     Json(req): Json<UpdateSubscriptionRequest>,
 ) -> Result<Json<SubscriptionDto>, HttpError> {
     require_mutation_auth(&state, &headers)?;
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let mut existing = get_subscription_tx(&mut tx, &sub_id)
         .await
         .map_err(map_db_error)?
@@ -1392,7 +1392,7 @@ pub async fn delete_subscription_handler(
     Path(sub_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
     require_mutation_auth(&state, &headers)?;
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let existing = get_subscription_tx(&mut tx, &sub_id)
         .await
         .map_err(map_db_error)?

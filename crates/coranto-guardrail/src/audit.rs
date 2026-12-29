@@ -224,7 +224,7 @@ impl AuditRecorder {
         item_id: Option<&str>,
         payload: Value,
     ) -> Result<i64, GuardrailError> {
-        let mut tx = db.begin().await?;
+        let mut tx = db.begin_immediate().await?;
         let id = self
             .record_event_tx(&mut tx, created_at, actor, event_type, item_id, payload)
             .await?;

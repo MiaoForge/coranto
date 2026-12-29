@@ -93,7 +93,7 @@ impl McpEventSink for SqliteMcpEventSink {
             let payload_json = serde_json::to_string(comment)?;
             let mut tx = self
                 .db
-                .begin()
+                .begin_immediate()
                 .await
                 .map_err(|err| McpError::Sink(err.to_string()))?;
             append_audit_log_tx(
@@ -134,7 +134,7 @@ impl McpEventSink for SqliteMcpEventSink {
             let payload_json = serde_json::to_string(&persisted)?;
             let mut tx = self
                 .db
-                .begin()
+                .begin_immediate()
                 .await
                 .map_err(|err| McpError::Sink(err.to_string()))?;
             append_audit_log_tx(
@@ -624,7 +624,7 @@ pub async fn update_agent_suggestion_decision_handler(
 
     let mut tx = state
         .db
-        .begin()
+        .begin_immediate()
         .await
         .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
     let audit_id = append_audit_log_tx(

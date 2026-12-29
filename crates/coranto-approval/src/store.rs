@@ -1,7 +1,7 @@
 use coranto_core::{AuditEventKind, OutboundActionKind, OutboundPayloadDto, ProtocolKind};
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::{sha256_hex, Database, DbError, NewAuditLogEntry};
-use sqlx::{Connection, Row, Sqlite, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 use subtle::ConstantTimeEq;
 
 use crate::canonical::canonical_payload_sha256;
@@ -89,7 +89,7 @@ impl ApprovalTokenStore {
         let payload_sha256 = canonical_payload_sha256(input.payload);
         let item_id_fk = input.item_id_fk.map(str::to_owned);
 
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.db.begin_immediate().await?;
         sqlx::query(
             r#"
             INSERT INTO approval_tokens (
@@ -227,11 +227,7 @@ impl ApprovalTokenStore {
         actor: &str,
         extra_audit: serde_json::Value,
     ) -> Result<ConsumedApproval, ApprovalError> {
-        let mut conn = self.db.pool().acquire().await.map_err(DbError::from)?;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(DbError::from)?;
+        let mut tx = self.db.begin_immediate().await?;
         let consumed = match consume_token_and_audit_tx(
             &mut tx,
             raw_token,

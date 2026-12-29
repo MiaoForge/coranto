@@ -328,7 +328,7 @@ pub async fn create_recipe_handler(
         "step_count": req.steps.len(),
     });
 
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     insert_build_recipe_tx(&mut tx, &record)
         .await
         .map_err(map_db_err)?;
@@ -398,7 +398,7 @@ pub async fn update_recipe_handler(
         "enabled": record.enabled,
     });
 
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let updated = update_build_recipe_tx(&mut tx, &record)
         .await
         .map_err(map_db_err)?;
@@ -453,7 +453,7 @@ pub async fn delete_recipe_handler(
         "name": existing.name,
     });
 
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let deleted = delete_build_recipe_tx(&mut tx, &recipe_id)
         .await
         .map_err(map_db_err)?;
@@ -694,7 +694,7 @@ pub async fn start_build_handler(
         "source": VerificationSource::DaemonRecipeRunner.as_str(),
     });
 
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     insert_verification_run_tx(&mut tx, &run_record)
         .await
         .map_err(map_db_err)?;
@@ -832,7 +832,7 @@ async fn run_build_background(
     let run_id_writer = run_id.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(cmd) = rx.recv().await {
-            let mut db_tx = match db_for_writer.begin().await {
+            let mut db_tx = match db_for_writer.begin_immediate().await {
                 Ok(t) => t,
                 Err(err) => {
                     tracing::error!(run_id = %run_id_writer, error = %err, "failed to open tx for build step update");
@@ -1058,7 +1058,7 @@ async fn run_build_background(
         "failure_attribution": failure_attribution,
     });
 
-    let finalized_ok = match state.db.begin().await {
+    let finalized_ok = match state.db.begin_immediate().await {
         Ok(mut db_tx) => {
             let updated = finalize_verification_run_tx(
                 &mut db_tx,

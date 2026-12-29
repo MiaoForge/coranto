@@ -18,7 +18,6 @@ use coranto_db::store::append_audit_log_tx;
 use coranto_db::{sha256_hex, Database, DbError, GithubReviewSubmissionRecord, NewAuditLogEntry};
 use coranto_github::GithubRepoSlug;
 use serde_json::Value;
-use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{GithubOutboundError, StaleHeadShaDetails};
@@ -364,11 +363,7 @@ impl GithubReviewSubmitter {
 
         // Atomically check non-duplication, consume single-use approval_token,
         // and insert `github_review_submissions` (`in_progress`) in ONE tx.
-        let mut conn = db.pool().acquire().await.map_err(DbError::from)?;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(DbError::from)?;
+        let mut tx = db.begin_immediate().await?;
 
         // Re-sample clock after any live `gh` round-trip so tokens expiring
         // during the preflight check cannot pass `expires_at > ?1`.
@@ -713,7 +708,7 @@ async fn persist_success(
     github_review_id: Option<&str>,
     github_html_url: Option<&str>,
 ) -> Result<i64, GithubOutboundError> {
-    let mut tx = db.begin().await?;
+    let mut tx = db.begin_immediate().await?;
     mark_submission_submitted_tx(
         &mut tx,
         submission_id,
@@ -755,7 +750,7 @@ async fn persist_outcome(
     error_message: &str,
     http_status: Option<u16>,
 ) -> Result<i64, GithubOutboundError> {
-    let mut tx = db.begin().await?;
+    let mut tx = db.begin_immediate().await?;
     if status == GithubReviewSubmissionStatus::Indeterminate {
         mark_submission_indeterminate_tx(&mut tx, submission_id, error_message, now_unix_secs)
             .await?;
@@ -801,7 +796,7 @@ async fn record_rejection_audit(
     })) else {
         return;
     };
-    let Ok(mut tx) = db.begin().await else {
+    let Ok(mut tx) = db.begin_immediate().await else {
         return;
     };
     if append_audit_log_tx(

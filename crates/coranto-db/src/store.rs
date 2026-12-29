@@ -1443,7 +1443,7 @@ pub async fn delete_drafts_for_item_with_audit(
     now_unix_secs: i64,
     payload_json: &str,
 ) -> Result<(u64, Option<i64>), DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let res = sqlx::query("DELETE FROM drafts WHERE item_id = ?1")
         .bind(item_id)
         .execute(&mut *tx)
@@ -1476,7 +1476,7 @@ pub async fn save_draft_with_audit(
     actor: &str,
     payload_json: &str,
 ) -> Result<i64, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     upsert_draft_tx(&mut tx, draft).await?;
     let audit_id = append_audit_log_tx(
         &mut tx,

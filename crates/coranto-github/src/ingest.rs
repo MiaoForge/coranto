@@ -68,7 +68,7 @@ impl GithubIngestor {
             pr.state.to_ascii_lowercase()
         };
 
-        let mut tx = db.begin().await?;
+        let mut tx = db.begin_immediate().await?;
 
         let repo = get_repository_tx(&mut tx, &req.repo_id)
             .await?

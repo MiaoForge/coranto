@@ -441,7 +441,7 @@ pub async fn reorder_series_handler(
     }))
     .map_err(|err| HttpError::internal("serialize_error", err.to_string()))?;
 
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let audit_id = append_audit_log_tx(
         &mut tx,
         &NewAuditLogEntry {

@@ -124,7 +124,7 @@ impl MailIngestor {
         let candidate_ids = collect_candidate_message_ids(&ordered_msgs);
         let candidate_anchor_ext_ids = collect_candidate_anchor_external_ids(&ordered_msgs);
 
-        let mut tx = db.begin().await?;
+        let mut tx = db.begin_immediate().await?;
         let related_items_by_msgid =
             find_related_items_by_message_ids_tx(&mut tx, &req.repo_id, &candidate_ids).await?;
         let existing_items_by_ext_id =
