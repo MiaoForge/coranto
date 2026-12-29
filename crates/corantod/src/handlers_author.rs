@@ -11,9 +11,9 @@ use coranto_author::{
     AuthorIterationInput, AuthorPermissionGuard, B4TrailersConfig, VerifyHook,
 };
 use coranto_core::{
-    AuditEventKind, AuthorFeedbackSelectionDto, AuthorIterationRequest, AuthorIterationResultDto,
-    B4TrailersUpdateRequest, B4TrailersUpdateResponse, ItemRole, ProtocolKind, TrailerProvenance,
-    WorktreeStatus,
+    strip_patch_subject_prefix, AuditEventKind, AuthorFeedbackSelectionDto, AuthorIterationRequest,
+    AuthorIterationResultDto, B4TrailersUpdateRequest, B4TrailersUpdateResponse, ItemRole,
+    ProtocolKind, TrailerProvenance, WorktreeStatus,
 };
 use coranto_db::inbox::get_inbox_item_summary_tx;
 use coranto_db::store::{append_audit_log_tx, get_draft_tx, upsert_draft_tx};
@@ -382,15 +382,21 @@ pub async fn author_iterate_handler(
     let draft_id = format!("draft-author-{}", item.id);
     let default_subject = match item.protocol {
         ProtocolKind::MailingList => {
+            let stripped = strip_patch_subject_prefix(&item.title);
+            let base_title = if stripped.is_empty() {
+                item.title.trim()
+            } else {
+                stripped.as_str()
+            };
             if mail_patch_count > 1 {
                 Some(format!(
                     "[PATCH {} 0/{}] {}",
-                    output.version_bump.next_revision, mail_patch_count, item.title
+                    output.version_bump.next_revision, mail_patch_count, base_title
                 ))
             } else {
                 Some(format!(
                     "[PATCH {}] {}",
-                    output.version_bump.next_revision, item.title
+                    output.version_bump.next_revision, base_title
                 ))
             }
         }

@@ -835,3 +835,82 @@ async fn author_endpoints_reject_non_ready_busy_dirty_and_out_of_root_before_spa
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn author_iterate_strips_existing_patch_prefix_from_draft_subject() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (repo_dir, wt_root, wt_path) = setup_repo_and_worktree(dir.path());
+    let factory = Arc::new(ScriptedAuthorAgentFactory::new(
+        vec![MockPromptStep::TextChunk {
+            text: "Updated driver.c.".to_owned(),
+            is_thought: false,
+        }],
+        Some(Arc::new(|wt: &Path| {
+            fs::write(wt.join("driver.c"), "int probe(void) { return -22; }\n")
+                .expect("agent edit");
+        })),
+    ));
+    let handle = start_server(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        bootstrap_secret: Some("secret-145".to_owned()),
+        db_path: Some(dir.path().join(".coranto").join("coranto.db")),
+        worktree_root: Some(wt_root),
+        author_verify_hook: VerifyHook::Command {
+            program: "/bin/sh".into(),
+            args: vec!["-c".to_owned(), "echo ok".to_owned()],
+            label: "verify".to_owned(),
+            timeout: Duration::from_secs(10),
+        },
+        author_agent_factory: Some(factory),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    seed_authored_ml_item(&handle, &repo_dir, &wt_path, ItemRole::Authored).await;
+    // Update item title to include an existing `[PATCH v3 0/2]` prefix and seed patch_total=2.
+    sqlx::query("UPDATE items SET title = ?1 WHERE id = 'ml-authored-1'")
+        .bind("[PATCH v3 0/2] riscv: fix probe return code")
+        .execute(handle.db().pool())
+        .await
+        .expect("update title");
+    sqlx::query("UPDATE mail_messages SET patch_total = 2 WHERE id = 'm1'")
+        .execute(handle.db().pool())
+        .await
+        .expect("update patch_total");
+
+    let origin = format!("http://127.0.0.1:{}", handle.addr().port());
+    let (cookie, csrf) = authenticate(&handle).await;
+    let req_body = serde_json::to_string(&AuthorIterationRequest {
+        selected_feedback_ids: Vec::new(),
+        extra_instruction: Some("address review".to_owned()),
+        explicit_confirm: false,
+    })
+    .expect("json");
+    let (status, body, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &req_body,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let res: AuthorIterationResultDto = serde_json::from_str(&body).expect("json");
+    let draft = handle
+        .db()
+        .get_draft(&res.draft_id)
+        .await
+        .expect("get draft")
+        .expect("draft exists");
+    assert_eq!(
+        draft.subject.as_deref(),
+        Some("[PATCH v4 0/2] riscv: fix probe return code")
+    );
+
+    handle.shutdown().await.expect("shutdown");
+}

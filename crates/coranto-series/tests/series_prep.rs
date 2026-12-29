@@ -1205,3 +1205,208 @@ async fn format_patch_preflight_uses_utf8_for_non_ascii_commits() {
         assert!(!body.contains("multipart/") && !body.contains("ISO-8859-1"));
     }
 }
+
+#[tokio::test]
+async fn reorder_preserves_named_branch_on_success_and_conflict_rollback() {
+    let (tmp, wt, base_oid) = init_series_repo();
+    run_git(&wt, &["checkout", "-b", "b4/test-series"]);
+    let original_head = run_git(&wt, &["rev-parse", "HEAD"]);
+    let b4_log = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &b4_log, false);
+    let cfg = test_config(tmp.path(), b4_bin);
+    let runner = CliRunner::new();
+
+    let initial = list_series_commits(&runner, &cfg, &wt, &base_oid)
+        .await
+        .expect("list commits");
+    assert_eq!(initial.len(), 2);
+
+    // Reorder cleanly on a named branch: HEAD stays attached and branch ref advances.
+    let reversed = vec![initial[1].oid.clone(), initial[0].oid.clone()];
+    let outcome = reorder_series_commits(&runner, &cfg, &wt, &base_oid, &reversed)
+        .await
+        .expect("reorder on named branch");
+    assert_eq!(outcome.method, "git_cherry_pick");
+    assert_eq!(
+        run_git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "b4/test-series"
+    );
+    let new_head = run_git(&wt, &["rev-parse", "HEAD"]);
+    assert_ne!(new_head, original_head);
+    assert_eq!(run_git(&wt, &["rev-parse", "b4/test-series"]), new_head);
+    assert_eq!(outcome.commits[0].subject, initial[1].subject);
+    assert_eq!(outcome.commits[1].subject, initial[0].subject);
+
+    // Add a conflicting commit on the same branch and confirm rollback keeps the branch attached.
+    fs::write(wt.join("conflict.txt"), "line 1\n").expect("write conflict");
+    run_git(&wt, &["add", "conflict.txt"]);
+    run_git(&wt, &["commit", "-m", "conflict A"]);
+    fs::write(wt.join("conflict.txt"), "line 2\n").expect("write conflict 2");
+    run_git(&wt, &["add", "conflict.txt"]);
+    run_git(&wt, &["commit", "-m", "conflict B"]);
+
+    let pre_conflict_head = run_git(&wt, &["rev-parse", "HEAD"]);
+    let conflict_commits = list_series_commits(&runner, &cfg, &wt, &new_head)
+        .await
+        .expect("list conflict commits");
+    assert_eq!(conflict_commits.len(), 2);
+    let err = reorder_series_commits(
+        &runner,
+        &cfg,
+        &wt,
+        &new_head,
+        &[
+            conflict_commits[1].oid.clone(),
+            conflict_commits[0].oid.clone(),
+        ],
+    )
+    .await
+    .expect_err("conflicting reorder must fail");
+    assert!(matches!(err, SeriesError::ReorderConflict(_)), "{err:?}");
+    assert_eq!(
+        run_git(&wt, &["symbolic-ref", "--short", "HEAD"]),
+        "b4/test-series"
+    );
+    assert_eq!(run_git(&wt, &["rev-parse", "HEAD"]), pre_conflict_head);
+    assert_eq!(
+        run_git(&wt, &["rev-parse", "b4/test-series"]),
+        pre_conflict_head
+    );
+
+    // Already-detached HEAD continues to stay detached after reorder.
+    run_git(&wt, &["checkout", "--detach", &pre_conflict_head]);
+    let detached_outcome = reorder_series_commits(
+        &runner,
+        &cfg,
+        &wt,
+        &base_oid,
+        &[
+            outcome.commits[1].oid.clone(),
+            outcome.commits[0].oid.clone(),
+            conflict_commits[0].oid.clone(),
+            conflict_commits[1].oid.clone(),
+        ],
+    )
+    .await
+    .expect("detached reorder succeeds");
+    assert_eq!(detached_outcome.method, "git_cherry_pick");
+    let sym_out = std::process::Command::new("git")
+        .current_dir(&wt)
+        .args(["symbolic-ref", "-q", "HEAD"])
+        .output()
+        .expect("run symbolic-ref");
+    assert!(
+        !sym_out.status.success(),
+        "detached HEAD must stay detached"
+    );
+}
+
+#[tokio::test]
+async fn run_checkpatch_fails_on_fatal_exit_or_empty_exit_1() {
+    let (tmp, wt, base_oid) = init_series_repo();
+    let b4_bin = write_mock_b4(tmp.path(), &tmp.path().join("b4.log"), false);
+    let runner = CliRunner::new();
+    let base_cfg = test_config(tmp.path(), b4_bin);
+    let (_td, patch_files) = format_patches_to_dir(&runner, &base_cfg, &wt, &base_oid, 1)
+        .await
+        .expect("format patches");
+
+    let scripts_dir = wt.join("scripts");
+    fs::create_dir_all(&scripts_dir).expect("mkdir scripts");
+    let checkpatch_path = scripts_dir.join("checkpatch.pl");
+
+    // 1. Exit code 2 (fatal Perl error) -> Err(SeriesError::ToolFailed) with stderr excerpt.
+    fs::write(
+        &checkpatch_path,
+        "#!/usr/bin/perl\nprint STDERR \"Can't locate strict.pm in @INC\\n\";\nexit 2;\n",
+    )
+    .expect("write fatal checkpatch");
+    let err = run_checkpatch(&runner, &base_cfg, &wt, &patch_files)
+        .await
+        .expect_err("exit 2 must fail");
+    match err {
+        SeriesError::ToolFailed { tool, message } => {
+            assert_eq!(tool, "checkpatch.pl");
+            assert!(message.contains("strict.pm"), "missing stderr: {message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 2. Exit code 1 with zero parsed diagnostics and stderr (e.g., sandbox failure) -> Err(ToolFailed).
+    fs::write(
+        &checkpatch_path,
+        "#!/usr/bin/perl\nprint STDERR \"bwrap: setting up uid map failed\\n\";\nexit 1;\n",
+    )
+    .expect("write empty1 checkpatch");
+    let err = run_checkpatch(&runner, &base_cfg, &wt, &patch_files)
+        .await
+        .expect_err("exit 1 with 0 diagnostics must fail");
+    match err {
+        SeriesError::ToolFailed { message, .. } => {
+            assert!(message.contains("bwrap"), "missing stderr: {message}");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    // 3. Exit code 1 with real checkpatch diagnostics -> Ok with parsed counts.
+    fs::write(
+        &checkpatch_path,
+        "#!/usr/bin/perl\nprint \"ERROR:SPACING: space required\\n#1: FILE: alpha.c:1:\\n\";\nexit 1;\n",
+    )
+    .expect("write diag checkpatch");
+    let ok = run_checkpatch(&runner, &base_cfg, &wt, &patch_files)
+        .await
+        .expect("exit 1 with diagnostics should succeed");
+    assert_eq!(ok.error_count, 2);
+    assert_eq!(ok.diagnostics.len(), 2);
+}
+
+#[test]
+fn cover_letter_strips_existing_patch_prefixes_without_double_prefixing() {
+    let cases = [
+        (
+            "[PATCH v2 0/3] riscv: fix trap",
+            3,
+            3,
+            "Subject: [PATCH v3 0/3] riscv: fix trap\n\n",
+        ),
+        (
+            "[RFC PATCH v1 1/4] net: add helper",
+            2,
+            4,
+            "Subject: [PATCH v2 0/4] net: add helper\n\n",
+        ),
+        (
+            "Re: [Qemu-devel] [PATCH v2 0/3] target/riscv: fix",
+            3,
+            3,
+            "Subject: [PATCH v3 0/3] target/riscv: fix\n\n",
+        ),
+        (
+            "[PATCH 0/3] [PATCH v2 0/3] foo",
+            1,
+            3,
+            "Subject: [PATCH 0/3] foo\n\n",
+        ),
+        (
+            "[PATCH v2] [API] rename foo",
+            3,
+            2,
+            "Subject: [PATCH v3 0/2] [API] rename foo\n\n",
+        ),
+    ];
+
+    for (raw_subject, version, total, expected_header) in cases {
+        let draft = CoverLetterDraftDto {
+            subject: raw_subject.to_owned(),
+            version,
+            body_72col: "Summary.\n".to_owned(),
+            ..CoverLetterDraftDto::default()
+        };
+        let rendered = format_cover_letter_body(&draft, total).expect("rendered cover letter");
+        assert!(
+            rendered.starts_with(expected_header),
+            "for `{raw_subject}` expected prefix `{expected_header:?}`, got `{rendered:?}`"
+        );
+    }
+}
