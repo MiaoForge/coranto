@@ -2,7 +2,6 @@ import { useRepoSync, syncRepository } from "./store/repoSync";
 import { codeFontMap, uiFontMap } from "./utils/typography";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
@@ -33,6 +32,7 @@ import { QueueDrawer } from "./components/QueueDrawer";
 import { SeriesPrepModal } from "./components/SeriesPrepModal";
 import { SettingsPage } from "./components/SettingsPage";
 import { ShortcutsModal } from "./components/ShortcutsModal";
+import { TaskProgress } from "./components/TaskProgress";
 import { Toast } from "./components/Toast";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import {
@@ -53,9 +53,6 @@ import {
   splitPersistedMlSections,
 } from "./utils/replyComposer";
 import {
-  countActiveFilters,
-  filterAndSortInboxItems,
-  hasActiveQualifiers,
   parseSearchQualifiers,
 } from "./utils/inboxFilter";
 
@@ -281,18 +278,30 @@ export function App() {
             deferredViewedItemsRef.current.add(itemId);
           },
         });
+        // A completion can be missed while disconnected. Keep local HTTP
+        // requests pending but discard stale WebSocket-only indicators.
+        if (meta.isReconnectReady) useRepoSync.setState({ progress: {} });
         if (event.type === "sync_progress") {
-          pushToast({
-            severity: "info",
-            message: event.payload.stage === "discovering"
-              ? "正在查找我提交的和邀请我评审的 PR…"
-              : event.payload.stage === "fetching" ? "正在获取改动与讨论…"
-              : event.payload.stage === "pr_error" ? "部分 PR 读取失败，正在继续同步…" : "正在同步仓库…",
-            dedupeKey: "sync",
-          });
+          const { stage, message, repo_id, subscription_id } = event.payload;
+          if (!subscription_id) {
+            if (stage === "starting" || stage === "pr_summary") {
+              useRepoSync.setState(({ summary }) => ({
+                summary: { ...summary, [repo_id]: stage === "starting" ? "" : message },
+              }));
+            }
+            const label = stage === "mainline" ? "正在同步默认分支…"
+              : stage === "discovering" ? "正在加载最近更新的开放 PR…"
+              : stage === "pr_summary" ? "个人队列已更新，等待仓库同步完成…"
+              : stage === "pr_personal" || stage === "pr_page" || stage === "pr_detail" ? message
+              : stage === "pr_error" ? "部分 PR 读取失败，继续同步…"
+              : "正在同步仓库…";
+            useRepoSync.getState().report(repo_id, label, event.payload.completed, event.payload.total);
+          }
         } else if (event.type === "sync_completed") {
           if (!event.payload.subscription_id) useRepoSync.getState().record(event.payload);
-          if (event.payload.status === "failed") {
+          if (event.payload.status === "cancelled") {
+            pushToast({severity:"success",message:"已停止同步，保留已加载的条目",dedupeKey:"sync"});
+          } else if (event.payload.status === "failed") {
             pushToast({
               severity: "error",
               message: `同步失败：${event.payload.error ?? "未知错误"}`,
@@ -301,7 +310,7 @@ export function App() {
           } else {
             pushToast({
               severity: "success",
-              message: `同步完成：更新 ${event.payload.items_touched} 条记录`,
+              message: useRepoSync.getState().summary[event.payload.repo_id] || `同步完成：更新 ${event.payload.items_touched} 条记录`,
               dedupeKey: "sync",
             });
           }
@@ -366,63 +375,54 @@ export function App() {
     () => parseSearchQualifiers(searchQuery),
     [searchQuery],
   );
-  const serverSearchText = parsedSearch.textQuery;
-
-  const inboxQuery = useInfiniteQuery({
-    queryKey: [
-      ...queryKeys.inbox,
-      {
-        view: selectedView,
-        repoId: selectedRepoId,
-        triage: triageFilter,
-        q: serverSearchText,
-      },
-    ],
-    initialPageParam: 0,
-    queryFn: ({ pageParam }) =>
-      apiClient.listInbox({
-        view: selectedView,
-        repoId: selectedRepoId,
-        triage: triageFilter,
-        q: serverSearchText,
-        limit: INBOX_PAGE_SIZE,
-        offset: pageParam,
-      }),
-    getNextPageParam: (lastPage) =>
-      lastPage.has_more ? lastPage.offset + lastPage.items.length : undefined,
+  const [pageSize, setPageSize] = useState(INBOX_PAGE_SIZE);
+  const criteria = {
+    view: selectedView, repoId: selectedRepoId, triage: triageFilter,
+    q: parsedSearch.textQuery,
+    author: parsedSearch.authors[0]?.replace(/^@/, ""),
+    path: parsedSearch.path,
+    openOnly: parsedSearch.openOnly,
+    prNumber: parsedSearch.prNumber,
+    limit: pageSize,
+    filters: JSON.stringify({
+      labels: [...parsedSearch.labels, queueFilters.label.trim()].filter(Boolean),
+      authors: parsedSearch.authors.slice(1),
+      repos: parsedSearch.repos,
+      draft: parsedSearch.isDraft || (queueFilters.draft === "any" ? undefined : queueFilters.draft === "draft"),
+      conflict: parsedSearch.isConflict || (queueFilters.conflict === "any" ? undefined : queueFilters.conflict === "conflict"),
+      checks: queueFilters.checks === "any" ? parsedSearch.checks : [queueFilters.checks],
+      review: queueFilters.review === "any" ? undefined : queueFilters.review,
+      sort: queueSort,
+    }),
+  };
+  const scopeKey = JSON.stringify(criteria);
+  const [position, setPosition] = useState({ scopeKey, page: 1 });
+  const page = position.scopeKey === scopeKey ? position.page : 1;
+  useEffect(() => {
+    if (position.scopeKey !== scopeKey) setPosition({ scopeKey, page: 1 });
+  }, [scopeKey, position.scopeKey]);
+  const conflictingFilters = (parsedSearch.isDraft && queueFilters.draft === "ready")
+    || (parsedSearch.isConflict && queueFilters.conflict === "clean")
+    || (queueFilters.checks !== "any" && parsedSearch.checks.length > 0 && !parsedSearch.checks.includes(queueFilters.checks));
+  const inboxQuery = useQuery({
+    queryKey: [...queryKeys.inbox, criteria, page],
+    queryFn: () => apiClient.listInbox({ ...criteria, offset: (page - 1) * pageSize }),
     enabled: authenticated,
   });
-
-  const rawItems = useMemo(() => {
-    const pages = inboxQuery.data?.pages ?? [];
-    const seen = new Set<string>();
-    const combined = [];
-    for (const page of pages) {
-      for (const item of page.items) {
-        if (!seen.has(item.id)) {
-          seen.add(item.id);
-          combined.push(item);
-        }
-      }
-    }
-    return combined;
-  }, [inboxQuery.data?.pages]);
-
-  const filteredItems = useMemo(
-    () =>
-      filterAndSortInboxItems(rawItems, searchQuery, queueFilters, queueSort),
-    [rawItems, searchQuery, queueFilters, queueSort],
-  );
   const orderedItems = useMemo(
-    () => orderQueueItems(filteredItems, triageFilter),
-    [filteredItems, triageFilter],
+    () => {
+      if (conflictingFilters) return [];
+      const items = inboxQuery.data?.items ?? [];
+      return selectedView === "involved" ? items : orderQueueItems(items, triageFilter);
+    },
+    [conflictingFilters, inboxQuery.data?.items, triageFilter, selectedView],
   );
   const itemIds = useMemo(() => orderedItems.map((i) => i.id), [orderedItems]);
-  const hasClientFilter =
-    hasActiveQualifiers(parsedSearch) || countActiveFilters(queueFilters) > 0;
-  const totalCount = hasClientFilter
-    ? orderedItems.length
-    : (inboxQuery.data?.pages[0]?.total ?? 0);
+  const totalCount = conflictingFilters ? 0 : inboxQuery.data?.total ?? 0;
+  const pageCount = Math.max(1, Math.ceil(totalCount / pageSize));
+  useEffect(() => {
+    if (inboxQuery.isSuccess && page > pageCount) setPosition({ scopeKey, page: pageCount });
+  }, [scopeKey, page, pageCount, inboxQuery.isSuccess]);
 
   const tiles = useMemo(
     () => pinnedQuery.data?.tiles ?? [],
@@ -435,6 +435,7 @@ export function App() {
   );
 
   useEffect(() => {
+    if (inboxQuery.isLoading) return;
     if (orderedItems.length === 0) {
       if (selectedItemId !== null) {
         setSelectedItemId(null);
@@ -444,26 +445,46 @@ export function App() {
     if (!selectedItemId || !orderedItems.some((i) => i.id === selectedItemId)) {
       const first = orderedItems[0];
       if (first) {
-        setSelectedItemId(first.id);
+        // Newly listed PRs need an explicit click. Legacy queues retain auto-selection.
+        setSelectedItemId(first.detail_pending !== undefined ? null : first.id);
       }
     }
-  }, [orderedItems, selectedItemId, setSelectedItemId]);
+  }, [orderedItems, selectedItemId, setSelectedItemId, inboxQuery.isLoading]);
 
   const selectedItem = useMemo(
     () => orderedItems.find((i) => i.id === selectedItemId) ?? null,
     [orderedItems, selectedItemId],
   );
 
+  const pendingDetail = selectedItem?.detail_pending === true;
+  const openQuery = useQuery({
+    queryKey: ["open-pr", selectedItemId, selectedItem?.latest_revision, selectedItem?.updated_at],
+    enabled: authenticated && pendingDetail,
+    retry: false,
+    gcTime: 0,
+    queryFn: async ({signal}) => {
+      const id = selectedItemId ?? "";
+      const detail = await apiClient.openItem(id,signal);
+      queryClient.setQueryData(queryKeys.itemDetail(id), detail);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: queryKeys.itemDiscussion(id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.itemDiff(id) }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.inbox }),
+      ]);
+      return detail;
+    },
+  });
+
   const detailQuery = useQuery({
     queryKey: queryKeys.itemDetail(selectedItemId ?? ""),
     queryFn: () => apiClient.getItemDetail(selectedItemId ?? ""),
-    enabled: authenticated && selectedItemId !== null,
+    enabled: authenticated && !pendingDetail && selectedItemId !== null,
   });
 
   const discussionQuery = useQuery({
     queryKey: queryKeys.itemDiscussion(selectedItemId ?? ""),
     queryFn: () => apiClient.getItemDiscussion(selectedItemId ?? ""),
-    enabled: authenticated && selectedItemId !== null,
+    enabled: authenticated && !pendingDetail && selectedItemId !== null,
   });
 
   const activePatchIndex = useUiStore((s) => s.activePatchIndex);
@@ -487,7 +508,7 @@ export function App() {
         activeDiffRevision ?? undefined,
       ),
     enabled:
-      authenticated && selectedItemId !== null && activeDiffRevision !== null,
+      authenticated && !pendingDetail && selectedItemId !== null && activeDiffRevision !== null,
   });
 
   const activeRepoId = selectedItem?.repo_id ?? null;
@@ -872,7 +893,7 @@ export function App() {
         failures,
       };
     },
-    onSuccess: ({ syncedCount, totalTouched, failures }) => {
+    onSuccess: ({ syncedCount, totalTouched, failures }, repoIds) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
       void queryClient.invalidateQueries({ queryKey: queryKeys.repos });
@@ -884,6 +905,10 @@ export function App() {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.itemDetail(selectedItemIdRef.current),
         });
+      }
+      if (!failures.length && repoIds.some(id=>useRepoSync.getState().recent[id]?.status==="cancelled")) {
+        pushToast({severity:"success",message:"已停止同步，保留已加载的条目",dedupeKey:"sync"});
+        return;
       }
       if (failures.length > 0) {
         logger.warn("sync", "one or more repository syncs failed", {
@@ -901,10 +926,8 @@ export function App() {
       } else {
         pushToast({
           severity: "success",
-          message:
-            syncedCount > 0
-              ? `同步完成（更新 ${totalTouched} 条）`
-              : "已刷新队列",
+          message: (syncedCount === 1 && useRepoSync.getState().summary[repoIds[0] ?? ""])
+            || (syncedCount > 0 ? `同步完成（更新 ${totalTouched} 条）` : "已刷新队列"),
           dedupeKey: "sync",
         });
       }
@@ -1191,6 +1214,7 @@ export function App() {
 
   const handleSyncRepo = async (repoId: string) => {
     const result = await syncRepository(repoId);
+    await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
     if (selectedItemIdRef.current) {
@@ -1201,12 +1225,16 @@ export function App() {
         queryKey: queryKeys.itemDetail(selectedItemIdRef.current),
       });
     }
+    if (result.status === "cancelled") {
+      pushToast({severity:"success",message:"已停止同步，保留已加载的条目",dedupeKey:"sync"});
+      return;
+    }
     if (result.status === "failed") {
       throw new Error(`同步失败：${result.error ?? "未知错误"}`);
     }
     pushToast({
       severity: "success",
-      message: `同步完成：更新 ${result.items_touched} 条记录`,
+      message: useRepoSync.getState().summary[repoId] || `同步完成：更新 ${result.items_touched} 条记录`,
       dedupeKey: "sync",
     });
   };
@@ -1280,10 +1308,11 @@ export function App() {
     startBuildMutation.isPending,
     worktreesQuery.data?.worktrees,
   ]);
-  const { recent, pending } = useRepoSync();
+  const { recent, pending, progress } = useRepoSync();
   const scope = repos.filter((repo) => !selectedRepoId || repo.id === selectedRepoId);
+  const syncingRepo = scope.find((repo) => progress[repo.id]);
   const isSyncing =
-    scope.some((repo) => pending[repo.id]) || syncMutation.isPending || tiles.some((tile) => tile.sync_status === "running");
+    Boolean(syncingRepo) || scope.some((repo) => pending[repo.id]) || syncMutation.isPending || tiles.some((tile) => tile.sync_status === "running");
 
   return (
     <>
@@ -1316,21 +1345,37 @@ export function App() {
             repos={repos}
             items={orderedItems}
             total={totalCount}
-            hasMore={Boolean(inboxQuery.hasNextPage)}
+            pageSize={pageSize}
+            onPageSizeChange={setPageSize}
+            progress={syncingRepo
+              ? [scope.length > 1 ? syncingRepo.display_name : "", progress[syncingRepo.id]].filter(Boolean).join(" · ")
+              : undefined}
+            page={page}
+            pageCount={pageCount}
+            onPageChange={(target) => setPosition({ scopeKey, page: target })}
             isLoading={authenticated && inboxQuery.isLoading}
-            isLoadingMore={inboxQuery.isFetchingNextPage}
             isSyncing={isSyncing}
             errorMessage={
               inboxQuery.error instanceof Error ? inboxQuery.error.message : null
             }
-            onLoadMore={() => {
-              void inboxQuery.fetchNextPage();
-            }}
             onTriage={handleTriage}
             onRefresh={handleRefresh}
           />
 
-          <MainCanvas
+          {pendingDetail ? (
+            <main className="flex-1 min-w-0 rounded-xl border border-black/10 bg-white/70 grid place-items-center">
+              <div role="status" className="space-y-3 text-center max-w-lg px-6">
+                <div className="text-ui-meta text-[#606067]">{selectedItem?.repo_slug} · #{selectedItem?.pr_number}</div>
+                <h2 className="font-semibold">{selectedItem?.title}</h2>
+                {openQuery.isError ? (
+                  <>
+                    <p className="text-[#CF222E] break-words">{openQuery.error.message}</p>
+                    <button className="text-[#0071E3]" onClick={() => void openQuery.refetch()}>重试加载</button>
+                  </>
+                ) : <p className="text-[#606067]">正在加载讨论和 Diff…</p>}
+              </div>
+            </main>
+          ) : <MainCanvas
             emptyState={!reposQuery.isSuccess || orderedItems.length ? undefined
               : !repos.length ? "setup"
               : scope.some((repo) => recent[repo.id]?.status === "failed") ? "failed"
@@ -1398,7 +1443,7 @@ export function App() {
             onDeleteRecipe={handleDeleteRecipe}
             onAttachBuildToReply={handleAttachBuildToReply}
             isAttachingBuildToReply={attachingBuildItemId === selectedItemId}
-          />
+          />}
         </>
       )}
 
@@ -1448,7 +1493,9 @@ export function App() {
       {authPromptOpen && !initialConnectionError && (
         <AuthGate onSignIn={handleSignIn} />
       )}
-      <Toast />
+      <Toast>
+        {authenticated && <TaskProgress repos={repos} items={orderedItems} opening={openQuery.isFetching ? selectedItem : undefined} />}
+      </Toast>
     </div>
     </>
   );

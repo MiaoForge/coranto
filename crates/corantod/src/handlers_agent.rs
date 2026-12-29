@@ -947,6 +947,7 @@ pub async fn start_agent_run_handler(
         ));
     }
 
+    crate::handlers::ensure_pr_detail(&state, &item_id).await?;
     let item = state
         .db
         .get_item(&item_id)

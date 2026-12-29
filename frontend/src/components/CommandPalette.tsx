@@ -99,14 +99,11 @@ export function CommandPalette({
             </Command.Empty>
 
             <Command.Group heading="视图">
+              <Command.Item onSelect={() => runAndClose(() => setSelectedView("involved"))}>
+                <span>与我相关</span>
+              </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setSelectedView("all"))}>
                 <span>全部信箱</span>
-              </Command.Item>
-              <Command.Item onSelect={() => runAndClose(() => setSelectedView("to_review"))}>
-                <span>待我评审</span>
-              </Command.Item>
-              <Command.Item onSelect={() => runAndClose(() => setSelectedView("authored"))}>
-                <span>我提交的</span>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setTriageFilter("snoozed"))}>
                 <span>稍后处理</span>

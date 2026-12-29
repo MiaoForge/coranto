@@ -49,8 +49,7 @@ impl GithubIngestor {
         Self::ingest_pull_request_with_role(db, req, pr, ItemRole::ToReview).await
     }
 
-    /// Atomically persists a fully fetched PR, assigning `initial_role` only when
-    /// creating a new item (existing items always preserve their local `role`).
+    /// Atomically persists a PR and its inferred role, preserving manual overrides.
     pub async fn ingest_pull_request_with_role(
         db: &Database,
         req: &GithubIngestRequest,
@@ -70,6 +69,17 @@ impl GithubIngestor {
         initial_role: ItemRole,
         review_requested_for_me: Option<bool>,
     ) -> Result<GithubIngestSummary, GithubError> {
+        Self::ingest_snapshot(db, req, pr, initial_role, review_requested_for_me, None).await
+    }
+
+    pub async fn ingest_snapshot(
+        db: &Database,
+        req: &GithubIngestRequest,
+        pr: &FetchedPullRequest,
+        initial_role: ItemRole,
+        review_requested_for_me: Option<bool>,
+        expected: Option<&PrRecord>,
+    ) -> Result<GithubIngestSummary, GithubError> {
         let external_id = format!("pr:{}", pr.number);
         let new_item_id = format!(
             "item-{}",
@@ -82,6 +92,19 @@ impl GithubIngestor {
         };
 
         let mut tx = db.begin_immediate().await?;
+
+        // The connection may have advanced while the detail request was in flight.
+        if let Some(listed) = expected {
+            if get_pr_record_tx(&mut tx, &listed.item_id).await?.as_ref() != Some(listed)
+                || listed.head_sha != pr.head_sha
+                || listed.base_sha != pr.base_sha
+                || listed.updated_at > pr.updated_at
+            {
+                return Err(GithubError::InvalidInput(
+                    "PR 已更新，请重新同步仓库".into(),
+                ));
+            }
+        }
 
         let repo = get_repository_tx(&mut tx, &req.repo_id)
             .await?

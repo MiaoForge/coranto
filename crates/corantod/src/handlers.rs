@@ -45,6 +45,11 @@ const EXPORT_SCHEMA_VERSION: u32 = 1;
 /// Query parameters accepted by `GET /api/v1/inbox`.
 #[derive(Debug, Default, Deserialize)]
 pub struct InboxQuery {
+    pub filters: Option<String>,
+    pub author: Option<String>,
+    pub path: Option<String>,
+    pub open_only: Option<bool>,
+    pub pr_number: Option<u64>,
     pub view: Option<String>,
     pub repo_id: Option<String>,
     pub triage: Option<String>,
@@ -123,6 +128,7 @@ fn row_to_inbox_dto(row: InboxItemRow) -> InboxItemSummaryDto {
         .labels_json
         .map(|raw| serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default());
     InboxItemSummaryDto {
+        detail_pending: row.detail_pending,
         id: row.id,
         repo_id: row.repo_id,
         repo_slug: row.repo_slug,
@@ -159,7 +165,10 @@ fn row_to_inbox_dto(row: InboxItemRow) -> InboxItemSummaryDto {
 }
 
 fn repo_to_dto(repo: RepositoryRecord) -> RepositoryDto {
+    let managed = crate::managed_git::managed_path(&repo);
     RepositoryDto {
+        managed: managed.as_ref().map(|_| true),
+        mainline: managed.as_deref().and_then(crate::managed_git::mainline),
         id: repo.id,
         slug: repo.slug,
         display_name: repo.display_name,
@@ -529,9 +538,80 @@ pub async fn list_inbox_handler(
         .clamp(1, MAX_INBOX_LIMIT);
     let offset = query.offset.unwrap_or(0);
 
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct QueueFilters {
+        labels: Vec<String>,
+        authors: Vec<String>,
+        repos: Vec<String>,
+        checks: Vec<String>,
+        draft: Option<bool>,
+        conflict: Option<bool>,
+        review: Option<String>,
+        sort: Option<String>,
+    }
+    let filters: QueueFilters = query
+        .filters
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| HttpError::bad_request("invalid_filters", "无效的收件箱筛选条件"))?
+        .unwrap_or_default();
+    if filters.labels.len() + filters.authors.len() + filters.repos.len() + filters.checks.len()
+        > 64
+    {
+        return Err(HttpError::bad_request("invalid_filters", "筛选条件过多"));
+    }
+    // Legacy rows predate the paths index. Only scan those older diffs.
+    let path_item_ids_json = if let Some(path) = query
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        use futures_util::TryStreamExt;
+        let needle = path.to_lowercase();
+        let mut ids = Vec::new();
+        let mut diffs = sqlx::query_as::<_, (String, String)>(
+            "SELECT d.item_id, d.raw_diff FROM pr_diffs d JOIN items i ON i.id=d.item_id AND i.latest_revision=d.head_sha WHERE (?1 IS NULL OR i.repo_id=?1) AND NOT EXISTS (SELECT 1 FROM pr_list_cache lc WHERE lc.item_id=i.id)"
+        ).bind(query.repo_id.as_deref()).fetch(state.db.pool());
+        while let Some((id, diff)) = diffs.try_next().await.map_err(|e| map_db_error(e.into()))? {
+            if diff
+                .lines()
+                .filter_map(|line| line.strip_prefix("diff --git "))
+                .any(|args| {
+                    let (old, new) = crate::diff_parser::parse_diff_git_paths(args);
+                    old.iter()
+                        .chain(new.iter())
+                        .any(|name| name.to_lowercase().contains(&needle))
+                })
+            {
+                ids.push(id);
+            }
+        }
+        Some(serde_json::json!(ids).to_string())
+    } else {
+        None
+    };
+
     let (rows, total) = state
         .db
         .query_inbox(&InboxQueryParams {
+            filters: coranto_db::inbox::InboxFilters {
+                author: query.author,
+                path_item_ids_json,
+                path: query.path.filter(|p| !p.trim().is_empty()),
+                labels: filters.labels,
+                authors: filters.authors,
+                repos: filters.repos,
+                checks: filters.checks,
+                draft: filters.draft,
+                conflict: filters.conflict,
+                review: filters.review,
+                sort: filters.sort,
+                open_only: query.open_only.unwrap_or(false),
+                pr_number: query.pr_number,
+            },
             view,
             repo_id: query.repo_id.filter(|s| !s.trim().is_empty()),
             triage,
@@ -592,6 +672,81 @@ pub async fn list_pinned_repos_handler(
         .collect();
 
     Ok(Json(PinnedRepoTilesResponse { tiles }))
+}
+
+/// Only the explicit open action can fetch a missing snapshot. GETs stay local.
+pub async fn open_item_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+) -> Result<Json<ItemDetailResponse>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+    ensure_pr_detail(&state, &item_id).await?;
+    get_item_detail_handler(State(state), headers, Path(item_id)).await
+}
+
+pub(crate) async fn ensure_pr_detail(state: &AppState, item_id: &str) -> Result<(), HttpError> {
+    use coranto_github::{GhClient, GhConfig, GithubIngestRequest, GithubIngestor, GithubRepoSlug};
+    let lock = state.sync.detail_lock(item_id);
+    let _guard = lock.lock().await;
+    let role=sqlx::query_scalar::<_,String>("SELECT coalesce(i.synced_role,i.role) FROM items i JOIN pr_list_cache c ON i.id=c.item_id WHERE i.id=? AND c.detail_pending=1")
+        .bind(item_id).fetch_optional(state.db.pool()).await.map_err(|e|map_db_error(e.into()))?;
+    let Some(role) = role else { return Ok(()) };
+    let role = ItemRole::from_str(&role).map_err(|e| HttpError::internal("invalid_role", e))?;
+    let missing = || HttpError::not_found("missing_listing", "PR 或仓库记录已移除");
+    let item = state
+        .db
+        .get_item(item_id)
+        .await
+        .map_err(map_db_error)?
+        .ok_or_else(missing)?;
+    let listed = state
+        .db
+        .get_pr_record(item_id)
+        .await
+        .map_err(map_db_error)?
+        .ok_or_else(missing)?;
+    let repo = state
+        .db
+        .get_repository(&item.repo_id)
+        .await
+        .map_err(map_db_error)?
+        .ok_or_else(missing)?;
+    let slug = GithubRepoSlug::parse(&repo.slug)
+        .map_err(|e| HttpError::bad_request("invalid_slug", e.to_string()))?;
+    let client = GhClient::new(
+        state.cli_runner.clone(),
+        GhConfig {
+            bin: state.gh_bin.clone(),
+            timeout: state.cli_timeout,
+            ..GhConfig::default()
+        },
+    );
+    let n = u64::try_from(listed.pr_number).map_err(|_| missing())?;
+    let pr = client
+        .fetch_pull_request(&slug, n, state.shutdown.child_token())
+        .await
+        .map_err(|e| {
+            HttpError::service_unavailable(
+                "pr_detail_failed",
+                format!("无法获取 PR #{n} 详情：{e}"),
+            )
+        })?;
+    GithubIngestor::ingest_snapshot(
+        &state.db,
+        &GithubIngestRequest {
+            repo_id: repo.id,
+            subscription_id: None,
+            synced_at: now_i64(),
+        },
+        &pr,
+        role,
+        Some(listed.review_requested_for_me),
+        Some(&listed),
+    )
+    .await
+    .map_err(|e| HttpError::conflict("pr_detail_changed", e.to_string()))?;
+    Ok(())
 }
 
 /// `GET /api/v1/items/:item_id`
@@ -977,6 +1132,37 @@ pub async fn create_repo_handler(
     let rand_suffix = generate_random_hex_token()
         .map_err(|err| HttpError::internal("rng_error", err.to_string()))?;
     let repo_id = format!("repo-{}", &rand_suffix[..16]);
+    let local_git_path = if req.managed == Some(true) {
+        if req.protocol != ProtocolKind::GithubPr || local_git_path.is_some() {
+            return Err(HttpError::bad_request(
+                "invalid_managed_repository",
+                "托管模式仅适用于未指定本地路径的 GitHub 仓库",
+            ));
+        }
+        let path = crate::managed_git::path_for(&repo_id).ok_or_else(|| {
+            HttpError::internal("managed_path_unavailable", "无法确定用户数据目录")
+        })?;
+        if state
+            .sandbox_config
+            .coranto_home
+            .as_ref()
+            .is_some_and(|root| path.starts_with(root))
+        {
+            return Err(HttpError::bad_request(
+                "managed_path_conflict",
+                "托管代码目录不能位于守护进程的受保护状态目录内",
+            ));
+        }
+        Some(
+            path.to_str()
+                .ok_or_else(|| {
+                    HttpError::internal("invalid_managed_path", "托管路径需要 UTF-8 编码")
+                })?
+                .to_owned(),
+        )
+    } else {
+        local_git_path
+    };
     let now = now_i64();
     let record = RepositoryRecord {
         id: repo_id,
@@ -1619,4 +1805,74 @@ pub async fn export_state_handler(
         role_overrides,
         build_recipes,
     }))
+}
+
+pub async fn stop_sync_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<bool>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+    state.sync.stop(&id)?;
+    Ok(Json(true))
+}
+
+async fn github_repo(state: &AppState, id: &str) -> Result<RepositoryRecord, HttpError> {
+    state
+        .db
+        .get_repository(id)
+        .await
+        .map_err(map_db_error)?
+        .filter(|r| r.protocol == ProtocolKind::GithubPr)
+        .ok_or_else(|| HttpError::not_found("repo_not_found", "GitHub 仓库不存在"))
+}
+
+pub async fn pr_page_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<coranto_core::inbox::PrPageRequest>,
+) -> Result<Json<coranto_core::inbox::PrPageResponse>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+    let repo = github_repo(&state, &id).await?;
+    let cancel = state.shutdown.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let (page, _) = state
+        .sync
+        .load_page(
+            &state.db,
+            &state.cli_runner,
+            &repo,
+            req,
+            cancel,
+            &mut Default::default(),
+        )
+        .await
+        .map_err(|e| HttpError::bad_request("pr_page", e))?;
+    Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+pub struct LabelQuery {
+    #[serde(default)]
+    term: String,
+}
+
+pub async fn labels_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<LabelQuery>,
+) -> Result<Json<Vec<coranto_core::inbox::PrLabelDto>>, HttpError> {
+    require_session(&state, &headers)?;
+    let repo = github_repo(&state, &id).await?;
+    let slug = coranto_github::GithubRepoSlug::parse(&repo.slug)
+        .map_err(|e| HttpError::bad_request("slug", e.to_string()))?;
+    let labels = state
+        .sync
+        .github(&state.cli_runner)
+        .labels(&slug, &q.term, state.shutdown.child_token())
+        .await
+        .map_err(|e| HttpError::bad_request("labels", e.to_string()))?;
+    Ok(Json(labels))
 }

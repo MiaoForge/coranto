@@ -192,7 +192,7 @@ pub async fn upsert_item_tx(
 
 /// Sync-safe item upsert keyed by `(repo_id, external_id)`.
 ///
-/// Preserves existing local user state (`id`, `role`, `triage_state`,
+/// Preserves existing local user state (`id`, manual role overrides, `triage_state`,
 /// `snooze_until`, `created_at`) on conflict and returns the persisted item ID.
 pub async fn upsert_synced_item_tx(
     tx: &mut Transaction<'_, Sqlite>,
@@ -206,6 +206,8 @@ pub async fn upsert_synced_item_tx(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         ON CONFLICT(repo_id, external_id) DO UPDATE SET
           protocol = excluded.protocol,
+          role = CASE WHEN excluded.protocol = 'github_pr' AND items.role = items.synced_role
+                      THEN excluded.role ELSE items.role END,
           synced_role = excluded.role,
           title = excluded.title,
           author_name = excluded.author_name,
@@ -1846,6 +1848,10 @@ pub async fn upsert_pr_diff_tx(
     .bind(diff.updated_at)
     .execute(&mut **tx)
     .await?;
+    sqlx::query("UPDATE pr_list_cache SET detail_pending=0 WHERE item_id=?1")
+        .bind(&diff.item_id)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 

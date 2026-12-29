@@ -106,22 +106,16 @@ async fn auto_discovers_github_pr_queues_without_manual_subscriptions_and_suppor
     let mock_gh = dir.path().join("mock-gh-auto");
 
     let script = r#"#!/bin/sh
-if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
-  case "$*" in
-    *"--author @me"*)
-      echo '[{"number":10,"title":"My authored PR","state":"OPEN","isDraft":true,"author":{"login":"me-user"},"updatedAt":"2026-12-29T01:00:00Z"}]'
-      exit 0
-      ;;
-    *"review-requested:@me"*)
-      echo '[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice"},"updatedAt":"2026-12-29T02:00:00Z"}]'
-      exit 0
-      ;;
-    *)
-      echo '[]'
-      exit 0
-      ;;
-  esac
-fi
+case "$*" in
+  *CorantoCachedStates*) echo '{"data":{"repository":{"p30":{"state":"OPEN"},"p40":{"state":"MERGED","updatedAt":"2026-12-30T00:00:00Z"}}}}'; exit 0 ;;
+  *CorantoSearch*involves:@me*cursor=personal*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
+  *CorantoSearch*involves:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":2,"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"personal"}}}}'; exit 0 ;;
+  *CorantoSearch*author:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":10,"title":"My authored PR","state":"OPEN","isDraft":true,"author":{"login":"me-user","name":"Me"},"updatedAt":"2026-12-29T01:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/mine","headRefOid":"h10","baseRefOid":"b10","mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED","labels":{"nodes":[{"name":"backend"},{"name":"wip"}]},"reviewRequests":{"nodes":[]},"additions":88,"deletions":12,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
+  *CorantoSearch*review-requested:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
+  *CorantoSearch*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}}}'; exit 0 ;;
+  *CorantoOpenPrs*cursor=second*) echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},{"number":10,"title":"My authored PR","state":"OPEN","isDraft":true,"author":{"login":"me-user","name":"Me"},"updatedAt":"2026-12-29T01:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/mine","headRefOid":"h10","baseRefOid":"b10","mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED","labels":{"nodes":[{"name":"backend"},{"name":"wip"}]},"reviewRequests":{"nodes":[]},"additions":88,"deletions":12,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null},"totalCount":3}}}}'; exit 0 ;;
+  *CorantoOpenPrs*) echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"second"},"totalCount":3}}}}'; exit 0 ;;
+esac
 if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
   echo "diff --git a/file.rs b/file.rs"
   exit 0
@@ -131,6 +125,7 @@ case "$*" in
     case "$*" in
       *number=10*) echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b10","headRefOid":"h10"}}}}' ;;
       *number=20*) echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b20","headRefOid":"h20"}}}}' ;;
+      *number=40*) echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b40","headRefOid":"h40"}}}}' ;;
       *number=30*) echo '{"data":{"repository":{"pullRequest":{"baseRefOid":"b30","headRefOid":"h30"}}}}' ;;
     esac
     exit 0
@@ -145,6 +140,12 @@ JSON
     echo '20' >> '__LOG__'
     cat <<'JSON'
 {"data":{"repository":{"pullRequest":{"number":20,"title":"Needs my review","body":"review body","state":"OPEN","isDraft":false,"baseRefName":"main","baseRefOid":"b20","headRefName":"feat/review","headRefOid":"h20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","additions":25,"deletions":4,"labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"createdAt":"2026-12-29T00:00:00Z","updatedAt":"2026-12-29T02:00:00Z","author":{"login":"alice","name":"Alice"},"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"rv-20","databaseId":20,"author":{"login":"dave"},"body":"looks good","state":"APPROVED","submittedAt":"2026-12-29T01:30:00Z","createdAt":"2026-12-29T01:30:00Z","updatedAt":"2026-12-29T01:30:00Z","commit":{"oid":"h20"},"url":null}]},"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"statusCheckRollup":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"c20","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":null,"startedAt":"2026-12-29T01:00:00Z","completedAt":"2026-12-29T01:05:00Z"}]}}}}]}}}}}
+JSON
+    ;;
+  *number=40*)
+    echo '40' >> '__LOG__'
+    cat <<'JSON'
+{"data":{"repository":{"pullRequest":{"number":40,"title":"Public PR","body":"manual body","state":"OPEN","isDraft":false,"baseRefName":"main","baseRefOid":"b40","headRefName":"feat/manual","headRefOid":"h40","mergeable":"MERGEABLE","reviewDecision":null,"additions":7,"deletions":2,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"createdAt":"2026-12-29T00:00:00Z","updatedAt":"2026-12-29T03:00:00Z","author":{"login":"zoe","name":"Zoe"},"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviews":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]},"statusCheckRollup":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"__typename":"CheckRun","id":"c40","name":"ci","status":"IN_PROGRESS","conclusion":null,"detailsUrl":null,"startedAt":"2026-12-29T02:55:00Z","completedAt":null}]}}}}]}}}}}
 JSON
     ;;
   *number=30*)
@@ -164,7 +165,7 @@ esac
     let cfg = DaemonConfig {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
         db_path: Some(dir.path().join("auto.db")),
-        gh_bin: mock_gh,
+        gh_bin: mock_gh.clone(),
         static_dir: dir.path().join("no-dist"),
         ..DaemonConfig::default()
     };
@@ -186,6 +187,7 @@ esac
         &mut_auth,
         Some(
             &serde_json::to_string(&CreateRepositoryRequest {
+                managed: None,
                 slug: "acme/coranto".to_owned(),
                 display_name: "Coranto".to_owned(),
                 protocol: ProtocolKind::GithubPr,
@@ -211,8 +213,127 @@ esac
     assert_eq!(status, 200, "sync body: {sync_body}");
     let sync_res: SyncRunResultDto = serde_json::from_str(&sync_body).expect("sync dto");
     assert_eq!(sync_res.status, SyncStatus::Succeeded);
-    assert_eq!(sync_res.items_touched, 2);
+    assert_eq!(sync_res.items_touched, 3);
+    let (_, body, _) = send_http(addr, "GET", "/api/v1/inbox?view=involved", &auth, None).await;
+    let involved: InboxListResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(involved.total, 3);
+    assert!(involved.items.iter().any(|i| i.pr_number == Some(10)));
+    assert_eq!(
+        involved
+            .items
+            .iter()
+            .filter(|i| i.pr_number == Some(20))
+            .count(),
+        1
+    );
+    // The second remote page must not be fetched until explicitly requested.
+    for (cursor, cached, count) in [
+        (None, true, 2),
+        (Some("second"), false, 2),
+        (Some("second"), true, 2),
+    ] {
+        let (code, body, _) = send_http(
+            addr,
+            "POST",
+            &format!("/api/v1/repos/{}/pr-page", repo.id),
+            &mut_auth,
+            Some(&serde_json::json!({"cursor":cursor}).to_string()),
+        )
+        .await;
+        assert_eq!(code, 200, "{body}");
+        let page: coranto_core::inbox::PrPageResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(page.cached, cached);
+        assert_eq!(page.count, count);
+        assert_eq!(
+            page.next.as_deref(),
+            if cursor.is_none() {
+                Some("second")
+            } else {
+                None
+            }
+        );
+    }
+    let (_, body, _) = send_http(addr, "GET", "/api/v1/inbox?view=all&limit=2", &auth, None).await;
+    let first: InboxListResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(first.total, 3);
+    assert!(first.has_more);
+    assert_eq!(first.items.len(), 2);
+    let (_, body, _) = send_http(
+        addr,
+        "GET",
+        "/api/v1/inbox?view=all&limit=2&offset=2",
+        &auth,
+        None,
+    )
+    .await;
+    let last: InboxListResponse = serde_json::from_str(&body).unwrap();
+    assert!(!last.has_more);
+    assert_eq!(last.items.len(), 1);
+    let public = first
+        .items
+        .iter()
+        .chain(&last.items)
+        .find(|p| p.pr_number == Some(40))
+        .unwrap();
+    assert_eq!(public.role, ItemRole::Watching);
 
+    for (filter, expected) in [
+        ("path=file.rs&open_only=true", 3),
+        ("path=missing", 0),
+        (
+            "filters=%7B%22checks%22%3A%5B%22failing%22%5D%2C%22draft%22%3Atrue%7D",
+            1,
+        ),
+        (
+            "filters=%7B%22labels%22%3A%5B%22bug%22%5D%2C%22conflict%22%3Afalse%7D",
+            1,
+        ),
+        ("pr_number=20&author=alice", 1),
+        ("pr_number=20&author=me-user", 0),
+    ] {
+        let (_, body, _) = send_http(
+            addr,
+            "GET",
+            &format!("/api/v1/inbox?limit=1&{filter}"),
+            &auth,
+            None,
+        )
+        .await;
+        let page: InboxListResponse = serde_json::from_str(&body).unwrap();
+        assert_eq!(page.total, expected, "{filter}");
+        assert_eq!(page.has_more, expected > 1);
+    }
+    assert!(!fetch_log.exists(), "discovery should not fetch details");
+    for item in first
+        .items
+        .iter()
+        .chain(&last.items)
+        .filter(|i| i.pr_number != Some(40))
+    {
+        assert_eq!(item.detail_pending, Some(true));
+        for _ in 0..2 {
+            let (status, body, _) = send_http(
+                addr,
+                "POST",
+                &format!("/api/v1/items/{}/open", item.id),
+                &mut_auth,
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&fetch_log).unwrap().lines().count(),
+        2
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pr_diffs")
+            .fetch_one(handle.db().pool())
+            .await
+            .unwrap(),
+        2
+    );
     // Check Authored queue contains PR #10 with full metadata & accurate distinct latest approval_count = 1 (bob stayed APPROVED despite COMMENTED; carol changed to CHANGES_REQUESTED).
     let (status, authored_body, _) = send_http(
         addr,
@@ -287,7 +408,12 @@ esac
     assert_eq!(status, 200, "role body: {role_body}");
 
     // Add manual github_pr_number subscriptions for #20 (duplicate) and #30 (additive).
-    for num in ["20", "30"] {
+    // A legacy catch-all rule must not trigger an extra capped search.
+    for (kind, num) in [
+        (SubscriptionKind::GithubPrNumber, "20"),
+        (SubscriptionKind::GithubPrNumber, "30"),
+        (SubscriptionKind::GithubPrQuery, "is:open"),
+    ] {
         let (status, sub_body, _) = send_http(
             addr,
             "POST",
@@ -296,7 +422,7 @@ esac
             Some(
                 &serde_json::to_string(&CreateSubscriptionRequest {
                     repo_id: repo.id.clone(),
-                    kind: SubscriptionKind::GithubPrNumber,
+                    kind,
                     query: num.to_owned(),
                     enabled: true,
                 })
@@ -344,7 +470,7 @@ esac
     .await;
     assert_eq!(status, 200);
     let all: InboxListResponse = serde_json::from_str(&all_body).expect("all");
-    assert_eq!(all.total, 3);
+    assert_eq!(all.total, 4);
     let pr20_after = all
         .items
         .iter()
@@ -360,6 +486,90 @@ esac
     assert_eq!(pr30.checks_passed, Some(0));
     assert_eq!(pr30.checks_total, Some(1));
 
+    // A metadata-only refresh must not re-download an already opened PR.
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/items/{}/open", pr10.id),
+        &mut_auth,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(std::fs::read_to_string(&fetch_log).unwrap(), fetched);
+    // A change to one listing invalidates only that snapshot. The old
+    // discussion stays in SQLite until a matching new snapshot commits.
+    let changed = script.replace("h10", "new-head");
+    write_exec_script(&mock_gh, &changed);
+    let (_, body, _) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{}/sync", repo.id),
+        &mut_auth,
+        None,
+    )
+    .await;
+    let result: SyncRunResultDto = serde_json::from_str(&body).unwrap();
+    assert_eq!(result.status, SyncStatus::Succeeded);
+    let updated = handle
+        .db()
+        .get_inbox_item_summary(&pr10.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.detail_pending, Some(true));
+    assert_eq!(updated.latest_revision, "new-head");
+    assert_eq!(
+        handle
+            .db()
+            .get_inbox_item_summary(&pr20.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .detail_pending,
+        Some(false)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&fetch_log)
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "10")
+            .count(),
+        0
+    );
+    // A PR can leave the first page because it merged. Do not wait for a
+    // detail request or infer closure for other rows that just moved down.
+    let moved = changed.replace(
+        r#""number":40,"title":"Public PR""#,
+        r#""number":41,"title":"Public PR""#,
+    );
+    write_exec_script(&mock_gh, &moved);
+    let (_, body, _) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{}/sync", repo.id),
+        &mut_auth,
+        None,
+    )
+    .await;
+    let result: SyncRunResultDto = serde_json::from_str(&body).unwrap();
+    assert_eq!(result.status, SyncStatus::Succeeded, "{body}");
+    assert_eq!(
+        handle
+            .db()
+            .get_item(&public.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "merged"
+    );
+    let open = handle
+        .db()
+        .list_open_pr_numbers_for_repo(&repo.id)
+        .await
+        .unwrap();
+    assert!(open.contains(&30) && !open.contains(&40));
     handle.shutdown().await.expect("shutdown");
 }
 

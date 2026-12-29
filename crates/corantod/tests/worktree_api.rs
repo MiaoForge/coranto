@@ -1554,9 +1554,18 @@ async fn delete_repo_rejects_prepared_worktree_active_lease_and_running_sync() {
     fs::write(
         &mock_gh,
         format!(
-            // One release covers the whole sync, including both discovery queries
-            // and any explicit subscriptions that follow the first CLI call.
-            "#!/bin/sh\nif [ ! -f \"{ready}\" ]; then\n  echo ready > \"{ready}\"\n  cat \"{release}\" > /dev/null\nfi\necho '[]'\n",
+            // One release covers repository discovery and the explicit subscription.
+            r#"#!/bin/sh
+if [ ! -f "{ready}" ]; then
+  echo ready > "{ready}"
+  cat "{release}" > /dev/null
+fi
+case "$*" in
+  *CorantoSearch*) echo '{{"data":{{"viewer":{{"login":"me-user"}},"search":{{"nodes":[],"totalCount":0,"pageInfo":{{"hasNextPage":false}}}}}}}}'; exit 0 ;;
+  *CorantoOpenPrs*) echo '{{"data":{{"viewer":{{"login":"me"}},"repository":{{"pullRequests":{{"nodes":[],"pageInfo":{{"hasNextPage":false}}}}}}}}}}' ;;
+  *) echo '[]' ;;
+esac
+"#,
             ready = ready_flag.display(),
             release = release_fifo.display()
         ),

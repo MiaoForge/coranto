@@ -68,6 +68,12 @@ pub enum WsServerEvent {
         action: String,
     },
     SyncProgress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        completed: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        total: Option<u32>,
         repo_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]

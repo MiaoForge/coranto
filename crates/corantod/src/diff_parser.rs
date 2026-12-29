@@ -435,7 +435,7 @@ fn decode_header_raw_path(raw: &str) -> String {
 
 /// Parses both path arguments of `diff --git <old> <new>`, supporting Git's
 /// C-quoted octal UTF-8 escapes and filenames containing spaces.
-fn parse_diff_git_paths(args: &str) -> (Option<String>, Option<String>) {
+pub(crate) fn parse_diff_git_paths(args: &str) -> (Option<String>, Option<String>) {
     let trimmed = args.trim_start();
     if trimmed.starts_with('"') {
         let Some((old_tok, after_old)) = take_c_quoted_token(trimmed) else {

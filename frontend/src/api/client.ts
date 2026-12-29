@@ -1,3 +1,5 @@
+import type {PrLabelDto, PrPageRequest, PrPageResponse} from "../generated";
+import {decodePrPage,decodePrLabels} from "./decoders";
 import type {
   AgentProvidersResponse,
   AgentRunDto,
@@ -175,6 +177,11 @@ export class CorantoApiError extends Error {
 }
 
 export interface InboxParams {
+  filters?: string;
+  author?: string;
+  path?: string;
+  prNumber?: string;
+  openOnly?: boolean;
   view?: InboxView;
   repoId?: string | null;
   triage?: InboxTriageFilter;
@@ -301,6 +308,7 @@ export class CorantoApiClient {
     decode: Decoder<T>,
     body?: unknown,
     options?: {
+      signal?: AbortSignal;
       skipUnauthorizedEvent?: boolean;
       skipErrorLog?: boolean;
       csrfRetried?: boolean;
@@ -321,12 +329,13 @@ export class CorantoApiClient {
     try {
       response = await fetch(`${API_BASE}${path}`, {
         method,
+        signal:options?.signal,
         headers,
         credentials: "same-origin",
         body: body !== undefined ? JSON.stringify(body) : undefined,
       });
     } catch (err) {
-      if (shouldLogError) {
+      if (shouldLogError && !options?.signal?.aborted) {
         logger.error("api", err instanceof Error ? err.message : "Network request failed", {
           method,
           path,
@@ -511,6 +520,11 @@ export class CorantoApiClient {
       ["repo_id", params.repoId ?? undefined],
       ["triage", params.triage],
       ["q", params.q?.trim() || undefined],
+      ["author", params.author],
+      ["path", params.path],
+      ["pr_number", params.prNumber],
+      ["open_only", params.openOnly ? "true" : undefined],
+      ["filters", params.filters],
       ["limit", params.limit],
       ["offset", params.offset],
     ]);
@@ -519,6 +533,10 @@ export class CorantoApiClient {
 
   listPinnedRepos(): Promise<PinnedRepoTilesResponse> {
     return this.requestJson("GET", "/repos/pinned", decodePinnedRepoTilesResponse);
+  }
+
+  openItem(itemId: string,signal?:AbortSignal): Promise<ItemDetailResponse> {
+    return this.requestJson("POST", `/items/${encodeURIComponent(itemId)}/open`, decodeItemDetailResponse,undefined,{signal});
   }
 
   getItemDetail(itemId: string): Promise<ItemDetailResponse> {
@@ -685,6 +703,18 @@ export class CorantoApiClient {
 
   deleteRepo(repoId: string): Promise<void> {
     return this.requestVoid("DELETE", `/repos/${encodeURIComponent(repoId)}`);
+  }
+
+  stopSync(id:string) {
+    return this.requestJson("POST", "/repos/"+encodeURIComponent(id)+"/sync/stop", value=>value===true);
+  }
+
+  loadPrPage(id:string, request:PrPageRequest, signal:AbortSignal):Promise<PrPageResponse> {
+    return this.requestJson("POST","/repos/"+encodeURIComponent(id)+"/pr-page",decodePrPage,request,{signal});
+  }
+
+  prLabels(id:string,term:string,signal:AbortSignal):Promise<PrLabelDto[]> {
+    return this.requestJson("GET","/repos/"+encodeURIComponent(id)+"/labels?term="+encodeURIComponent(term),decodePrLabels,undefined,{signal});
   }
 
   syncRepo(repoId: string): Promise<SyncRunResultDto> {

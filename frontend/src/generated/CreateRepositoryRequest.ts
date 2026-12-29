@@ -4,4 +4,4 @@ import type { ProtocolKind } from "./ProtocolKind";
 /**
  * Request payload for `POST /api/v1/repos`.
  */
-export type CreateRepositoryRequest = { slug: string, display_name: string, protocol: ProtocolKind, local_git_path?: string, pinned_slot?: number, };
+export type CreateRepositoryRequest = { slug: string, display_name: string, protocol: ProtocolKind, local_git_path?: string, managed?: boolean, pinned_slot?: number, };

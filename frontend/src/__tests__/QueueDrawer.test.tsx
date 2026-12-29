@@ -1,3 +1,6 @@
+import { useState } from "react";
+import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
+import {apiClient} from "../api/client";
 import { createMemoryStorage } from "./memoryStorage";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -151,6 +154,7 @@ function resetStore() {
 }
 
 function Harness({ onRefresh = vi.fn() }: { onRefresh?: () => void }) {
+  const [client]=useState(()=>new QueryClient());
   const searchQuery = useUiStore((s) => s.searchQuery);
   const queueFilters = useUiStore((s) => s.queueFilters);
   const queueSort = useUiStore((s) => s.queueSort);
@@ -167,20 +171,17 @@ function Harness({ onRefresh = vi.fn() }: { onRefresh?: () => void }) {
   );
 
   return (
-    <QueueDrawer
+    <QueryClientProvider client={client}><QueueDrawer
       tiles={TILES}
       repos={REPOS}
       items={visible}
       total={visible.length}
-      hasMore={false}
       isLoading={false}
-      isLoadingMore={false}
       isSyncing={false}
       errorMessage={null}
-      onLoadMore={() => {}}
       onTriage={() => {}}
       onRefresh={onRefresh}
-    />
+    /></QueryClientProvider>
   );
 }
 
@@ -197,9 +198,12 @@ describe("QueueDrawer rich PR inbox UX", () => {
       writable: true,
     });
     resetStore();
+    vi.spyOn(apiClient,"loadPrPage").mockResolvedValue({count:20,next:"next",total:35,cached:false,limited:false});
+    vi.spyOn(apiClient,"prLabels").mockResolvedValue([{name:"clang:frontend",color:"3388dd"}]);
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     if (origStorageDesc) {
       Object.defineProperty(window, "localStorage", origStorageDesc);
     }
@@ -321,6 +325,32 @@ describe("QueueDrawer rich PR inbox UX", () => {
     const reopened2 = screen.getByRole("dialog", { name: "保存的视图" });
     await user.click(within(reopened2).getByLabelText("删除视图 我的草稿"));
     expect(useUiStore.getState().savedViews).toHaveLength(0);
+  });
+
+  it("keeps one personal list in server order with relationship badges",()=>{
+    useUiStore.setState({selectedView:"involved"});
+    render(<Harness/>);
+    const list=within(screen.getByRole("listbox",{name:"补丁与 PR 队列"}));
+    const rows=list.getAllByRole("option");
+    expect(rows).toHaveLength(3);
+    expect(within(rows[0]!).getByText("待我评审")).toBeVisible();
+    expect(within(rows[1]!).getByText("我参与的")).toBeVisible();
+    expect(within(rows[2]!).getByText("我提交的")).toBeVisible();
+  });
+
+  it("loads a remote cursor only on demand and resets after changing filters",async()=>{
+    const user=userEvent.setup();
+    render(<Harness/>);
+    await user.selectOptions(screen.getByLabelText("仓库范围"),"repo-coranto");
+    await user.click(await screen.findByText("加载更多"));
+    expect(apiClient.loadPrPage).toHaveBeenLastCalledWith("repo-coranto",expect.objectContaining({cursor:"next"}),expect.anything());
+    await user.click(screen.getByLabelText("筛选"));
+    await user.click(screen.getByLabelText("标签筛选"));
+    await user.click(await screen.findByText("clang:frontend"));
+    await user.keyboard("{Escape}");
+    await user.selectOptions(screen.getByLabelText("排序"),"oldest");
+    await screen.findByText(/已取 20/);
+    expect(apiClient.loadPrPage).toHaveBeenLastCalledWith("repo-coranto",expect.objectContaining({cursor:null,sort:"oldest",labels:["clang:frontend"]}),expect.anything());
   });
 
   it("switches repo scope and triggers one-click refresh", async () => {

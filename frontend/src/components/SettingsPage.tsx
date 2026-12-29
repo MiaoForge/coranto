@@ -271,12 +271,18 @@ export function SettingsPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const { recent, pending } = useRepoSync();
+  const { recent, pending, progress, summary } = useRepoSync();
   const [adding, setAdding] = useState(false);
   const [repoSlug, setRepoSlug] = useState("");
   const [repoName, setRepoName] = useState("");
   const [repoProtocol, setRepoProtocol] = useState<ProtocolKind>("github_pr");
   const [repoLocalPath, setRepoLocalPath] = useState("");
+  const [autoClone, setAutoClone] = useState(true);
+  const github = repoProtocol === "github_pr";
+  const repoIdentifier = github
+    ? repoSlug.trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "").replace(/\.git$/, "")
+    : repoSlug.trim();
+  const defaultName = github ? repoIdentifier.split("/")[1] ?? "" : "";
   const [repoSlot, setRepoSlot] = useState<string>("");
 
   const [editingRepoId, setEditingRepoId] = useState<string | null>(null);
@@ -499,8 +505,8 @@ export function SettingsPage({
   const handleAddRepo = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (adding || ghSearching || inspectingLocal) return;
-    const slug = repoSlug.trim();
-    const displayName = repoName.trim();
+    const slug = repoIdentifier;
+    const displayName = repoName.trim() || defaultName;
     if (!slug || !displayName) {
       notifyError("请填写仓库标识和显示名称");
       return;
@@ -514,6 +520,7 @@ export function SettingsPage({
         display_name: displayName,
         protocol: repoProtocol,
         local_git_path: repoLocalPath.trim() || undefined,
+        managed: github && !repoLocalPath.trim() && autoClone ? true : undefined,
         pinned_slot: Number.isNaN(parsedSlot) ? undefined : parsedSlot,
       });
       setGhSearchQuery("");
@@ -523,6 +530,7 @@ export function SettingsPage({
       setRepoSlug("");
       setRepoName("");
       setRepoLocalPath("");
+      setAutoClone(true);
       setRepoSlot("");
       setInspectedRepo(null);
       setInspectError(null);
@@ -1146,7 +1154,7 @@ export function SettingsPage({
                 <div className="space-y-2 empty:hidden">
                   {repos.map((repo) => {
                     const result = recent[repo.id];
-                    const syncing = pending[repo.id];
+                    const syncing = pending[repo.id] || Boolean(progress[repo.id]);
                     const isEditing = editingRepoId === repo.id;
                     if (isEditing) {
                       return (
@@ -1190,6 +1198,7 @@ export function SettingsPage({
                             <input
                               type="text"
                               aria-label="编辑本地 Git 路径"
+                              readOnly={repo.managed}
                               placeholder="可选本地 Git 路径（留空则清除）"
                               value={editRepoLocalPath}
                               onChange={(e) =>
@@ -1239,20 +1248,25 @@ export function SettingsPage({
                             {repo.pinned_slot !== undefined && (
                               <span>· 固定槽位 {repo.pinned_slot + 1}</span>
                             )}
-                            {repo.local_git_path && (
-                              <span className="font-mono-code truncate">
+                            {repo.managed ? (
+                              <span className="shrink-0" title={repo.local_git_path}>
+                                · Coranto 托管 · {repo.mainline ? `主线 ${repo.mainline}` : "等待首次克隆"}
+                              </span>
+                            ) : repo.local_git_path && (
+                              <span className="font-mono-code truncate" title={repo.local_git_path}>
                                 · {repo.local_git_path}
                               </span>
                             )}
                           </div>
                         </div>
                         </div>
-                        <div role="status" className="shrink-0 text-right text-[12px] text-[#6E6E73]">
-                          {syncing ? "正在同步…" : result ? (
+                        <div role="status" className="max-w-[250px] text-right text-[12px] text-[#6E6E73]">
+                          {syncing ? progress[repo.id] || (repo.managed ? (repo.mainline ? "正在更新主线与 PR…" : "正在克隆并同步…") : "正在同步…") : result ? (
                             <>
                               <div className={result.status === "failed" ? "text-[#CF222E]" : "text-[#1A7F37]"}>
-                                {result.status === "failed" ? "同步失败" : `同步成功 · 更新 ${result.items_touched} 条`}
+                                {result.status === "failed" ? "同步失败" : result.status === "cancelled" ? "已停止同步" : `同步成功 · 更新 ${result.items_touched} 条`}
                               </div>
+                              {summary[repo.id] && <div>{summary[repo.id]}</div>}
                               <time title="此浏览器最近一次同步">{new Date(result.synced_at * 1000).toLocaleString("zh-CN", {hour12:false})}</time>
                             </>
                           ) : "暂无同步记录"}
@@ -1403,7 +1417,7 @@ export function SettingsPage({
                     <span className="font-medium">仓库标识</span>
                     <input
                       type="text"
-                      placeholder="例如 team/project"
+                      placeholder={github ? "team/project 或 GitHub 仓库网址" : "例如 team/project"}
                       value={repoSlug}
                       onChange={(e) => setRepoSlug(e.target.value)}
                       className="h-[38px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[13px] outline-none focus:border-[#0071E3]"
@@ -1413,7 +1427,7 @@ export function SettingsPage({
                     <span className="font-medium">显示名称</span>
                     <input
                       type="text"
-                      placeholder="例如 Project"
+                      placeholder={defaultName || "例如 Project"}
                       value={repoName}
                       onChange={(e) => setRepoName(e.target.value)}
                       className="h-[38px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[13px] outline-none focus:border-[#0071E3]"
@@ -1478,7 +1492,21 @@ export function SettingsPage({
                     </button>
                   </div>
 
-                  <p className="text-[12px] text-[#65656D]">本地构建会用这个路径创建隔离的 Worktree。仅同步 GitHub PR 时可留空。</p>
+                  {github && !repoLocalPath.trim() ? (
+                    <div className="space-y-1 pt-1">
+                      <label className="inline-flex cursor-pointer items-center gap-2 font-medium">
+                        <input type="checkbox" checked={autoClone} onChange={e => setAutoClone(e.target.checked)} />
+                        由 Coranto 自动克隆并同步主线
+                      </label>
+                      <p className="text-[12px] text-[#65656D]">
+                        {autoClone
+                          ? "共享一份默认分支的 Git 对象库。首次准备工作树时获取对应 PR 提交。"
+                          : "仅同步 PR 元数据。以后可在仓库设置中添加本地路径。"}
+                      </p>
+                    </div>
+                  ) : (
+                    <p className="text-[12px] text-[#65656D]">使用已有的本地仓库创建隔离工作树，由你维护本地分支和提交。</p>
+                  )}
                   </div>
                   {inspectError && (
                     <p
@@ -1601,7 +1629,7 @@ export function SettingsPage({
 
                   <div className="sm:col-span-2 flex items-center justify-between gap-3 pt-4 border-t border-black/[0.07]">
                     <p className="text-[12px] text-[#62626B]">
-                      {repoProtocol === "github_pr" ? "添加后自动同步你提交或受邀评审的开放 PR。" : "添加后，请前往订阅规则选择邮件列表。"}
+                      {repoProtocol === "github_pr" ? "同步个人相关的开放 PR 及最近更新的首页，其余按需加载。" : "添加后，请前往订阅规则选择邮件列表。"}
                     </p>
                     <button type="submit" disabled={adding || ghSearching || inspectingLocal}
                       className="h-[38px] px-5 rounded-lg bg-[#0071E3] hover:bg-[#0062C4] text-white text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
@@ -1690,7 +1718,7 @@ export function SettingsPage({
                     {!isMail ? (
                       <div className="p-4 rounded-[10px] bg-[#F4F8FE] text-[13px]">
                         <h3 className="font-semibold">GitHub PR 同步范围</h3>
-                        <p className="mt-1 text-[#55555D]">默认同步你提交或受邀评审的开放 PR，无需添加规则。想跟踪其他 PR，可添加查询条件或指定 PR 编号。</p>
+                        <p className="mt-1 text-[#55555D]">自动同步个人相关的开放 PR，其余按需加载。可在收件箱按作者、路径、标签和 CI 筛选，或在这里补充跟踪已关闭的 PR。</p>
                       </div>
                     ) : (
                     <div className="p-4 rounded-[10px] bg-[#FAFAFC] border border-black/[0.06] space-y-3">

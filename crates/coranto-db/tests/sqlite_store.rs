@@ -1112,6 +1112,7 @@ async fn migration_0013_pr_inbox_metadata_backfills_and_queries_checks() {
 
     let (rows, total) = db
         .query_inbox(&InboxQueryParams {
+            filters: Default::default(),
             view: InboxView::All,
             repo_id: None,
             triage: InboxTriageFilter::Active,
