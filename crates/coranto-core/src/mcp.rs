@@ -97,6 +97,7 @@ pub enum AgentReviewSeverity {
 pub enum AgentSuggestionStatus {
     Open,
     Adopted,
+    Submitted,
     Dismissed,
 }
 
@@ -157,6 +158,13 @@ pub struct AgentReviewCommentDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub decision_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submitted_url: Option<String>,
+    // Inline Markdown from the verified submission snapshot, before any later GitHub edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub submitted_body: Option<String>,
     #[ts(type = "number")]
     pub created_at: i64,
 }

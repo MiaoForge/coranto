@@ -79,7 +79,9 @@ pub fn validate_outbound_payload(
         | OutboundPayloadDto::MailingListSeries {
             target_revision, ..
         } => target_revision.as_deref(),
-        OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
+        OutboundPayloadDto::GithubPrComment { head_sha, .. }
+        | OutboundPayloadDto::GithubReviewThread { head_sha, .. }
+        | OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
     };
     let has_verified_build_evidence =
         verified_build_evidence.is_some_and(|ev| ev.matches(item_id, target_revision));
@@ -230,6 +232,67 @@ pub fn validate_outbound_payload(
             }
             validate_trailers(&mut errors, trailers, options, has_verified_build_evidence);
         }
+        OutboundPayloadDto::GithubPrComment {
+            repo_slug,
+            pr_number,
+            head_sha,
+            body,
+            ..
+        } => {
+            validate_repo_slug(&mut errors, repo_slug);
+            validate_head_sha(&mut errors, head_sha);
+            if *pr_number == 0 {
+                push_error(
+                    &mut errors,
+                    "invalid_pr_number",
+                    "pr_number",
+                    "PR number must be positive",
+                );
+            }
+            if body.trim().is_empty() {
+                push_error(
+                    &mut errors,
+                    "empty_comment",
+                    "body",
+                    "Comment cannot be empty",
+                );
+            }
+            validate_markdown_body(&mut errors, "body", body);
+        }
+        OutboundPayloadDto::GithubReviewThread {
+            repo_slug,
+            pr_number,
+            head_sha,
+            thread_id,
+            operation,
+            body,
+            ..
+        } => {
+            validate_repo_slug(&mut errors, repo_slug);
+            validate_head_sha(&mut errors, head_sha);
+            validate_header_non_empty(&mut errors, "thread_id", thread_id, "thread_id");
+            if *pr_number == 0 {
+                push_error(
+                    &mut errors,
+                    "invalid_pr_number",
+                    "pr_number",
+                    "PR number must be positive",
+                );
+            }
+            if *operation == coranto_core::GithubThreadOperation::Reply {
+                if body.trim().is_empty() {
+                    push_error(&mut errors, "empty_reply", "body", "Reply cannot be empty");
+                }
+                validate_markdown_body(&mut errors, "body", body);
+            } else if !body.is_empty() {
+                push_error(
+                    &mut errors,
+                    "unexpected_body",
+                    "body",
+                    "State changes cannot include a reply",
+                );
+            }
+        }
         OutboundPayloadDto::GithubPrReview {
             repo_slug,
             pr_number,
@@ -327,7 +390,9 @@ pub async fn pre_send_dry_run(
         | OutboundPayloadDto::MailingListSeries {
             target_revision, ..
         } => target_revision.as_deref(),
-        OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
+        OutboundPayloadDto::GithubPrComment { head_sha, .. }
+        | OutboundPayloadDto::GithubReviewThread { head_sha, .. }
+        | OutboundPayloadDto::GithubPrReview { head_sha, .. } => Some(head_sha.as_str()),
     };
     let matching_evidence_id = verified_build_evidence
         .filter(|ev| ev.matches(payload.item_id(), target_revision))

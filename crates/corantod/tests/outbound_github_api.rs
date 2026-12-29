@@ -108,7 +108,7 @@ fn write_mock_gh(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("mock-gh");
     fs::write(
         &path,
-        format!("#!/usr/bin/env bash\nset -euo pipefail\n{body}\n"),
+        format!("#!/usr/bin/env bash\nset -euo pipefail\nif [[ \"$*\" == \"api user --jq .login\" ]]; then echo reviewer; exit 0; fi\n{body}\n"),
     )
     .expect("write mock gh");
     #[cfg(unix)]
@@ -335,6 +335,55 @@ exit 0
     .await;
     assert_eq!(unauth.status, 401);
 
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let suggestion = serde_json::json!({
+        "suggestion_id":"sug-1","session_id":"sess-1","item_id":"item-gh-1","revision":HEAD_SHA,
+        "file_path":"src/lib.rs","line_start":12,"line_end":12,"side":"new","severity":"high",
+        "category":"test","title":"Title","body":"Original","suggested_comment":"Before human edit",
+        "provider":"codex","evidence_snippet":"code","status":"open","created_at":1
+    });
+    let mut tx = handle.db().begin().await.unwrap();
+    coranto_db::store::append_audit_log_tx(
+        &mut tx,
+        &coranto_db::NewAuditLogEntry {
+            created_at: 1,
+            actor: "codex".into(),
+            event_type: coranto_core::AuditEventKind::AiSuggestion,
+            item_id: Some("item-gh-1".into()),
+            payload_json: suggestion.to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let decision_url = "/api/v1/agent/suggestions/sug-1/decision";
+    let adopted = send_http(
+        addr,
+        "POST",
+        decision_url,
+        &headers,
+        Some(r#"{"decision":"adopt"}"#),
+    )
+    .await;
+    assert_eq!(adopted.status, 200, "{}", adopted.body);
+    let draft = serde_json::json!({
+        "target_revision":HEAD_SHA,"to":[],"cc":[],"review_decision":"approve",
+        "body_text":"LGTM @bob","inline_comments":[{"id":"margin-1","origin":"ai","source_label":"codex","source_suggestion_id":"sug-1","file_path":"src/lib.rs","diff_side":"RIGHT","start_line":12,"body":"@bob nice cleanup here!"}],
+        "dismissed_inline_ids":[],"trim_context":false,"trailers":[]
+    });
+    let saved = send_http(
+        addr,
+        "PUT",
+        "/api/v1/items/item-gh-1/draft",
+        &headers,
+        Some(&draft.to_string()),
+    )
+    .await;
+    assert_eq!(saved.status, 200, "{}", saved.body);
     // Valid dry-run -> approve -> submit succeeds with 201.
     let token = approve_payload(addr, &origin, &cookie, &csrf, &payload).await;
     let submit_body = serde_json::to_string(&SubmitGithubPrReviewRequest {
@@ -366,6 +415,77 @@ exit 0
         submitted.submission.github_review_id.as_deref(),
         Some("102030")
     );
+
+    let list_url = "/api/v1/items/item-gh-1/agent/suggestions";
+    let listed = send_http(addr, "GET", list_url, &headers, None).await;
+    let result: coranto_core::AgentSuggestionsResponse =
+        serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(
+        result.comments[0].status,
+        coranto_core::AgentSuggestionStatus::Submitted
+    );
+    assert_eq!(
+        result.comments[0].submitted_body.as_deref(),
+        Some("@bob nice cleanup here!")
+    );
+    assert_eq!(result.comments[0].suggested_comment, "Before human edit");
+    assert_eq!(
+        result.comments[0].submitted_url.as_deref(),
+        Some("https://github.com/org/coranto/pull/7#pullrequestreview-102030")
+    );
+    let restore = send_http(
+        addr,
+        "POST",
+        decision_url,
+        &headers,
+        Some(r#"{"decision":"restore"}"#),
+    )
+    .await;
+    assert_eq!(restore.status, 409);
+    sqlx::query("INSERT INTO pr_comments(id,item_id,external_comment_id,author_login,file_path,diff_side,start_line,end_line,body_markdown,created_at,updated_at,review_url,comment_url)
+        VALUES ('row','item-gh-1','node','alice','src/lib.rs','RIGHT',12,12,'@bob nice cleanup here!',1,1,'https://github.com/org/coranto/pull/7#pullrequestreview-102030','https://github.com/org/coranto/pull/7#discussion_r5088858412')")
+        .execute(handle.db().pool()).await.unwrap();
+    let listed = send_http(addr, "GET", list_url, &headers, None).await;
+    let result: coranto_core::AgentSuggestionsResponse =
+        serde_json::from_str(&listed.body).unwrap();
+    assert_eq!(
+        result.comments[0].submitted_body.as_deref(),
+        Some("@bob nice cleanup here!")
+    );
+    assert_eq!(result.comments[0].suggested_comment, "Before human edit");
+    assert_eq!(
+        result.comments[0].submitted_url.as_deref(),
+        Some("https://github.com/org/coranto/pull/7#discussion_r5088858412")
+    );
+    // Retire only the exact submitted snapshot, including its margin draft id.
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let draft_url = "/api/v1/items/item-gh-1/draft";
+    for (summary, retired) in [("LGTM @bob", true), ("Revised", false)] {
+        let draft = serde_json::json!({
+            "target_revision":HEAD_SHA,"to":[],"cc":[],"review_decision":"approve",
+            "body_text":summary,"inline_comments":[{"id":"margin-1","file_path":"src/lib.rs","diff_side":"RIGHT","start_line":12,"body":"@bob nice cleanup here!"}],
+            "dismissed_inline_ids":[],"trim_context":false,"trailers":[]
+        });
+        let saved = send_http(addr, "PUT", draft_url, &headers, Some(&draft.to_string())).await;
+        assert_eq!(saved.status, 200, "{}", saved.body);
+        let loaded = send_http(addr, "GET", draft_url, &headers, None).await;
+        let result: coranto_core::GetReplyDraftResponse =
+            serde_json::from_str(&loaded.body).expect("draft response");
+        assert_eq!(result.submitted_review_id.is_some(), retired);
+        let current = result.draft.expect("draft");
+        assert_eq!(current.inline_comments.is_empty(), retired);
+        assert_eq!(
+            current
+                .dismissed_inline_ids
+                .contains(&"margin-1".to_string()),
+            retired
+        );
+        assert_eq!(current.body_text, if retired { "" } else { summary });
+    }
 
     // GET submission history returns the persisted row.
     let list_resp = send_http(
@@ -691,5 +811,210 @@ async fn outbound_github_review_returns_409_for_token_item_and_action_mismatch()
         serde_json::from_str(&action_mismatch_resp.body).expect("json");
     assert_eq!(action_err["code"], "token_action_mismatch");
 
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn thread_actions_require_exact_single_use_approval() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let gh = write_mock_gh(
+        dir.path(),
+        r#"
+[[ "$*" == "api graphql --input -" ]]
+input=$(cat)
+if [[ "$input" == *headRefOid* ]]; then
+ resolved=false
+ if [[ -f "$0.resolved" ]]; then resolved=true; fi
+ echo '{"data":{"node":{"isResolved":'"$resolved"',"viewerCanResolve":true,"viewerCanUnresolve":true,"pullRequest":{"headRefOid":"0123456789abcdef0123456789abcdef01234567","number":7,"repository":{"nameWithOwner":"org/coranto"}}}}}'
+elif [[ "$input" == *result:resolveReviewThread* ]]; then
+ touch "$0.resolved"
+ echo '{"data":{"result":{"thread":{"id":"thread-a","isResolved":true}}}}'
+elif [[ "$input" == *result:unresolveReviewThread* ]]; then
+ rm "$0.resolved"
+ echo '{"data":{"result":{"thread":{"id":"thread-a","isResolved":false}}}}'
+else
+ [[ "$input" == *addPullRequestReviewThreadReply* && "$input" == *"Thanks!"* ]]
+ echo '{"data":{"result":{"comment":{"id":"reply-id"}}}}'
+fi
+"#,
+    );
+    let handle = start_daemon(dir.path(), gh).await;
+    let mut tx = handle.db().begin().await.expect("tx");
+    coranto_db::store::upsert_pr_comment_tx(
+        &mut tx,
+        &coranto_db::PrCommentRecord {
+            id: "c".into(),
+            external_comment_id: "cid".into(),
+            item_id: "item-gh-1".into(),
+            thread_id: Some("thread-a".into()),
+            in_reply_to_id: None,
+            author_login: "bob".into(),
+            file_path: Some("file.rs".into()),
+            diff_side: Some("RIGHT".into()),
+            start_line: Some(1),
+            end_line: Some(1),
+            body_markdown: "original".into(),
+            is_resolved: false,
+            is_outdated: false,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("thread");
+    coranto_db::store::upsert_pr_diff_tx(
+        &mut tx,
+        &coranto_db::PrDiffRecord {
+            item_id: "item-gh-1".into(),
+            head_sha: HEAD_SHA.into(),
+            base_sha: "a".repeat(40),
+            base_ref: "main".into(),
+            raw_diff: "diff".into(),
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("seed cache");
+    tx.commit().await.expect("commit");
+    let cached = handle
+        .db()
+        .list_cached_pr_sync_states_for_repo("repo-gh")
+        .await
+        .expect("cache");
+    assert_eq!(cached[0].last_synced_at, Some(100));
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = login(addr, "test-gh-outbound-secret").await;
+    use coranto_core::GithubThreadOperation::{Reopen, Reply, Resolve};
+    for operation in [Reply, Resolve, Reopen] {
+        let payload = OutboundPayloadDto::GithubReviewThread {
+            item_id: "item-gh-1".into(),
+            repo_slug: "org/coranto".into(),
+            pr_number: 7,
+            head_sha: HEAD_SHA.into(),
+            thread_id: "thread-a".into(),
+            operation,
+            body: if operation == Reply {
+                "Thanks!".into()
+            } else {
+                String::new()
+            },
+        };
+        let token = approve_payload(addr, &origin, &cookie, &csrf, &payload).await;
+        let request = serde_json::to_string(&SubmitGithubPrReviewRequest {
+            approval_token: token,
+            payload,
+            options: Default::default(),
+        })
+        .expect("serialize");
+        let mut cases = vec![];
+        if operation == Reply {
+            cases.push((request.replace("Thanks!", "Edited"), 409));
+        }
+        cases.extend([(request.clone(), 200), (request, 409)]);
+        for (body, expected) in cases {
+            let res = send_http(
+                addr,
+                "POST",
+                "/api/v1/outbound/github/thread",
+                &[
+                    ("Origin", &origin),
+                    ("Cookie", &cookie),
+                    ("X-Coranto-Csrf", &csrf),
+                ],
+                Some(&body),
+            )
+            .await;
+            assert_eq!(res.status, expected, "{}", res.body);
+        }
+        let res = send_http(
+            addr,
+            "GET",
+            "/api/v1/items/item-gh-1/discussion",
+            &[("Cookie", &cookie)],
+            None,
+        )
+        .await;
+        let discussion: coranto_core::ItemDiscussionResponse =
+            serde_json::from_str(&res.body).expect("discussion");
+        let root = discussion
+            .messages
+            .iter()
+            .find(|m| m.id == "cid")
+            .expect("thread root");
+        assert_eq!(root.is_resolved, operation == Resolve);
+    }
+    let cached = handle
+        .db()
+        .list_cached_pr_sync_states_for_repo("repo-gh")
+        .await
+        .expect("cache");
+    assert!(cached[0].has_current_diff);
+    assert_eq!(cached[0].last_synced_at, None);
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn standalone_comment_uses_pr_node_and_does_not_submit_a_review() {
+    let dir = tempfile::tempdir().expect("dir");
+    let gh = write_mock_gh(
+        dir.path(),
+        r#"
+[[ "$*" == "api graphql --input -" ]]
+input=$(cat)
+if [[ "$input" == *headRefOid* ]]; then
+ echo '{"data":{"repository":{"pullRequest":{"headRefOid":"0123456789abcdef0123456789abcdef01234567","id":"PR_123"}}}}'
+else
+ [[ "$input" == *addComment* && "$input" == *PR_123* && "$input" == *"Regular comment"* ]]
+ echo '{"data":{"addComment":{"commentEdge":{"node":{"id":"IC_456"}}}}}'
+fi
+"#,
+    );
+    let handle = start_daemon(dir.path(), gh).await;
+    let addr = handle.addr();
+    let origin = format!("http://{addr}");
+    let (cookie, csrf) = login(addr, "test-gh-outbound-secret").await;
+    let payload = OutboundPayloadDto::GithubPrComment {
+        item_id: "item-gh-1".into(),
+        repo_slug: "org/coranto".into(),
+        pr_number: 7,
+        head_sha: HEAD_SHA.into(),
+        body: "Regular comment".into(),
+    };
+    let token = approve_payload(addr, &origin, &cookie, &csrf, &payload).await;
+    let request = serde_json::to_string(&SubmitGithubPrReviewRequest {
+        approval_token: token,
+        payload,
+        options: Default::default(),
+    })
+    .expect("serialize");
+    for (body, expected) in [
+        (request.replace("Regular comment", "Changed"), 409),
+        (request.clone(), 200),
+        (request, 409),
+    ] {
+        let res = send_http(
+            addr,
+            "POST",
+            "/api/v1/outbound/github/comment",
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some(&body),
+        )
+        .await;
+        assert_eq!(res.status, expected, "{}", res.body);
+    }
+    let res = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/item-gh-1/outbound/github/submissions",
+        &[("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(res.body, "[]");
     handle.shutdown().await.expect("shutdown");
 }

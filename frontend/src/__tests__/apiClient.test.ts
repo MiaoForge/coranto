@@ -334,6 +334,7 @@ describe("WebSocket helpers", () => {
     expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.subscriptions });
     expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.itemDetail("item-9") });
 
+    expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.agentSuggestions("item-9") });
     spy.mockClear();
     invalidateQueriesForWsEvent(
       queryClient,

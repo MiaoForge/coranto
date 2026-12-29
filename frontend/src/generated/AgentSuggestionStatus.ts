@@ -3,4 +3,4 @@
 /**
  * Current human review status of an AI review suggestion.
  */
-export type AgentSuggestionStatus = "open" | "adopted" | "dismissed";
+export type AgentSuggestionStatus = "open" | "adopted" | "submitted" | "dismissed";

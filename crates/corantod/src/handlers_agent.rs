@@ -1,4 +1,5 @@
 mod review;
+mod submitted;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -1240,6 +1241,24 @@ pub async fn list_agent_suggestions_handler(
         }
     }
 
+    if item.protocol == ProtocolKind::GithubPr && !comments.is_empty() {
+        let mut conn = state
+            .db
+            .pool()
+            .acquire()
+            .await
+            .map_err(|e| HttpError::internal("db_error", e.to_string()))?;
+        let mut receipts = submitted::receipts(&mut conn, &item.id, &revision)
+            .await
+            .map_err(|e| HttpError::internal("db_error", e.to_string()))?;
+        for comment in &mut comments {
+            if let Some(receipt) = receipts.remove(&comment.suggestion_id) {
+                comment.status = AgentSuggestionStatus::Submitted;
+                comment.submitted_url = receipt.url;
+                comment.submitted_body = Some(receipt.body);
+            }
+        }
+    }
     let active_runs = agent_history(&state, &item.id, &revision).await?;
 
     Ok(Json(AgentSuggestionsResponse {
@@ -1293,6 +1312,16 @@ pub async fn update_agent_suggestion_decision_handler(
         .begin_immediate()
         .await
         .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
+    if submitted::receipts(&mut tx, &comment.item_id, &comment.revision)
+        .await
+        .map_err(|e| HttpError::internal("db_error", e.to_string()))?
+        .contains_key(&suggestion_id)
+    {
+        return Err(HttpError::conflict(
+            "suggestion_submitted",
+            "该建议已提交到 GitHub，无法退回或修改采纳状态",
+        ));
+    }
     let audit_id = append_audit_log_tx(
         &mut tx,
         &NewAuditLogEntry {

@@ -604,6 +604,8 @@ impl McpServer {
             evidence_snippet,
             status: AgentSuggestionStatus::Open,
             decision_note: None,
+            submitted_url: None,
+            submitted_body: None,
             created_at: unix_secs_now(),
         };
 

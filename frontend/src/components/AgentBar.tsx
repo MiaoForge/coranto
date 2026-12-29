@@ -141,6 +141,8 @@ function statusLabel(status: AgentReviewCommentDto["status"]): string {
   switch (status) {
     case "open":
       return "待处理";
+    case "submitted":
+      return "已发布";
     case "adopted":
       return "已采纳";
     case "dismissed":
@@ -590,6 +592,7 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
 
                     <div className="flex items-center justify-end gap-1.5 pt-0.5">
                       {(() => {
+                        if (comment.status === "submitted") return null;
                         const isMutatingThis =
                           decisionMutation.isPending &&
                           decisionMutation.variables?.suggestionId ===

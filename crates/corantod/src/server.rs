@@ -848,6 +848,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/outbound/dry-run", post(outbound_dry_run_handler))
         .route("/outbound/approve", post(outbound_approve_handler))
         .route(
+            "/outbound/github/comment",
+            post(crate::handlers_outbound_github::submit_github_comment_handler),
+        )
+        .route(
+            "/outbound/github/thread",
+            post(crate::handlers_outbound_github::submit_github_thread_handler),
+        )
+        .route(
             "/outbound/github/review",
             post(submit_github_pr_review_handler),
         )

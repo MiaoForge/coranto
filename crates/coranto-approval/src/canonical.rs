@@ -78,6 +78,51 @@ pub fn canonical_payload_sha256(payload: &OutboundPayloadDto) -> String {
                 write_str_slice(h, references)
             });
         }
+        OutboundPayloadDto::GithubPrComment {
+            item_id,
+            repo_slug,
+            pr_number,
+            head_sha,
+            body,
+        } => {
+            write_tag(&mut hasher, b"github_pr_comment");
+            write_field(&mut hasher, b"item_id", |h| write_str(h, item_id));
+            write_field(&mut hasher, b"repo_slug", |h| write_str(h, repo_slug));
+            write_field(&mut hasher, b"pr_number", |h| {
+                h.update(pr_number.to_be_bytes())
+            });
+            write_field(&mut hasher, b"head_sha", |h| write_str(h, head_sha));
+            write_field(&mut hasher, b"body", |h| write_str(h, body));
+        }
+        OutboundPayloadDto::GithubReviewThread {
+            item_id,
+            repo_slug,
+            pr_number,
+            head_sha,
+            thread_id,
+            operation,
+            body,
+        } => {
+            write_tag(&mut hasher, b"github_review_thread");
+            write_field(&mut hasher, b"item_id", |h| write_str(h, item_id));
+            write_field(&mut hasher, b"repo_slug", |h| write_str(h, repo_slug));
+            write_field(&mut hasher, b"pr_number", |h| {
+                h.update(pr_number.to_be_bytes())
+            });
+            write_field(&mut hasher, b"head_sha", |h| write_str(h, head_sha));
+            write_field(&mut hasher, b"thread_id", |h| write_str(h, thread_id));
+            write_field(&mut hasher, b"operation", |h| {
+                write_str(
+                    h,
+                    match operation {
+                        coranto_core::GithubThreadOperation::Reply => "reply",
+                        coranto_core::GithubThreadOperation::Resolve => "resolve",
+                        coranto_core::GithubThreadOperation::Reopen => "reopen",
+                    },
+                )
+            });
+            write_field(&mut hasher, b"body", |h| write_str(h, body));
+        }
         OutboundPayloadDto::GithubPrReview {
             item_id,
             repo_slug,

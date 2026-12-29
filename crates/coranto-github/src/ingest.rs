@@ -244,6 +244,8 @@ impl GithubIngestor {
                 &review.id,
                 Some(&review.id),
                 None,
+                review.url.as_deref(),
+                None,
             )
             .await?;
             keep_comment_ids.push(review.id.clone());
@@ -283,6 +285,8 @@ impl GithubIngestor {
                     &comment.id,
                     comment.review_id.as_deref(),
                     comment.diff_hunk.as_deref(),
+                    comment.review_url.as_deref(),
+                    comment.comment_url.as_deref(),
                 )
                 .await?;
                 keep_comment_ids.push(comment.id.clone());

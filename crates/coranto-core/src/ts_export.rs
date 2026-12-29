@@ -29,8 +29,8 @@ use crate::{
     FrontendLogEventResponse, GetReplyDraftResponse, GithubAuthAccountDto,
     GithubAuthStatusResponse, GithubDiffSide, GithubHeadFreshnessDto, GithubInlineCommentDto,
     GithubRepoSearchItemDto, GithubRepoSearchResponse, GithubReviewDecision,
-    GithubReviewSubmissionDto, GithubReviewSubmissionStatus, InboxItemSummaryDto,
-    InboxListResponse, InboxTriageFilter, InboxView, InspectLocalRepoRequest,
+    GithubReviewSubmissionDto, GithubReviewSubmissionStatus, GithubThreadOperation,
+    InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView, InspectLocalRepoRequest,
     InspectLocalRepoResponse, IssueApprovalTokenRequest, IssueApprovalTokenResponse,
     ItemDetailResponse, ItemDiffResponse, ItemDiscussionResponse, ItemRole, LocalGitRemoteDto,
     LogEntryDto, LogFormat, LogLevel, LogListResponse, MailTrailer, MailingListPatchDto,
@@ -276,6 +276,7 @@ fn export_ts_bindings() {
             "GithubRepoSearchResponse",
             GithubRepoSearchResponse::export_all,
         ),
+        ("GithubThreadOperation", GithubThreadOperation::export_all),
         ("GithubReviewDecision", GithubReviewDecision::export_all),
         (
             "GithubReviewSubmissionDto",

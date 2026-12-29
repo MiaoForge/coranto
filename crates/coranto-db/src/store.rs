@@ -1041,9 +1041,11 @@ pub async fn set_review_context_tx(
     external_id: &str,
     review_id: Option<&str>,
     diff_hunk: Option<&str>,
+    review_url: Option<&str>,
+    comment_url: Option<&str>,
 ) -> Result<(), DbError> {
-    sqlx::query("UPDATE pr_comments SET review_id = ?, diff_hunk = ? WHERE item_id = ? AND external_comment_id = ?")
-        .bind(review_id).bind(diff_hunk).bind(item_id).bind(external_id).execute(&mut **tx).await?;
+    sqlx::query("UPDATE pr_comments SET review_id = ?, diff_hunk = ?, review_url = ?, comment_url = ? WHERE item_id = ? AND external_comment_id = ?")
+        .bind(review_id).bind(diff_hunk).bind(review_url).bind(comment_url).bind(item_id).bind(external_id).execute(&mut **tx).await?;
     Ok(())
 }
 

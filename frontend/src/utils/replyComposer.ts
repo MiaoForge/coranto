@@ -175,6 +175,7 @@ export function marginDraftToInlineComment(
     body: d.body.trim(),
     origin: d.origin,
     source_label: d.sourceLabel,
+    source_suggestion_id: d.sourceSuggestionId,
     thread_id: threadId,
     patch_index: d.patchIndex,
     message_id: d.messageId,
@@ -207,6 +208,7 @@ export function inlineCommentToMarginDraft(
     body: comment.body,
     origin: comment.origin === "ai" ? "ai" : "manual",
     sourceLabel: comment.source_label,
+    sourceSuggestionId: comment.source_suggestion_id,
     anchorLineContent: comment.code_context,
     updatedAt,
   };
