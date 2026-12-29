@@ -126,6 +126,14 @@ struct CliArgs {
     /// Directory for private rolling redacted JSONL log files (defaults to `<state_dir>/logs`).
     #[arg(long, env = "CORANTO_LOG_DIR")]
     log_dir: Option<PathBuf>,
+
+    /// Time-based retention window in days for stored logs (`0` disables time-based expiry).
+    #[arg(
+        long,
+        env = "CORANTO_LOG_RETENTION_DAYS",
+        default_value_t = corantod::DEFAULT_LOG_RETENTION_DAYS
+    )]
+    log_retention_days: u64,
 }
 
 #[tokio::main]
@@ -133,11 +141,17 @@ async fn main() {
     let args = CliArgs::parse();
     let effective_level = args.log_level.unwrap_or(LogLevel::Info);
     let resolved_log_dir = resolve_log_dir(args.log_dir.as_deref(), args.db_path.as_deref());
+    let log_retention_secs = if args.log_retention_days == 0 {
+        None
+    } else {
+        Some(args.log_retention_days.saturating_mul(24 * 60 * 60))
+    };
     let log_hub = match init_daemon_tracing(
         LogHubConfig {
             log_dir: resolved_log_dir,
             log_level: effective_level,
             log_format: args.log_format,
+            max_retention_secs: log_retention_secs,
             ..LogHubConfig::default()
         },
         args.log_level,
@@ -179,6 +193,11 @@ async fn run(args: CliArgs, log_hub: LogHub) -> Result<(), DaemonError> {
         log_level: args.log_level.unwrap_or(LogLevel::Info),
         log_format: args.log_format,
         log_dir: args.log_dir,
+        log_retention_secs: if args.log_retention_days == 0 {
+            None
+        } else {
+            Some(args.log_retention_days.saturating_mul(24 * 60 * 60))
+        },
         log_hub: Some(log_hub),
         ..DaemonConfig::default()
     };

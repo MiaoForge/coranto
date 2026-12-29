@@ -12,7 +12,7 @@ use coranto_mcp::AgentTransportFactory;
 
 use crate::error::DaemonError;
 use crate::handlers_author::AuthorAgentFactory;
-use crate::logging::LogHub;
+use crate::logging::{LogHub, DEFAULT_LOG_RETENTION_SECS};
 use crate::security::parse_trusted_origin;
 
 /// Thread-safe registry of configured Ensemble review providers keyed by
@@ -161,6 +161,8 @@ pub struct DaemonConfig {
     pub log_format: LogFormat,
     /// Optional rolling log directory. Defaults to `<state_dir>/logs` (`~/.coranto/logs`).
     pub log_dir: Option<PathBuf>,
+    /// Optional time-based retention window in seconds (`None` or `Some(0)` disables expiry).
+    pub log_retention_secs: Option<u64>,
     /// Optional pre-initialized [`LogHub`] shared with the global tracing subscriber.
     pub log_hub: Option<LogHub>,
 }
@@ -216,6 +218,7 @@ impl std::fmt::Debug for DaemonConfig {
             .field("log_level", &self.log_level)
             .field("log_format", &self.log_format)
             .field("log_dir", &self.log_dir)
+            .field("log_retention_secs", &self.log_retention_secs)
             .field("has_log_hub", &self.log_hub.is_some())
             .finish()
     }
@@ -253,6 +256,7 @@ impl Clone for DaemonConfig {
             log_level: self.log_level,
             log_format: self.log_format,
             log_dir: self.log_dir.clone(),
+            log_retention_secs: self.log_retention_secs,
             log_hub: self.log_hub.clone(),
         }
     }
@@ -290,6 +294,7 @@ impl Default for DaemonConfig {
             log_level: LogLevel::Info,
             log_format: LogFormat::Text,
             log_dir: None,
+            log_retention_secs: Some(DEFAULT_LOG_RETENTION_SECS),
             log_hub: None,
         }
     }

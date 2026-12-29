@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use coranto_core::{DiagnosticLogBundleDto, LogEntryDto, LogFormat, LogLevel, LogListResponse};
 use coranto_guardrail::redact_string_secrets;
@@ -23,6 +23,10 @@ pub const DEFAULT_MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const DEFAULT_MAX_ROTATED_FILES: usize = 5;
 /// Default maximum number of redacted entries retained in the in-memory ring buffer.
 pub const DEFAULT_MAX_MEMORY_ENTRIES: usize = 500;
+/// Default retention window (in days) for in-memory and rotated log entries.
+pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 7;
+/// Default retention window (in seconds) for in-memory and rotated log entries.
+pub const DEFAULT_LOG_RETENTION_SECS: u64 = DEFAULT_LOG_RETENTION_DAYS * 24 * 60 * 60;
 /// Active JSONL log file name written by `corantod`.
 pub const DEFAULT_LOG_FILE_NAME: &str = "corantod.jsonl";
 /// Tracing target reserved for frontend-originated events already stored in `LogHub`.
@@ -153,6 +157,8 @@ pub struct LogHubConfig {
     pub max_file_bytes: u64,
     pub max_rotated_files: usize,
     pub max_memory_entries: usize,
+    /// Optional time-based retention window in seconds (`None` or `Some(0)` disables expiry).
+    pub max_retention_secs: Option<u64>,
 }
 
 impl Default for LogHubConfig {
@@ -165,6 +171,7 @@ impl Default for LogHubConfig {
             max_file_bytes: DEFAULT_MAX_LOG_FILE_BYTES,
             max_rotated_files: DEFAULT_MAX_ROTATED_FILES,
             max_memory_entries: DEFAULT_MAX_MEMORY_ENTRIES,
+            max_retention_secs: Some(DEFAULT_LOG_RETENTION_SECS),
         }
     }
 }
@@ -177,6 +184,7 @@ struct FileSink {
     current_size: u64,
     max_file_bytes: u64,
     max_rotated_files: usize,
+    max_retention_secs: Option<u64>,
 }
 
 impl FileSink {
@@ -191,8 +199,17 @@ impl FileSink {
             reject_symlink_or_non_regular(&rotated)?;
         }
 
+        prune_expired_rotated_files(
+            &dir,
+            &config.file_name,
+            config.max_rotated_files,
+            config.max_retention_secs,
+            SystemTime::now(),
+        )?;
+
+        let cutoff_unix_ms = retention_cutoff_ms(unix_ms_now(), config.max_retention_secs);
         let seeded = if existing_meta.is_some() {
-            seed_entries_from_tail(&active_path, config.max_memory_entries)
+            seed_entries_from_tail(&active_path, config.max_memory_entries, cutoff_unix_ms)
         } else {
             Vec::new()
         };
@@ -206,6 +223,7 @@ impl FileSink {
             current_size,
             max_file_bytes: config.max_file_bytes.max(128),
             max_rotated_files: config.max_rotated_files,
+            max_retention_secs: config.max_retention_secs,
         };
         Ok((sink, seeded))
     }
@@ -243,6 +261,14 @@ impl FileSink {
 
         rotate_log_files(&self.dir, &self.file_name, self.max_rotated_files)
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+        prune_expired_rotated_files(
+            &self.dir,
+            &self.file_name,
+            self.max_rotated_files,
+            self.max_retention_secs,
+            SystemTime::now(),
+        )
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
 
         let (file, size) = open_private_log_file_new(&self.active_path)
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
@@ -257,6 +283,7 @@ struct LogHubInner {
     log_level: LogLevel,
     log_format: LogFormat,
     max_memory_entries: usize,
+    max_retention_secs: Option<u64>,
     entries: Mutex<VecDeque<LogEntryDto>>,
     sink: Mutex<Option<FileSink>>,
 }
@@ -307,6 +334,7 @@ impl LogHub {
                 log_level: config.log_level,
                 log_format: config.log_format,
                 max_memory_entries,
+                max_retention_secs: config.max_retention_secs,
                 entries: Mutex::new(ring),
                 sink: Mutex::new(sink),
             }),
@@ -321,6 +349,7 @@ impl LogHub {
                 log_level,
                 log_format,
                 max_memory_entries: DEFAULT_MAX_MEMORY_ENTRIES,
+                max_retention_secs: Some(DEFAULT_LOG_RETENTION_SECS),
                 entries: Mutex::new(VecDeque::new()),
                 sink: Mutex::new(None),
             }),
@@ -354,6 +383,7 @@ impl LogHub {
                 .entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            prune_ring_locked(&mut ring, unix_ms_now(), self.inner.max_retention_secs);
             if ring.len() >= self.inner.max_memory_entries {
                 ring.pop_front();
             }
@@ -373,6 +403,16 @@ impl LogHub {
         }
 
         redacted
+    }
+
+    /// Removes in-memory entries older than the configured retention window at `now_ms`.
+    pub fn prune_expired_at(&self, now_ms: u64) {
+        let mut ring = self
+            .inner
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_ring_locked(&mut ring, now_ms, self.inner.max_retention_secs);
     }
 
     /// Queries retained redacted entries (newest-first) with optional filtering.
@@ -395,11 +435,12 @@ impl LogHub {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
 
-        let ring = self
+        let mut ring = self
             .inner
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_ring_locked(&mut ring, unix_ms_now(), self.inner.max_retention_secs);
         let total_retained = ring.len();
 
         let entries: Vec<LogEntryDto> = ring
@@ -446,11 +487,12 @@ impl LogHub {
 
     /// Exports all retained redacted entries as a diagnostic bundle.
     pub fn export_bundle(&self, daemon_version: &str, api_version: &str) -> DiagnosticLogBundleDto {
-        let ring = self
+        let mut ring = self
             .inner
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prune_ring_locked(&mut ring, unix_ms_now(), self.inner.max_retention_secs);
         let entries: Vec<LogEntryDto> = ring.iter().rev().map(redact_log_entry).collect();
 
         DiagnosticLogBundleDto {
@@ -787,7 +829,55 @@ fn rotate_log_files(dir: &Path, base_name: &str, max_rotated: usize) -> Result<(
     Ok(())
 }
 
-fn seed_entries_from_tail(path: &Path, max_entries: usize) -> Vec<LogEntryDto> {
+fn retention_cutoff_ms(now_ms: u64, max_retention_secs: Option<u64>) -> Option<u64> {
+    let secs = max_retention_secs.filter(|&s| s > 0)?;
+    Some(now_ms.saturating_sub(secs.saturating_mul(1000)))
+}
+
+fn prune_ring_locked(
+    ring: &mut VecDeque<LogEntryDto>,
+    now_ms: u64,
+    max_retention_secs: Option<u64>,
+) {
+    let Some(cutoff_ms) = retention_cutoff_ms(now_ms, max_retention_secs) else {
+        return;
+    };
+    ring.retain(|entry| entry.timestamp_unix_ms >= cutoff_ms);
+}
+
+fn prune_expired_rotated_files(
+    dir: &Path,
+    base_name: &str,
+    max_rotated: usize,
+    max_retention_secs: Option<u64>,
+    now: SystemTime,
+) -> Result<(), DaemonError> {
+    let Some(secs) = max_retention_secs.filter(|&s| s > 0) else {
+        return Ok(());
+    };
+    let max_age = Duration::from_secs(secs);
+    for idx in 1..=max_rotated {
+        let rotated = dir.join(format!("{base_name}.{idx}"));
+        if let Some(meta) = reject_symlink_or_non_regular(&rotated)? {
+            if let Ok(modified) = meta.modified() {
+                if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+                    match fs::remove_file(&rotated) {
+                        Ok(()) => {}
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(DaemonError::Io(err)),
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn seed_entries_from_tail(
+    path: &Path,
+    max_entries: usize,
+    cutoff_unix_ms: Option<u64>,
+) -> Vec<LogEntryDto> {
     let Ok(mut file) = open_private_log_file_read(path) else {
         return Vec::new();
     };
@@ -818,6 +908,11 @@ fn seed_entries_from_tail(path: &Path, max_entries: usize) -> Vec<LogEntryDto> {
             continue;
         }
         if let Ok(entry) = serde_json::from_str::<LogEntryDto>(trimmed) {
+            if let Some(cutoff) = cutoff_unix_ms {
+                if entry.timestamp_unix_ms < cutoff {
+                    continue;
+                }
+            }
             if ring.len() >= max_entries {
                 ring.pop_front();
             }

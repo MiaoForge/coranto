@@ -45,7 +45,8 @@ pub use error::{DaemonError, HttpError};
 pub use logging::{
     default_log_dir, ensure_private_log_dir, init_daemon_tracing, init_fallback_stderr_tracing,
     is_sensitive_log_key, redact_log_entry, redact_log_fields, redact_log_text, resolve_log_dir,
-    LogHub, LogHubConfig, LogHubLayer, DEFAULT_LOG_FILE_NAME, DEFAULT_MAX_LOG_FILE_BYTES,
+    unix_ms_now, LogHub, LogHubConfig, LogHubLayer, DEFAULT_LOG_FILE_NAME,
+    DEFAULT_LOG_RETENTION_DAYS, DEFAULT_LOG_RETENTION_SECS, DEFAULT_MAX_LOG_FILE_BYTES,
     DEFAULT_MAX_MEMORY_ENTRIES, DEFAULT_MAX_ROTATED_FILES,
 };
 pub use secret_file::{
