@@ -1,11 +1,14 @@
 import { useDiscussionWindow } from "./useDiscussionWindow";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { GithubComment, type GithubCommentHandle } from "./GithubComment";
 import {
   FolderGit2,
   GitPullRequest,
   HardDrive,
   Mail,
   PanelLeft,
+  MessageSquare,
+  Sparkles,
   RefreshCw,
   Terminal,
   Trash2,
@@ -29,6 +32,7 @@ import {
   WORKSPACE_TABS,
   type CodeAnchor,
   type ReplyTarget,
+  type WorkspaceTab,
   useUiStore,
 } from "../store/uiStore";
 import { AgentBar, type AgentBarHandle } from "./AgentBar";
@@ -191,6 +195,8 @@ export function MainCanvas({
   isAttachingBuildToReply = false,
 }: MainCanvasProps) {
   const agentEditor = useRef<AgentBarHandle>(null);
+  const commentEditor = useRef<GithubCommentHandle>(null);
+  const [inputMode, setInputMode] = useState<{ itemId: string; tab: WorkspaceTab; mode: "agent" | "comment" } | null>(null);
   const activeTab = useUiStore((s) => s.activeTab);
   const pendingCodeJump = useUiStore((s) => s.pendingCodeJump);
   const pendingBuildStepJump = useUiStore((s) => s.pendingBuildStepJump);
@@ -226,8 +232,13 @@ export function MainCanvas({
   );
   const showDiffLoading = isDiffLoading || isDiffRevisionStale;
 
-  const { floating, scrollArea, handle, position } = useDiscussionWindow(selectedItem?.id, {
-    discussionWindow: false,
+  const commentDetail = selectedItem?.protocol === "github_pr" && detail?.item.id === selectedItem.id
+    ? detail : null;
+  const discussionWindow = activeTab === "thread" && Boolean(commentDetail);
+  const showComment = !!commentDetail && (inputMode?.itemId === commentDetail.item.id && inputMode.tab === activeTab
+    ? inputMode.mode === "comment" : discussionWindow);
+  const { floating, scrollArea, handle, position, avoidReply } = useDiscussionWindow(selectedItem?.id, {
+    discussionWindow,
     reserveScrollSpace: activeTab !== "diff",
   });
   const hasDiscussionWindow = Boolean(selectedItem);
@@ -237,11 +248,36 @@ export function MainCanvas({
     // Pointer-down would also dismiss on a drag, selection or touch scroll.
     function onOutsideClick(event: MouseEvent) {
       if (!floating.current || event.composedPath().includes(floating.current)) return;
-      agentEditor.current?.collapse();
+      if (showComment) commentEditor.current?.collapse();
+      else agentEditor.current?.collapse();
     }
     document.addEventListener("click", onOutsideClick, true);
     return () => document.removeEventListener("click", onOutsideClick, true);
-  }, [floating, hasDiscussionWindow]);
+  }, [floating, hasDiscussionWindow, showComment]);
+
+  const modeSwitch = commentDetail ? (
+    <div className="flex items-center gap-1 shrink-0">
+      {handle}
+      <div role="group" aria-label="输入模式" className="seg-track shrink-0">
+        <button type="button" aria-pressed={showComment}
+          className={`seg-btn flex items-center gap-1.5 ${showComment ? "active" : ""}`}
+          onClick={() => {
+            setInputMode({tab: activeTab, itemId: commentDetail.item.id, mode: "comment"});
+            commentEditor.current?.compose();
+          }}>
+          <MessageSquare size={14}/>发评论
+        </button>
+        <button type="button" aria-pressed={!showComment}
+          className={`seg-btn flex items-center gap-1.5 ${!showComment ? "active" : ""}`}
+          onClick={() => {
+            setInputMode({tab: activeTab, itemId: commentDetail.item.id, mode: "agent"});
+            agentEditor.current?.expand();
+          }}>
+          <Sparkles size={14}/>问 Agent
+        </button>
+      </div>
+    </div>
+  ) : handle;
 
   return (
     <main className="canvas-sheet relative flex-1 flex flex-col h-full min-w-0 overflow-hidden">
@@ -600,6 +636,10 @@ export function MainCanvas({
 
               {activeTab === "thread" && (
                 <DiscussionTab
+                  onCommentReply={(message, source) => {
+                    setInputMode({tab: activeTab, itemId: selectedItem.id, mode: "comment"});
+                    commentEditor.current?.replyTo(message, source);
+                  }}
                   protocol={selectedItem.protocol}
                   itemId={selectedItem.id}
                   latestRevision={activeRevision ?? selectedItem.latest_revision}
@@ -685,7 +725,7 @@ export function MainCanvas({
       <div
         ref={floating}
         role={selectedItem ? "region" : undefined}
-        aria-label={selectedItem ? "Agent 悬浮窗" : undefined}
+        aria-label={selectedItem ? (discussionWindow ? "讨论悬浮窗" : "Agent 悬浮窗") : undefined}
         style={selectedItem && position ? {
           left: `clamp(12px, ${position.x}px, 100% - min(var(--discussion-width), 100% - 40px) - 12px)`,
           top: `clamp(64px, ${position.y}px, 100% - var(--panel-height, 0px) - 12px)`,
@@ -695,10 +735,15 @@ export function MainCanvas({
           ? "discussion-window pointer-events-none [&>section]:pointer-events-auto absolute inset-x-5 z-30 mx-auto w-[calc(100%-40px)] flex flex-col-reverse gap-2"
           : "contents"}
       >
+        {commentDetail && (
+          <GithubComment key={commentDetail.item.id} ref={commentEditor} detail={commentDetail}
+            avoidReply={avoidReply} hidden={!showComment} modeSwitch={modeSwitch} />
+        )}
         {selectedItem && (
           <AgentBar
             ref={agentEditor}
-            modeSwitch={handle}
+            minimized={showComment}
+            modeSwitch={modeSwitch}
             key={`${selectedItem.id}:${activeRevision ?? selectedItem.latest_revision}`}
             itemId={selectedItem.id}
             revision={activeRevision ?? selectedItem.latest_revision}

@@ -1450,7 +1450,7 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     expect(within(rail).getByText("Split margin suggestion")).toBeInTheDocument();
 
     const panel = screen.getByRole("region", { name: "Agent 悬浮窗" });
-    await user.click(within(panel).getByRole("button", { name: "继续输入 Agent 指令" }));
+    await user.click(within(panel).getByRole("button", { name: "问 Agent" }));
     const input = within(panel).getByRole("textbox", { name: "Coding Agent 指令输入" });
     expect(input).toHaveAttribute("rows", "1");
     await user.type(input, "Check{Shift>}{Enter}{/Shift}regression");
