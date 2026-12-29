@@ -39,6 +39,7 @@ import { ReplyTab } from "./ReplyTab";
 import { VerificationStrip } from "./VerificationStrip";
 
 interface MainCanvasProps {
+  emptyState?: "setup" | "failed" | "github" | "empty";
   selectedItem: InboxItemSummaryDto | null;
   detail: ItemDetailResponse | null;
   discussion: ItemDiscussionResponse | null;
@@ -148,6 +149,7 @@ function worktreeStatusMeta(status: WorktreeStatus): {
 }
 
 export function MainCanvas({
+  emptyState,
   selectedItem,
   detail,
   discussion,
@@ -199,7 +201,6 @@ export function MainCanvas({
   const openSettings = useUiStore((s) => s.openSettings);
   const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
 
-  const latestBuildRun = buildRuns[0] ?? null;
   const readyWorktreePath =
     worktree?.status === "ready" ? worktree.path : undefined;
   const activeJump =
@@ -210,6 +211,12 @@ export function MainCanvas({
   const activeRevision = selectedItem
     ? detail?.item.latest_revision ?? selectedItem.latest_revision
     : null;
+
+  // GitHub may keep the PR timestamp unchanged when a review arrives.
+  const updatedAt = selectedItem?.updated_at ?? 0;
+  const latestActivity = selectedItem?.protocol === "github_pr" && discussion?.item_id === selectedItem.id
+    ? discussion.messages.reduce((latest, message) => Math.max(latest, message.sent_at), updatedAt)
+    : updatedAt;
 
   const isDiffRevisionStale = Boolean(
     activeJump && diff && diff.revision !== activeJump.anchor.revision,
@@ -230,7 +237,7 @@ export function MainCanvas({
             <PanelLeft className="w-4 h-4" />
           </button>
 
-          <div className="flex items-center gap-1.5 text-[13px] min-w-0">
+          <div className="flex items-center gap-1.5 text-ui min-w-0">
             {!selectedItem && (
               <BrandMark className="w-4 h-4 shrink-0" />
             )}
@@ -387,15 +394,15 @@ export function MainCanvas({
                             {matchedItem ? matchedItem.title : wt.item_id}
                           </span>
                           {matchedItem && (
-                            <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
+                            <span className="font-mono-code text-[11px] text-[#606067] shrink-0">
                               {wt.item_id}
                             </span>
                           )}
                         </div>
-                        <div className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
+                        <div className="font-mono-code text-ui-meta text-[#6E6E73] truncate">
                           {wt.path}
                         </div>
-                        <div className="text-[11px] text-[#86868B] flex flex-wrap items-center gap-x-2">
+                        <div className="text-[11px] text-[#606067] flex flex-wrap items-center gap-x-2">
                           <span>版本 {wt.applied_revision.slice(0, 12)}</span>
                           <span>· {formatBytes(wt.disk_bytes)}</span>
                           {wt.active_leases > 0 && (
@@ -444,28 +451,43 @@ export function MainCanvas({
             <div className="min-h-[60vh] flex flex-col items-center justify-center text-center">
               <BrandLogo className="h-9 w-auto mx-auto mb-5 opacity-95" />
               <p className="text-[15px] font-medium text-[#1D1D1F]">
-                从左侧队列选择一条补丁系列或 PR
+                {!emptyState ? "从左侧队列选择一条补丁系列或 PR"
+                  : emptyState === "setup" ? "接入你的第一个仓库"
+                  : isSyncing ? "正在同步仓库…"
+                  : emptyState === "failed" ? "最近一次仓库同步失败"
+                  : emptyState === "github" ? "当前视图暂无 PR" : "当前视图暂无条目"}
               </p>
               <p className="mt-2 text-[12.5px] text-[#6E6E73]">
-                可使用 <kbd className="kbd-hint">j</kbd> / <kbd className="kbd-hint">k</kbd>{" "}
-                切换条目，<kbd className="kbd-hint">⌘K</kbd> 打开命令面板，或在设置中接入仓库订阅。
+                {!emptyState ? "使用 j / k 切换条目，或打开命令面板。"
+                  : emptyState === "setup" ? "添加 GitHub 仓库或邮件列表，开始接收评审。"
+                  : isSyncing ? "同步完成后，匹配的条目会出现在左侧队列。"
+                  : emptyState === "failed" ? "请检查账号权限和网络连接，然后重试。"
+                  : emptyState === "github" ? "默认同步你提交或受邀评审的开放 PR。也可以在订阅规则中指定其他 PR。"
+                  : "请检查当前筛选条件和仓库订阅规则。"}
               </p>
-              <button
-                type="button"
-                className="mt-5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium text-[#1D1D1F] bg-[#F5F5F7] hover:bg-[#ECECEF] transition-colors cursor-pointer"
-                onClick={() => openSettings("repositories")}
-              >
-                配置仓库与订阅
-              </button>
+              {emptyState && (
+                <div className="mt-5 flex items-center gap-3 text-[13px]">
+                  {emptyState !== "setup" && (
+                    <button type="button" disabled={isSyncing} onClick={onRefresh}
+                      className="px-4 py-2 rounded-lg bg-[#0071E3] text-white disabled:opacity-50 cursor-pointer">
+                      {isSyncing ? "正在同步…" : emptyState === "failed" ? "重试同步" : "立即同步"}
+                    </button>
+                  )}
+                  <button type="button" className="px-4 py-2 rounded-lg bg-[#F5F5F7] hover:bg-[#ECECEF] cursor-pointer"
+                    onClick={() => openSettings(emptyState === "github" || emptyState === "empty" ? "subscriptions" : "repositories")}>
+                    {emptyState === "setup" ? "配置仓库与订阅" : emptyState === "failed" ? "查看仓库" : "管理订阅"}
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <>
-              <div className="mb-5 pb-4 hairline-b">
+              <div className="shrink-0 mb-3 pb-3 hairline-b">
                 <div className="flex items-baseline justify-between gap-4">
-                  <h1 className="text-[21px] font-semibold tracking-[-0.025em] text-[#1D1D1F] leading-[1.35]">
+                  <h1 className="text-[18px] xl:text-[20px] [overflow-wrap:anywhere] font-semibold tracking-[-0.025em] text-[#1D1D1F] leading-[1.35]">
                     {selectedItem.title}
                   </h1>
-                  <span className="text-[12px] text-[#86868B] shrink-0 flex items-center gap-1">
+                  <span className="text-[12px] text-[#606067] shrink-0 flex items-center gap-1">
                     {selectedItem.protocol === "github_pr" ? (
                       <GitPullRequest className="w-3.5 h-3.5" />
                     ) : (
@@ -475,10 +497,10 @@ export function MainCanvas({
                   </span>
                 </div>
 
-                <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12.5px] text-[#6E6E73]">
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-ui-sm text-[#6E6E73]">
                   <span>{selectedItem.author_name}</span>
                   {selectedItem.author_email && (
-                    <span className="font-mono-code text-[11.5px] text-[#86868B]">
+                    <span className="font-mono-code text-ui-meta text-[#606067]">
                       &lt;{selectedItem.author_email}&gt;
                     </span>
                   )}
@@ -528,14 +550,14 @@ export function MainCanvas({
                     <span>{roleLabel(selectedItem.role)}</span>
                   )}
                   <span className="text-[#C7C7CC]">·</span>
-                  <span className="font-mono-code text-[11.5px]">
+                  <span className="font-mono-code text-ui-meta">
                     {selectedItem.repo_slug}
                   </span>
                   <span className="text-[#C7C7CC]">·</span>
                   <span>{selectedItem.message_or_comment_count} 条讨论</span>
                   <span className="text-[#C7C7CC]">·</span>
-                  <span>更新于 {formatDate(selectedItem.updated_at)}</span>
-                  {selectedItem.ci_summary && (
+                  <span>更新于 {formatDate(latestActivity)}</span>
+                  {selectedItem.ci_summary && selectedItem.ci_summary !== "none" && (
                     <>
                       <span className="text-[#C7C7CC]">·</span>
                       <span>CI: {selectedItem.ci_summary}</span>
@@ -545,7 +567,7 @@ export function MainCanvas({
 
                 {activeTab !== "build" && (
                   <VerificationStrip
-                    latestRun={latestBuildRun}
+                    latestRun={buildRuns.find(run => run.revision === activeRevision) ?? null}
                     onJumpToStep={jumpToBuildStep}
                     onOpenBuildTab={() => setActiveTab("build")}
                   />
@@ -600,6 +622,7 @@ export function MainCanvas({
               {activeTab === "build" && (
                 <div className="space-y-4">
                   <BuildTab
+                    currentRevision={activeRevision ?? selectedItem.latest_revision}
                     itemId={selectedItem.id}
                     repoId={selectedItem.repo_id}
                     recipes={recipes}

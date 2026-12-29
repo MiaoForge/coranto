@@ -41,15 +41,17 @@ export interface UserPreferences {
   codeFontFamily: CodeFontFamilyPreset;
   codeFontSize: 11 | 12 | 13 | 14;
   defaultDiffView: "unified" | "split";
+  prCommentOrder: "newest" | "oldest";
   compactQueueRows: boolean;
 }
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
-  uiFontFamily: "system",
-  uiFontSize: 13,
-  codeFontFamily: "sf-mono",
-  codeFontSize: 12,
+  uiFontFamily: "inter",
+  uiFontSize: 14,
+  codeFontFamily: "jetbrains-mono",
+  codeFontSize: 13,
   defaultDiffView: "unified",
+  prCommentOrder: "newest",
   compactQueueRows: false,
 };
 
@@ -71,30 +73,32 @@ function loadUserPreferences(): UserPreferences {
     const rec = parsed as Record<string, unknown>;
     return {
       uiFontFamily:
-        rec.uiFontFamily === "inter" || rec.uiFontFamily === "noto-sans"
+        rec.uiFontFamily === "system" || rec.uiFontFamily === "inter" || rec.uiFontFamily === "noto-sans"
           ? rec.uiFontFamily
-          : "system",
+          : DEFAULT_USER_PREFERENCES.uiFontFamily,
       uiFontSize:
         rec.uiFontSize === 12 ||
         rec.uiFontSize === 13 ||
         rec.uiFontSize === 14 ||
         rec.uiFontSize === 15
           ? rec.uiFontSize
-          : 13,
+          : DEFAULT_USER_PREFERENCES.uiFontSize,
       codeFontFamily:
+        rec.codeFontFamily === "sf-mono" ||
         rec.codeFontFamily === "jetbrains-mono" ||
         rec.codeFontFamily === "fira-code" ||
         rec.codeFontFamily === "system-mono"
           ? rec.codeFontFamily
-          : "sf-mono",
+          : DEFAULT_USER_PREFERENCES.codeFontFamily,
       codeFontSize:
         rec.codeFontSize === 11 ||
         rec.codeFontSize === 12 ||
         rec.codeFontSize === 13 ||
         rec.codeFontSize === 14
           ? rec.codeFontSize
-          : 12,
+          : DEFAULT_USER_PREFERENCES.codeFontSize,
       defaultDiffView: rec.defaultDiffView === "split" ? "split" : "unified",
+      prCommentOrder: rec.prCommentOrder === "oldest" ? "oldest" : "newest",
       compactQueueRows: rec.compactQueueRows === true,
     };
   } catch {

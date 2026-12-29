@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { X } from "lucide-react";
 import { useUiStore } from "../store/uiStore";
 import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
@@ -6,6 +7,7 @@ export function ShortcutsModal() {
   const open = useUiStore((s) => s.shortcutsOpen);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
 
+  const dialogRef = useDialogFocus(open);
   if (!open) {
     return null;
   }
@@ -20,10 +22,12 @@ export function ShortcutsModal() {
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="键盘快捷键"
-        className="raycast-glass animate-pop w-full max-w-[440px] rounded-[14px] overflow-hidden"
+        className="raycast-glass animate-pop w-full max-w-[440px] rounded-[14px] max-h-[80vh] overflow-y-auto"
       >
         <div className="px-5 py-3.5 hairline-b flex items-center justify-between">
           <h2 className="text-[14px] font-semibold text-[#1D1D1F]">键盘快捷键</h2>

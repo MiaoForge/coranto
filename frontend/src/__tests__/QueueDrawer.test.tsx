@@ -1,3 +1,4 @@
+import { createMemoryStorage } from "./memoryStorage";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -132,30 +133,6 @@ const ITEMS: InboxItemSummaryDto[] = [
   },
 ];
 
-function createMemoryStorage(): Storage {
-  const map = new Map<string, string>();
-  return {
-    get length() {
-      return map.size;
-    },
-    clear() {
-      map.clear();
-    },
-    getItem(key: string) {
-      return map.get(key) ?? null;
-    },
-    key(index: number) {
-      return Array.from(map.keys())[index] ?? null;
-    },
-    removeItem(key: string) {
-      map.delete(key);
-    },
-    setItem(key: string, value: string) {
-      map.set(key, value);
-    },
-  };
-}
-
 function resetStore() {
   window.localStorage.clear();
   useUiStore.setState({
@@ -226,6 +203,18 @@ describe("QueueDrawer rich PR inbox UX", () => {
     if (origStorageDesc) {
       Object.defineProperty(window, "localStorage", origStorageDesc);
     }
+  });
+
+  it("dismisses queue popovers on Escape and outside interaction", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByLabelText("筛选"));
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("筛选")).toHaveFocus();
+    await user.click(screen.getByLabelText("视图"));
+    await user.click(screen.getByLabelText("检索收件箱"));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("renders grouped sections with counts and rich PR metadata while keeping mailing list rows clean", () => {

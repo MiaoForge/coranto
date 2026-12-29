@@ -34,6 +34,7 @@ import type { PendingBuildStepJump } from "../store/uiStore";
 import { formatRecipeArgs, parseRecipeArgs } from "../utils/recipeArgs";
 
 interface BuildTabProps {
+  currentRevision?: string;
   itemId: string;
   repoId: string;
   recipes: ReadonlyArray<BuildRecipeDto>;
@@ -239,21 +240,8 @@ function formatDuration(ms: number): string {
 }
 
 function formatSummaryAttachment(run: VerificationRunDto): string {
-  const stepLines = run.steps
-    .map((s) => `- ${s.name}: ${s.status} (${formatDuration(s.duration_ms)})`)
-    .join("\n");
-  const digestShort = run.worktree_tree_digest.slice(0, 12);
-  const eligibilityNote = run.tested_by_eligible
-    ? "Tested-by eligibility: valid (daemon_recipe_runner)"
-    : `Tested-by eligibility: invalidated (${run.invalidation_reason ?? "ineligible"})`;
-  return [
-    `Local verification (${run.recipe_name} on ${run.revision}): ${run.summary_text}`,
-    `Tree digest: ${digestShort}`,
-    eligibilityNote,
-    stepLines,
-  ]
-    .filter((line) => line.length > 0)
-    .join("\n");
+  const revision = run.revision.slice(0, 12);
+  return `Local verification (${run.recipe_name} on ${revision}): ${run.summary_text}`;
 }
 
 function formatFailureAttachment(run: VerificationRunDto): string {
@@ -286,6 +274,7 @@ function stepNodeKey(runId: string, stepIndex: number): string {
 }
 
 export function BuildTab({
+  currentRevision,
   itemId,
   recipes,
   runs,
@@ -521,6 +510,7 @@ export function BuildTab({
     }
   };
 
+  const outdated = Boolean(currentRevision && activeRun && currentRevision !== activeRun.revision);
   const isRunning = activeRun?.status === "running";
   const worktreeReady = worktree?.status === "ready";
 
@@ -568,9 +558,10 @@ export function BuildTab({
 
             <select
               aria-label="选择构建配方"
+              disabled={enabledRecipes.length === 0}
               value={effectiveRecipeId}
               onChange={(e) => setSelectedRecipeId(e.target.value)}
-              className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-[#F7F7F9] text-[12.5px] text-[#1D1D1F] outline-none"
+              className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-[#F7F7F9] text-ui text-[#1D1D1F] outline-none"
             >
               {enabledRecipes.length === 0 ? (
                 <option value="">暂无可用配方</option>
@@ -726,30 +717,36 @@ export function BuildTab({
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  placeholder="配方名称（如 QEMU smoke）"
-                  value={recipeName}
-                  onChange={(e) => setRecipeName(e.target.value)}
-                  className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-[12.5px] outline-none"
-                />
-                <select
-                  aria-label="配方类型"
-                  value={recipeKind}
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    if (isBuildRecipeKind(next)) {
-                      setRecipeKind(next);
-                    }
-                  }}
-                  className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-[12.5px] outline-none"
-                >
-                  {RECIPE_KINDS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
+                <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
+                  配方名称
+                  <input
+                    type="text"
+                    placeholder="配方名称（如 QEMU smoke）"
+                    value={recipeName}
+                    onChange={(e) => setRecipeName(e.target.value)}
+                    className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-ui outline-none"
+                  />
+                </label>
+                <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
+                  配方类型
+                  <select
+                    aria-label="配方类型"
+                    value={recipeKind}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      if (isBuildRecipeKind(next)) {
+                        setRecipeKind(next);
+                      }
+                    }}
+                    className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-ui outline-none"
+                  >
+                    {RECIPE_KINDS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
 
               <div className="space-y-2.5">
@@ -817,58 +814,73 @@ export function BuildTab({
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      <input
-                        type="text"
-                        aria-label={`步骤 ${idx + 1} 名称`}
-                        placeholder="步骤名称（如 Compile）"
-                        value={step.name}
-                        onChange={(e) =>
-                          handleUpdateStepField(idx, "name", e.target.value)
-                        }
-                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] outline-none"
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        max={7200}
-                        aria-label={`步骤 ${idx + 1} 超时（秒）`}
-                        placeholder="超时（秒）"
-                        value={step.timeout}
-                        onChange={(e) =>
-                          handleUpdateStepField(idx, "timeout", e.target.value)
-                        }
-                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] outline-none"
-                      />
-                      <input
-                        type="text"
-                        aria-label={`步骤 ${idx + 1} 程序`}
-                        placeholder="程序（如 make / ninja / llvm-lit）"
-                        value={step.program}
-                        onChange={(e) =>
-                          handleUpdateStepField(idx, "program", e.target.value)
-                        }
-                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] font-mono-code outline-none"
-                      />
-                      <input
-                        type="text"
-                        aria-label={`步骤 ${idx + 1} 参数`}
-                        placeholder="参数（空格分隔，直接传 argv）"
-                        value={step.args}
-                        onChange={(e) =>
-                          handleUpdateStepField(idx, "args", e.target.value)
-                        }
-                        className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-[12px] font-mono-code outline-none"
-                      />
-                      <textarea
-                        rows={2}
-                        aria-label={`步骤 ${idx + 1} 环境变量`}
-                        placeholder="可选环境变量（每行一个 KEY=VALUE）"
-                        value={step.envText}
-                        onChange={(e) =>
-                          handleUpdateStepField(idx, "envText", e.target.value)
-                        }
-                        className="sm:col-span-2 px-2.5 py-1.5 rounded-[6px] border border-black/[0.1] bg-white text-[11.5px] font-mono-code outline-none resize-y"
-                      />
+                      <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
+                        步骤名称
+                        <input
+                          type="text"
+                          aria-label={`步骤 ${idx + 1} 名称`}
+                          placeholder="步骤名称（如 Compile）"
+                          value={step.name}
+                          onChange={(e) =>
+                            handleUpdateStepField(idx, "name", e.target.value)
+                          }
+                          className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-ui outline-none"
+                        />
+                      </label>
+                      <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
+                        超时（秒）
+                        <input
+                          type="number"
+                          min={1}
+                          max={7200}
+                          aria-label={`步骤 ${idx + 1} 超时（秒）`}
+                          placeholder="超时（秒）"
+                          value={step.timeout}
+                          onChange={(e) =>
+                            handleUpdateStepField(idx, "timeout", e.target.value)
+                          }
+                          className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-ui outline-none"
+                        />
+                      </label>
+                      <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
+                        程序
+                        <input
+                          type="text"
+                          aria-label={`步骤 ${idx + 1} 程序`}
+                          placeholder="程序（如 make / ninja / llvm-lit）"
+                          value={step.program}
+                          onChange={(e) =>
+                            handleUpdateStepField(idx, "program", e.target.value)
+                          }
+                          className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-code font-mono-code outline-none"
+                        />
+                      </label>
+                      <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
+                        参数（空格分隔）
+                        <input
+                          type="text"
+                          aria-label={`步骤 ${idx + 1} 参数`}
+                          placeholder="参数（空格分隔，直接传 argv）"
+                          value={step.args}
+                          onChange={(e) =>
+                            handleUpdateStepField(idx, "args", e.target.value)
+                          }
+                          className="h-[30px] px-2.5 rounded-[6px] border border-black/[0.1] bg-white text-code font-mono-code outline-none"
+                        />
+                      </label>
+                      <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245] sm:col-span-2">
+                        环境变量（可选）
+                        <textarea
+                          rows={2}
+                          aria-label={`步骤 ${idx + 1} 环境变量`}
+                          placeholder="可选环境变量（每行一个 KEY=VALUE）"
+                          value={step.envText}
+                          onChange={(e) =>
+                            handleUpdateStepField(idx, "envText", e.target.value)
+                          }
+                          className="px-2.5 py-1.5 rounded-[6px] border border-black/[0.1] bg-white text-code font-mono-code outline-none resize-y"
+                        />
+                      </label>
                     </div>
                     <label className="flex items-center gap-1.5 text-[11.5px] text-[#424245] cursor-pointer select-none">
                       <input
@@ -926,7 +938,9 @@ export function BuildTab({
             尚未运行构建与实机验证
           </div>
           <p className="text-[12.5px] text-[#6E6E73] max-w-[440px] mx-auto leading-[1.6]">
-            选择仓库配方并点击「运行构建」，守护进程将在隔离 Worktree 中执行编译、Lit/Twister 或 QEMU 验证并实时回传日志。
+            {enabledRecipes.length === 0
+              ? "请先在「配置配方」中添加或启用构建配方，再运行构建。"
+              : "选择配方并点击「运行构建」，即可在隔离的 Worktree 中执行验证并查看实时日志。"}
           </p>
         </div>
       )}
@@ -1031,18 +1045,18 @@ export function BuildTab({
           <div
             data-testid="tested-by-indicator"
             className={`rounded-[9px] border px-3.5 py-2.5 flex items-start gap-2.5 text-[12.5px] ${
-              activeRun.tested_by_eligible
+              !outdated && activeRun.tested_by_eligible
                 ? "bg-[#F2FBF5] border-[#34C759]/25 text-[#1A7F37]"
                 : "bg-[#FFF9F0] border-[#FF9500]/30 text-[#8A4B00]"
             }`}
           >
-            {activeRun.tested_by_eligible ? (
+            {!outdated && activeRun.tested_by_eligible ? (
               <ShieldCheck className="w-4 h-4 shrink-0 mt-[1px]" />
             ) : (
               <ShieldAlert className="w-4 h-4 shrink-0 mt-[1px]" />
             )}
             <div className="leading-[1.5]">
-              {activeRun.tested_by_eligible ? (
+              {!outdated && activeRun.tested_by_eligible ? (
                 <span>
                   <strong>Tested-by: 可用</strong> — 守护进程实测记录与当前工作树摘要一致（
                   <code className="font-mono-code text-[11.5px]">
@@ -1053,7 +1067,7 @@ export function BuildTab({
               ) : (
                 <span>
                   <strong>Tested-by: 不可用 / 已失效</strong> —{" "}
-                  {invalidationLabel(activeRun.invalidation_reason)}
+                  {outdated ? "此记录属于其他版本，请在当前版本重新验证" : invalidationLabel(activeRun.invalidation_reason)}
                 </span>
               )}
             </div>
@@ -1139,7 +1153,7 @@ export function BuildTab({
                   {expanded && (
                     <div
                       data-testid={`build-step-logs-${step.step_index}`}
-                      className="border-t border-black/[0.06] bg-[#1D1D1F] text-[#F5F5F7] px-4 py-3 font-mono-code text-[12px] leading-[1.55] space-y-2"
+                      className="border-t border-black/[0.06] bg-[#1D1D1F] text-[#F5F5F7] px-4 py-3 font-mono-code text-code leading-[1.55] space-y-2"
                     >
                       <div className="text-[#A1A1AA] text-[11px] break-all">
                         $ {cmdLine}

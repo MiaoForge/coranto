@@ -127,25 +127,25 @@ function renderChecksBadge(item: InboxItemSummaryDto) {
 
   if (state === "passing") {
     return (
-      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#34C759]/12 text-[#1A7F37] text-[10px] font-medium tabular-nums">
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#34C759]/12 text-[#1A7F37] text-ui-meta font-medium tabular-nums">
         <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
-        <span>Checks passing{countText}</span>
+        <span title={`Checks passing${countText}`}><span className="sr-only">Checks passing</span>{countText || "CI"}</span>
       </span>
     );
   }
   if (state === "failing") {
     return (
-      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#FF3B30]/12 text-[#CF222E] text-[10px] font-medium tabular-nums">
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#FF3B30]/12 text-[#CF222E] text-ui-meta font-medium tabular-nums">
         <XCircle className="w-2.5 h-2.5 shrink-0" />
-        <span>Checks failing{countText}</span>
+        <span title={`Checks failing${countText}`}><span className="sr-only">Checks failing</span>{countText || "CI"}</span>
       </span>
     );
   }
   if (state === "running") {
     return (
-      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#FF9500]/14 text-[#9A5200] text-[10px] font-medium tabular-nums">
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#FF9500]/14 text-[#9A5200] text-ui-meta font-medium tabular-nums">
         <Clock className="w-2.5 h-2.5 shrink-0" />
-        <span>Checks running{countText}</span>
+        <span title={`Checks running${countText}`}><span className="sr-only">Checks running</span>{countText || "CI"}</span>
       </span>
     );
   }
@@ -157,21 +157,21 @@ function renderReviewBadge(item: InboxItemSummaryDto) {
   const approvals = item.approval_count ?? 0;
   if (reviewStatus === "approved") {
     return (
-      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#34C759]/12 text-[#1A7F37] text-[10px] font-medium tabular-nums">
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#34C759]/12 text-[#1A7F37] text-ui-meta font-medium tabular-nums">
         已批准{approvals > 0 ? ` (${approvals})` : ""}
       </span>
     );
   }
   if (reviewStatus === "changes_requested") {
     return (
-      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#FF9500]/14 text-[#9A5200] text-[10px] font-medium">
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#FF9500]/14 text-[#9A5200] text-ui-meta font-medium">
         需要修改
       </span>
     );
   }
   if (reviewStatus === "review_required") {
     return (
-      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#0071E3]/10 text-[#0058B3] text-[10px] font-medium">
+      <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#0071E3]/10 text-[#0058B3] text-ui-meta font-medium">
         待评审
       </span>
     );
@@ -219,6 +219,45 @@ export function QueueDrawer({
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [viewsOpen, setViewsOpen] = useState(false);
+  const compact = useUiStore((s) => s.preferences.compactQueueRows);
+  const activeTab = useUiStore((s) => s.activeTab);
+  useEffect(() => {
+    setViewsOpen(false);
+    setFiltersOpen(false);
+  }, [activeTab, selectedItemId]);
+
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const overlayOpen = useUiStore((s) =>
+    s.commandPaletteOpen || s.shortcutsOpen || s.settingsOpen ||
+    s.publishPlaceholderOpen || s.authPromptOpen,
+  );
+  useEffect(() => {
+    if (!filtersOpen && !viewsOpen) return;
+    const close = () => {
+      setViewsOpen(false);
+      setFiltersOpen(false);
+    };
+    if (overlayOpen || drawerCollapsed) {
+      close();
+      return;
+    }
+    const outside = (event: Event) => {
+      if (event.target instanceof Node && !toolbarRef.current?.contains(event.target)) close();
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      toolbarRef.current?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')?.focus();
+      close();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    window.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [filtersOpen, viewsOpen, overlayOpen, drawerCollapsed]);
   const [newViewName, setNewViewName] = useState("");
 
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -282,7 +321,7 @@ export function QueueDrawer({
       {isArchived || triageFilter === "archived" ? (
         <button
           type="button"
-          className="px-1.5 py-0.5 rounded bg-[#0071E3]/10 text-[10px] text-[#0071E3] font-medium cursor-pointer"
+          className="px-1.5 py-0.5 rounded bg-[#0071E3]/10 text-[11px] text-[#0071E3] font-medium cursor-pointer"
           onClick={() => onTriage(item.id, "restore")}
         >
           恢复到信箱
@@ -291,7 +330,7 @@ export function QueueDrawer({
         <>
           <button
             type="button"
-            className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-black/[0.10] text-[10px] text-[#424245] cursor-pointer"
+            className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-black/[0.10] text-[11px] text-[#424245] cursor-pointer"
             onClick={() =>
               onTriage(
                 item.id,
@@ -306,14 +345,14 @@ export function QueueDrawer({
           </button>
           <button
             type="button"
-            className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-black/[0.10] text-[10px] text-[#424245] cursor-pointer"
+            className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-black/[0.10] text-[11px] text-[#424245] cursor-pointer"
             onClick={() => onTriage(item.id, isMuted ? "restore" : "mute")}
           >
             {isMuted ? "取消静音" : "静音"}
           </button>
           <button
             type="button"
-            className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-[#0071E3]/15 hover:text-[#0071E3] text-[10px] text-[#424245] cursor-pointer"
+            className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-[#0071E3]/15 hover:text-[#0071E3] text-[11px] text-[#424245] cursor-pointer"
             onClick={() => onTriage(item.id, "archive")}
           >
             归档
@@ -372,32 +411,27 @@ export function QueueDrawer({
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <div className="row-title text-[12.5px] font-medium text-[#1D1D1F] leading-[1.35] line-clamp-2">
+            <div title={item.title} className="row-title text-ui font-medium text-[#1D1D1F] leading-[1.35] line-clamp-2">
               {item.title}
-              {prNumber !== null && (
-                <span className="ml-1 font-mono-code text-[11px] font-normal text-[#86868B]">
-                  #{prNumber}
-                </span>
-              )}
             </div>
           </div>
         </div>
 
-        <div className="mt-1 flex items-center justify-between gap-1.5 text-[11px] text-[#86868B]">
-          <span className="truncate min-w-0">
+        <div className="mt-1 flex items-center justify-between gap-1.5 text-ui-meta text-[#606067]">
+          <span className="truncate min-w-0" title={`${item.author_name} · ${item.repo_slug}`}>
             <span className="text-[#424245]">{item.author_name}</span>
             <span> · </span>
-            <span className="font-mono-code text-[10.5px]">{item.repo_slug}</span>
+            <span className="font-mono-code text-ui-meta">{item.repo_slug}</span>
           </span>
 
           <div className="flex items-center gap-1 shrink-0 group-hover:hidden">
             {isSnoozed && (
-              <span className="text-[10px] text-[#B25E00]" title="已稍后处理">
+              <span className="text-[11px] text-[#B25E00]" title="已稍后处理">
                 稍后
               </span>
             )}
             {isMuted && (
-              <span className="text-[10px] text-[#86868B]" title="已静音线程">
+              <span className="text-ui-meta text-[#606067]" title="已静音线程">
                 静音
               </span>
             )}
@@ -408,44 +442,54 @@ export function QueueDrawer({
           {renderTriageActions(item, isSnoozed, isMuted, isArchived)}
         </div>
 
-        {(isDraft ||
+        {(prNumber !== null ||
+          isDraft ||
           hasConflicts ||
           labels.length > 0 ||
           checksBadge !== null ||
           reviewBadge !== null ||
           hasDiffStats) && (
-          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+          <div className="mt-1 flex flex-wrap items-center gap-1">
             {isDraft && (
-              <span className="px-1.5 py-[1px] rounded bg-black/[0.06] text-[#424245] text-[10px] font-medium">
+              <span className="px-1.5 py-[1px] rounded bg-black/[0.06] text-[#424245] text-ui-meta font-medium">
                 Draft
               </span>
             )}
             {hasConflicts && (
-              <span className="px-1.5 py-[1px] rounded bg-[#FF3B30]/12 text-[#CF222E] text-[10px] font-medium">
+              <span className="px-1.5 py-[1px] rounded bg-[#FF3B30]/12 text-[#CF222E] text-ui-meta font-medium">
                 冲突
               </span>
             )}
             {reviewBadge}
             {checksBadge}
             {hasDiffStats && (
-              <span className="inline-flex items-center gap-1 font-mono-code text-[10px] tabular-nums px-1 py-[1px] rounded bg-black/[0.035]">
+              <span className="inline-flex items-center gap-1 font-mono-code text-ui-meta tabular-nums px-1 py-[1px] rounded bg-black/[0.035]">
                 <span className="text-[#1A7F37]">+{additions ?? 0}</span>
                 <span className="text-[#CF222E]">-{deletions ?? 0}</span>
               </span>
             )}
-            {labels.slice(0, 3).map((label) => (
-              <span
-                key={label}
-                className="px-1.5 py-[1px] rounded-full bg-[#0071E3]/8 text-[#0058B3] text-[10px] font-medium max-w-[110px] truncate"
-                title={label}
-              >
-                {label}
+            {prNumber !== null && (
+              <span className="ml-auto font-mono-code text-ui-meta font-medium text-[#606067]">
+                #{prNumber}
               </span>
-            ))}
-            {labels.length > 3 && (
-              <span className="text-[10px] text-[#86868B] tabular-nums">
-                +{labels.length - 3}
-              </span>
+            )}
+            {labels.length > 0 && (
+              <div className="flex w-full min-w-0 items-center gap-1 leading-[1.25]">
+                {labels.slice(0, 3).map((label) => (
+                  <span
+                    key={label}
+                    className="px-1.5 py-[1px] rounded-full bg-[#0071E3]/8 text-[#0058B3] text-ui-meta font-medium max-w-[116px] truncate"
+                    title={label}
+                  >
+                    {label}
+                  </span>
+                ))}
+                {labels.length > 3 && (
+                  <span className="shrink-0 text-ui-meta text-[#606067] tabular-nums" title={labels.slice(3).join(", ")}>
+                    +{labels.length - 3}
+                  </span>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -485,15 +529,15 @@ export function QueueDrawer({
           setSelectedItemId(item.id);
         }}
       >
-        <div className="row-title text-[12.5px] font-medium text-[#1D1D1F] leading-[1.4] line-clamp-2 pr-1">
+        <div title={item.title} className="row-title text-ui font-medium text-[#1D1D1F] leading-[1.4] line-clamp-2 pr-1">
           {item.title}
         </div>
-        <div className="mt-1.5 flex items-center justify-between gap-1.5 text-[11px] text-[#86868B]">
+        <div className="mt-1.5 flex items-center justify-between gap-1.5 text-ui-meta text-[#606067]">
           <span className="truncate flex items-center gap-1 min-w-0">
-            <Mail className="w-3 h-3 shrink-0 text-[#86868B]" />
+            <Mail className="w-3 h-3 shrink-0 text-[#606067]" />
             <span className="truncate">
               {selectedRepoId ? "" : `${item.repo_display_name} · `}
-              <span className="font-mono-code text-[10.5px]">
+              <span className="font-mono-code text-ui-meta">
                 {item.latest_revision}
               </span>
             </span>
@@ -501,12 +545,12 @@ export function QueueDrawer({
 
           <div className="flex items-center gap-1 shrink-0 group-hover:hidden">
             {isSnoozed && (
-              <span className="text-[10px] text-[#B25E00]" title="已稍后处理">
+              <span className="text-[11px] text-[#B25E00]" title="已稍后处理">
                 稍后
               </span>
             )}
             {isMuted && (
-              <span className="text-[10px] text-[#86868B]" title="已静音线程">
+              <span className="text-ui-meta text-[#606067]" title="已静音线程">
                 静音
               </span>
             )}
@@ -533,14 +577,15 @@ export function QueueDrawer({
   return (
     <aside
       aria-label="队列抽屉"
-      className="w-[320px] shrink-0 flex flex-col h-full select-none pr-0.5"
+      data-compact={compact}
+      className="w-[272px] lg:w-[288px] xl:w-[clamp(320px,17.5vw,360px)] shrink-0 flex flex-col h-full select-none pr-0.5"
     >
       <div className="h-[42px] px-2 flex items-center justify-between gap-1.5 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-[13px] font-semibold tracking-[-0.015em] text-[#1D1D1F] truncate">
             {heading}
           </span>
-          <span className="text-[11px] text-[#86868B] tabular-nums shrink-0">
+          <span className="text-ui-meta text-[#606067] tabular-nums shrink-0">
             {total}
           </span>
         </div>
@@ -616,7 +661,7 @@ export function QueueDrawer({
                   >
                     {tile.display_name}
                   </span>
-                  <span className="text-[10.5px] text-[#86868B] tabular-nums">
+                  <span className="text-[11.5px] text-[#606067] tabular-nums">
                     {tile.active_count}
                   </span>
                 </div>
@@ -628,20 +673,20 @@ export function QueueDrawer({
 
       <div className="px-1 pb-1.5 shrink-0 space-y-1.5">
         <div className="relative flex items-center">
-          <Search className="w-3.5 h-3.5 text-[#86868B] absolute left-2.5 pointer-events-none" />
+          <Search className="w-3.5 h-3.5 text-[#606067] absolute left-2.5 pointer-events-none" />
           <input
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="检索补丁 / PR / label: / is:draft…"
             aria-label="检索收件箱"
-            className="w-full h-[30px] pl-8 pr-7 rounded-[8px] bg-white/65 hover:bg-white/85 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-[12px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:bg-white focus:border-[#0071E3]/45 focus:ring-2 focus:ring-[#0071E3]/12 transition-all"
+            className="w-full h-[30px] pl-8 pr-7 rounded-[8px] bg-white/65 hover:bg-white/85 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-ui-sm text-[#1D1D1F] placeholder:text-[#606067] outline-none focus:bg-white focus:border-[#0071E3]/45 focus:ring-2 focus:ring-[#0071E3]/12 transition-all"
           />
           {searchQuery.length > 0 && (
             <button
               type="button"
               aria-label="清空检索"
-              className="absolute right-2 text-[#86868B] hover:text-[#1D1D1F] cursor-pointer"
+              className="absolute right-2 text-[#606067] hover:text-[#1D1D1F] cursor-pointer"
               onClick={() => setSearchQuery("")}
             >
               <X className="w-3 h-3" />
@@ -649,7 +694,7 @@ export function QueueDrawer({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 relative">
+        <div ref={toolbarRef} className="flex items-center gap-1.5 relative">
           <button
             type="button"
             aria-label="视图"
@@ -687,7 +732,7 @@ export function QueueDrawer({
             {activeFilterCount > 0 && (
               <span
                 aria-label={`已启用 ${activeFilterCount} 个筛选`}
-                className="min-w-[16px] h-[16px] px-1 rounded-full bg-[#0071E3] text-white text-[10px] font-semibold inline-flex items-center justify-center tabular-nums"
+                className="min-w-[16px] h-[16px] px-1 rounded-full bg-[#0071E3] text-white text-[11px] font-semibold inline-flex items-center justify-center tabular-nums"
               >
                 {activeFilterCount}
               </span>
@@ -717,7 +762,7 @@ export function QueueDrawer({
               aria-label="保存的视图"
               className="absolute left-0 top-[30px] z-30 w-[260px] rounded-[10px] bg-white border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.14)] p-2 space-y-2"
             >
-              <div className="text-[10.5px] font-semibold text-[#86868B] px-1">
+              <div className="text-[11.5px] font-semibold text-[#606067] px-1">
                 内置与自定义视图
               </div>
               <div className="max-h-[180px] overflow-y-auto space-y-0.5">
@@ -746,7 +791,7 @@ export function QueueDrawer({
                         <button
                           type="button"
                           aria-label={`删除视图 ${view.name}`}
-                          className="text-[#86868B] hover:text-[#CF222E] cursor-pointer p-0.5"
+                          className="text-[#606067] hover:text-[#CF222E] cursor-pointer p-0.5"
                           onClick={() => deleteCustomView(view.id)}
                         >
                           <Trash2 className="w-3 h-3" />
@@ -938,7 +983,7 @@ export function QueueDrawer({
         className="flex-1 overflow-y-auto px-1 pb-2 space-y-3.5"
       >
         {isLoading && (
-          <div className="px-3 py-6 text-center text-[12px] text-[#86868B]">
+          <div className="px-3 py-6 text-center text-[12px] text-[#606067]">
             正在读取队列…
           </div>
         )}
@@ -950,7 +995,7 @@ export function QueueDrawer({
         )}
 
         {!isLoading && !errorMessage && items.length === 0 && (
-          <div className="px-3 py-8 text-center text-[12px] text-[#86868B]">
+          <div className="px-3 py-8 text-center text-[12px] text-[#606067]">
             {triageFilter === "archived"
               ? "暂无已归档条目"
               : triageFilter === "snoozed"
@@ -967,7 +1012,7 @@ export function QueueDrawer({
           !errorMessage &&
           sections.map((section) => (
             <div key={section.id}>
-              <div className="px-2.5 pb-1.5 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[#8E8E93]">
+              <div className="px-2.5 pb-1.5 flex items-center justify-between text-[11.5px] font-semibold uppercase tracking-[0.05em] text-[#53535A]">
                 <span>{section.label}</span>
                 <span className="tabular-nums font-medium">{section.items.length}</span>
               </div>

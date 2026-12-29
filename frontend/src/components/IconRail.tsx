@@ -17,6 +17,7 @@ export type WorktreeBuildStatus = "idle" | "ready" | "running" | "failed";
 
 interface IconRailProps {
   worktreeBuildStatus: WorktreeBuildStatus;
+  canPrepareSeries: boolean;
 }
 
 const VIEW_ITEMS: ReadonlyArray<{
@@ -29,7 +30,7 @@ const VIEW_ITEMS: ReadonlyArray<{
   { view: "authored", label: "我提交的", Icon: Send },
 ];
 
-export function IconRail({ worktreeBuildStatus }: IconRailProps) {
+export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProps) {
   const selectedView = useUiStore((s) => s.selectedView);
   const showArchived = useUiStore((s) => s.showArchived);
   const activeTab = useUiStore((s) => s.activeTab);
@@ -106,9 +107,10 @@ export function IconRail({ worktreeBuildStatus }: IconRailProps) {
 
         <button
           type="button"
-          className="rail-btn"
+          className="rail-btn disabled:opacity-45 disabled:cursor-not-allowed"
+          disabled={!canPrepareSeries}
           aria-label="发包与 Cover Letter 编排"
-          title="发包与 Cover Letter 编排"
+          title={canPrepareSeries ? "发包与 Cover Letter 编排" : "请选择邮件列表补丁系列后再发包"}
           onClick={() => setPublishPlaceholderOpen(true)}
         >
           <PackageCheck className="w-[16px] h-[16px]" />

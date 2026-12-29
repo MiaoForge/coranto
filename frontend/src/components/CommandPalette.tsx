@@ -1,3 +1,4 @@
+import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useMemo, useState } from "react";
 import { Command } from "cmdk";
 import type { InboxItemSummaryDto, RepositoryDto } from "../generated";
@@ -55,6 +56,7 @@ export function CommandPalette({
     return matched.slice(0, MAX_DISPLAYED_ITEMS);
   }, [items, search]);
 
+  const dialogRef = useDialogFocus(open);
   if (!open) {
     return null;
   }
@@ -74,15 +76,16 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="命令面板"
-        className="raycast-glass animate-pop w-full max-w-[540px] rounded-[14px] overflow-hidden"
+        className="raycast-glass animate-pop w-full max-w-[540px] rounded-[14px] max-h-[80vh] overflow-y-auto"
       >
         <Command label="命令面板">
           <div className="hairline-b px-4 py-3">
             <Command.Input
-              autoFocus
               value={search}
               onValueChange={setSearch}
               placeholder="输入命令、视图或补丁标题…"
@@ -210,7 +213,7 @@ export function CommandPalette({
           <div className="px-4 py-2 hairline-t bg-black/[0.02] flex items-center justify-between text-[11px] text-[#86868B]">
             <span className="inline-flex items-center gap-1.5">
               <BrandMark className="w-3.5 h-3.5 shrink-0" />
-              <span>Coranto · 只读收件箱</span>
+              <span>Coranto · 工作台</span>
             </span>
             <span>
               <kbd className="kbd-hint">Esc</kbd> 关闭

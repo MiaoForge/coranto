@@ -109,7 +109,7 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function installAppFetchMock(options?: { emptyInbox?: boolean }) {
+function installAppFetchMock(options?: { emptyInbox?: boolean; noRepos?: boolean }) {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = typeof input === "string" ? input : input.toString();
     if (url === "/api/v1/auth/session") {
@@ -131,7 +131,7 @@ function installAppFetchMock(options?: { emptyInbox?: boolean }) {
       return jsonResponse({ tiles: SAMPLE_TILES });
     }
     if (url === "/api/v1/repos") {
-      return jsonResponse(SAMPLE_REPOS);
+      return jsonResponse(options?.noRepos ? [] : SAMPLE_REPOS);
     }
     if (url.startsWith("/api/v1/subscriptions")) {
       return jsonResponse(SAMPLE_SUBS);
@@ -232,6 +232,33 @@ describe("SettingsPage and navigation entry points", () => {
     vi.unstubAllGlobals();
   });
 
+  it("applies independent interface and code typography and restores the desktop defaults", async () => {
+    const user = userEvent.setup();
+    installAppFetchMock();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "常规" }));
+    const ui = screen.getByLabelText("界面字号");
+    const code = screen.getByLabelText("代码字号");
+    const root = document.documentElement.style;
+    expect(ui).toHaveValue("14");
+    expect(code).toHaveValue("13");
+    expect(screen.getByLabelText("界面字体")).toHaveValue("inter");
+    expect(screen.getByLabelText("代码与 Diff 字体")).toHaveValue("jetbrains-mono");
+    await user.selectOptions(ui, "15");
+    await user.selectOptions(code, "11");
+    expect(root.getPropertyValue("--ui-font-size")).toBe("15px");
+    expect(root.getPropertyValue("--code-font-size")).toBe("11px");
+    await user.click(screen.getByRole("switch", { name: "紧凑队列列表" }));
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("队列抽屉")).toHaveAttribute("data-compact", "true");
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "恢复默认" }));
+    expect(root.getPropertyValue("--ui-font-size")).toBe("14px");
+    expect(root.getPropertyValue("--code-font-size")).toBe("13px");
+  });
+
   it("opens from IconRail gear, empty state, command palette, and Cmd/Ctrl+, and blocks single-key shortcuts", async () => {
     const user = userEvent.setup();
     installAppFetchMock();
@@ -290,7 +317,7 @@ describe("SettingsPage and navigation entry points", () => {
 
   it("opens repositories section from the empty state CTA", async () => {
     const user = userEvent.setup();
-    installAppFetchMock({ emptyInbox: true });
+    installAppFetchMock({ emptyInbox: true, noRepos: true });
     renderWithQuery(<App />);
 
     const cta = await screen.findByRole("button", { name: "配置仓库与订阅" });
@@ -298,6 +325,35 @@ describe("SettingsPage and navigation entry points", () => {
 
     expect(await screen.findByRole("main", { name: "设置页面" })).toBeInTheDocument();
     expect(useUiStore.getState().settingsSection).toBe("repositories");
+  });
+
+  it("retains a saved GitHub repository when first sync fails and allows retry", async () => {
+    const user = userEvent.setup();
+    installAppFetchMock({ emptyInbox: true });
+    const repo: RepositoryDto = {
+      id: "private-playground", slug: "team/playground", display_name: "playground",
+      protocol: "github_pr", created_at: 100, updated_at: 100,
+    };
+    const repos: RepositoryDto[] = [];
+    vi.spyOn(apiClient, "listRepos").mockImplementation(async () => [...repos]);
+    vi.spyOn(apiClient, "createRepo").mockImplementation(async () => {
+      repos.push(repo);
+      return repo;
+    });
+    const sync = vi.spyOn(apiClient, "syncRepo").mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue({repo_id: repo.id, status: "succeeded", synced_at: 123, items_touched: 0, records_processed: 0});
+    renderWithQuery(<App />);
+    await user.click(await screen.findByRole("button", {name:"配置仓库与订阅"}));
+    await user.type(screen.getByLabelText("仓库标识"), repo.slug);
+    await user.type(screen.getByLabelText("显示名称"), repo.display_name);
+    await user.click(screen.getByRole("button", {name:"添加仓库"}));
+    expect(await screen.findByText("同步失败")).toBeInTheDocument();
+    expect(sync).toHaveBeenCalledWith(repo.id);
+    expect(screen.getByLabelText("仓库标识")).toHaveValue("");
+    await user.click(screen.getByRole("button", {name:"返回工作台"}));
+    await user.click(await screen.findByRole("button", {name:"重试同步"}));
+    expect(await screen.findByText("当前视图暂无 PR")).toBeInTheDocument();
+    expect(sync).toHaveBeenCalledTimes(2);
   });
 
   it("switches all categories and runs repository, subscription, backup, and daemon info flows", async () => {
@@ -340,12 +396,12 @@ describe("SettingsPage and navigation entry points", () => {
     // Repositories validation error -> persistent toast.
     await user.click(screen.getByRole("button", { name: "添加仓库" }));
     expect(within(screen.getByTestId("toast-stack")).getByRole("alert")).toHaveTextContent(
-      "请填写仓库 slug 与显示名称",
+      "请填写仓库标识和显示名称",
     );
 
     // Repositories CRUD & sync actions.
-    await user.type(screen.getByPlaceholderText("Slug（如 torvalds/linux）"), "llvm/llvm-project");
-    await user.type(screen.getByPlaceholderText("显示名（如 Linux）"), "LLVM");
+    await user.type(screen.getByLabelText("仓库标识"), "llvm/llvm-project");
+    await user.type(screen.getByLabelText("显示名称"), "LLVM");
     await user.click(screen.getByRole("button", { name: "添加仓库" }));
     await waitFor(() => {
       expect(onCreateRepo).toHaveBeenCalledWith({
@@ -362,6 +418,8 @@ describe("SettingsPage and navigation entry points", () => {
     expect(onSyncRepo).toHaveBeenCalledWith("repo-linux");
     expect(onDeleteRepo).toHaveBeenCalledWith("repo-linux");
 
+    expect(screen.getByLabelText("仓库标识")).toHaveValue("");
+    expect(screen.getByLabelText("显示名称")).toHaveValue("");
     // Subscriptions category.
     await user.click(within(nav).getByRole("button", { name: "订阅规则" }));
     await user.click(screen.getByRole("button", { name: "已启用" }));
@@ -556,13 +614,13 @@ describe("SettingsPage and navigation entry points", () => {
     const results = await screen.findByLabelText("GitHub 搜索结果");
     await user.click(within(results).getByText("llvm/llvm-project"));
 
-    const slugInput = screen.getByPlaceholderText("Slug（如 torvalds/linux）");
-    const nameInput = screen.getByPlaceholderText("显示名（如 Linux）");
+    const slugInput = screen.getByLabelText("仓库标识");
+    const nameInput = screen.getByLabelText("显示名称");
     expect(slugInput).toHaveValue("llvm/llvm-project");
     expect(nameInput).toHaveValue("llvm-project");
 
     // 2. Local Git checkout upstream inspection + confirmation card.
-    const pathInput = screen.getByPlaceholderText("可选本地 Git 路径");
+    const pathInput = screen.getByLabelText(/本地 Git 路径/);
     await user.type(pathInput, "/src/linux-fork");
     await user.click(screen.getByRole("button", { name: "检测上游" }));
 
@@ -587,23 +645,18 @@ describe("SettingsPage and navigation entry points", () => {
       });
     });
 
+    expect(screen.getByLabelText("搜索 GitHub 仓库")).toHaveValue("");
     // 3. Opt-in discovered mailing lists in Subscriptions.
     const nav = screen.getByRole("navigation", { name: "设置导航" });
     await user.click(within(nav).getByRole("button", { name: "订阅规则" }));
 
-    // Initially GitHub PR repo is selected -> hint shown & checkbox disabled.
-    expect(
-      await screen.findByText(/当前仓库为 GitHub PR 协议/),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByLabelText("订阅邮件列表 linux-kernel@vger.kernel.org"),
-    ).toBeDisabled();
+    expect(await screen.findByText("GitHub PR 同步范围")).toBeInTheDocument();
+    expect(screen.queryByText("发现的邮件列表（可选订阅）")).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "lei 查询" })).not.toBeInTheDocument();
 
-    // Switch to Mailing List repo -> checkboxes become enabled & never auto-subscribe.
-    await user.selectOptions(
-      screen.getByLabelText("选择要查看邮件列表的仓库"),
-      "repo-linux-ml",
-    );
+    await user.selectOptions(screen.getByLabelText("订阅所属仓库"), "repo-linux-ml");
+    expect(screen.getByLabelText("订阅类型")).toHaveValue("lei_query");
+    expect(screen.queryByRole("option", { name: "GitHub PR 查询" })).not.toBeInTheDocument();
     const lkmlCheckbox = await screen.findByLabelText(
       "订阅邮件列表 linux-kernel@vger.kernel.org",
     );
