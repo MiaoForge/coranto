@@ -1786,6 +1786,8 @@ function decodeAgentReviewComment(
     decision_note: optString(obj, "decision_note", label),
     submitted_url: optString(obj, "submitted_url", label),
     submitted_body: optString(obj, "submitted_body", label),
+    submitted_author: optString(obj, "submitted_author", label),
+    submitted_at: optNumber(obj, "submitted_at", label),
     created_at: reqNumber(obj, "created_at", label),
   };
 }

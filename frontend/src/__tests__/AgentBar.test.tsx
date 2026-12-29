@@ -90,7 +90,7 @@ describe("AgentBar", () => {
     const url = "https://github.com/org/repo/pull/7#discussion_r5088858412";
     vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
       ? jsonResponse({item_id:"item-1", revision:"v3", comments:[{...SAMPLE_COMMENT,
-        status:"submitted", submitted_url:url, submitted_body:"**Final version**\n\n```sh\nrun-test\n```"}], build_notes:[], active_runs:[]})
+        status:"submitted", submitted_url:url, submitted_author:"alice", submitted_at:1700000000, submitted_body:"**Final version**\n\n```sh\nrun-test\n```"}], build_notes:[], active_runs:[]})
       : jsonResponse({providers:[]}));
     renderAgentBar();
     await userEvent.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
@@ -101,6 +101,48 @@ describe("AgentBar", () => {
     expect(published.querySelector("strong")).toHaveTextContent("Final version");
     expect(published.querySelector("pre code")).toHaveTextContent("run-test");
     expect(published).not.toHaveTextContent(SAMPLE_COMMENT.suggested_comment);
+    expect(screen.getByText("已编辑后发布")).toBeVisible();
+    expect(screen.getByText("@alice")).toBeVisible();
+    expect(document.querySelector("time")).toHaveAttribute("datetime", "2023-11-14T22:13:20.000Z");
+    const divider = screen.getByRole("separator", {name:"原始建议栏宽度"});
+    expect(divider).toHaveAttribute("aria-valuenow", "40");
+    divider.focus();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(divider).toHaveAttribute("aria-valuenow", "42");
+    await userEvent.click(screen.getByRole("button", {name:"查看差异"}));
+    expect(divider).toHaveAttribute("aria-valuenow", "42");
+    divider.focus();
+    await userEvent.keyboard("{ArrowRight>20/}");
+    expect(divider).toHaveAttribute("aria-valuenow", "68");
+    await userEvent.keyboard("{ArrowLeft>30/}");
+    expect(divider).toHaveAttribute("aria-valuenow", "32");
+    await userEvent.keyboard("{Home}");
+    expect(divider).toHaveAttribute("aria-valuenow", "40");
+    await userEvent.keyboard("{ArrowLeft}");
+    // jsdom has no layout or pointer capture.
+    const captured = new Set<number>();
+    divider.setPointerCapture = id => { captured.add(id); };
+    divider.hasPointerCapture = id => captured.has(id);
+    const grid = divider.parentElement;
+    if (!grid) throw new Error("Missing comparison grid");
+    vi.spyOn(grid, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 0, 700, 200));
+    const mouse = userEvent.setup();
+    await mouse.pointer([
+      {target:divider, keys:"[MouseLeft>]", coords:{x:366}},
+      {target:divider, coords:{x:450}},
+      {target:divider, keys:"[/MouseLeft]"},
+    ]);
+    expect(divider).toHaveAttribute("aria-valuenow", "50");
+    captured.clear();
+    await mouse.pointer({target:divider, coords:{x:500}});
+    expect(divider).toHaveAttribute("aria-valuenow", "50");
+    await userEvent.dblClick(divider);
+    expect(divider).toHaveAttribute("aria-valuenow", "40");
+    expect(document.querySelector("del")).toHaveTextContent("Could");
+    expect(published.querySelector("strong ins")).toHaveTextContent("Final");
+    expect(published.querySelector("pre code ins")).toHaveTextContent("run-test");
+    await userEvent.click(screen.getByRole("button", {name:"完整正文"}));
+    expect(published.querySelector("strong")).toHaveTextContent("Final version");
     await userEvent.click(screen.getByText("查看 AI 分析依据"));
     expect(screen.getByText(SAMPLE_COMMENT.body)).toBeVisible();
     expect(screen.queryByRole("button", {name:"退回"})).toBeNull();
@@ -115,9 +157,52 @@ describe("AgentBar", () => {
       : jsonResponse({providers:[]}));
     renderAgentBar();
     await userEvent.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
-    expect(await screen.findByText("与 AI 原稿一致")).toBeVisible();
+    expect(await screen.findByText("原文发布")).toBeVisible();
+    expect(screen.queryByRole("button", {name:"查看差异"})).toBeNull();
+    expect(screen.queryByRole("separator", {name:"原始建议栏宽度"})).toBeNull();
     expect(screen.queryByLabelText("AI 原始建议")).toBeNull();
     expect(screen.getByLabelText("最终发布的评论")).toHaveTextContent(SAMPLE_COMMENT.suggested_comment);
+  });
+
+  it("separates historical claims from current publication counts for this review", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[SAMPLE_COMMENT,
+        {...SAMPLE_COMMENT, suggestion_id:"published", status:"submitted", submitted_body:"Edited"}],
+        build_notes:[], active_runs:[{
+          run_id:"run-1", session_id:"sess-1", item_id:"item-1", revision:"v3", contexts:[], stage:"completed", progress_message:"Done", provider:"codex", review_steps:["准备"],
+          prompt:"Review", status:"completed", started_at:100, response:"均已通过 Coranto 成功提交。",
+        }]}) : jsonResponse({providers:[]}));
+    renderAgentBar();
+    await userEvent.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
+    expect(await screen.findByText("已记录到本地 2 条 · 已发布 1 条")).toBeVisible();
+    expect(screen.getByText("1 条待处理 · 已发布 1 条")).toBeVisible();
+    const claim = screen.getByText("均已通过 Coranto 成功提交。");
+    expect(claim).not.toBeVisible();
+    await userEvent.click(screen.getByText("查看 Agent 原始回复"));
+    expect(claim).toBeVisible();
+  });
+
+  it("highlights rendered Chinese text and code while preserving unchanged emphasis", async () => {
+    const original = "请检查 `count`。\n\n保留 **原文**";
+    const published = "请核对 `total`。\n\n保留 **原文**";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[{...SAMPLE_COMMENT,
+        status:"submitted", suggested_comment:original, submitted_body:published}], build_notes:[], active_runs:[]})
+      : jsonResponse({providers:[]}));
+    renderAgentBar();
+    await userEvent.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
+    await userEvent.click(await screen.findByRole("button", {name:"查看差异"}));
+    const left = screen.getByLabelText("AI 原始建议");
+    const right = screen.getByLabelText("最终发布的评论");
+    expect(left.querySelector("code del")).toHaveTextContent("count");
+    expect(right.querySelector("code ins")).toHaveTextContent("total");
+    for (const side of [left, right]) {
+      expect(side.querySelector("strong")).toHaveTextContent("原文");
+      expect(side.querySelector("strong ins, strong del")).toBeNull();
+      expect(side).not.toHaveTextContent(/[`*]/);
+    }
+    expect(document.querySelector("del")).toHaveTextContent("检查");
+    expect(document.querySelector("ins")).toHaveTextContent("核对");
   });
 
   it("compares same-line drafts across sessions before sending another decision", async () => {

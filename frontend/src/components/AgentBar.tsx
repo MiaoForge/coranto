@@ -1,3 +1,4 @@
+import { SubmittedComment } from "./SubmittedComment";
 import { useAgentConversation } from "../store/useAgentConversation";
 import { ExternalLink } from "lucide-react";
 import { AdoptSuggestionButton } from "./AdoptSuggestionButton";
@@ -161,45 +162,6 @@ function severityBadgeClass(
     case "note":
       return "bg-[#0071E3]/[0.08] text-[#0058B3] border-[#0071E3]/20";
   }
-}
-
-function SubmittedComment({ comment, onExpand }: {
-  comment: AgentReviewCommentDto;
-  onExpand: (details: HTMLDetailsElement) => void;
-}) {
-  const original = comment.suggested_comment || comment.body;
-  const published = comment.submitted_body;
-  // Older drafts also included the internal finding title.
-  const unchanged = published?.trim() === original.trim() ||
-    published?.trim() === `${comment.title}\n${original}`.trim();
-  return (
-    <div className="@container pt-1 text-ui-sm leading-relaxed text-[#303037] [overflow-wrap:anywhere]">
-      <div className={`grid rounded-lg border border-black/[0.08] [&_pre]:whitespace-pre-wrap ${unchanged ? "" : "@min-[620px]:grid-cols-[2fr_3fr]"}`}>
-        {!unchanged && (
-          <section aria-label="AI 原始建议" className="min-w-0 rounded-lg bg-[#F7F7F9] p-3">
-            <h4 className="mb-1.5 font-semibold text-[#53535C]">AI 原始建议</h4>
-            <ReviewText text={original} />
-          </section>
-        )}
-        <section aria-label="最终发布的评论" className="min-w-0 p-3">
-          <h4 className="mb-1.5 font-semibold text-emerald-800">
-            最终发布的评论
-            {unchanged && <span className="ml-2 font-normal text-[#62626B]">与 AI 原稿一致</span>}
-          </h4>
-          {published ? <ReviewText text={published} /> :
-            <p className="text-[#62626B]">未能读取提交时的正文，请在 GitHub 查看。</p>}
-        </section>
-      </div>
-      {comment.body && comment.body !== original && (
-        <details className="mt-1.5 text-[#53535C]" onToggle={event => {
-          if (event.currentTarget.open) onExpand(event.currentTarget);
-        }}>
-          <summary className="cursor-pointer">查看 AI 分析依据</summary>
-          <ReviewText text={comment.body} />
-        </details>
-      )}
-    </div>
-  );
 }
 
 function statusLabel(status: AgentReviewCommentDto["status"]): string {
@@ -662,7 +624,7 @@ export function AgentBar({ ref, itemId, revision, protocol, minimized = false, m
               {panel === "chat" && totalItems > 0 && (
                 <span className="text-[11px] text-[#6E6E73] bg-black/[0.05] px-1.5 py-0.5 rounded-full">
                   {[
-                    openCount > 0 && `${openCount} 条本地建议`,
+                    openCount > 0 && `${openCount} 条待处理`,
                     draftCount > 0 && `${draftCount} 条草稿`,
                     comments.length > 0 && `已发布 ${publishedCount} 条`,
                     buildNotes.length > 0 && `${buildNotes.length} 条构建观察`,
@@ -835,7 +797,7 @@ export function AgentBar({ ref, itemId, revision, protocol, minimized = false, m
             </div>}
             {panel === "chat" && !leaf && !activeRun && !errorMessage && runs.length > 0 && <p className="p-3 text-ui-sm text-[#62626B]">新会话 · 输入 /help 查看指令</p>}
             {panel === "chat" && leaf && (
-              <AgentHistory runs={turns} follow={switchSession} disabled={Boolean(prompt || activeRun || startRunMutation.isPending)}
+              <AgentHistory comments={comments} runs={turns} follow={switchSession} disabled={Boolean(prompt || activeRun || startRunMutation.isPending)}
                 restore={(run) => {
                   selectRun(run.parent_run_id ?? null);
                   setPrompt(run.prompt);

@@ -433,6 +433,8 @@ exit 0
         result.comments[0].submitted_url.as_deref(),
         Some("https://github.com/org/coranto/pull/7#pullrequestreview-102030")
     );
+    assert_eq!(result.comments[0].submitted_author, None);
+    assert_eq!(result.comments[0].submitted_at, None);
     let restore = send_http(
         addr,
         "POST",
@@ -457,6 +459,11 @@ exit 0
         result.comments[0].submitted_url.as_deref(),
         Some("https://github.com/org/coranto/pull/7#discussion_r5088858412")
     );
+    assert_eq!(
+        result.comments[0].submitted_author.as_deref(),
+        Some("alice")
+    );
+    assert_eq!(result.comments[0].submitted_at, Some(1));
     // Retire only the exact submitted snapshot, including its margin draft id.
     let headers = [
         ("Origin", origin.as_str()),
