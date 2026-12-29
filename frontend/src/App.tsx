@@ -42,6 +42,11 @@ import {
 import { normalizeRepoPath, resolveDiffAnchor } from "./utils/discussion";
 import { enqueueDraftOperation } from "./utils/draftQueue";
 import {
+  installGlobalErrorListeners,
+  logger,
+  setLogForwarder,
+} from "./utils/logger";
+import {
   composeMailingListBody,
   splitPersistedMlSections,
 } from "./utils/replyComposer";
@@ -163,7 +168,24 @@ export function App() {
   }, [queryClient, setAuthenticated]);
 
   useEffect(() => {
+    const teardown = installGlobalErrorListeners();
+    return teardown;
+  }, []);
+
+  useEffect(() => {
+    if (!authenticated) {
+      setLogForwarder(null);
+      return;
+    }
+    setLogForwarder((payload) => apiClient.postFrontendLog(payload));
+    return () => {
+      setLogForwarder(null);
+    };
+  }, [authenticated]);
+
+  useEffect(() => {
     const unsubscribe = apiClient.onUnauthorized(() => {
+      logger.warn("auth", "session expired; attempting automatic re-auth");
       void beginAutoReauth();
     });
     return unsubscribe;
@@ -193,6 +215,7 @@ export function App() {
       autoReauthExhaustedRef.current = false;
       setSessionError(null);
       setAuthenticated(true);
+      logger.info("auth", "daemon session established");
     } else if (
       sessionQuery.error instanceof CorantoApiError &&
       sessionQuery.error.status === 401
@@ -837,6 +860,10 @@ export function App() {
         });
       }
       if (failures.length > 0) {
+        logger.warn("sync", "one or more repository syncs failed", {
+          failed_count: failures.length,
+          total_repos: syncedCount,
+        });
         pushToast({
           severity: "error",
           message:

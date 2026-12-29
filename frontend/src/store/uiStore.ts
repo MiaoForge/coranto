@@ -23,6 +23,7 @@ export type SettingsSection =
   | "subscriptions"
   | "data"
   | "system"
+  | "logs"
   | "shortcuts";
 
 export interface ToastItem {

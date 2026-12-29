@@ -6,10 +6,13 @@ import type {
   WsServerEvent,
 } from "../generated";
 import { decodePtyServerFrame, decodeWsServerEvent } from "./decoders";
+import { logger } from "../utils/logger";
 
 export const queryKeys = {
   session: ["auth-session"] as const,
   info: ["daemon-info"] as const,
+  logs: (params: { level: string; q: string }) =>
+    ["daemon-logs", params.level, params.q] as const,
   inbox: ["inbox"] as const,
   pinnedRepos: ["repos", "pinned"] as const,
   repos: ["repos", "list"] as const,
@@ -379,7 +382,8 @@ export class CorantoWsClient {
     let ws: WebSocket;
     try {
       ws = new WebSocket(this.url);
-    } catch {
+    } catch (err) {
+      logger.error("ws", err instanceof Error ? err.message : "Failed to construct WebSocket");
       this.scheduleReconnect();
       return;
     }
@@ -415,17 +419,25 @@ export class CorantoWsClient {
       // Close code 1008 signals policy violation / expired session cookie.
       // Stop reconnecting immediately and prompt for re-authentication.
       if (closeEvent.code === 1008) {
+        logger.warn("ws", "WebSocket closed due to expired session", {
+          code: closeEvent.code,
+        });
         this.disposed = true;
         this.clearReconnectTimer();
         this.onAuthExpired?.();
         return;
       }
       if (!this.disposed) {
+        logger.warn("ws", "WebSocket disconnected unexpectedly; scheduling reconnect", {
+          code: closeEvent.code,
+          reason: closeEvent.reason || "",
+        });
         this.scheduleReconnect();
       }
     });
 
     ws.addEventListener("error", () => {
+      logger.error("ws", "WebSocket connection error");
       // Close event handles reconnect cleanly.
     });
   }

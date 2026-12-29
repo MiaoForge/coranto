@@ -456,7 +456,11 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(screen.queryByTestId("reply-draft-attachments")).not.toBeInTheDocument();
 
     // Verify no outbound send mutation was invoked.
-    const postCalls = fetchSpy.mock.calls.filter(([, init]) => init?.method === "POST");
+    const postCalls = fetchSpy.mock.calls.filter(
+      ([url, init]) =>
+        init?.method === "POST" &&
+        !String(url).startsWith("/api/v1/logs/frontend"),
+    );
     expect(postCalls).toHaveLength(0);
   });
 

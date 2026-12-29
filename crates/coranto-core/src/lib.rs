@@ -8,6 +8,7 @@ pub mod ensemble;
 pub mod env;
 pub mod git_ref;
 pub mod inbox;
+pub mod logging;
 pub mod mcp;
 pub mod onboarding;
 pub mod outbound;
@@ -71,6 +72,10 @@ pub use inbox::{
     SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
     TriageActionRequest, TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
     UpdateSubscriptionRequest,
+};
+pub use logging::{
+    DiagnosticLogBundleDto, FrontendLogEventRequest, FrontendLogEventResponse, LogEntryDto,
+    LogFormat, LogLevel, LogListResponse,
 };
 pub use mcp::{
     AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentProvidersResponse,

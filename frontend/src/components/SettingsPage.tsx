@@ -15,6 +15,7 @@ import {
   Plus,
   Radio,
   RefreshCw,
+  ScrollText,
   Search,
   Server,
   Star,
@@ -27,6 +28,7 @@ import type {
   DiscoveredMailingListDto,
   GithubRepoSearchItemDto,
   InspectLocalRepoResponse,
+  LogLevel,
   ProtocolKind,
   RepositoryDto,
   SubscriptionDto,
@@ -36,6 +38,7 @@ import type {
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import { type SettingsSection, useUiStore } from "../store/uiStore";
+import { logger } from "../utils/logger";
 import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
 
 function formatMailingListSource(source: string): string {
@@ -107,6 +110,12 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<{
     Icon: Server,
   },
   {
+    id: "logs",
+    label: "运行日志与诊断",
+    description: "检索脱敏后的守护进程与前端运行日志，并一键导出诊断包。",
+    Icon: ScrollText,
+  },
+  {
     id: "shortcuts",
     label: "快捷键",
     description: "查看工作台与设置页面的键盘操作速查表。",
@@ -163,11 +172,57 @@ export function SettingsPage({
   const [subQuery, setSubQuery] = useState("");
   const [togglingMlId, setTogglingMlId] = useState<string | null>(null);
 
+  const [logLevelFilter, setLogLevelFilter] = useState<"all" | LogLevel>("all");
+  const [logSearchQuery, setLogSearchQuery] = useState("");
+  const [isExportingDiagnostics, setIsExportingDiagnostics] = useState(false);
+
   const infoQuery = useQuery({
     queryKey: queryKeys.info,
     queryFn: () => apiClient.getInfo(),
     enabled: authenticated && section === "system",
   });
+
+  const logsQuery = useQuery({
+    queryKey: queryKeys.logs({
+      level: logLevelFilter,
+      q: logSearchQuery.trim(),
+    }),
+    queryFn: () =>
+      apiClient.listLogs({
+        level: logLevelFilter,
+        q: logSearchQuery.trim() || undefined,
+        limit: 200,
+      }),
+    enabled: authenticated && section === "logs",
+  });
+
+  const handleExportDiagnostics = async () => {
+    setIsExportingDiagnostics(true);
+    try {
+      const bundle = await apiClient.exportDiagnosticLogs();
+      const stamp = new Date(bundle.exported_at)
+        .toISOString()
+        .replace(/[:.]/g, "-");
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `coranto-diagnostics-${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      logger.info("settings", "exported redacted diagnostic log bundle", {
+        entries: bundle.entries.length,
+      });
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : "导出脱敏诊断包失败");
+    } finally {
+      setIsExportingDiagnostics(false);
+    }
+  };
 
   const activeNav =
     SETTINGS_NAV_ITEMS.find((item) => item.id === section) ??
@@ -1282,9 +1337,192 @@ export function SettingsPage({
                     后续扩展区域（只读说明）
                   </h2>
                   <p className="text-[12px] text-[#6E6E73] leading-[1.6]">
-                    本页已为 CLI / Provider 配置、身份与 Trailer 策略、沙箱护栏及守护进程日志查看预留分类结构；在后端对应接口就绪前，暂不提供无效开关或占位表单。
+                    本页已为 CLI / Provider 配置、身份与 Trailer 策略及沙箱护栏预留分类结构；在后端对应接口就绪前，暂不提供无效开关或占位表单。
                   </p>
                 </div>
+              </section>
+            )}
+
+            {section === "logs" && (
+              <section className="space-y-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="日志级别筛选"
+                    value={logLevelFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (
+                        val === "all" ||
+                        val === "error" ||
+                        val === "warn" ||
+                        val === "info" ||
+                        val === "debug" ||
+                        val === "trace"
+                      ) {
+                        setLogLevelFilter(val);
+                      }
+                    }}
+                    className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
+                  >
+                    <option value="all">全部级别</option>
+                    <option value="error">Error</option>
+                    <option value="warn">Warn+</option>
+                    <option value="info">Info+</option>
+                    <option value="debug">Debug+</option>
+                  </select>
+
+                  <div className="relative flex-1 min-w-[180px]">
+                    <Search className="w-3.5 h-3.5 text-[#86868B] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      aria-label="搜索日志"
+                      placeholder="搜索组件、消息或字段…"
+                      value={logSearchQuery}
+                      onChange={(e) => setLogSearchQuery(e.target.value)}
+                      className="w-full h-[34px] pl-8 pr-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={logsQuery.isFetching}
+                    onClick={() => void logsQuery.refetch()}
+                    className="h-[34px] px-3 rounded-[7px] bg-white hover:bg-black/[0.04] border border-black/[0.10] text-[12.5px] font-medium text-[#1D1D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${
+                        logsQuery.isFetching ? "animate-spin" : ""
+                      }`}
+                    />
+                    刷新日志
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isExportingDiagnostics}
+                    onClick={() => void handleExportDiagnostics()}
+                    className="h-[34px] px-3.5 rounded-[7px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {isExportingDiagnostics ? "导出中…" : "导出脱敏诊断包"}
+                  </button>
+                </div>
+
+                {logsQuery.data && (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[#6E6E73]">
+                    <span>已保留 {logsQuery.data.total_retained} 条</span>
+                    <span>当前级别：{logsQuery.data.log_level}</span>
+                    <span>格式：{logsQuery.data.log_format}</span>
+                    <span className="font-mono-code truncate">
+                      目录：{logsQuery.data.log_dir}
+                    </span>
+                  </div>
+                )}
+
+                {logsQuery.isLoading ? (
+                  <div className="flex items-center gap-2 text-[12.5px] text-[#86868B] py-6">
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    正在读取运行日志…
+                  </div>
+                ) : logsQuery.isError ? (
+                  <p
+                    role="alert"
+                    className="text-[12.5px] text-[#CF222E] bg-[#FFF3F2] border border-[#CF222E]/20 rounded-[8px] px-3.5 py-2.5"
+                  >
+                    {logsQuery.error instanceof Error
+                      ? logsQuery.error.message
+                      : "加载运行日志失败"}
+                  </p>
+                ) : (logsQuery.data?.entries.length ?? 0) === 0 ? (
+                  <p className="text-[12.5px] text-[#86868B] py-6 px-4 rounded-[10px] bg-black/[0.02] border border-dashed border-black/[0.08]">
+                    当前筛选条件下暂无日志记录。
+                  </p>
+                ) : (
+                  <div className="rounded-[12px] border border-black/[0.075] overflow-x-auto bg-white">
+                    <table
+                      aria-label="运行日志列表"
+                      className="w-full text-left border-collapse text-[12px]"
+                    >
+                      <thead className="bg-[#FAFAFC] border-b border-black/[0.06] text-[11px] text-[#6E6E73] uppercase tracking-[0.03em]">
+                        <tr>
+                          <th className="py-2 px-3 font-medium whitespace-nowrap">
+                            时间
+                          </th>
+                          <th className="py-2 px-2.5 font-medium whitespace-nowrap">
+                            级别
+                          </th>
+                          <th className="py-2 px-2.5 font-medium whitespace-nowrap">
+                            来源
+                          </th>
+                          <th className="py-2 px-2.5 font-medium whitespace-nowrap">
+                            组件
+                          </th>
+                          <th className="py-2 px-3 font-medium">消息与脱敏字段</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-black/[0.05]">
+                        {logsQuery.data?.entries.map((entry, idx) => {
+                          const badgeClass =
+                            entry.level === "error"
+                              ? "bg-[#FFF3F2] text-[#CF222E]"
+                              : entry.level === "warn"
+                                ? "bg-[#FFF8E6] text-[#9A6700]"
+                                : entry.level === "info"
+                                  ? "bg-[#0071E3]/10 text-[#0058B0]"
+                                  : "bg-black/[0.05] text-[#6E6E73]";
+                          const fieldPairs = entry.fields
+                            ? Object.entries(entry.fields)
+                            : [];
+                          const timeLabel = new Date(
+                            entry.timestamp_unix_ms,
+                          ).toLocaleTimeString();
+                          return (
+                            <tr
+                              key={`${entry.timestamp_unix_ms}-${entry.source}-${entry.component}-${idx}`}
+                              className="align-top hover:bg-black/[0.015]"
+                            >
+                              <td className="py-2 px-3 font-mono-code text-[11px] text-[#86868B] whitespace-nowrap">
+                                {timeLabel}
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded font-mono-code text-[10.5px] font-medium ${badgeClass}`}
+                                >
+                                  {entry.level}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2.5 whitespace-nowrap">
+                                <span className="inline-block px-1.5 py-0.5 rounded bg-black/[0.045] font-mono-code text-[10.5px] text-[#1D1D1F]">
+                                  {entry.source}
+                                </span>
+                              </td>
+                              <td className="py-2 px-2.5 font-mono-code text-[11.5px] text-[#1D1D1F] whitespace-nowrap">
+                                {entry.component}
+                              </td>
+                              <td className="py-2 px-3 min-w-[240px] space-y-1">
+                                <div className="text-[#1D1D1F] break-words">
+                                  {entry.message}
+                                </div>
+                                {fieldPairs.length > 0 && (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {fieldPairs.map(([k, v]) => (
+                                      <span
+                                        key={k}
+                                        className="font-mono-code text-[10.5px] px-1.5 py-0.5 rounded bg-black/[0.035] text-[#6E6E73] break-all"
+                                      >
+                                        {k}={v}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </section>
             )}
 

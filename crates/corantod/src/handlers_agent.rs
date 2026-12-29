@@ -890,6 +890,14 @@ pub async fn start_agent_run_handler(
         })
         .map_err(map_mcp_error)?;
 
+    tracing::info!(
+        component = "agent",
+        item_id = %run.item_id,
+        run_id = %run.run_id,
+        provider = %run.provider.as_str(),
+        "started agent run"
+    );
+
     Ok((StatusCode::ACCEPTED, Json(run)))
 }
 
@@ -924,6 +932,12 @@ pub async fn stop_agent_run_handler(
         .stop_run(&run_id)
         .await
         .map_err(map_mcp_error)?;
+    tracing::info!(
+        component = "agent",
+        item_id = %run.item_id,
+        run_id = %run.run_id,
+        "stopped agent run"
+    );
     Ok(Json(run))
 }
 

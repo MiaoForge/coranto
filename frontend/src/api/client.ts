@@ -17,11 +17,14 @@ import type {
   DaemonHealth,
   DaemonInfo,
   DeleteReplyDraftResponse,
+  DiagnosticLogBundleDto,
   DiffContextResponse,
   DiffContextSide,
   DiscoveredMailingListsResponse,
   DraftDryRunRequest,
   DraftDryRunResponse,
+  FrontendLogEventRequest,
+  FrontendLogEventResponse,
   GetReplyDraftResponse,
   GithubRepoSearchResponse,
   EnsembleClusterDecisionRequest,
@@ -36,6 +39,7 @@ import type {
   ItemDetailResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
+  LogListResponse,
   PinnedRepoTilesResponse,
   PrepareWorktreeRequest,
   RangeDiffResponse,
@@ -89,9 +93,11 @@ import {
   decodeDaemonHealth,
   decodeDaemonInfo,
   decodeDeleteReplyDraftResponse,
+  decodeDiagnosticLogBundle,
   decodeDiffContextResponse,
   decodeDiscoveredMailingListsResponse,
   decodeDraftDryRunResponse,
+  decodeFrontendLogEventResponse,
   decodeGetReplyDraftResponse,
   decodeGithubRepoSearchResponse,
   decodeEnsembleClusterDecisionResponse,
@@ -102,6 +108,7 @@ import {
   decodeItemDetailResponse,
   decodeItemDiffResponse,
   decodeItemDiscussionResponse,
+  decodeLogListResponse,
   decodePinnedRepoTilesResponse,
   decodeRangeDiffResponse,
   decodeRepository,
@@ -127,6 +134,7 @@ import {
   decodeWorktreeListResponse,
   isApiErrorBody,
 } from "./decoders";
+import { logger } from "../utils/logger";
 
 const API_BASE = "/api/v1";
 const CSRF_HEADER = "X-Coranto-Csrf";
@@ -171,6 +179,13 @@ export interface RangeDiffParams {
   fromHead?: string;
   toBase?: string;
   toHead?: string;
+}
+
+export interface LogsParams {
+  level?: string;
+  component?: string;
+  q?: string;
+  limit?: number;
 }
 
 type HttpMethod = "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
@@ -262,7 +277,11 @@ export class CorantoApiClient {
     path: string,
     decode: Decoder<T>,
     body?: unknown,
-    options?: { skipUnauthorizedEvent?: boolean; csrfRetried?: boolean },
+    options?: {
+      skipUnauthorizedEvent?: boolean;
+      skipErrorLog?: boolean;
+      csrfRetried?: boolean;
+    },
   ): Promise<T> {
     const headers = new Headers({
       Accept: "application/json",
@@ -274,18 +293,37 @@ export class CorantoApiClient {
       headers.set(CSRF_HEADER, this.csrfToken);
     }
 
-    const response = await fetch(`${API_BASE}${path}`, {
-      method,
-      headers,
-      credentials: "same-origin",
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    const shouldLogError = !options?.skipErrorLog && path !== "/logs/frontend";
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}${path}`, {
+        method,
+        headers,
+        credentials: "same-origin",
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+    } catch (err) {
+      if (shouldLogError) {
+        logger.error("api", err instanceof Error ? err.message : "Network request failed", {
+          method,
+          path,
+        });
+      }
+      throw err;
+    }
 
     if (response.ok) {
       let payload: unknown;
       try {
         payload = await response.json();
       } catch {
+        if (shouldLogError) {
+          logger.error("api", "Invalid JSON returned from daemon", {
+            method,
+            path,
+            status: response.status,
+          });
+        }
         throw new CorantoApiError(
           response.status,
           "invalid_response",
@@ -295,6 +333,13 @@ export class CorantoApiClient {
       try {
         return decode(payload);
       } catch (err) {
+        if (shouldLogError) {
+          logger.error("api", "Unexpected API response schema", {
+            method,
+            path,
+            status: response.status,
+          });
+        }
         throw new CorantoApiError(
           response.status,
           "invalid_response",
@@ -329,6 +374,16 @@ export class CorantoApiClient {
       this.notifyUnauthorized();
     }
 
+    if (shouldLogError && response.status !== 401) {
+      const logFn = response.status >= 500 ? logger.error : logger.warn;
+      logFn("api", message, {
+        method,
+        path,
+        status: response.status,
+        code,
+      });
+    }
+
     throw new CorantoApiError(response.status, code, message);
   }
 
@@ -343,11 +398,20 @@ export class CorantoApiClient {
     if (isMutationMethod(method) && this.csrfToken !== null) {
       headers.set(CSRF_HEADER, this.csrfToken);
     }
-    const response = await fetch(`${API_BASE}${path}`, {
-      method,
-      headers,
-      credentials: "same-origin",
-    });
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}${path}`, {
+        method,
+        headers,
+        credentials: "same-origin",
+      });
+    } catch (err) {
+      logger.error("api", err instanceof Error ? err.message : "Network request failed", {
+        method,
+        path,
+      });
+      throw err;
+    }
     if (response.ok) {
       return;
     }
@@ -365,6 +429,16 @@ export class CorantoApiClient {
       this.notifyUnauthorized();
     } else if (response.status === 401) {
       this.notifyUnauthorized();
+    }
+
+    if (response.status !== 401) {
+      const logFn = response.status >= 500 ? logger.error : logger.warn;
+      logFn("api", message, {
+        method,
+        path,
+        status: response.status,
+        code,
+      });
     }
 
     throw new CorantoApiError(response.status, code, message);
@@ -985,6 +1059,36 @@ export class CorantoApiClient {
       "GET",
       `/repos/${encodeURIComponent(repoId)}/mailing-lists`,
       decodeDiscoveredMailingListsResponse,
+    );
+  }
+
+  listLogs(params: LogsParams = {}): Promise<LogListResponse> {
+    const query = buildQuery([
+      ["level", params.level && params.level !== "all" ? params.level : undefined],
+      ["component", params.component?.trim() || undefined],
+      ["q", params.q?.trim() || undefined],
+      ["limit", params.limit],
+    ]);
+    return this.requestJson("GET", `/logs${query}`, decodeLogListResponse);
+  }
+
+  postFrontendLog(
+    payload: FrontendLogEventRequest,
+  ): Promise<FrontendLogEventResponse> {
+    return this.requestJson(
+      "POST",
+      "/logs/frontend",
+      decodeFrontendLogEventResponse,
+      payload,
+      { skipUnauthorizedEvent: true, skipErrorLog: true },
+    );
+  }
+
+  exportDiagnosticLogs(): Promise<DiagnosticLogBundleDto> {
+    return this.requestJson(
+      "GET",
+      "/logs/export",
+      decodeDiagnosticLogBundle,
     );
   }
 }

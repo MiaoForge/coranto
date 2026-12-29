@@ -288,6 +288,12 @@ impl SyncManager {
     ) -> Result<SyncRunResultDto, HttpError> {
         let synced_at = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
         let mut guard = self.begin_guard(&repo.id, Some(sub.id.clone()), events, synced_at)?;
+        tracing::info!(
+            component = "sync",
+            repo_id = %repo.id,
+            subscription_id = %sub.id,
+            "starting subscription sync"
+        );
         events.publish(WsServerEvent::SyncProgress {
             repo_id: repo.id.clone(),
             subscription_id: Some(sub.id.clone()),
@@ -307,6 +313,26 @@ impl SyncManager {
         };
 
         let (items_touched, records_processed, error) = guard.finish(status, error);
+        if let Some(ref err_msg) = error {
+            tracing::warn!(
+                component = "sync",
+                repo_id = %repo.id,
+                subscription_id = %sub.id,
+                items_touched,
+                records_processed,
+                error = %err_msg,
+                "subscription sync failed"
+            );
+        } else {
+            tracing::info!(
+                component = "sync",
+                repo_id = %repo.id,
+                subscription_id = %sub.id,
+                items_touched,
+                records_processed,
+                "subscription sync completed"
+            );
+        }
         Ok(SyncRunResultDto {
             repo_id: repo.id.clone(),
             subscription_id: Some(sub.id.clone()),
@@ -332,6 +358,12 @@ impl SyncManager {
         let synced_at = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
         let mut guard = self.begin_guard(&repo.id, None, &events, synced_at)?;
         let enabled_count = subscriptions.iter().filter(|s| s.enabled).count();
+        tracing::info!(
+            component = "sync",
+            repo_id = %repo.id,
+            enabled_subscriptions = enabled_count,
+            "spawning background repository sync"
+        );
         let initial = SyncRunResultDto {
             repo_id: repo.id.clone(),
             subscription_id: None,
@@ -371,6 +403,24 @@ impl SyncManager {
                 SyncStatus::Succeeded
             };
             let (items_touched, records_processed, error) = guard.finish(status, first_error);
+            if let Some(ref err_msg) = error {
+                tracing::warn!(
+                    component = "sync",
+                    repo_id = %repo.id,
+                    items_touched,
+                    records_processed,
+                    error = %err_msg,
+                    "background repository sync failed"
+                );
+            } else {
+                tracing::info!(
+                    component = "sync",
+                    repo_id = %repo.id,
+                    items_touched,
+                    records_processed,
+                    "background repository sync completed"
+                );
+            }
             let _ = tx.send(SyncRunResultDto {
                 repo_id: repo.id,
                 subscription_id: None,

@@ -605,6 +605,14 @@ pub async fn author_iterate_handler(
         .await
         .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
 
+    tracing::info!(
+        component = "author",
+        item_id = %output.item_id,
+        next_revision = %output.version_bump.next_revision,
+        addressed_feedback_count = output.addressed_feedback_count,
+        "author iteration completed"
+    );
+
     Ok(Json(AuthorIterationResultDto {
         item_id: output.item_id,
         protocol: output.protocol,

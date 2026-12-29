@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use coranto_author::VerifyHook;
+use coranto_core::{LogFormat, LogLevel};
 use coranto_ensemble::EnsembleProvider;
 use coranto_mcp::AgentTransportFactory;
 
 use crate::error::DaemonError;
 use crate::handlers_author::AuthorAgentFactory;
+use crate::logging::LogHub;
 use crate::security::parse_trusted_origin;
 
 /// Thread-safe registry of configured Ensemble review providers keyed by
@@ -153,6 +155,14 @@ pub struct DaemonConfig {
     pub author_verify_hook: VerifyHook,
     /// Optional injectable ACP agent factory for author iteration (fail-closed by default).
     pub author_agent_factory: Option<Arc<dyn AuthorAgentFactory>>,
+    /// Minimum structured log level reported and configured for `corantod`.
+    pub log_level: LogLevel,
+    /// Output format (`text` or `json`) for stderr logs.
+    pub log_format: LogFormat,
+    /// Optional rolling log directory. Defaults to `<state_dir>/logs` (`~/.coranto/logs`).
+    pub log_dir: Option<PathBuf>,
+    /// Optional pre-initialized [`LogHub`] shared with the global tracing subscriber.
+    pub log_hub: Option<LogHub>,
 }
 
 /// Resolves the default worktree root (`~/.coranto/wt`) used to confine human PTY sessions.
@@ -203,6 +213,10 @@ impl std::fmt::Debug for DaemonConfig {
                 "has_author_agent_factory",
                 &self.author_agent_factory.is_some(),
             )
+            .field("log_level", &self.log_level)
+            .field("log_format", &self.log_format)
+            .field("log_dir", &self.log_dir)
+            .field("has_log_hub", &self.log_hub.is_some())
             .finish()
     }
 }
@@ -236,6 +250,10 @@ impl Clone for DaemonConfig {
             ensemble_providers: self.ensemble_providers.clone(),
             author_verify_hook: self.author_verify_hook.clone(),
             author_agent_factory: self.author_agent_factory.clone(),
+            log_level: self.log_level,
+            log_format: self.log_format,
+            log_dir: self.log_dir.clone(),
+            log_hub: self.log_hub.clone(),
         }
     }
 }
@@ -269,6 +287,10 @@ impl Default for DaemonConfig {
             ensemble_providers: EnsembleProviderRegistry::default(),
             author_verify_hook: VerifyHook::None,
             author_agent_factory: None,
+            log_level: LogLevel::Info,
+            log_format: LogFormat::Text,
+            log_dir: None,
+            log_hub: None,
         }
     }
 }

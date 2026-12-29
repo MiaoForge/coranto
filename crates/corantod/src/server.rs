@@ -68,6 +68,7 @@ use crate::handlers_ensemble::{
     record_ensemble_cluster_decision_handler, start_ensemble_run_handler, ActiveEnsembleRuns,
     EnsembleTaskTracker,
 };
+use crate::handlers_logs::{export_logs_handler, ingest_frontend_log_handler, list_logs_handler};
 use crate::handlers_onboarding::{
     discover_onboarding_mailing_lists_handler, inspect_local_repo_handler,
     list_repo_mailing_lists_handler, search_github_repos_handler,
@@ -91,6 +92,7 @@ use crate::handlers_series::{
 use crate::handlers_worktree::{
     delete_worktree_handler, list_worktrees_handler, prepare_worktree_handler,
 };
+use crate::logging::{resolve_log_dir, LogHub, LogHubConfig};
 use crate::pty_ws::pty_ws_handler;
 use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
 use crate::session::{
@@ -161,6 +163,7 @@ pub struct AppState {
     pub ensemble_providers: EnsembleProviderRegistry,
     pub active_ensemble_runs: ActiveEnsembleRuns,
     pub ensemble_tasks: EnsembleTaskTracker,
+    pub log_hub: LogHub,
 }
 
 impl AppState {
@@ -548,6 +551,18 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             cli_runner.clone(),
         ))
     });
+    let log_hub = match config.log_hub {
+        Some(hub) => hub,
+        None => {
+            let log_dir = resolve_log_dir(config.log_dir.as_deref(), Some(&db_path));
+            LogHub::open(LogHubConfig {
+                log_dir,
+                log_level: config.log_level,
+                log_format: config.log_format,
+                ..LogHubConfig::default()
+            })?
+        }
+    };
     let state = AppState {
         bind_addr: local_addr,
         allowed_bind_ip,
@@ -584,6 +599,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         ensemble_providers,
         active_ensemble_runs: ActiveEnsembleRuns::new(),
         ensemble_tasks: ensemble_tasks.clone(),
+        log_hub,
     };
 
     let router = build_router(state);
@@ -845,6 +861,9 @@ pub fn build_router(state: AppState) -> Router {
             get(list_item_outbound_mail_deliveries_handler),
         )
         .route("/export", get(export_state_handler))
+        .route("/logs", get(list_logs_handler))
+        .route("/logs/frontend", post(ingest_frontend_log_handler))
+        .route("/logs/export", get(export_logs_handler))
         .route("/pty/ws", get(pty_ws_handler))
         .route("/ws", get(ws_handler))
         .fallback(api_not_found_handler);
@@ -861,11 +880,73 @@ pub fn build_router(state: AppState) -> Router {
     };
 
     router
+        .layer(middleware::from_fn(http_request_log_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             host_origin_guard,
         ))
         .with_state(state)
+}
+
+static NEXT_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+async fn http_request_log_middleware(req: Request, next: middleware::Next) -> Response {
+    let request_id = format!(
+        "req-{:08x}",
+        NEXT_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let method = req.method().clone();
+    // Log strictly the URI path (never query parameters, headers, cookies, or bodies).
+    let path = req.uri().path().to_owned();
+    let started = std::time::Instant::now();
+
+    let response = next.run(req).await;
+    let status = response.status().as_u16();
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    if status >= 500 {
+        tracing::error!(
+            component = "http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            "http request failed"
+        );
+    } else if status >= 400 {
+        tracing::warn!(
+            component = "http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            "http request rejected"
+        );
+    } else if path == "/api/v1/health" {
+        tracing::debug!(
+            component = "http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            "http request completed"
+        );
+    } else {
+        tracing::info!(
+            component = "http",
+            request_id = %request_id,
+            method = %method,
+            path = %path,
+            status,
+            latency_ms,
+            "http request completed"
+        );
+    }
+
+    response
 }
 
 async fn health_handler() -> Json<DaemonHealth> {

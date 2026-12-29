@@ -338,6 +338,7 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -471,6 +472,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -538,6 +540,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
