@@ -630,9 +630,13 @@ pub fn parse_range_diff(raw_output: &str) -> Vec<RangeDiffEntryDto> {
 }
 
 fn parse_range_diff_header(line: &str) -> Option<RangeDiffEntryDto> {
-    // Commit headers emitted by `git range-diff` start at column 0;
-    // indented lines belong to the diff body and must never split entries.
-    if line.starts_with(|c: char| c.is_whitespace()) {
+    // `git range-diff` indents diff-body lines by 4 spaces (`"    "`), while
+    // right-aligning commit indices with 1–3 leading spaces when a range has
+    // 10+ commits (e.g. ` 1:  abc1234 =  1:  def5678 title`). Reject tabs,
+    // other leading whitespace, and 4+ leading spaces so diff bodies never
+    // split entries.
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces >= 4 || line[leading_spaces..].starts_with(|c: char| c.is_whitespace()) {
         return None;
     }
     let tokens: Vec<&str> = line.split_whitespace().collect();
@@ -878,5 +882,34 @@ diff --git a/sig.c b/sig.c\n\
         assert!(entries[0].raw_diff.contains("invalid oid header"));
         assert_eq!(entries[1].title, "sched: second commit");
         assert_eq!(entries[1].status, RangeDiffEntryStatus::Added);
+    }
+
+    #[test]
+    fn accepts_git_space_padded_range_diff_headers_for_10_plus_commits() {
+        let mut raw = String::new();
+        for idx in 1..=12u32 {
+            raw.push_str(&format!(
+                "{idx:2}:  abc{idx:04x} = {idx:2}:  def{idx:04x} commit {idx}\n"
+            ));
+            if idx == 1 {
+                raw.push_str("    @@ -1 +1 @@\n");
+                raw.push_str("    1:  1112223 ! 1:  4445556 indented body line\n");
+                raw.push_str("\t1:  1112223 ! 1:  4445556 tab-indented body line\n");
+            }
+        }
+        raw.push_str(" -:  ------- > 13:  fedcba9 added thirteenth\n");
+
+        let entries = parse_range_diff(&raw);
+        assert_eq!(entries.len(), 13);
+        assert_eq!(entries[0].old_index, Some(1));
+        assert_eq!(entries[0].new_index, Some(1));
+        assert_eq!(entries[0].title, "commit 1");
+        assert!(entries[0].raw_diff.contains("indented body line"));
+        assert!(entries[0].raw_diff.contains("tab-indented body line"));
+        assert_eq!(entries[9].old_index, Some(10));
+        assert_eq!(entries[11].old_index, Some(12));
+        assert_eq!(entries[12].old_index, None);
+        assert_eq!(entries[12].new_index, Some(13));
+        assert_eq!(entries[12].status, RangeDiffEntryStatus::Added);
     }
 }
