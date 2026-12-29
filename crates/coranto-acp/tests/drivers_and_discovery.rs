@@ -38,6 +38,21 @@ fn driver_launch_specs_and_permission_modes_are_safe() {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        if driver.kind() == ProviderKind::Codex {
+            assert_eq!(spec.program, "codex-acp");
+            assert!(joined.is_empty());
+            let config = spec
+                .env_set
+                .get(std::ffi::OsStr::new("CODEX_CONFIG"))
+                .unwrap()
+                .to_string_lossy();
+            assert!(config.contains("test-model"));
+            assert!(config.contains("sandbox_mode"));
+            continue;
+        }
+        if driver.kind() == ProviderKind::Omp {
+            assert!(!joined.contains(&"--permission-mode".to_owned()));
+        }
         assert!(joined.contains(&"--model".to_owned()));
         assert!(joined.contains(&"test-model".to_owned()));
         for forbidden in [
@@ -170,9 +185,30 @@ fn write_exec(dir: &Path, name: &str, body: &str) {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn codex_login_alone_does_not_imply_acp_support() {
+    let bin = tempfile::tempdir().expect("tempdir");
+    write_exec(bin.path(), "codex", "#!/bin/sh\necho 'Logged in'\n");
+    let providers = discover_providers(&DiscoveryConfig {
+        override_path: Some(bin.path().into()),
+        drivers: vec![Arc::new(CodexDriver::new())],
+        ..DiscoveryConfig::default()
+    })
+    .await;
+    assert!(providers[0].installed);
+    assert!(!providers[0].acp_capable);
+    assert!(providers[0]
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("codex-acp"));
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn discover_providers_uses_mock_binaries_without_secret_leakage() {
     let bin = tempfile::tempdir().expect("tempdir");
 
+    write_exec(bin.path(), "codex-acp", "#!/bin/sh\necho adapter\n");
     write_exec(
         bin.path(),
         "codex",
@@ -336,7 +372,7 @@ exit 1
 #[cfg(unix)]
 async fn discover_providers_runs_probes_concurrently_preserving_order() {
     let bin = tempfile::tempdir().expect("tempdir");
-    for name in ["codex", "omp", "agy"] {
+    for name in ["codex", "codex-acp", "omp", "agy"] {
         write_exec(
             bin.path(),
             name,
@@ -473,4 +509,14 @@ fn find_executable_rejects_traversal_and_relative_path_entries() {
     assert!(find_executable_in_path("../sh", &path_env).is_none());
     assert!(find_executable_in_path("bin/codex", &path_env).is_none());
     assert!(find_executable_in_path("", &path_env).is_none());
+}
+
+#[test]
+fn omp_unknown_auth_command_is_not_evidence_of_logout() {
+    let (status, _) = OmpDriver::new().parse_auth_status(
+        Some(1),
+        "",
+        "error: Expected action to be one of: export, import, key; got status",
+    );
+    assert_eq!(status, ProviderAuthState::Unknown);
 }

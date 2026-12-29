@@ -83,7 +83,13 @@ orchestration.
 
 - **Concurrent ACP provider discovery**: Detects locally installed `codex`,
   `omp`, `agy`, and optional configurable `generic_acp`
-  (`--generic-acp-bin`) binaries over stdio JSON-RPC 2.0.
+  (`--generic-acp-bin`) binaries over stdio JSON-RPC 2.0. For Codex, sign in
+  with `codex login` and install the App Server adapter with
+  `npm install -g @agentclientprotocol/codex-acp`. Both `codex` and `codex-acp`
+  must be on the daemon's PATH. Check with `codex login status` and
+  `codex-acp --version`. Completed turns are stored in SQLite by item and
+  revision. Follow-ups resume the provider session when available and otherwise
+  replay bounded conversation history.
 - **Sandboxed agent sessions**: Runs individual coding-agent sessions inside
   detached worktrees with bounded mounted contexts and stripped credential
   environment variables (`GH_TOKEN`, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, SMTP

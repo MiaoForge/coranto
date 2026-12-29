@@ -912,6 +912,10 @@ fn tmp_program_parent_ro_bind(program: &OsStr, worktree: &Path) -> Option<PathBu
 }
 
 impl CorantoSandboxWrapper {
+    pub(crate) fn runtime_dir(&self) -> Arc<TempDir> {
+        self.temp_dir.clone()
+    }
+
     pub(crate) async fn try_new_async(
         config: SandboxConfig,
         wt_root: PathBuf,
@@ -1019,12 +1023,45 @@ impl SandboxWrapper for CorantoSandboxWrapper {
                 extra_env_remove.push(key.clone());
             }
         }
-        let extra_env_set: Vec<(OsString, OsString)> = prepared
+        let mut extra_env_set: Vec<(OsString, OsString)> = prepared
             .cli_spec
             .env_set
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        #[cfg(unix)]
+        if Path::new(program).file_name() == Some(OsStr::new("codex-acp")) {
+            // App Server needs writable state even for ephemeral threads. Only reference
+            // the existing read-only login and settings, never copy credential contents.
+            let home = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| self.config.home_dir.as_ref().map(|h| h.join(".codex")));
+            let runtime = self.canon_temp.join("codex");
+            std::fs::create_dir(&runtime)?;
+            if let Some(home) = home.filter(|dir| dir.is_absolute()) {
+                for name in ["auth.json", "config.toml"] {
+                    let source = home.join(name);
+                    if source.is_file() {
+                        std::os::unix::fs::symlink(source, runtime.join(name))?;
+                    }
+                }
+            }
+            extra_env_set.push(("CODEX_HOME".into(), runtime.clone().into_os_string()));
+            extra_env_set.push(("CODEX_SQLITE_HOME".into(), runtime.into_os_string()));
+        }
+        if Path::new(program).file_name() == Some(OsStr::new("omp")) {
+            // ACP uses SessionManager.list(cwd) under getAgentDir(), unlike the interactive CLI.
+            let runtime = self.canon_temp.join("omp");
+            std::fs::create_dir(&runtime)?;
+            extra_env_set.push((
+                "PI_CODING_AGENT_DIR".into(),
+                runtime.clone().into_os_string(),
+            ));
+            extra_env_set.push((
+                "PI_CODING_AGENT_SESSION_DIR".into(),
+                runtime.join("sessions").into_os_string(),
+            ));
+        }
         let command = SandboxedCommand {
             program: prepared.cli_spec.program.clone(),
             args: prepared.cli_spec.args.clone(),
@@ -1102,7 +1139,7 @@ impl AcpEnsembleProvider {
         request: &EnsembleReviewRequest,
     ) -> Result<Vec<RawEnsembleFinding>, EnsembleProviderError> {
         if self.driver.kind() == ProviderKind::GenericAcp
-            && self.driver.executable().trim().is_empty()
+            && self.driver.acp_executable().trim().is_empty()
         {
             return Err(EnsembleProviderError::Unavailable(
                 "generic_acp executable is not configured; set --generic-acp-bin <path> or CORANTO_GENERIC_ACP_BIN".to_owned(),
@@ -1192,17 +1229,17 @@ impl AcpEnsembleProvider {
 
         let cli_runner = CliRunner::new();
         let path_env = resolve_effective_path(&cli_runner, DEFAULT_DISCOVERY_TIMEOUT).await;
-        let resolved_bin = resolve_provider_executable(self.driver.executable(), &path_env)
+        let resolved_bin = resolve_provider_executable(self.driver.acp_executable(), &path_env)
             .ok_or_else(|| {
                 if self.driver.kind() == ProviderKind::GenericAcp {
                     EnsembleProviderError::Unavailable(format!(
                         "configured generic_acp executable `{}` was not found or is not executable; check --generic-acp-bin or CORANTO_GENERIC_ACP_BIN",
-                        self.driver.executable()
+                        self.driver.acp_executable()
                     ))
                 } else {
                     EnsembleProviderError::Unavailable(format!(
                         "provider executable `{}` is not installed on PATH",
-                        self.driver.executable()
+                        self.driver.acp_executable()
                     ))
                 }
             })?;
@@ -2538,7 +2575,7 @@ mod tests {
             .find(|p| p.name() == "generic_acp")
             .expect("generic_acp registered");
         assert!(
-            generic.driver.executable().is_empty(),
+            generic.driver.acp_executable().is_empty(),
             "must not hardcode phantom binary `acp-agent`"
         );
         let err = generic

@@ -203,7 +203,7 @@ impl MockAcpTransport {
                             }
                         }
                     }
-                    methods::SESSION_NEW => {
+                    methods::SESSION_NEW | methods::SESSION_RESUME | methods::SESSION_LOAD => {
                         if let Some(id) = id {
                             if handle_fault(&mut write_half, &id, &self.session_new_fault).await {
                                 return;

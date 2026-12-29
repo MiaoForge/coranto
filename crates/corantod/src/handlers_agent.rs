@@ -1,3 +1,4 @@
+mod review;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -197,12 +198,13 @@ impl McpEventSink for SqliteMcpEventSink {
 
 /// WebSocket broadcaster wired into [`coranto_mcp::AgentSessionCoordinator`].
 pub struct BusAgentRunObserver {
+    db: Database,
     events: EventBus,
 }
 
 impl BusAgentRunObserver {
-    pub fn new(events: EventBus) -> Self {
-        Self { events }
+    pub fn new(db: Database, events: EventBus) -> Self {
+        Self { db, events }
     }
 }
 
@@ -219,17 +221,43 @@ impl AgentRunObserver for BusAgentRunObserver {
         });
     }
 
-    fn on_completed(&self, run: &AgentRunDto) {
-        self.events.publish(WsServerEvent::AgentRunCompleted {
-            run_id: run.run_id.clone(),
-            session_id: run.session_id.clone(),
-            item_id: run.item_id.clone(),
-            revision: run.revision.clone(),
-            provider: run.provider,
-            status: run.status,
-            error: run.error.clone(),
-            completed_at: run.completed_at.unwrap_or_else(now_i64),
-        });
+    fn on_completed<'a>(
+        &'a self,
+        run: &'a AgentRunDto,
+        native: Option<&'a coranto_mcp::NativeSession>,
+    ) -> coranto_acp::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let mut snapshot = run.clone();
+            snapshot.worktree_path = None;
+            let payload = serialize_redacted_json(&snapshot).and_then(|json| {
+                let cursor = native.map(serde_json::to_string).transpose()?;
+                Ok((json, cursor))
+            });
+            match payload {
+                Ok((json, cursor)) => {
+                    let result = sqlx::query(
+                        "INSERT INTO agent_runs(run_id,item_id,revision,started_at,snapshot_json,native_session)
+                         VALUES(?,?,?,?,?,?)"
+                    ).bind(&run.run_id).bind(&run.item_id).bind(&run.revision)
+                        .bind(run.started_at).bind(json).bind(cursor)
+                        .execute(self.db.pool()).await;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Failed to save agent history");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "Failed to serialize agent history"),
+            }
+            self.events.publish(WsServerEvent::AgentRunCompleted {
+                run_id: run.run_id.clone(),
+                session_id: run.session_id.clone(),
+                item_id: run.item_id.clone(),
+                revision: run.revision.clone(),
+                provider: run.provider,
+                status: run.status,
+                error: run.error.clone(),
+                completed_at: run.completed_at.unwrap_or_else(now_i64),
+            });
+        })
     }
 }
 
@@ -879,6 +907,29 @@ fn create_ephemeral_agent_workspace(
     Ok((dir, canonical))
 }
 
+async fn agent_history(
+    state: &AppState,
+    item: &str,
+    revision: &str,
+) -> Result<Vec<AgentRunDto>, HttpError> {
+    let rows = sqlx::query_scalar::<_,String>("SELECT snapshot_json FROM agent_runs WHERE item_id=? AND revision=? ORDER BY started_at DESC,rowid DESC LIMIT 100")
+        .bind(item).bind(revision).fetch_all(state.db.pool()).await
+        .map_err(|e| HttpError::internal("agent_history",e.to_string()))?;
+    let mut runs: Vec<AgentRunDto> = rows
+        .iter()
+        .rev()
+        .map(|row| serde_json::from_str(row))
+        .collect::<Result<_, _>>()
+        .map_err(|e| HttpError::internal("agent_history", e.to_string()))?;
+    for live in state.agent_coordinator.runs_for_item(item, Some(revision)) {
+        if !runs.iter().any(|r| r.run_id == live.run_id) {
+            runs.push(live);
+        }
+    }
+    runs.sort_by_key(|r| r.started_at);
+    Ok(runs)
+}
+
 /// `POST /api/v1/items/:item_id/agent/runs`
 pub async fn start_agent_run_handler(
     State(state): State<AppState>,
@@ -907,38 +958,110 @@ pub async fn start_agent_run_handler(
     let revision =
         resolve_item_revision(&state.db, &item, req.revision.as_deref(), false, false).await?;
 
+    let intent = review::intent(&req.prompt);
+    let mut contexts = req.contexts;
+    if intent.is_some() {
+        // Independent review must not inherit the previous session's findings.
+        contexts.retain(|c| *c != AgentContextAttachment::WorktreeLogs);
+        if !contexts.contains(&AgentContextAttachment::CurrentDiff) {
+            contexts.insert(0, AgentContextAttachment::CurrentDiff);
+        }
+    }
+    let mut history = Vec::new();
+    if let Some(parent) = req.parent_run_id.as_deref().filter(|_| intent.is_none()) {
+        let runs = agent_history(&state, &item.id, &revision).await?;
+        let mut next = Some(parent);
+        while let Some(id) = next {
+            let Some(turn) = runs.iter().find(|r| {
+                r.run_id == id
+                    && r.provider == req.provider
+                    && r.status == coranto_core::AgentRunStatus::Completed
+            }) else {
+                if !history.is_empty() {
+                    break;
+                }
+                return Err(HttpError::conflict(
+                    "invalid_parent_run",
+                    "Follow-up requires a completed run for this item, revision and provider"
+                        .to_owned(),
+                ));
+            };
+            history.push(turn.clone());
+            if history.len() == 8 {
+                break;
+            }
+            next = turn.parent_run_id.as_deref();
+        }
+        history.reverse();
+    }
     let leased_worktree =
         acquire_verified_worktree_lease(&state, &item.id, Some(&revision), false).await?;
 
-    let (worktree_path, read_only, prepared_worktree_for_contexts, resource_guard): (
+    let create = leased_worktree.is_none() && intent.is_some();
+    let (worktree_path, read_only, resource_guard): (
         PathBuf,
         bool,
-        Option<PathBuf>,
         Box<dyn std::any::Any + Send + Sync>,
     ) = match leased_worktree {
-        Some((wt_path, lease)) => (wt_path.clone(), false, Some(wt_path), Box::new(lease)),
+        Some((wt_path, lease)) => (
+            wt_path,
+            intent == Some(review::Intent::Static),
+            Box::new(lease),
+        ),
+        None if create => {
+            let repo = state
+                .db
+                .get_repository(&item.repo_id)
+                .await
+                .map_err(|e| HttpError::internal("db_error", e.to_string()))?
+                .ok_or_else(|| {
+                    HttpError::not_found("repository_not_found", "未找到仓库".to_owned())
+                })?;
+            let planned = state
+                .worktrees
+                .planned_path(&repo.slug, &item.id)
+                .map_err(|e| HttpError::bad_request("worktree_path", e.to_string()))?;
+            (
+                planned,
+                intent == Some(review::Intent::Static),
+                Box::new(()),
+            )
+        }
         None => {
-            let (ephemeral_dir, ephemeral_path) =
-                create_ephemeral_agent_workspace(state.worktrees.root())?;
-            (ephemeral_path, true, None, Box::new(ephemeral_dir))
+            let (dir, path) = create_ephemeral_agent_workspace(state.worktrees.root())?;
+            (path, true, Box::new(dir))
         }
     };
-
     if let Some(factory) = state.agent_coordinator.transport_factory() {
         factory
-            .preflight(req.provider, Some(&worktree_path))
+            .preflight(req.provider, (!create).then_some(worktree_path.as_path()))
             .await
             .map_err(map_mcp_error)?;
     }
-
-    let context_contents = resolve_mounted_contexts(
-        &state,
-        &item,
-        &revision,
-        prepared_worktree_for_contexts.as_deref(),
-        &req.contexts,
-    )
-    .await;
+    let review = intent.map(|intent| {
+        review::Review {
+            state: state.clone(),
+            item: item.clone(),
+            revision: revision.clone(),
+            path: worktree_path.clone(),
+            create,
+            intent,
+            contexts: contexts.clone(),
+        }
+        .task()
+    });
+    let context_contents = if review.is_some() {
+        Vec::new()
+    } else {
+        resolve_mounted_contexts(
+            &state,
+            &item,
+            &revision,
+            (!read_only).then_some(worktree_path.as_path()),
+            &contexts,
+        )
+        .await
+    };
 
     let run_suffix = generate_random_hex_token()
         .map_err(|err| HttpError::internal("id_error", err.to_string()))?;
@@ -947,23 +1070,44 @@ pub async fn start_agent_run_handler(
     let session_token = generate_random_hex_token()
         .map_err(|err| HttpError::internal("token_error", err.to_string()))?;
 
+    let native = if let Some(parent) = history.last() {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT native_session FROM agent_runs WHERE run_id=? AND item_id=? AND revision=?",
+        )
+        .bind(&parent.run_id)
+        .bind(&item.id)
+        .bind(&revision)
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(|e| HttpError::internal("agent_history", e.to_string()))?
+        .flatten()
+        .and_then(|v| serde_json::from_str(&v).ok())
+    } else {
+        None
+    };
+
     let run = state
         .agent_coordinator
-        .start_run(StartAgentSessionInput {
-            run_id: format!("run-{}", &run_suffix[..16]),
-            session_id: format!("sess-{}", &session_suffix[..16]),
-            session_token,
-            item_id: item.id,
-            revision,
-            worktree_path: Some(worktree_path),
-            read_only,
-            provider: req.provider,
-            contexts: req.contexts,
-            context_contents,
-            prompt: req.prompt,
-            started_at: now_i64(),
-            resource_guard: Some(resource_guard),
-        })
+        .start_with_history(
+            StartAgentSessionInput {
+                run_id: format!("run-{}", &run_suffix[..16]),
+                session_id: format!("sess-{}", &session_suffix[..16]),
+                session_token,
+                item_id: item.id,
+                revision,
+                worktree_path: Some(worktree_path),
+                read_only,
+                provider: req.provider,
+                contexts,
+                context_contents,
+                prompt: req.prompt,
+                started_at: now_i64(),
+                resource_guard: Some(resource_guard),
+            },
+            &history,
+            native,
+            review,
+        )
         .map_err(map_mcp_error)?;
 
     tracing::info!(
@@ -1096,9 +1240,7 @@ pub async fn list_agent_suggestions_handler(
         }
     }
 
-    let active_runs = state
-        .agent_coordinator
-        .runs_for_item(&item.id, Some(&revision));
+    let active_runs = agent_history(&state, &item.id, &revision).await?;
 
     Ok(Json(AgentSuggestionsResponse {
         item_id: item.id,
@@ -1279,8 +1421,12 @@ pub fn build_mcp_components(
     Arc<coranto_mcp::McpServer>,
     Arc<coranto_mcp::AgentSessionCoordinator>,
 ) {
-    let sink = Arc::new(SqliteMcpEventSink::new(db, events.clone(), ensemble_mcp));
-    let observer = Arc::new(BusAgentRunObserver::new(events));
+    let sink = Arc::new(SqliteMcpEventSink::new(
+        db.clone(),
+        events.clone(),
+        ensemble_mcp,
+    ));
+    let observer = Arc::new(BusAgentRunObserver::new(db, events));
     let mcp_server = Arc::new(coranto_mcp::McpServer::new(sink));
     let coordinator = Arc::new(coranto_mcp::AgentSessionCoordinator::new(
         transport_factory,

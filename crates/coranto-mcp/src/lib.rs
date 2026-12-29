@@ -1,6 +1,8 @@
 pub mod bridge;
 pub mod coordinator;
 pub mod error;
+mod native;
+pub use native::NativeSession;
 pub mod server;
 pub mod translate;
 pub mod validation;

@@ -160,9 +160,15 @@ fn init_test_repo(dir: &Path) -> (String, String) {
     (base_sha, pr_sha)
 }
 
-#[tokio::test]
-async fn worktree_routes_enforce_auth_csrf_origin_and_safe_lifecycle() {
-    let tmp = tempfile::tempdir().expect("tempdir");
+async fn seeded_review_items(
+    tmp: &tempfile::TempDir,
+) -> (
+    DaemonHandle,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+    String,
+) {
     let repo_dir = tmp.path().join("repo");
     let wt_root = tmp.path().join("wt");
     let db_path = tmp.path().join("coranto.db");
@@ -173,6 +179,11 @@ async fn worktree_routes_enforce_auth_csrf_origin_and_safe_lifecycle() {
         db_path: Some(db_path),
         worktree_root: Some(wt_root.clone()),
         static_dir: tmp.path().join("no-dist"),
+        agent_transport_factory: Some(std::sync::Arc::new(
+            coranto_mcp::MockAgentTransportFactory::new(|_| {
+                coranto_acp::MockAcpTransport::new("offline-review")
+            }),
+        )),
         ..DaemonConfig::default()
     })
     .await
@@ -345,6 +356,85 @@ async fn worktree_routes_enforce_auth_csrf_origin_and_safe_lifecycle() {
     .expect("patch msg");
     tx.commit().await.expect("commit seed");
 
+    (handle, repo_dir, wt_root, base_sha, pr_sha)
+}
+
+#[tokio::test]
+async fn review_prepares_both_protocols_without_a_prior_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, repo_dir, _, base, head) = seeded_review_items(&tmp).await;
+    let (origin, cookie, csrf) = login(&handle).await;
+    for (id, prompt, revision, file, expected) in [
+        (
+            "item-pr",
+            "帮我 review 一下这个 PR",
+            head.as_str(),
+            "app.c",
+            "return 42",
+        ),
+        (
+            "item-ml",
+            "请审查这组补丁",
+            "v1",
+            "README.txt",
+            "hello from mail",
+        ),
+    ] {
+        assert!(handle
+            .db()
+            .get_worktree_by_item(id)
+            .await
+            .unwrap()
+            .is_none());
+        let req = serde_json::json!({"provider":"codex","prompt":prompt,"revision":revision});
+        let res = send_http(
+            handle.addr(),
+            "POST",
+            &format!("/api/v1/items/{id}/agent/runs"),
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some(&req.to_string()),
+        )
+        .await;
+        assert_eq!(res.status, 202, "{}", res.body);
+        let start: coranto_core::AgentRunDto = serde_json::from_str(&res.body).unwrap();
+        let run = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let turn = handle.agent_coordinator().get_run(&start.run_id).unwrap();
+                if turn.completed_at.is_some() {
+                    break turn;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            run.status,
+            coranto_core::AgentRunStatus::Completed,
+            "{:?}",
+            run.error
+        );
+        let steps = run.review_steps.unwrap();
+        assert!(steps.iter().any(|s| s.contains("工作树已就绪")));
+        assert!(steps.iter().any(|s| s.contains("没有启用")));
+        let wt = handle.db().get_worktree_by_item(id).await.unwrap().unwrap();
+        assert_eq!(wt.applied_revision, revision);
+        assert!(fs::read_to_string(Path::new(&wt.path).join(file))
+            .unwrap()
+            .contains(expected));
+    }
+    assert_eq!(git(&repo_dir, &["rev-parse", "HEAD"]), base);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn worktree_routes_enforce_auth_csrf_origin_and_safe_lifecycle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (handle, repo_dir, wt_root, base_sha, pr_sha) = seeded_review_items(&tmp).await;
     let addr = handle.addr();
 
     // 1. Unauthenticated requests rejected with 401.

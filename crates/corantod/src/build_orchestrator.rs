@@ -431,6 +431,34 @@ impl BuildOrchestrator {
         item_id: &str,
         recipe_id: &str,
     ) -> Result<VerificationRunDto, BuildOrchestratorError> {
+        self.launch_build(item_id, recipe_id, None).await
+    }
+
+    /// Wait for this exact build (including log flush), never unrelated builds.
+    pub(crate) async fn verify_for_review(
+        &self,
+        item_id: &str,
+        recipe_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<VerificationRunDto, BuildOrchestratorError> {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let started = self.launch_build(item_id, recipe_id, Some(tx)).await?;
+        tokio::select! {
+            _ = &mut rx => {}
+            _ = cancel.cancelled() => {
+                self.cancel_build(&started.id).await?;
+                let _ = rx.await;
+            }
+        }
+        self.get_build_run(&started.id).await
+    }
+
+    async fn launch_build(
+        &self,
+        item_id: &str,
+        recipe_id: &str,
+        completion: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<VerificationRunDto, BuildOrchestratorError> {
         let item =
             self.db
                 .get_item(item_id)
@@ -692,6 +720,10 @@ impl BuildOrchestrator {
                 lease,
             )
             .await;
+            drop(_guard);
+            if let Some(tx) = completion {
+                let _ = tx.send(());
+            }
         });
 
         Ok(initial_dto)

@@ -6,4 +6,4 @@ import type { AgentRunStatus } from "./AgentRunStatus";
 /**
  * Snapshot of a managed Coding Agent run.
  */
-export type AgentRunDto = { run_id: string, session_id: string, item_id: string, revision: string, provider: AgentProviderChoice, contexts: Array<AgentContextAttachment>, prompt: string, status: AgentRunStatus, stage: string, progress_message: string, worktree_path?: string, error?: string, started_at: number, completed_at?: number, };
+export type AgentRunDto = { review_steps?: Array<string>, session_mode?: string, parent_run_id?: string, run_id: string, session_id: string, item_id: string, revision: string, provider: AgentProviderChoice, contexts: Array<AgentContextAttachment>, prompt: string, status: AgentRunStatus, stage: string, progress_message: string, activity?: Array<string>, response?: string, worktree_path?: string, error?: string, started_at: number, completed_at?: number, };
