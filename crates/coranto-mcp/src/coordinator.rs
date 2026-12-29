@@ -138,6 +138,9 @@ pub struct StartAgentSessionInput {
     pub item_id: String,
     pub revision: String,
     pub worktree_path: Option<PathBuf>,
+    /// When `true`, launches the agent in read-only sandbox mode (used when no
+    /// prepared repository worktree is attached and an ephemeral workspace is used).
+    pub read_only: bool,
     pub provider: AgentProviderChoice,
     pub contexts: Vec<AgentContextAttachment>,
     /// Resolved bounded payloads corresponding to `contexts`.
@@ -471,7 +474,7 @@ impl AgentSessionCoordinator {
                     input.provider,
                     Some(worktree_path.as_path()),
                     Some(input.item_id.as_str()),
-                    false,
+                    input.read_only,
                     &run_cancel,
                 ) => res,
             };
@@ -566,7 +569,7 @@ impl AgentSessionCoordinator {
                             model: None,
                         })
                         .await?;
-                    let prompt_text = compose_agent_prompt_with_contexts(
+                    let mut prompt_text = compose_agent_prompt_with_contexts(
                         &input.item_id,
                         &input.revision,
                         input.provider,
@@ -574,6 +577,13 @@ impl AgentSessionCoordinator {
                         &input.context_contents,
                         &input.prompt,
                     );
+                    if input.read_only {
+                        prompt_text.push_str(
+                            "\nNote: No isolated repository worktree is prepared for this item. \
+                             You are running in read-only discussion mode with the mounted diff \
+                             and context above; do not assume repository files are checked out in cwd.\n",
+                        );
+                    }
                     let prompt_res = connected
                         .client
                         .session_prompt(SessionPromptParams::text(session.session_id, prompt_text))

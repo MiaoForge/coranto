@@ -9,7 +9,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use coranto_acp::{discover_providers, DiscoveryConfig};
+use coranto_acp::{discover_providers, DiscoveryConfig, WorktreeIsolation};
 use coranto_core::{
     AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentProvidersResponse,
     AgentReviewCommentDto, AgentRunDto, AgentSuggestionDecision, AgentSuggestionStatus,
@@ -344,7 +344,7 @@ async fn resolve_mounted_contexts(
     state: &AppState,
     item: &ItemRecord,
     revision: &str,
-    worktree_path: &Path,
+    worktree_path: Option<&Path>,
     requested: &[AgentContextAttachment],
 ) -> Vec<MountedContextSection> {
     let effective: Vec<AgentContextAttachment> = if requested.is_empty() {
@@ -365,18 +365,30 @@ async fn resolve_mounted_contexts(
             AgentContextAttachment::InterVersionDiff => {
                 resolve_inter_version_diff_context(state, item, revision).await
             }
-            AgentContextAttachment::RepoSymbolIndex => {
-                let wt = worktree_path.to_path_buf();
-                tokio::task::spawn_blocking(move || resolve_repo_symbol_index_context(&wt))
-                    .await
-                    .unwrap_or_else(|err| MountedContextSection {
-                        attachment: AgentContextAttachment::RepoSymbolIndex,
-                        content: None,
-                        note: Some(format!("symbol index scan task failed: {err}")),
-                        truncated: false,
-                        total_bytes: 0,
-                    })
-            }
+            AgentContextAttachment::RepoSymbolIndex => match worktree_path {
+                Some(wt_path) => {
+                    let wt = wt_path.to_path_buf();
+                    tokio::task::spawn_blocking(move || resolve_repo_symbol_index_context(&wt))
+                        .await
+                        .unwrap_or_else(|err| MountedContextSection {
+                            attachment: AgentContextAttachment::RepoSymbolIndex,
+                            content: None,
+                            note: Some(format!("symbol index scan task failed: {err}")),
+                            truncated: false,
+                            total_bytes: 0,
+                        })
+                }
+                None => MountedContextSection {
+                    attachment: AgentContextAttachment::RepoSymbolIndex,
+                    content: None,
+                    note: Some(
+                        "no prepared isolated worktree is available for repository symbol indexing"
+                            .to_owned(),
+                    ),
+                    truncated: false,
+                    total_bytes: 0,
+                },
+            },
         };
         sections.push(section);
     }
@@ -815,6 +827,58 @@ fn is_symbol_declaration_line(trimmed: &str) -> bool {
     PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
 }
 
+fn create_ephemeral_agent_workspace(
+    wt_root: &Path,
+) -> Result<(tempfile::TempDir, PathBuf), HttpError> {
+    std::fs::create_dir_all(wt_root).map_err(|err| {
+        HttpError::internal(
+            "ephemeral_workspace_error",
+            format!("failed to create worktree root: {err}"),
+        )
+    })?;
+    let dir = tempfile::Builder::new()
+        .prefix(".coranto-agent-")
+        .tempdir_in(wt_root)
+        .map_err(|err| {
+            HttpError::internal(
+                "ephemeral_workspace_error",
+                format!("failed to allocate ephemeral agent workspace: {err}"),
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
+            |err| {
+                HttpError::internal(
+                    "ephemeral_workspace_error",
+                    format!("failed to secure ephemeral agent workspace: {err}"),
+                )
+            },
+        )?;
+    }
+    let meta = std::fs::symlink_metadata(dir.path()).map_err(|err| {
+        HttpError::internal(
+            "ephemeral_workspace_error",
+            format!("failed to inspect ephemeral agent workspace: {err}"),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(HttpError::internal(
+            "ephemeral_workspace_error",
+            "ephemeral agent workspace must be a non-symlink directory",
+        ));
+    }
+    let isolation = WorktreeIsolation::new(wt_root, dir.path()).map_err(|err| {
+        HttpError::internal(
+            "ephemeral_workspace_error",
+            format!("failed to validate ephemeral agent workspace: {err}"),
+        )
+    })?;
+    let canonical = isolation.worktree_path().to_path_buf();
+    Ok((dir, canonical))
+}
+
 /// `POST /api/v1/items/:item_id/agent/runs`
 pub async fn start_agent_run_handler(
     State(state): State<AppState>,
@@ -843,16 +907,21 @@ pub async fn start_agent_run_handler(
     let revision =
         resolve_item_revision(&state.db, &item, req.revision.as_deref(), false, false).await?;
 
-    let Some((worktree_path, lease)) =
-        acquire_verified_worktree_lease(&state, &item.id, Some(&revision), true).await?
-    else {
-        return Err(HttpError::conflict(
-            "worktree_not_ready",
-            format!(
-                "item `{}` does not have a prepared isolated worktree",
-                item.id
-            ),
-        ));
+    let leased_worktree =
+        acquire_verified_worktree_lease(&state, &item.id, Some(&revision), false).await?;
+
+    let (worktree_path, read_only, prepared_worktree_for_contexts, resource_guard): (
+        PathBuf,
+        bool,
+        Option<PathBuf>,
+        Box<dyn std::any::Any + Send + Sync>,
+    ) = match leased_worktree {
+        Some((wt_path, lease)) => (wt_path.clone(), false, Some(wt_path), Box::new(lease)),
+        None => {
+            let (ephemeral_dir, ephemeral_path) =
+                create_ephemeral_agent_workspace(state.worktrees.root())?;
+            (ephemeral_path, true, None, Box::new(ephemeral_dir))
+        }
     };
 
     if let Some(factory) = state.agent_coordinator.transport_factory() {
@@ -862,8 +931,14 @@ pub async fn start_agent_run_handler(
             .map_err(map_mcp_error)?;
     }
 
-    let context_contents =
-        resolve_mounted_contexts(&state, &item, &revision, &worktree_path, &req.contexts).await;
+    let context_contents = resolve_mounted_contexts(
+        &state,
+        &item,
+        &revision,
+        prepared_worktree_for_contexts.as_deref(),
+        &req.contexts,
+    )
+    .await;
 
     let run_suffix = generate_random_hex_token()
         .map_err(|err| HttpError::internal("id_error", err.to_string()))?;
@@ -881,12 +956,13 @@ pub async fn start_agent_run_handler(
             item_id: item.id,
             revision,
             worktree_path: Some(worktree_path),
+            read_only,
             provider: req.provider,
             contexts: req.contexts,
             context_contents,
             prompt: req.prompt,
             started_at: now_i64(),
-            resource_guard: Some(Box::new(lease)),
+            resource_guard: Some(resource_guard),
         })
         .map_err(map_mcp_error)?;
 
