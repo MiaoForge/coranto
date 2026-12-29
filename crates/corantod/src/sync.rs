@@ -208,6 +208,16 @@ impl SyncManager {
         }
     }
 
+    fn github_review_requested_in_payload(&self, review_requests: &[String]) -> Option<bool> {
+        if self.github_logins.is_empty() {
+            return None;
+        }
+        Some(review_requests.iter().any(|login| {
+            self.github_logins
+                .contains(&login.trim().to_ascii_lowercase())
+        }))
+    }
+
     /// Spawns a daemon-owned background sync for a single subscription so an
     /// HTTP client disconnect or timeout never cancels an in-flight sync.
     ///
@@ -442,6 +452,39 @@ impl SyncManager {
         guard: &mut SyncRunGuard,
     ) -> Option<String> {
         let mut first_error: Option<String> = None;
+        let mut processed_prs: HashSet<u64> = HashSet::new();
+
+        // Automatically discover authored and review-requested open PRs for
+        // every GitHub PR repository even when it has zero manual subscriptions.
+        if repo.protocol == ProtocolKind::GithubPr && !shutdown.is_cancelled() {
+            events.publish(WsServerEvent::SyncProgress {
+                repo_id: repo.id.clone(),
+                subscription_id: None,
+                stage: "discovering".to_owned(),
+                message: format!(
+                    "discovering authored and review-requested PRs for `{}`",
+                    repo.slug
+                ),
+            });
+            if let Err(err_msg) = self
+                .run_github_auto_discovery(
+                    db,
+                    runner,
+                    events,
+                    shutdown.clone(),
+                    repo,
+                    synced_at,
+                    guard,
+                    &mut processed_prs,
+                )
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(err_msg);
+                }
+            }
+        }
+
         for sub in subscriptions.iter().filter(|s| s.enabled) {
             if shutdown.is_cancelled() {
                 if first_error.is_none() {
@@ -466,6 +509,7 @@ impl SyncManager {
                     sub,
                     synced_at,
                     guard,
+                    Some(&mut processed_prs),
                 )
                 .await
             {
@@ -481,6 +525,226 @@ impl SyncManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn run_github_auto_discovery(
+        &self,
+        db: &Database,
+        runner: &CliRunner,
+        events: &EventBus,
+        shutdown: CancellationToken,
+        repo: &RepositoryRecord,
+        synced_at: i64,
+        guard: &mut SyncRunGuard,
+        processed_prs: &mut HashSet<u64>,
+    ) -> Result<(), String> {
+        let slug = GithubRepoSlug::parse(&repo.slug).map_err(|e| e.to_string())?;
+        let client = GhClient::new(
+            runner.clone(),
+            GhConfig {
+                bin: self.paths.gh_bin.clone(),
+                timeout: self.paths.timeout,
+                ..GhConfig::default()
+            },
+        );
+
+        let mut list_errors: Vec<String> = Vec::new();
+        let mut authored_prs: BTreeSet<u64> = BTreeSet::new();
+        let mut review_requested_prs: BTreeSet<u64> = BTreeSet::new();
+        let mut discovered_map: BTreeMap<u64, PullRequestSummary> = BTreeMap::new();
+        let mut truncated = false;
+        let mut review_requested_discovery_ok = false;
+
+        match client
+            .list_authored_open_pull_requests(&slug, DEFAULT_PR_LIST_LIMIT + 1, shutdown.clone())
+            .await
+        {
+            Ok(list) => {
+                if list.len() > DEFAULT_PR_LIST_LIMIT as usize {
+                    truncated = true;
+                }
+                for item in list.into_iter().take(DEFAULT_PR_LIST_LIMIT as usize) {
+                    authored_prs.insert(item.number);
+                    discovered_map.entry(item.number).or_insert(item);
+                }
+            }
+            Err(err) => {
+                if shutdown.is_cancelled() {
+                    return Err("sync cancelled due to daemon shutdown".to_owned());
+                }
+                list_errors.push(format!("authored PR discovery: {err}"));
+            }
+        }
+
+        if !shutdown.is_cancelled() {
+            match client
+                .list_review_requested_open_pull_requests(
+                    &slug,
+                    DEFAULT_PR_LIST_LIMIT + 1,
+                    shutdown.clone(),
+                )
+                .await
+            {
+                Ok(list) => {
+                    review_requested_discovery_ok = true;
+                    if list.len() > DEFAULT_PR_LIST_LIMIT as usize {
+                        truncated = true;
+                    }
+                    for item in list.into_iter().take(DEFAULT_PR_LIST_LIMIT as usize) {
+                        review_requested_prs.insert(item.number);
+                        discovered_map.entry(item.number).or_insert(item);
+                    }
+                }
+                Err(err) => {
+                    if shutdown.is_cancelled() {
+                        return Err("sync cancelled due to daemon shutdown".to_owned());
+                    }
+                    list_errors.push(format!("review-requested PR discovery: {err}"));
+                }
+            }
+        }
+
+        // If both discovery calls failed, surface the error directly without
+        // attempting to reconcile cached PRs against an empty discovery set.
+        if !list_errors.is_empty() && discovered_map.is_empty() {
+            return Err(list_errors.join("; "));
+        }
+
+        let cached_states = db
+            .list_cached_pr_sync_states_for_repo(&repo.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut cached_by_pr: HashMap<u64, CachedPrSyncState> =
+            HashMap::with_capacity(cached_states.len());
+        let mut pr_numbers: BTreeSet<u64> = discovered_map.keys().copied().collect();
+        for cached in cached_states {
+            if matches!(
+                cached.status.to_ascii_lowercase().as_str(),
+                "open" | "draft"
+            ) {
+                pr_numbers.insert(cached.pr_number);
+            }
+            cached_by_pr.insert(cached.pr_number, cached);
+        }
+
+        let mut pr_errors: Vec<String> = Vec::new();
+        for pr_number in pr_numbers {
+            if shutdown.is_cancelled() {
+                return Err("sync cancelled due to daemon shutdown".to_owned());
+            }
+            let in_review_requested = review_requested_prs.contains(&pr_number);
+            let expected_review_requested = if review_requested_discovery_ok {
+                Some(in_review_requested)
+            } else if in_review_requested {
+                Some(true)
+            } else {
+                None
+            };
+
+            if let (Some(remote), Some(cached)) =
+                (discovered_map.get(&pr_number), cached_by_pr.get(&pr_number))
+            {
+                let review_flag_matches = expected_review_requested
+                    .is_none_or(|flag| cached.review_requested_for_me == flag);
+                if review_flag_matches && can_skip_unchanged_pr(remote, cached, synced_at) {
+                    processed_prs.insert(pr_number);
+                    continue;
+                }
+            }
+
+            let pr = match client
+                .fetch_pull_request(&slug, pr_number, shutdown.clone())
+                .await
+            {
+                Ok(pr) => pr,
+                Err(GithubError::NotFound(_)) if !discovered_map.contains_key(&pr_number) => {
+                    continue;
+                }
+                Err(err) => {
+                    if shutdown.is_cancelled() {
+                        return Err("sync cancelled due to daemon shutdown".to_owned());
+                    }
+                    let msg = format!("PR #{pr_number}: {err}");
+                    events.publish(WsServerEvent::SyncProgress {
+                        repo_id: repo.id.clone(),
+                        subscription_id: None,
+                        stage: "pr_error".to_owned(),
+                        message: format!("failed to sync {msg}"),
+                    });
+                    pr_errors.push(msg);
+                    continue;
+                }
+            };
+
+            let initial_role = if authored_prs.contains(&pr_number) {
+                ItemRole::Authored
+            } else {
+                self.github_role_for(&pr.author_login)
+            };
+            let review_requested_flag = if in_review_requested {
+                Some(true)
+            } else if review_requested_discovery_ok {
+                Some(
+                    self.github_review_requested_in_payload(&pr.review_requests)
+                        .unwrap_or(false),
+                )
+            } else {
+                self.github_review_requested_in_payload(&pr.review_requests)
+            };
+
+            let summary = match GithubIngestor::ingest_pull_request_with_options(
+                db,
+                &GithubIngestRequest {
+                    repo_id: repo.id.clone(),
+                    subscription_id: None,
+                    synced_at,
+                },
+                &pr,
+                initial_role,
+                review_requested_flag,
+            )
+            .await
+            {
+                Ok(summary) => summary,
+                Err(err) => {
+                    let msg = format!("PR #{pr_number}: {err}");
+                    events.publish(WsServerEvent::SyncProgress {
+                        repo_id: repo.id.clone(),
+                        subscription_id: None,
+                        stage: "pr_error".to_owned(),
+                        message: format!("failed to ingest {msg}"),
+                    });
+                    pr_errors.push(msg);
+                    continue;
+                }
+            };
+            processed_prs.insert(pr_number);
+            guard.add_items(1);
+            guard.add_records(
+                u64::try_from(
+                    summary.commits_count + summary.comments_upserted + summary.checks_upserted,
+                )
+                .unwrap_or(u64::MAX),
+            );
+        }
+
+        if truncated {
+            list_errors.push(format!(
+                "automatic PR discovery matched more than {DEFAULT_PR_LIST_LIMIT} pull requests"
+            ));
+        }
+        if !pr_errors.is_empty() {
+            list_errors.push(format!(
+                "failed to sync {} PR(s): {}",
+                pr_errors.len(),
+                pr_errors.join("; ")
+            ));
+        }
+        if !list_errors.is_empty() {
+            return Err(list_errors.join("; "));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_subscription_with_guard(
         &self,
         db: &Database,
@@ -492,8 +756,10 @@ impl SyncManager {
         synced_at: i64,
         guard: &mut SyncRunGuard,
     ) -> Result<(), String> {
-        self.run_single_subscription(db, runner, events, shutdown, repo, sub, synced_at, guard)
-            .await
+        self.run_single_subscription(
+            db, runner, events, shutdown, repo, sub, synced_at, guard, None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -507,6 +773,7 @@ impl SyncManager {
         sub: &SubscriptionRecord,
         synced_at: i64,
         guard: &mut SyncRunGuard,
+        mut processed_prs: Option<&mut HashSet<u64>>,
     ) -> Result<(), String> {
         let kind = SubscriptionKind::from_str(&sub.kind).map_err(|e| e.to_string())?;
         if kind.protocol() != repo.protocol {
@@ -588,6 +855,19 @@ impl SyncManager {
                 if pr_number == 0 {
                     return Err("GitHub PR number must be > 0".to_owned());
                 }
+                if processed_prs
+                    .as_deref()
+                    .is_some_and(|seen| seen.contains(&pr_number))
+                {
+                    let mut tx = db.begin_immediate().await.map_err(|e| e.to_string())?;
+                    let _ = mark_subscription_synced_guarded_tx(
+                        &mut tx, &repo.id, &sub.id, &sub.kind, &sub.query, synced_at,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    tx.commit().await.map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
                 let slug = GithubRepoSlug::parse(&repo.slug).map_err(|e| e.to_string())?;
                 let client = GhClient::new(
                     runner.clone(),
@@ -602,7 +882,8 @@ impl SyncManager {
                     .await
                     .map_err(|e| e.to_string())?;
                 let initial_role = self.github_role_for(&pr.author_login);
-                let summary = GithubIngestor::ingest_pull_request_with_role(
+                let review_requested = self.github_review_requested_in_payload(&pr.review_requests);
+                let summary = GithubIngestor::ingest_pull_request_with_options(
                     db,
                     &GithubIngestRequest {
                         repo_id: repo.id.clone(),
@@ -611,9 +892,13 @@ impl SyncManager {
                     },
                     &pr,
                     initial_role,
+                    review_requested,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                if let Some(seen) = processed_prs.as_deref_mut() {
+                    seen.insert(pr_number);
+                }
                 guard.add_items(1);
                 guard.add_records(
                     u64::try_from(
@@ -681,6 +966,12 @@ impl SyncManager {
                     if shutdown.is_cancelled() {
                         return Err("sync cancelled due to daemon shutdown".to_owned());
                     }
+                    if processed_prs
+                        .as_deref()
+                        .is_some_and(|seen| seen.contains(&pr_number))
+                    {
+                        continue;
+                    }
                     // Skip unchanged PRs whose complete snapshot (including diff
                     // for the current `head_sha`) was synced recently and has no
                     // pending CI checks. Non-terminal CI runs and expired cache
@@ -692,6 +983,9 @@ impl SyncManager {
                         (discovered_map.get(&pr_number), cached_by_pr.get(&pr_number))
                     {
                         if can_skip_unchanged_pr(remote, cached, synced_at) {
+                            if let Some(seen) = processed_prs.as_deref_mut() {
+                                seen.insert(pr_number);
+                            }
                             continue;
                         }
                     }
@@ -724,7 +1018,9 @@ impl SyncManager {
                         }
                     };
                     let initial_role = self.github_role_for(&pr.author_login);
-                    let summary = match GithubIngestor::ingest_pull_request_with_role(
+                    let review_requested =
+                        self.github_review_requested_in_payload(&pr.review_requests);
+                    let summary = match GithubIngestor::ingest_pull_request_with_options(
                         db,
                         &GithubIngestRequest {
                             repo_id: repo.id.clone(),
@@ -733,6 +1029,7 @@ impl SyncManager {
                         },
                         &pr,
                         initial_role,
+                        review_requested,
                     )
                     .await
                     {
@@ -749,6 +1046,9 @@ impl SyncManager {
                             continue;
                         }
                     };
+                    if let Some(seen) = processed_prs.as_deref_mut() {
+                        seen.insert(pr_number);
+                    }
                     healthy_prs += 1;
                     guard.add_items(1);
                     guard.add_records(

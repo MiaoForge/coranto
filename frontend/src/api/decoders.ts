@@ -98,6 +98,7 @@ import type {
   OutboundPayloadDto,
   PinnedRepoTileDto,
   PinnedRepoTilesResponse,
+  PrChecksState,
   PreSendCheckResponse,
   PreSendIssueDto,
   PreSendIssueSeverity,
@@ -208,6 +209,48 @@ function reqBoolean(obj: JsonRecord, key: string, label: string): boolean {
     throw new Error(`Expected boolean at ${label}.${key}`);
   }
   return v;
+}
+
+function optBoolean(obj: JsonRecord, key: string, label: string): boolean | undefined {
+  const v = obj[key];
+  if (v === undefined || v === null) {
+    return undefined;
+  }
+  if (typeof v !== "boolean") {
+    throw new Error(`Expected optional boolean at ${label}.${key}`);
+  }
+  return v;
+}
+
+function optStringArray(obj: JsonRecord, key: string, label: string): string[] | undefined {
+  const v = obj[key];
+  if (v === undefined || v === null) {
+    return undefined;
+  }
+  if (!Array.isArray(v)) {
+    throw new Error(`Expected optional string array at ${label}.${key}`);
+  }
+  return v.map((entry, idx) => {
+    if (typeof entry !== "string") {
+      throw new Error(`Expected string at ${label}.${key}[${idx}]`);
+    }
+    return entry;
+  });
+}
+
+function optPrChecksState(
+  obj: JsonRecord,
+  key: string,
+  label: string,
+): PrChecksState | undefined {
+  const v = obj[key];
+  if (v === undefined || v === null) {
+    return undefined;
+  }
+  if (v === "passing" || v === "failing" || v === "running" || v === "none") {
+    return v;
+  }
+  throw new Error(`Invalid PrChecksState at ${label}.${key}`);
 }
 
 function reqArray<T>(
@@ -342,6 +385,18 @@ export function decodeInboxItemSummary(
     message_or_comment_count: reqNumber(obj, "message_or_comment_count", label),
     search_snippet: optString(obj, "search_snippet", label),
     search_score: optNumber(obj, "search_score", label),
+    pr_number: optNumber(obj, "pr_number", label),
+    is_draft: optBoolean(obj, "is_draft", label),
+    has_conflicts: optBoolean(obj, "has_conflicts", label),
+    review_decision: optString(obj, "review_decision", label),
+    labels: optStringArray(obj, "labels", label),
+    additions: optNumber(obj, "additions", label),
+    deletions: optNumber(obj, "deletions", label),
+    checks_state: optPrChecksState(obj, "checks_state", label),
+    checks_passed: optNumber(obj, "checks_passed", label),
+    checks_total: optNumber(obj, "checks_total", label),
+    approval_count: optNumber(obj, "approval_count", label),
+    review_requested_for_me: optBoolean(obj, "review_requested_for_me", label),
     created_at: reqNumber(obj, "created_at", label),
     updated_at: reqNumber(obj, "updated_at", label),
   };

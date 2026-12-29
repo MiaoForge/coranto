@@ -355,6 +355,14 @@ async fn discussion_endpoint_builds_github_pr_threads_and_enforces_guards() {
             ci_summary: Some("failing".to_owned()),
             body_markdown: "Updates src/mask.rs:10.".to_owned(),
             updated_at: 100,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await
@@ -558,6 +566,14 @@ async fn github_thread_preserves_explicit_parent_on_same_timestamp_and_reads_ato
             ci_summary: None,
             body_markdown: "BODY_V1".to_owned(),
             updated_at: 150,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await
@@ -639,6 +655,14 @@ async fn github_thread_preserves_explicit_parent_on_same_timestamp_and_reads_ato
                 ci_summary: None,
                 body_markdown: "BODY_V2".to_owned(),
                 updated_at: 200,
+                is_draft: false,
+                mergeable: None,
+                review_decision: None,
+                additions: 0,
+                deletions: 0,
+                labels_json: "[]".to_owned(),
+                approval_count: 0,
+                review_requested_for_me: false,
             },
         )
         .await
@@ -751,6 +775,14 @@ async fn github_discussion_groups_orphaned_thread_replies_under_thread_root() {
             ci_summary: None,
             body_markdown: "Root PR body".to_owned(),
             updated_at: 200,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await

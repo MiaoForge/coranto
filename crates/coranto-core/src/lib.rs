@@ -67,9 +67,9 @@ pub use inbox::{
     ExportDraftDto, ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto,
     ExportTriageOverrideDto, ExportViewedFileDto, InboxItemSummaryDto, InboxListResponse,
     InboxTriageFilter, InboxView, ItemDetailResponse, ItemDiscussionResponse, NavigationTargetDto,
-    PinnedRepoTileDto, PinnedRepoTilesResponse, RepositoryDto, StateExportDto, SubscriptionDto,
-    SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest,
-    TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
+    PinnedRepoTileDto, PinnedRepoTilesResponse, PrChecksState, RepositoryDto, StateExportDto,
+    SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
+    TriageActionRequest, TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
     UpdateSubscriptionRequest,
 };
 pub use mcp::{

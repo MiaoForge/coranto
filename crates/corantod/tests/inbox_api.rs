@@ -378,6 +378,14 @@ async fn inbox_interleaves_protocols_filters_searches_and_aggregates_author_chec
             ci_summary: Some("failed (1 failed, 1 passed, 0 pending)".to_owned()),
             body_markdown: "Fixes vector spill unique_gh_fts_token.".to_owned(),
             updated_at: now - 20,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await
@@ -3403,6 +3411,10 @@ async fn background_sync_survives_client_disconnect_and_supports_async_202() {
     std::fs::write(&gate_flag, "1").expect("gate flag");
     let mock_gh = dir.path().join("mock-gh-bg");
     let script = r#"#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "list" ]; then
+  echo '[]'
+  exit 0
+fi
 if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
   echo 'diff --git a/x b/x'
   exit 0

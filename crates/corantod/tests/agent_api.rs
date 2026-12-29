@@ -855,6 +855,14 @@ async fn agent_runs_reject_worktree_revision_mismatch_for_ml_and_pr() {
             ci_summary: None,
             body_markdown: "Fix".to_owned(),
             updated_at: 100,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await

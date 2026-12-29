@@ -186,6 +186,14 @@ async fn start_daemon(dir: &Path, gh_bin: PathBuf) -> DaemonHandle {
             ci_summary: Some("passed (2/2)".to_owned()),
             body_markdown: "body".to_owned(),
             updated_at: 100,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await

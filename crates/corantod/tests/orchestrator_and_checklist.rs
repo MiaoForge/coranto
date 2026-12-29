@@ -133,6 +133,14 @@ async fn build_author_checklist_works_directly_without_http_for_pr_and_mail() {
             mergeable_state: None,
             ci_summary: None,
             updated_at: 20,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await

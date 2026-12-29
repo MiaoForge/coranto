@@ -266,6 +266,14 @@ async fn start_daemon(
             ci_summary: Some("passing".to_owned()),
             body_markdown: "Fix bounds check".to_owned(),
             updated_at: 100,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await

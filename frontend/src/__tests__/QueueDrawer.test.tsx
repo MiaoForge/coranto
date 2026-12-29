@@ -1,0 +1,354 @@
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueueDrawer } from "../components/QueueDrawer";
+import type {
+  InboxItemSummaryDto,
+  PinnedRepoTileDto,
+  RepositoryDto,
+} from "../generated";
+import { useUiStore } from "../store/uiStore";
+import {
+  DEFAULT_QUEUE_FILTERS,
+  filterAndSortInboxItems,
+} from "../utils/inboxFilter";
+
+const REPOS: RepositoryDto[] = [
+  {
+    id: "repo-coranto",
+    slug: "acme/coranto",
+    display_name: "Coranto",
+    protocol: "github_pr",
+    pinned_slot: 0,
+    created_at: 100,
+    updated_at: 100,
+  },
+  {
+    id: "repo-linux",
+    slug: "linux-riscv",
+    display_name: "Linux",
+    protocol: "mailing_list",
+    pinned_slot: 1,
+    created_at: 100,
+    updated_at: 100,
+  },
+];
+
+const TILES: PinnedRepoTileDto[] = [
+  {
+    slot: 0,
+    repo_id: "repo-coranto",
+    slug: "acme/coranto",
+    display_name: "Coranto",
+    protocol: "github_pr",
+    to_review_count: 1,
+    authored_count: 1,
+    active_count: 2,
+    snoozed_count: 0,
+    archived_count: 0,
+    muted_count: 0,
+    failing_checks_count: 1,
+    sync_status: "idle",
+  },
+];
+
+const NOW = Math.floor(Date.now() / 1000);
+
+const ITEMS: InboxItemSummaryDto[] = [
+  {
+    id: "pr-review",
+    repo_id: "repo-coranto",
+    repo_slug: "acme/coranto",
+    repo_display_name: "Coranto",
+    protocol: "github_pr",
+    external_id: "pr:70",
+    role: "to_review",
+    title: "feat: auto-populate PR queues",
+    author_name: "Alice",
+    latest_revision: "abc1234",
+    status: "open",
+    triage_state: "inbox",
+    pr_number: 70,
+    is_draft: false,
+    has_conflicts: false,
+    review_decision: "REVIEW_REQUIRED",
+    labels: ["backend", "enhancement", "ux", "extra-label"],
+    additions: 120,
+    deletions: 30,
+    checks_state: "passing",
+    checks_passed: 3,
+    checks_total: 3,
+    approval_count: 0,
+    review_requested_for_me: true,
+    message_or_comment_count: 2,
+    created_at: NOW - 500,
+    updated_at: NOW - 120,
+  },
+  {
+    id: "pr-authored-draft",
+    repo_id: "repo-coranto",
+    repo_slug: "acme/coranto",
+    repo_display_name: "Coranto",
+    protocol: "github_pr",
+    external_id: "pr:71",
+    role: "authored",
+    title: "alpha: draft fix with conflicts",
+    author_name: "Me",
+    latest_revision: "def5678",
+    status: "draft",
+    triage_state: "inbox",
+    pr_number: 71,
+    is_draft: true,
+    has_conflicts: true,
+    review_decision: "CHANGES_REQUESTED",
+    labels: ["bug"],
+    additions: 10,
+    deletions: 5,
+    checks_state: "failing",
+    checks_passed: 1,
+    checks_total: 2,
+    approval_count: 1,
+    review_requested_for_me: false,
+    message_or_comment_count: 1,
+    created_at: NOW - 100,
+    updated_at: NOW - 600,
+  },
+  {
+    id: "ml-watched",
+    repo_id: "repo-linux",
+    repo_slug: "linux-riscv",
+    repo_display_name: "Linux",
+    protocol: "mailing_list",
+    external_id: "series:42",
+    role: "watching",
+    title: "riscv: cleanup timer irq",
+    author_name: "Linus",
+    latest_revision: "v2",
+    status: "open",
+    triage_state: "inbox",
+    message_or_comment_count: 4,
+    created_at: NOW - 900,
+    updated_at: NOW - 300,
+  },
+];
+
+function createMemoryStorage(): Storage {
+  const map = new Map<string, string>();
+  return {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(map.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, value);
+    },
+  };
+}
+
+function resetStore() {
+  window.localStorage.clear();
+  useUiStore.setState({
+    selectedView: "all",
+    triageFilter: "active",
+    showArchived: false,
+    selectedRepoId: null,
+    selectedItemId: "pr-review",
+    drawerCollapsed: false,
+    searchQuery: "",
+    queueSort: "updated",
+    queueFilters: { ...DEFAULT_QUEUE_FILTERS },
+    savedViews: [],
+    activeSavedViewId: "builtin-all-active",
+  });
+}
+
+function Harness({ onRefresh = vi.fn() }: { onRefresh?: () => void }) {
+  const searchQuery = useUiStore((s) => s.searchQuery);
+  const queueFilters = useUiStore((s) => s.queueFilters);
+  const queueSort = useUiStore((s) => s.queueSort);
+  const selectedRepoId = useUiStore((s) => s.selectedRepoId);
+
+  const scoped = selectedRepoId
+    ? ITEMS.filter((i) => i.repo_id === selectedRepoId)
+    : ITEMS;
+  const visible = filterAndSortInboxItems(
+    scoped,
+    searchQuery,
+    queueFilters,
+    queueSort,
+  );
+
+  return (
+    <QueueDrawer
+      tiles={TILES}
+      repos={REPOS}
+      items={visible}
+      total={visible.length}
+      hasMore={false}
+      isLoading={false}
+      isLoadingMore={false}
+      isSyncing={false}
+      errorMessage={null}
+      onLoadMore={() => {}}
+      onTriage={() => {}}
+      onRefresh={onRefresh}
+    />
+  );
+}
+
+describe("QueueDrawer rich PR inbox UX", () => {
+  const origStorageDesc = Object.getOwnPropertyDescriptor(
+    window,
+    "localStorage",
+  );
+
+  beforeEach(() => {
+    Object.defineProperty(window, "localStorage", {
+      value: createMemoryStorage(),
+      configurable: true,
+      writable: true,
+    });
+    resetStore();
+  });
+
+  afterEach(() => {
+    if (origStorageDesc) {
+      Object.defineProperty(window, "localStorage", origStorageDesc);
+    }
+  });
+
+  it("renders grouped sections with counts and rich PR metadata while keeping mailing list rows clean", () => {
+    render(<Harness />);
+
+    const listbox = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
+    expect(within(listbox).getByText("待我评审")).toBeInTheDocument();
+    expect(within(listbox).getByText("我提交的")).toBeInTheDocument();
+    expect(within(listbox).getByText("关注")).toBeInTheDocument();
+
+    // PR #70 rich row status
+    const pr70 = within(listbox)
+      .getAllByRole("option")
+      .find((el) => el.textContent?.includes("#70"))!;
+    expect(pr70).toHaveTextContent("Alice");
+    expect(pr70).toHaveTextContent("acme/coranto");
+    expect(pr70).toHaveTextContent("Checks passing 3/3");
+    expect(pr70).toHaveTextContent("待评审");
+    expect(pr70).toHaveTextContent("+120");
+    expect(pr70).toHaveTextContent("-30");
+    expect(pr70).toHaveTextContent("backend");
+    expect(pr70).toHaveTextContent("+1"); // 4th label overflow
+
+    // PR #71 draft + conflict + failing checks + changes requested
+    const pr71 = within(listbox)
+      .getAllByRole("option")
+      .find((el) => el.textContent?.includes("#71"))!;
+    expect(pr71).toHaveTextContent("Draft");
+    expect(pr71).toHaveTextContent("冲突");
+    expect(pr71).toHaveTextContent("Checks failing 1/2");
+    expect(pr71).toHaveTextContent("需要修改");
+
+    // Mailing list row stays compact without PR badges
+    const mlRow = within(listbox)
+      .getAllByRole("option")
+      .find((el) => el.textContent?.includes("riscv: cleanup timer irq"))!;
+    expect(mlRow).not.toHaveTextContent("Checks");
+    expect(mlRow).not.toHaveTextContent("Draft");
+    expect(mlRow).not.toHaveTextContent("冲突");
+  });
+
+  it("filters with search qualifiers (label:, is:draft, checks:failing)", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const search = screen.getByLabelText("检索收件箱");
+
+    await user.type(search, "label:bug is:draft checks:failing");
+    const listbox = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
+    const options = within(listbox).getAllByRole("option");
+    expect(options).toHaveLength(1);
+    expect(options[0]).toHaveTextContent("#71");
+
+    await user.click(screen.getByLabelText("清空检索"));
+    expect(within(listbox).getAllByRole("option")).toHaveLength(3);
+  });
+
+  it("supports sorting, filter popover with active count badge, and clear-all", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    // Sort by title
+    await user.selectOptions(screen.getByLabelText("排序"), "title");
+    expect(useUiStore.getState().queueSort).toBe("title");
+
+    // Open filter popover and apply 2 filters
+    await user.click(screen.getByLabelText("筛选"));
+    const dialog = screen.getByRole("dialog", { name: "筛选条件" });
+    await user.selectOptions(within(dialog).getByLabelText("CI 检查"), "passing");
+    await user.selectOptions(within(dialog).getByLabelText("草稿状态"), "ready");
+
+    expect(screen.getByLabelText("已启用 2 个筛选")).toHaveTextContent("2");
+    const listbox = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
+    expect(within(listbox).getAllByRole("option")).toHaveLength(1);
+    expect(within(listbox).getAllByRole("option")[0]).toHaveTextContent("#70");
+
+    // Clear all filters
+    await user.click(within(dialog).getByRole("button", { name: "清空筛选" }));
+    expect(screen.queryByLabelText("已启用 2 个筛选")).not.toBeInTheDocument();
+    expect(within(listbox).getAllByRole("option")).toHaveLength(3);
+  });
+
+  it("saves, applies, and deletes custom views persisted in localStorage", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.type(screen.getByLabelText("检索收件箱"), "is:draft");
+    await user.click(screen.getByLabelText("视图"));
+    const dialog = screen.getByRole("dialog", { name: "保存的视图" });
+    await user.type(within(dialog).getByLabelText("新视图名称"), "我的草稿");
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+
+    const stored = window.localStorage.getItem("coranto.savedInboxViews.v1");
+    expect(stored).toContain("我的草稿");
+
+    // Change search, then re-apply saved view
+    useUiStore.getState().setSearchQuery("");
+    await user.click(screen.getByLabelText("视图"));
+    const reopened = screen.getByRole("dialog", { name: "保存的视图" });
+    await user.click(within(reopened).getByRole("button", { name: "我的草稿" }));
+    expect(useUiStore.getState().searchQuery).toBe("is:draft");
+
+    // Delete saved view
+    await user.click(screen.getByLabelText("视图"));
+    const reopened2 = screen.getByRole("dialog", { name: "保存的视图" });
+    await user.click(within(reopened2).getByLabelText("删除视图 我的草稿"));
+    expect(useUiStore.getState().savedViews).toHaveLength(0);
+  });
+
+  it("switches repo scope and triggers one-click refresh", async () => {
+    const user = userEvent.setup();
+    const onRefresh = vi.fn();
+    render(<Harness onRefresh={onRefresh} />);
+
+    await user.selectOptions(screen.getByLabelText("仓库范围"), "repo-coranto");
+    expect(useUiStore.getState().selectedRepoId).toBe("repo-coranto");
+    const listbox = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
+    expect(within(listbox).getAllByRole("option")).toHaveLength(2);
+
+    await user.selectOptions(screen.getByLabelText("仓库范围"), "");
+    expect(useUiStore.getState().selectedRepoId).toBeNull();
+    expect(within(listbox).getAllByRole("option")).toHaveLength(3);
+
+    await user.click(screen.getByLabelText("刷新队列"));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+});

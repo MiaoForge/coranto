@@ -761,6 +761,14 @@ async fn fts5_cross_protocol_search_ranking_sync_and_safe_queries() {
             body_markdown: "Refactors timer registration path for drivers/riscv/cpu.c:42."
                 .to_owned(),
             updated_at: 1_700_000_101,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await
@@ -959,5 +967,204 @@ async fn fts5_cross_protocol_search_ranking_sync_and_safe_queries() {
         orphan_count, 0,
         "deleted item must leave zero FTS orphan rows"
     );
+    db.close().await;
+}
+
+#[tokio::test]
+async fn migration_0013_pr_inbox_metadata_backfills_and_queries_checks() {
+    use coranto_core::{InboxTriageFilter, InboxView, PrChecksState};
+    use coranto_db::InboxQueryParams;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("mig0013.db");
+    let db = Database::open(&db_path).await.expect("open db");
+
+    // Verify all 0013 columns exist on pr_records.
+    let col_rows: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM pragma_table_info('pr_records')")
+            .fetch_all(db.pool())
+            .await
+            .expect("pragma_table_info");
+    let col_names: Vec<&str> = col_rows.iter().map(|(n,)| n.as_str()).collect();
+    for expected in [
+        "is_draft",
+        "mergeable",
+        "review_decision",
+        "additions",
+        "deletions",
+        "labels_json",
+        "approval_count",
+        "review_requested_for_me",
+    ] {
+        assert!(
+            col_names.contains(&expected),
+            "missing column `{expected}` on pr_records: {col_names:?}"
+        );
+    }
+
+    let mut tx = db.begin().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &sample_repo("r-gh", "org/repo", ProtocolKind::GithubPr, Some(0)),
+    )
+    .await
+    .expect("gh repo");
+    upsert_repository_tx(
+        &mut tx,
+        &sample_repo("r-ml", "linux-riscv", ProtocolKind::MailingList, Some(1)),
+    )
+    .await
+    .expect("ml repo");
+
+    // Rich PR item with draft=false, conflict, labels, diff stats, approvals, review request, and mixed checks.
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "pr-rich".to_owned(),
+            repo_id: "r-gh".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:70".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Auto populate PR queues".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: None,
+            latest_revision: "abcdef123456".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("pr item");
+    upsert_pr_record_tx(
+        &mut tx,
+        &PrRecord {
+            item_id: "pr-rich".to_owned(),
+            pr_number: 70,
+            author_login: "ada".to_owned(),
+            base_ref: "main".to_owned(),
+            base_sha: "base70".to_owned(),
+            head_ref: "feat/auto-queues".to_owned(),
+            head_sha: "abcdef123456".to_owned(),
+            mergeable_state: Some("CONFLICTING".to_owned()),
+            ci_summary: Some("failed (1 failed, 1 passed, 0 pending)".to_owned()),
+            body_markdown: "body".to_owned(),
+            updated_at: 200,
+            is_draft: true,
+            mergeable: Some("CONFLICTING".to_owned()),
+            review_decision: Some("CHANGES_REQUESTED".to_owned()),
+            additions: 142,
+            deletions: 37,
+            labels_json: r#"["enhancement","ux"]"#.to_owned(),
+            approval_count: 2,
+            review_requested_for_me: true,
+        },
+    )
+    .await
+    .expect("pr rec");
+    upsert_pr_check_tx(
+        &mut tx,
+        &PrCheckRecord {
+            id: "chk-1".to_owned(),
+            item_id: "pr-rich".to_owned(),
+            external_check_id: "CR_1".to_owned(),
+            name: "clippy".to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            details_url: None,
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("chk 1");
+    upsert_pr_check_tx(
+        &mut tx,
+        &PrCheckRecord {
+            id: "chk-2".to_owned(),
+            item_id: "pr-rich".to_owned(),
+            external_check_id: "CR_2".to_owned(),
+            name: "test".to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("failure".to_owned()),
+            details_url: None,
+            updated_at: 201,
+        },
+    )
+    .await
+    .expect("chk 2");
+
+    // Mailing list item must have None for all PR-specific metadata fields.
+    upsert_item_tx(
+        &mut tx,
+        &sample_item(
+            "ml-clean",
+            "r-ml",
+            ProtocolKind::MailingList,
+            "series:clean",
+            "riscv: clean series",
+        ),
+    )
+    .await
+    .expect("ml item");
+    tx.commit().await.expect("commit");
+
+    let (rows, total) = db
+        .query_inbox(&InboxQueryParams {
+            view: InboxView::All,
+            repo_id: None,
+            triage: InboxTriageFilter::Active,
+            q: None,
+            limit: 10,
+            offset: 0,
+            now_unix_secs: 300,
+        })
+        .await
+        .expect("query inbox");
+    assert_eq!(total, 2);
+
+    let pr_row = rows.iter().find(|r| r.id == "pr-rich").expect("pr row");
+    assert_eq!(pr_row.pr_number, Some(70));
+    assert_eq!(pr_row.is_draft, Some(true));
+    assert_eq!(pr_row.has_conflicts, Some(true));
+    assert_eq!(pr_row.review_decision.as_deref(), Some("CHANGES_REQUESTED"));
+    assert_eq!(
+        pr_row.labels_json.as_deref(),
+        Some(r#"["enhancement","ux"]"#)
+    );
+    assert_eq!(pr_row.additions, Some(142));
+    assert_eq!(pr_row.deletions, Some(37));
+    assert_eq!(pr_row.checks_state, Some(PrChecksState::Failing));
+    assert_eq!(pr_row.checks_passed, Some(1));
+    assert_eq!(pr_row.checks_total, Some(2));
+    assert_eq!(pr_row.approval_count, Some(2));
+    assert_eq!(pr_row.review_requested_for_me, Some(true));
+
+    let ml_row = rows.iter().find(|r| r.id == "ml-clean").expect("ml row");
+    assert_eq!(ml_row.pr_number, None);
+    assert_eq!(ml_row.is_draft, None);
+    assert_eq!(ml_row.has_conflicts, None);
+    assert_eq!(ml_row.review_decision, None);
+    assert_eq!(ml_row.labels_json, None);
+    assert_eq!(ml_row.additions, None);
+    assert_eq!(ml_row.deletions, None);
+    assert_eq!(ml_row.checks_state, None);
+    assert_eq!(ml_row.checks_passed, None);
+    assert_eq!(ml_row.checks_total, None);
+    assert_eq!(ml_row.approval_count, None);
+    assert_eq!(ml_row.review_requested_for_me, None);
+
+    // Running migrations a second time must be idempotent and preserve data.
+    db.run_migrations().await.expect("rerun migrations");
+    let rec = db
+        .get_pr_record("pr-rich")
+        .await
+        .expect("get pr")
+        .expect("some pr");
+    assert_eq!(rec.additions, 142);
+    assert_eq!(rec.approval_count, 2);
+    assert!(rec.review_requested_for_me);
+
     db.close().await;
 }
