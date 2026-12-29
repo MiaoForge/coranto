@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use coranto_cli::CliSpec;
 use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
@@ -130,6 +132,66 @@ impl SandboxProbe {
             }),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    preference: u8,
+    bwrap_bin: PathBuf,
+    landlock_exec_bin: Option<PathBuf>,
+    unshare_net: bool,
+    path_env: Option<OsString>,
+}
+
+impl ProbeCacheKey {
+    fn from_config(config: &SandboxConfig) -> Self {
+        let preference = match config.preference {
+            BackendPreference::Auto => 0,
+            BackendPreference::BwrapOnly => 1,
+            BackendPreference::LandlockOnly => 2,
+            BackendPreference::Disabled => 3,
+        };
+        let path_env = if config.bwrap_bin.is_relative() {
+            std::env::var_os("PATH")
+        } else {
+            None
+        };
+        Self {
+            preference,
+            bwrap_bin: config.bwrap_bin.clone(),
+            landlock_exec_bin: config.landlock_exec_bin.clone(),
+            unshare_net: config.unshare_net,
+            path_env,
+        }
+    }
+}
+
+fn probe_cache() -> &'static Mutex<HashMap<ProbeCacheKey, SandboxProbe>> {
+    static CACHE: OnceLock<Mutex<HashMap<ProbeCacheKey, SandboxProbe>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Probes available Linux confinement backends, reusing cached results for
+/// identical `(preference, bwrap_bin, landlock_exec_bin, unshare_net)` configs
+/// so callers avoid redundant blocking subprocess probes.
+///
+/// Always run this via `tokio::task::spawn_blocking` when called from an async
+/// context.
+pub fn probe_sandbox_cached(config: &SandboxConfig) -> SandboxProbe {
+    let key = ProbeCacheKey::from_config(config);
+    {
+        let cache = probe_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+    }
+    let probed = probe_sandbox(config);
+    let mut cache = probe_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.entry(key).or_insert_with(|| probed.clone()).clone()
 }
 
 /// Probes available Linux confinement backends according to `config`.
@@ -352,6 +414,7 @@ pub struct SandboxSpec {
     temp_dir: Option<PathBuf>,
     cwd: Option<PathBuf>,
     env: Option<SanitizedEnv>,
+    precomputed_probe: Option<SandboxProbe>,
     read_only_worktree: bool,
     read_only_dirs: Vec<PathBuf>,
     ro_binds: Vec<PathBuf>,
@@ -370,10 +433,18 @@ impl SandboxSpec {
             temp_dir: None,
             cwd: None,
             env: None,
+            precomputed_probe: None,
             read_only_worktree: false,
             read_only_dirs: Vec::new(),
             ro_binds: Vec::new(),
         }
+    }
+
+    /// Reuses an already-computed [`SandboxProbe`] instead of invoking
+    /// blocking `bwrap` / Landlock probe subprocesses again inside `prepare`.
+    pub fn with_probe(mut self, probe: SandboxProbe) -> Self {
+        self.precomputed_probe = Some(probe);
+        self
     }
 
     /// Mounts `worktree_dir` read-only while keeping `temp_dir` writable.
@@ -426,7 +497,10 @@ impl SandboxSpec {
         program: impl Into<OsString>,
         args: impl IntoIterator<Item = impl Into<OsString>>,
     ) -> Result<PreparedSandbox, SandboxError> {
-        let probe = probe_sandbox(&self.config);
+        let probe = match self.precomputed_probe {
+            Some(probe) => probe,
+            None => probe_sandbox(&self.config),
+        };
         let backend = probe.require_backend()?.clone();
 
         let roots = SensitivePathRoots {

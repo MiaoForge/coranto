@@ -1,6 +1,6 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use coranto_acp::{
@@ -23,7 +23,9 @@ use coranto_guardrail::{
     decode_acp_raw_input, resolve_acp_command_fields, AuditActor, AuditRecorder,
     GuardrailViolation, WorktreePolicy,
 };
-use coranto_sandbox::{probe_sandbox, PreparedSandbox, SandboxConfig, SandboxSpec};
+use coranto_sandbox::{
+    probe_sandbox_cached, PreparedSandbox, SandboxConfig, SandboxProbe, SandboxSpec,
+};
 use coranto_worktree::ActiveWorktreeLeases;
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -661,21 +663,37 @@ fn is_path_within_worktree(raw_path: &str, base_dir: &Path, worktree: &Path) -> 
     policy.resolve_read_only(base, p).is_ok()
 }
 
+/// Owned RAII guard moved into `SandboxedCommand::guard` so the prepared
+/// sandbox (RO mask file) and its isolated temp directory remain alive until
+/// after the ACP child process group has been terminated and reaped.
+struct SandboxLifetimeGuard {
+    _prepared: PreparedSandbox,
+    _temp_dir: Arc<TempDir>,
+}
+
 /// Bridges `coranto-sandbox` (`bwrap` or Landlock) into `coranto-acp::SandboxWrapper`
-/// while keeping the allocated temp directory and RO credential mask file alive
-/// for the full duration of the ACP subprocess.
+/// while moving the allocated temp directory and RO credential mask file into
+/// `SandboxedCommand::guard` so they stay alive until the child process group is reaped.
 struct CorantoSandboxWrapper {
     config: SandboxConfig,
     wt_root: PathBuf,
-    temp_dir: TempDir,
+    temp_dir: Arc<TempDir>,
     canon_temp: PathBuf,
     backend: AcpSandboxBackend,
-    prepared: Mutex<Option<PreparedSandbox>>,
+    probe: SandboxProbe,
 }
 
 impl CorantoSandboxWrapper {
-    fn try_new(config: SandboxConfig, wt_root: PathBuf) -> Result<Self, EnsembleProviderError> {
-        let probe = probe_sandbox(&config);
+    async fn try_new_async(
+        config: SandboxConfig,
+        wt_root: PathBuf,
+    ) -> Result<Self, EnsembleProviderError> {
+        let probe_cfg = config.clone();
+        let probe = tokio::task::spawn_blocking(move || probe_sandbox_cached(&probe_cfg))
+            .await
+            .map_err(|err| {
+                EnsembleProviderError::Unavailable(format!("sandbox probe task failed: {err}"))
+            })?;
         let backend = match probe.diagnostics.backend {
             SandboxBackendKind::Bwrap => AcpSandboxBackend::Bubblewrap,
             SandboxBackendKind::Landlock => AcpSandboxBackend::Landlock,
@@ -701,10 +719,10 @@ impl CorantoSandboxWrapper {
         Ok(Self {
             config,
             wt_root,
-            temp_dir,
+            temp_dir: Arc::new(temp_dir),
             canon_temp,
             backend,
-            prepared: Mutex::new(None),
+            probe,
         })
     }
 }
@@ -724,9 +742,11 @@ impl SandboxWrapper for CorantoSandboxWrapper {
         args: &[OsString],
         worktree: &Path,
     ) -> Result<SandboxedCommand, AcpError> {
+        let temp_dir = Arc::clone(&self.temp_dir);
         let prepared = SandboxSpec::new(self.config.clone(), &self.wt_root, worktree)
+            .with_probe(self.probe.clone())
             .read_only_worktree(true)
-            .temp_dir(self.temp_dir.path())
+            .temp_dir(temp_dir.path())
             .cwd(worktree)
             .prepare(program.to_os_string(), args.iter().cloned())
             .map_err(|err| AcpError::ExecutionGateBlocked {
@@ -756,11 +776,11 @@ impl SandboxWrapper for CorantoSandboxWrapper {
             extra_env_remove,
             env_clear: prepared.cli_spec.env_clear,
             extra_env_set,
+            guard: Some(Box::new(SandboxLifetimeGuard {
+                _prepared: prepared,
+                _temp_dir: temp_dir,
+            })),
         };
-        *self
-            .prepared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(prepared);
         Ok(command)
     }
 }
@@ -901,10 +921,13 @@ impl AcpEnsembleProvider {
                     self.driver.executable()
                 ))
             })?;
-        let sandbox_wrapper = Arc::new(CorantoSandboxWrapper::try_new(
-            self.sandbox_config.clone(),
-            wt_isolation.worktree_root().to_path_buf(),
-        )?);
+        let sandbox_wrapper = Arc::new(
+            CorantoSandboxWrapper::try_new_async(
+                self.sandbox_config.clone(),
+                wt_isolation.worktree_root().to_path_buf(),
+            )
+            .await?,
+        );
         let permission_hook = PermissionPolicyHook::new(
             "ensemble_read_only",
             Arc::new(ReadOnlyReviewPermissionHandler::with_audit(
@@ -932,6 +955,14 @@ impl AcpEnsembleProvider {
         .await
         .map_err(|err| EnsembleProviderError::Unavailable(err.to_string()))?;
 
+        // Bind the worktree lease to the ACP process lifecycle so cancellation
+        // or timeout keeps the lease alive until after the child process group
+        // is terminated and fully reaped.
+        client.attach_lifetime_guard(Box::new(wt_lease));
+        // Drop the wrapper's Arc<TempDir> ref so AcpProcessGuard is the sole
+        // owner of both the prepared sandbox (RO mask file) and its temp dir.
+        drop(sandbox_wrapper);
+
         let session_result = execute_review_session(
             &mut client,
             self.driver.kind(),
@@ -940,10 +971,6 @@ impl AcpEnsembleProvider {
         )
         .await;
         client.shutdown().await;
-        // Keep sandbox temp dir, RO mask file, and worktree lease alive until
-        // after client shutdown finishes.
-        drop(sandbox_wrapper);
-        drop(wt_lease);
         session_result
     }
 }
@@ -1611,15 +1638,15 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn sandbox_wrapper_preserves_env_clear_and_isolation_env_set() {
+    #[tokio::test]
+    async fn sandbox_wrapper_preserves_env_clear_and_isolation_env_set() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wt_root = dir.path().join("wt");
         let wt_dir = wt_root.join("repo").join("item-1");
         std::fs::create_dir_all(&wt_dir).expect("create wt");
 
         let config = SandboxConfig::default();
-        let wrapper = match CorantoSandboxWrapper::try_new(config, wt_root) {
+        let wrapper = match CorantoSandboxWrapper::try_new_async(config, wt_root).await {
             Ok(w) => w,
             Err(EnsembleProviderError::Unavailable(_)) => {
                 // Host environment has neither bwrap nor Landlock; nothing to wrap here.
@@ -1647,8 +1674,8 @@ mod tests {
             .any(|(k, v)| k == OsStr::new("GIT_CONFIG_NOSYSTEM") && v == OsStr::new("1")));
     }
 
-    #[test]
-    fn sandbox_wrapper_mounts_worktree_read_only_for_ensemble() {
+    #[tokio::test]
+    async fn sandbox_wrapper_mounts_worktree_read_only_for_ensemble() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wt_root = dir.path().join("wt");
         let wt_dir = wt_root.join("repo").join("item-ro");
@@ -1656,7 +1683,7 @@ mod tests {
         let canon_wt = std::fs::canonicalize(&wt_dir).expect("canon wt");
 
         let config = SandboxConfig::default();
-        let wrapper = match CorantoSandboxWrapper::try_new(config, wt_root) {
+        let wrapper = match CorantoSandboxWrapper::try_new_async(config, wt_root).await {
             Ok(w) => w,
             Err(EnsembleProviderError::Unavailable(_)) => {
                 // Host environment has neither bwrap nor Landlock; nothing to wrap here.
@@ -1879,5 +1906,62 @@ mod tests {
         );
 
         db.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandbox_wrapper_deduplicates_and_caches_bwrap_probes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt_root = dir.path().join("wt");
+        let wt_dir = wt_root.join("repo").join("item-probe-cache");
+        std::fs::create_dir_all(&wt_dir).expect("create wt");
+
+        let count_file = dir.path().join("probe_count.txt");
+        let fake_bwrap = dir.path().join("fake-bwrap");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo x >> \"{}\"\n  echo \"bubblewrap 0.9.0\"\n  exit 0\nfi\nexit 0\n",
+            count_file.display()
+        );
+        std::fs::write(&fake_bwrap, script).expect("write fake bwrap");
+        let mut perms = std::fs::metadata(&fake_bwrap)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bwrap, perms).expect("chmod fake bwrap");
+
+        let config = SandboxConfig {
+            preference: coranto_sandbox::BackendPreference::BwrapOnly,
+            bwrap_bin: fake_bwrap,
+            ..SandboxConfig::default()
+        };
+
+        let wrapper1 = CorantoSandboxWrapper::try_new_async(config.clone(), wt_root.clone())
+            .await
+            .expect("wrapper1 created");
+        let wrapped1 = wrapper1
+            .wrap(OsStr::new("/bin/echo"), &[OsString::from("ok")], &wt_dir)
+            .expect("wrap1 succeeded");
+        assert!(
+            wrapped1.guard.is_some(),
+            "wrapped command must carry RAII lifetime guard"
+        );
+        drop(wrapped1);
+        drop(wrapper1);
+
+        let wrapper2 = CorantoSandboxWrapper::try_new_async(config, wt_root)
+            .await
+            .expect("wrapper2 created");
+        let _wrapped2 = wrapper2
+            .wrap(OsStr::new("/bin/echo"), &[OsString::from("ok")], &wt_dir)
+            .expect("wrap2 succeeded");
+
+        let contents = std::fs::read_to_string(&count_file).expect("read count file");
+        assert_eq!(
+            contents.lines().count(),
+            1,
+            "bwrap probe must run exactly once across try_new_async, wrap, and repeated wrappers"
+        );
     }
 }

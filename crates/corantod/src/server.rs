@@ -34,6 +34,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::broadcast::EventBus;
+use crate::build_orchestrator::{build_registry, BuildOrchestrator, BuildTaskTracker};
 use crate::config::{DaemonConfig, EnsembleProviderRegistry};
 use crate::error::{DaemonError, HttpError};
 use crate::handlers::{
@@ -54,9 +55,8 @@ use crate::handlers_author::{
     AuthorAgentFactory,
 };
 use crate::handlers_build::{
-    build_registry, cancel_build_handler, create_recipe_handler, delete_recipe_handler,
-    get_build_run_handler, list_item_builds_handler, list_recipes_handler, start_build_handler,
-    update_recipe_handler, BuildTaskTracker,
+    cancel_build_handler, create_recipe_handler, delete_recipe_handler, get_build_run_handler,
+    list_item_builds_handler, list_recipes_handler, start_build_handler, update_recipe_handler,
 };
 use crate::handlers_diff::{
     get_diff_context_handler, get_item_diff_handler, get_range_diff_handler,
@@ -154,6 +154,25 @@ pub struct AppState {
     pub ensemble_providers: EnsembleProviderRegistry,
     pub active_ensemble_runs: ActiveEnsembleRuns,
     pub ensemble_tasks: EnsembleTaskTracker,
+}
+
+impl AppState {
+    /// Returns an HTTP-independent build orchestrator bound to the daemon's
+    /// shared registries, event bus, worktree manager, and SQLite pool.
+    pub fn build_orchestrator(&self) -> BuildOrchestrator {
+        BuildOrchestrator::new(
+            self.db.clone(),
+            self.worktrees.clone(),
+            self.cli_runner.clone(),
+            self.git_bin.clone(),
+            self.cli_timeout,
+            self.sandbox_config.clone(),
+            self.events.clone(),
+            self.builds.clone(),
+            self.build_tasks.clone(),
+            self.shutdown.child_token(),
+        )
+    }
 }
 
 /// Exclusive non-blocking advisory lock held for the lifetime of a running
@@ -396,7 +415,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     };
 
     let startup_now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
-    match coranto_db::build::reconcile_interrupted_verification_runs(db.pool(), startup_now).await {
+    match BuildOrchestrator::reconcile_interrupted_on_startup(&db, startup_now).await {
         Ok(n) if n > 0 => {
             tracing::warn!(
                 reconciled = n,
