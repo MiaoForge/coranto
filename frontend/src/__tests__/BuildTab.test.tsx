@@ -281,8 +281,7 @@ describe("Dual Build UI (Issue #17)", () => {
       replyDraftAttachments: {},
       authenticated: true,
       authPromptOpen: false,
-      toastMessage: null,
-      syncMessage: null,
+      toasts: [],
     });
     vi.stubGlobal("WebSocket", SilentWebSocket);
   });

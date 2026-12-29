@@ -76,7 +76,7 @@ describe("AgentBar", () => {
     useUiStore.setState({
       authenticated: true,
       agentLiveProgress: {},
-      toastMessage: null,
+      toasts: [],
     });
   });
 

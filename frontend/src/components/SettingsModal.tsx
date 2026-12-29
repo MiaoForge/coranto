@@ -42,6 +42,7 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const open = useUiStore((s) => s.settingsOpen);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const notifyError = useUiStore((s) => s.notifyError);
 
   const [repoSlug, setRepoSlug] = useState("");
   const [repoName, setRepoName] = useState("");
@@ -52,7 +53,6 @@ export function SettingsModal({
   const [subRepoId, setSubRepoId] = useState("");
   const [subKind, setSubKind] = useState<SubscriptionKind>("github_pr_query");
   const [subQuery, setSubQuery] = useState("");
-  const [formError, setFormError] = useState<string | null>(null);
 
   if (!open) {
     return null;
@@ -64,11 +64,10 @@ export function SettingsModal({
     action: () => Promise<void>,
     fallbackMessage: string,
   ): Promise<void> => {
-    setFormError(null);
     try {
       await action();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : fallbackMessage);
+      notifyError(err instanceof Error ? err.message : fallbackMessage);
     }
   };
 
@@ -77,7 +76,7 @@ export function SettingsModal({
     const slug = repoSlug.trim();
     const displayName = repoName.trim();
     if (!slug || !displayName) {
-      setFormError("请填写仓库 slug 与显示名称");
+      notifyError("请填写仓库 slug 与显示名称");
       return;
     }
     const parsedSlot =
@@ -100,7 +99,7 @@ export function SettingsModal({
   const handleAddSub = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!effectiveSubRepoId || !subQuery.trim()) {
-      setFormError("请选择仓库并填写订阅查询规则");
+      notifyError("请选择仓库并填写订阅查询规则");
       return;
     }
     await runAction(async () => {
@@ -154,15 +153,6 @@ export function SettingsModal({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
-          {formError && (
-            <div
-              role="alert"
-              className="px-3 py-2 rounded-[8px] bg-[#FFF3F2] border border-[#CF222E]/20 text-[12px] text-[#7C1D24]"
-            >
-              {formError}
-            </div>
-          )}
-
           <section>
             <h3 className="text-[12px] font-semibold text-[#6E6E73] uppercase tracking-[0.04em] mb-2.5">
               已接入仓库 ({repos.length})
