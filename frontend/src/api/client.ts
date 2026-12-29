@@ -1,5 +1,6 @@
+import type {StorageAction} from "../generated";
 import type {PrLabelDto, PrPageRequest, PrPageResponse} from "../generated";
-import {decodePrPage,decodePrLabels} from "./decoders";
+import {decodePrPage,decodePrLabels,decodeStorage,decodeStorageDetails,decodeCompilations} from "./decoders";
 import type {
   AgentProvidersResponse,
   AgentRunDto,
@@ -679,6 +680,18 @@ export class CorantoApiClient {
       decodeTriageMutationResponse,
       payload,
     );
+  }
+
+  storageDetails(id: string, signal?: AbortSignal) {
+    return this.requestJson("GET", "/storage/" + encodeURIComponent(id), decodeStorageDetails, undefined, {signal});
+  }
+
+  changeStorage(id: string, action: StorageAction) {
+    return this.requestJson("POST", "/storage/" + encodeURIComponent(id), decodeCompilations, action);
+  }
+
+  storage(signal?: AbortSignal) {
+    return this.requestJson("GET", "/storage", decodeStorage, undefined, {signal});
   }
 
   listRepos(): Promise<RepositoryDto[]> {

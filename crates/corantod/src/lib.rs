@@ -30,6 +30,7 @@ pub mod secret_file;
 pub mod security;
 pub mod server;
 pub mod session;
+mod storage;
 pub mod sync;
 pub mod ws;
 

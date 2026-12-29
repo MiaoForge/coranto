@@ -1,6 +1,6 @@
 //! A review is a fresh, independent analysis. Never mount PR discussion, prior
 //! findings, or the selected conversation's provider state in the initial turn.
-mod cmake;
+pub(crate) mod cmake;
 mod integration;
 mod plan;
 mod verification;

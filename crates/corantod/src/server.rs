@@ -154,6 +154,7 @@ pub struct AppState {
     pub events: EventBus,
     pub sync: SyncManager,
     pub worktrees: WorktreeManager,
+    pub(crate) storage: crate::storage::StorageCache,
     pub pty_manager: PtyManager,
     pub builds: ActiveBuildRegistry,
     pub build_tasks: BuildTaskTracker,
@@ -592,6 +593,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         events,
         sync: sync.clone(),
         worktrees: worktrees.clone(),
+        storage: Default::default(),
         pty_manager: pty_manager.clone(),
         builds,
         build_tasks: build_tasks.clone(),
@@ -605,11 +607,21 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         log_hub,
     };
 
+    let maintenance = tokio::spawn(crate::storage::manage::worker(state.clone()));
     let router = build_router(state);
     let server_shutdown = shutdown.clone();
     let shutdown_grace = config.shutdown_grace;
     let server_task = tokio::spawn(async move {
-        serve_with_tracked_connections(listener, router, server_shutdown, shutdown_grace).await
+        let result = serve_with_tracked_connections(
+            listener,
+            router,
+            server_shutdown.clone(),
+            shutdown_grace,
+        )
+        .await;
+        server_shutdown.cancel();
+        let _ = maintenance.await;
+        result
     });
 
     Ok(DaemonHandle {
@@ -716,6 +728,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/onboarding/mailing-lists",
             get(discover_onboarding_mailing_lists_handler),
+        )
+        .route("/storage", get(crate::storage::get_storage))
+        .route(
+            "/storage/:repo_id",
+            get(crate::storage::manage::details).post(crate::storage::manage::change),
         )
         .route("/repos", get(list_repos_handler).post(create_repo_handler))
         .route(

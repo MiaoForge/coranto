@@ -1,3 +1,4 @@
+import { StorageBar } from "./StorageBar";
 import {LabelPicker,PrBrowser} from "./PrBrowser";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -1076,6 +1077,7 @@ export function QueueDrawer({
           <button disabled={page === pageCount} className="disabled:opacity-40" onClick={() => onPageChange(page+1)}>下一页</button>
         </nav>
       )}
+      {repos.length > 0 && <StorageBar key={selectedRepoId ?? "all"} repos={repos} scope={repoScope} />}
     </aside>
   );
 }

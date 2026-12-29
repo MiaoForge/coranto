@@ -1,5 +1,7 @@
 import type {
   AgentBuildNoteDto,
+  ProjectStorageDto, CompilationStatsDto,
+  StorageDetailsDto,
   AgentContextAttachment,
   AgentProviderChoice,
   AgentProvidersResponse,
@@ -296,6 +298,29 @@ function decodeTriageState(value: unknown, label: string): TriageState {
     return value;
   }
   throw new Error(`Invalid TriageState at ${label}`);
+}
+
+export function decodeStorage(value: unknown): ProjectStorageDto[] {
+  if (!Array.isArray(value)) throw new Error("Expected project storage list");
+  return value.map((row: unknown) => {
+    const obj = asRecord(row, "ProjectStorage");
+    const count = (key: string) => {
+      const n = reqNumber(obj, key, "ProjectStorage");
+      if (!Number.isSafeInteger(n) || n < 0) throw new Error("Invalid storage count");
+      return n;
+    };
+    return {
+      repo_id: reqString(obj, "repo_id", "ProjectStorage"),
+      git_bytes: count("git_bytes"),
+      cache_bytes: count("cache_bytes"),
+      artifact_bytes: count("artifact_bytes"),
+      worktree_bytes: count("worktree_bytes"),
+      metadata_bytes: count("metadata_bytes"),
+      worktree_count: count("worktree_count"),
+      measured_at: count("measured_at"),
+      partial: reqBoolean(obj, "partial", "ProjectStorage"),
+    };
+  });
 }
 
 export function decodePrPage(value: unknown) {
@@ -3503,4 +3528,43 @@ export function decodeSubmitGithubPrReviewResponse(
     approval_audit_id: reqNumber(obj, "approval_audit_id", label),
     result_audit_id: reqNumber(obj, "result_audit_id", label),
   };
+}
+
+export function decodeStorageDetails(value: unknown): StorageDetailsDto {
+  const label = "StorageDetails";
+  const data = asRecord(value, label);
+  if (!Array.isArray(data.trees) || !Array.isArray(data.caches)) throw new Error("Invalid storage details");
+  return {
+    artifact_limit_mb:reqNumber(data,"artifact_limit_mb",label), compilations:decodeCompilations(data.compilations),
+    limit_mb: reqNumber(data, "limit_mb", label),
+    managed: reqBoolean(data, "managed", label),
+    busy: reqBoolean(data, "busy", label),
+    trees: data.trees.map((tree: unknown) => {
+      const t = asRecord(tree, label);
+      return {
+        id: reqString(t, "id", label), title: reqString(t, "title", label),
+        artifact_bytes:reqNumber(t,"artifact_bytes",label), artifact_snapshot:reqString(t,"artifact_snapshot",label),
+        approved:reqBoolean(t,"approved",label), active:reqBoolean(t,"active",label),
+        revision: reqString(t, "revision", label), pinned: reqBoolean(t, "pinned", label),
+        protection: reqString(t, "protection", label), bytes: reqNumber(t, "bytes", label),
+        last_used_at: reqNumber(t, "last_used_at", label),
+      };
+    }),
+    caches: data.caches.map((entry: unknown) => {
+      const e = asRecord(entry, label);
+      return {
+        key: reqString(e, "key", label), bytes: reqNumber(e, "bytes", label),
+        modified_at: reqNumber(e, "modified_at", label),
+      };
+    }),
+  };
+}
+
+export function decodeCompilations(value:unknown):CompilationStatsDto[] {
+  if (!Array.isArray(value)) throw new Error("Invalid compilation statistics");
+  return value.map((entry:unknown) => {
+    const label="CompilationStats", o=asRecord(entry,label);
+    return {label:reqString(o,"label",label),hits:reqNumber(o,"hits",label),misses:reqNumber(o,"misses",label),
+      reads:reqNumber(o,"reads",label),measured_at:reqNumber(o,"measured_at",label)};
+  });
 }

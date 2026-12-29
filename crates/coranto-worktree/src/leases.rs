@@ -164,6 +164,7 @@ impl ActiveWorktreeLeases {
         guard.removing_ids.insert(worktree_id.to_owned());
         guard.removing_paths.insert(norm_path.clone());
         Ok(RemovalGuard {
+            reuse_only: false,
             state: Arc::clone(&self.state),
             worktree_id: worktree_id.to_owned(),
             path: norm_path,
@@ -205,6 +206,7 @@ impl Drop for WorktreeLease {
 /// being removed or recreated.
 #[derive(Debug)]
 pub struct RemovalGuard {
+    pub(crate) reuse_only: bool,
     state: Arc<Mutex<LeaseState>>,
     worktree_id: String,
     path: PathBuf,
@@ -214,6 +216,11 @@ pub struct RemovalGuard {
 pub type ExclusiveWorktreeGuard = RemovalGuard;
 
 impl RemovalGuard {
+    /// A pinned checkout may be reused, but never replaced on a revision change.
+    pub fn restrict_to_reuse(&mut self) {
+        self.reuse_only = true;
+    }
+
     /// Returns `true` when this guard covers the given `(worktree_id, path)`.
     pub fn matches(&self, worktree_id: &str, path: &Path) -> bool {
         self.worktree_id == worktree_id && self.path == normalize_lease_path(path)

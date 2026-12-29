@@ -1,4 +1,7 @@
-use crate::inbox::{PrLabelDto, PrPageRequest, PrPageResponse};
+use crate::inbox::{
+    CompilationStatsDto, PrLabelDto, PrPageRequest, PrPageResponse, ProjectStorageDto,
+    StorageAction, StorageDetailsDto, StorageEntryDto, StorageTreeDto,
+};
 use std::fs;
 use std::path::PathBuf;
 
@@ -291,6 +294,12 @@ fn export_ts_bindings() {
         ("PrPageRequest", PrPageRequest::export_all),
         ("PrPageResponse", PrPageResponse::export_all),
         ("PrLabelDto", PrLabelDto::export_all),
+        ("ProjectStorageDto", ProjectStorageDto::export_all),
+        ("CompilationStatsDto", CompilationStatsDto::export_all),
+        ("StorageAction", StorageAction::export_all),
+        ("StorageDetailsDto", StorageDetailsDto::export_all),
+        ("StorageEntryDto", StorageEntryDto::export_all),
+        ("StorageTreeDto", StorageTreeDto::export_all),
         ("InboxListResponse", InboxListResponse::export_all),
         ("InboxTriageFilter", InboxTriageFilter::export_all),
         ("InboxView", InboxView::export_all),

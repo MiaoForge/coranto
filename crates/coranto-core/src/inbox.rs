@@ -784,3 +784,98 @@ pub struct PrLabelDto {
     pub name: String,
     pub color: String,
 }
+
+/// Estimated logical bytes attributable to a connected project, excluding external clones.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, Default)]
+pub struct ProjectStorageDto {
+    pub repo_id: String,
+    #[ts(type = "number")]
+    pub git_bytes: u64,
+    #[ts(type = "number")]
+    pub cache_bytes: u64,
+    #[ts(type = "number")]
+    pub worktree_bytes: u64,
+    #[ts(type = "number")]
+    pub artifact_bytes: u64,
+    #[ts(type = "number")]
+    pub metadata_bytes: u64,
+    pub worktree_count: u32,
+    pub partial: bool,
+    #[ts(type = "number")]
+    pub measured_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct StorageDetailsDto {
+    pub artifact_limit_mb: u32,
+    pub compilations: Vec<CompilationStatsDto>,
+    pub limit_mb: u32,
+    pub managed: bool,
+    pub busy: bool,
+    pub trees: Vec<StorageTreeDto>,
+    pub caches: Vec<StorageEntryDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct StorageTreeDto {
+    #[ts(type = "number")]
+    pub artifact_bytes: u64,
+    pub artifact_snapshot: String,
+    pub approved: bool,
+    pub active: bool,
+    pub id: String,
+    pub title: String,
+    pub revision: String,
+    pub pinned: bool,
+    pub protection: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    #[ts(type = "number")]
+    pub last_used_at: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct StorageEntryDto {
+    pub key: String,
+    #[ts(type = "number")]
+    pub bytes: u64,
+    #[ts(type = "number")]
+    pub modified_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum StorageAction {
+    Limit {
+        limit_mb: u32,
+    },
+    Pin {
+        id: String,
+        pinned: bool,
+    },
+    Evict {
+        key: String,
+    },
+    Artifacts {
+        limit_mb: u32,
+        snapshots: Vec<String>,
+    },
+    CleanOutput {
+        id: String,
+        snapshot: String,
+    },
+    Probe {
+        id: String,
+        key: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct CompilationStatsDto {
+    pub label: String,
+    pub hits: u32,
+    pub misses: u32,
+    pub reads: u32,
+    #[ts(type = "number")]
+    pub measured_at: i64,
+}
