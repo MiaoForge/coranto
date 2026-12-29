@@ -736,3 +736,11 @@ async fn gate4_preserves_utf8_boundaries_in_inline_assignments() {
     assert_eq!(rows[0].payload_sha256, sha256_hex(&rows[0].payload_json));
     reopened.close().await;
 }
+
+#[test]
+fn compiler_token_prose_preserves_chinese_but_masks_credentials() {
+    assert_eq!(
+        coranto_guardrail::redact_string_secrets("两种 token 序列，未编译 HEAD。 Token abc123"),
+        "两种 token 序列，未编译 HEAD。 Token [REDACTED]"
+    );
+}

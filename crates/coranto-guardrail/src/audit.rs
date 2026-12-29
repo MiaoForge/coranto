@@ -602,6 +602,19 @@ fn redact_auth_scheme(input: &str, scheme: &str) -> String {
 
         if prev_ok && ws_len > 0 {
             let value_start = &after[ws_len..];
+            // A Chinese compiler discussion can use "token" as a noun. HTTP
+            // token credentials use ASCII. Still scan the rest for real secrets.
+            if scheme == "token"
+                && value_start.starts_with(|c: char| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                && remaining[..pos]
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+                && !remaining[..pos].trim_end().ends_with(':')
+            {
+                result.push_str(&remaining[..after_pos]);
+                remaining = after;
+                continue;
+            }
             let token_len = find_unquoted_secret_end(value_start, false);
             if token_len > 0 {
                 result.push_str(&remaining[..after_pos + ws_len]);
