@@ -2,7 +2,7 @@ import { SubmittedComment } from "./SubmittedComment";
 import { useAgentConversation } from "../store/useAgentConversation";
 import { ExternalLink } from "lucide-react";
 import { AdoptSuggestionButton } from "./AdoptSuggestionButton";
-import { activityLabel, conversation } from "../utils/agentConversation";
+import { agentPhase, conversation } from "../utils/agentConversation";
 import { AgentHistory } from "./AgentHistory";
 import { SuggestionText } from "./SuggestionText";
 import { ReviewText } from "./ReviewText";
@@ -26,6 +26,7 @@ import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import type {
   AgentBuildNoteDto,
+  VerificationRunDto,
   AgentContextAttachment,
   AgentProviderChoice,
   AgentReviewCommentDto,
@@ -50,6 +51,7 @@ export interface AgentBarHandle {
 
 interface AgentBarProps {
   ref?: Ref<AgentBarHandle>;
+  buildRuns?: readonly VerificationRunDto[];
   minimized?: boolean;
   modeSwitch?: ReactNode;
   itemId: string;
@@ -181,7 +183,7 @@ function isRunActive(run: AgentRunDto): boolean {
   return run.status === "pending" || run.status === "running";
 }
 
-export function AgentBar({ ref, itemId, revision, protocol, minimized = false, modeSwitch }: AgentBarProps) {
+export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, minimized = false, modeSwitch }: AgentBarProps) {
   const queryClient = useQueryClient();
   const authenticated = useUiStore((s) => s.authenticated);
   const notifyInfo = useUiStore((s) => s.notifyInfo);
@@ -249,6 +251,21 @@ export function AgentBar({ ref, itemId, revision, protocol, minimized = false, m
     itemId, revision, suggestionsQuery.data?.active_runs,
   );
   const activeRun = runs.find(isRunActive);
+  // On reload the daemon can already be waiting for a long build. Restore
+  // the task from the run snapshot without replacing a newer Ninja counter.
+  useLayoutEffect(() => {
+    if (!suggestionsQuery.isFetchedAfterMount) return;
+    const live = useUiStore.getState().agentLiveProgress[itemId];
+    if (live && runs.some(run => run.run_id === live.runId && !isRunActive(run))) {
+      clearAgentLiveProgress(itemId, live.runId);
+    }
+    if (!activeRun || useUiStore.getState().agentLiveProgress[itemId]) return;
+    const stage = activeRun.stage === "initializing" && activeRun.session_mode
+      ? (activeRun.response ? "streaming" : "thinking") : activeRun.stage;
+    setAgentLiveProgress(itemId, {
+      runId: activeRun.run_id, revision, stage, message: activeRun.progress_message,
+    });
+  }, [activeRun, runs, itemId, revision, suggestionsQuery.isFetchedAfterMount, clearAgentLiveProgress, setAgentLiveProgress]);
   const [panel, setPanel] = useState<"chat" | "history" | "help">("chat");
   const sheet = useRef<HTMLElement>(null);
   const shell = useRef<HTMLDivElement>(null);
@@ -316,7 +333,8 @@ export function AgentBar({ ref, itemId, revision, protocol, minimized = false, m
       setPrompt(value => value.trim() === run.prompt ? "" : value);
       setCtxMenuOpen(false);
       setSheetOpen(true);
-      setAgentLiveProgress(itemId, {
+      // The first WebSocket stage can arrive before the HTTP response.
+      if (useUiStore.getState().agentLiveProgress[itemId]?.runId !== run.run_id) setAgentLiveProgress(itemId, {
         runId: run.run_id,
         revision: run.revision,
         stage: run.stage,
@@ -797,7 +815,10 @@ export function AgentBar({ ref, itemId, revision, protocol, minimized = false, m
             </div>}
             {panel === "chat" && !leaf && !activeRun && !errorMessage && runs.length > 0 && <p className="p-3 text-ui-sm text-[#62626B]">新会话 · 输入 /help 查看指令</p>}
             {panel === "chat" && leaf && (
-              <AgentHistory comments={comments} runs={turns} follow={switchSession} disabled={Boolean(prompt || activeRun || startRunMutation.isPending)}
+              <AgentHistory builds={buildRuns} openLog={(id) => {
+                  collapse();
+                  useUiStore.getState().jumpToBuildStep(id, 0);
+                }} comments={comments} runs={turns} follow={switchSession} disabled={Boolean(prompt || activeRun || startRunMutation.isPending)}
                 restore={(run) => {
                   selectRun(run.parent_run_id ?? null);
                   setPrompt(run.prompt);
@@ -995,14 +1016,7 @@ export function AgentBar({ ref, itemId, revision, protocol, minimized = false, m
           <div className="flex items-center gap-2.5 min-w-0">
             <Loader2 className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0" />
             <span className="text-[#1D1D1F] font-medium truncate">
-              {runningBanner.stage === "initializing" ? "正在启动隔离会话…" :
-                runningBanner.stage === "thinking" ? "正在分析…" :
-                runningBanner.stage === "streaming" ? "正在接收回复…" :
-                runningBanner.stage === "tool_call" ? activityLabel(runningBanner.message) :
-                runningBanner.stage === "permission" ? "正在检查权限…" :
-                runningBanner.message === "Tool finished" ? "工具执行完成，继续分析…" :
-                runningBanner.message === "Tool failed" ? "工具执行失败，等待 Agent 处理…" :
-                runningBanner.message || `${runningBanner.stage}…`}
+              {agentPhase(runningBanner)}
             </span>
           </div>
           <div className="flex items-center gap-2.5 shrink-0">

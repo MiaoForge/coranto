@@ -216,7 +216,7 @@ function invalidationLabel(reason?: string): string {
     case "worktree_modified_after_run":
       return "工作树在运行完成后发生修改，需重新验证";
     case "untrusted_verification_source":
-      return "来源不是守护进程实测执行（不可用于 Tested-by:）";
+      return "Agent 自拟命令的退出状态仅供参考，不能用作 Tested-by 依据";
     case "worktree_unavailable":
       return "隔离工作树目录不可用或已清理";
     case "run_in_progress":
@@ -512,6 +512,8 @@ export function BuildTab({
 
   const outdated = Boolean(currentRevision && activeRun && currentRevision !== activeRun.revision);
   const isRunning = activeRun?.status === "running";
+  const agentCommand = activeRun?.source === "agent_mcp_note" && activeRun.steps.length === 1;
+  const exitCode = agentCommand ? activeRun?.steps[0]?.exit_code : undefined;
   const worktreeReady = worktree?.status === "ready";
 
   return (
@@ -960,11 +962,12 @@ export function BuildTab({
                 <span className="text-[11.5px] px-2 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
                   {activeRun.source === "daemon_recipe_runner"
                     ? "守护进程执行"
-                    : "Agent 备注（非可信）"}
+                    : "Agent 规划 · Coranto 本地执行"}
                 </span>
               </div>
               <p className="text-[12.5px] text-[#6E6E73]">
-                {activeRun.summary_text}
+                {agentCommand && isRunning ? "正在执行本地命令…" :
+                  exitCode != null ? `命令结束 · 退出码 ${exitCode}` : activeRun.summary_text}
               </p>
             </div>
 
@@ -1066,7 +1069,7 @@ export function BuildTab({
                 </span>
               ) : (
                 <span>
-                  <strong>Tested-by: 不可用 / 已失效</strong> —{" "}
+                  <strong>{activeRun.source === "agent_mcp_note" ? "Agent 本地执行" : "Tested-by: 不可用 / 已失效"}</strong> —{" "}
                   {outdated ? "此记录属于其他版本，请在当前版本重新验证" : invalidationLabel(activeRun.invalidation_reason)}
                 </span>
               )}
@@ -1139,14 +1142,14 @@ export function BuildTab({
                         {step.name}
                       </span>
                       <span className={`text-[11.5px] font-medium ${badge.text}`}>
-                        {badge.label}
+                        {agentCommand && step.exit_code != null ? "已结束" : badge.label}
                       </span>
                     </div>
                     <div className="flex items-center gap-3 text-[11.5px] font-mono-code text-[#86868B] shrink-0">
                       {step.exit_code !== undefined && (
                         <span>exit {step.exit_code}</span>
                       )}
-                      <span>{formatDuration(step.duration_ms)}</span>
+                      {step.status !== "running" && step.status !== "pending" && <span>{formatDuration(step.duration_ms)}</span>}
                     </div>
                   </button>
 

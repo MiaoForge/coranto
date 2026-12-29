@@ -520,9 +520,9 @@ export function MainCanvas({
               <p className="mt-2 text-[12.5px] text-[#6E6E73]">
                 {!emptyState ? "使用 j / k 切换条目，或打开命令面板。"
                   : emptyState === "setup" ? "添加 GitHub 仓库或邮件列表，开始接收评审。"
-                  : isSyncing ? "同步完成后，匹配的条目会出现在左侧队列。"
+                  : isSyncing ? "匹配的条目会陆续出现在左侧队列。"
                   : emptyState === "failed" ? "请检查账号权限和网络连接，然后重试。"
-                  : emptyState === "github" ? "默认同步你提交或受邀评审的开放 PR。也可以在订阅规则中指定其他 PR。"
+                  : emptyState === "github" ? "普通 PR 按需加载，个人队列单独同步。请检查仓库范围、个人视图和筛选条件。"
                   : "请检查当前筛选条件和仓库订阅规则。"}
               </p>
               {emptyState && (
@@ -742,6 +742,7 @@ export function MainCanvas({
         {selectedItem && (
           <AgentBar
             ref={agentEditor}
+            buildRuns={buildRuns}
             minimized={showComment}
             modeSwitch={modeSwitch}
             key={`${selectedItem.id}:${activeRevision ?? selectedItem.latest_revision}`}

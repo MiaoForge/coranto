@@ -1,3 +1,4 @@
+import {LabelPicker,PrBrowser} from "./PrBrowser";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -45,12 +46,15 @@ interface QueueDrawerProps {
   repos: ReadonlyArray<RepositoryDto>;
   items: ReadonlyArray<InboxItemSummaryDto>;
   total: number;
-  hasMore: boolean;
   isLoading: boolean;
-  isLoadingMore: boolean;
   isSyncing: boolean;
+  progress?: string;
+  page?: number;
+  pageCount?: number;
+  onPageChange?: (page: number) => void;
+  pageSize?: number;
+  onPageSizeChange?: (size: number) => void;
   errorMessage: string | null;
-  onLoadMore: () => void;
   onTriage: (itemId: string, action: TriageAction, snoozeUntil?: number) => void;
   onRefresh: () => void;
 }
@@ -66,8 +70,10 @@ const TRIAGE_TABS: ReadonlyArray<{ id: QueueTriageFilter; label: string }> = [
 
 const SORT_OPTIONS: ReadonlyArray<{ id: QueueSortField; label: string }> = [
   { id: "updated", label: "最近更新" },
-  { id: "created", label: "创建时间" },
-  { id: "diff_size", label: "改动规模" },
+  { id: "created", label: "最新创建" },
+  { id: "oldest", label: "最早创建" },
+  { id: "diff_size", label: "改动最多" },
+  { id: "smallest", label: "改动最少" },
   { id: "title", label: "标题" },
 ];
 
@@ -82,6 +88,7 @@ function isActivelySnoozed(
 }
 
 function syncDotClass(status: SyncStatus, failingChecks: number): string {
+  if (status === "cancelled") return "bg-[#8E8E93]";
   if (status === "failed" || failingChecks > 0) {
     return "bg-[#FF3B30]";
   }
@@ -184,18 +191,23 @@ export function QueueDrawer({
   repos,
   items,
   total,
-  hasMore,
   isLoading,
-  isLoadingMore,
   isSyncing,
+  progress,
+  page = 1,
+  pageCount = 1,
+  onPageChange,
+  pageSize,
+  onPageSizeChange,
   errorMessage,
-  onLoadMore,
   onTriage,
   onRefresh,
 }: QueueDrawerProps) {
   const selectedView = useUiStore((s) => s.selectedView);
   const triageFilter = useUiStore((s) => s.triageFilter);
   const selectedRepoId = useUiStore((s) => s.selectedRepoId);
+  const repoScope = selectedRepoId ? repos.find(r=>r.id===selectedRepoId) : repos.length===1 ? repos[0] : undefined;
+  const githubId = repoScope?.protocol==="github_pr"?repoScope.id:undefined;
   const selectedItemId = useUiStore((s) => s.selectedItemId);
   const drawerCollapsed = useUiStore((s) => s.drawerCollapsed);
   const searchQuery = useUiStore((s) => s.searchQuery);
@@ -224,7 +236,7 @@ export function QueueDrawer({
   useEffect(() => {
     setViewsOpen(false);
     setFiltersOpen(false);
-  }, [activeTab, selectedItemId]);
+  }, [activeTab]);
 
   const toolbarRef = useRef<HTMLDivElement>(null);
   const overlayOpen = useUiStore((s) =>
@@ -291,6 +303,7 @@ export function QueueDrawer({
         ? "稍后处理"
         : triageFilter === "muted"
           ? "已静音线程"
+          : selectedView === "involved" ? "与我相关"
           : activeTile
             ? activeTile.display_name
             : activeRepo
@@ -301,7 +314,17 @@ export function QueueDrawer({
                   ? "我提交的"
                   : "全部信箱";
 
-  const sections = buildQueueSections(items, triageFilter);
+  const personal = selectedView === "involved";
+  const sections = personal ? [] : buildQueueSections(items, triageFilter);
+  function relationship(item: InboxItemSummaryDto) {
+    if (!personal) return null;
+    const authored = item.role === "authored";
+    const requested = item.role === "to_review" || item.review_requested_for_me;
+    const tone = authored ? "bg-violet-50 text-violet-800" : requested ? "bg-blue-50 text-blue-800" : "bg-slate-100 text-slate-700";
+    return <span className={"shrink-0 rounded px-1.5 py-px text-ui-meta font-medium " + tone}>
+      {authored ? "我提交的" : requested ? "待我评审" : "我参与的"}
+    </span>;
+  }
 
   const handleSaveView = () => {
     const created = saveCustomView(newViewName);
@@ -450,6 +473,7 @@ export function QueueDrawer({
           reviewBadge !== null ||
           hasDiffStats) && (
           <div className="mt-1 flex flex-wrap items-center gap-1">
+            {relationship(item)}
             {isDraft && (
               <span className="px-1.5 py-[1px] rounded bg-black/[0.06] text-[#424245] text-ui-meta font-medium">
                 Draft
@@ -534,6 +558,7 @@ export function QueueDrawer({
         </div>
         <div className="mt-1.5 flex items-center justify-between gap-1.5 text-ui-meta text-[#606067]">
           <span className="truncate flex items-center gap-1 min-w-0">
+            {relationship(item)}
             <Mail className="w-3 h-3 shrink-0 text-[#606067]" />
             <span className="truncate">
               {selectedRepoId ? "" : `${item.repo_display_name} · `}
@@ -585,8 +610,9 @@ export function QueueDrawer({
           <span className="text-[13px] font-semibold tracking-[-0.015em] text-[#1D1D1F] truncate">
             {heading}
           </span>
-          <span className="text-ui-meta text-[#606067] tabular-nums shrink-0">
-            {total}
+          <span className="text-ui-meta text-[#606067] tabular-nums shrink-0"
+            title={githubId && selectedView === "all" ? "已缓存的匹配条目，包含个人队列和之前加载的页面" : "匹配条目"}>
+            {githubId && selectedView === "all" ? "本地 " : ""}{total}
           </span>
         </div>
 
@@ -629,6 +655,11 @@ export function QueueDrawer({
         </div>
       </div>
 
+      {progress && (
+        <div role="status" className="mx-1 mb-2 px-2 py-1.5 shrink-0 rounded-lg bg-[#0071E3]/[0.07] text-[#0058B3] text-ui-meta tabular-nums">
+          {progress}
+        </div>
+      )}
       {tiles.length > 0 && (
         <div
           aria-label="固定仓库"
@@ -679,6 +710,7 @@ export function QueueDrawer({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="检索补丁 / PR / label: / is:draft…"
+            title="单个 GitHub 仓库中，关键词、#编号、author:、label:、is:draft、checks:passing 可远端查询；path:、is:conflict 在本地筛选"
             aria-label="检索收件箱"
             className="w-full h-[30px] pl-8 pr-7 rounded-[8px] bg-white/65 hover:bg-white/85 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-ui-sm text-[#1D1D1F] placeholder:text-[#606067] outline-none focus:bg-white focus:border-[#0071E3]/45 focus:ring-2 focus:ring-[#0071E3]/12 transition-all"
           />
@@ -832,7 +864,7 @@ export function QueueDrawer({
             <div
               role="dialog"
               aria-label="筛选条件"
-              className="absolute left-0 top-[30px] z-30 w-[268px] rounded-[10px] bg-white border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.14)] p-2.5 space-y-2 text-[11px]"
+              className="absolute left-0 top-[30px] z-30 w-[268px] max-h-[55vh] overflow-y-auto rounded-[10px] bg-white border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.14)] p-2.5 space-y-2 text-[11px]"
             >
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-[#1D1D1F]">筛选 PR 条件</span>
@@ -931,17 +963,17 @@ export function QueueDrawer({
                 </div>
               </label>
 
-              <label className="flex items-center justify-between gap-2 text-[#424245]">
-                <span>标签</span>
-                <input
-                  type="text"
-                  aria-label="标签筛选"
-                  value={queueFilters.label}
-                  onChange={(e) => setQueueFilters({ label: e.target.value })}
-                  placeholder="例如 bug"
-                  className="w-[128px] h-[26px] px-2.5 rounded-[7px] border border-black/[0.08] bg-[#F5F5F7]/70 text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]/45 transition-colors"
-                />
-              </label>
+              <LabelPicker repoId={githubId} />
+              <p className="text-[#606067] leading-5">在搜索框输入 #编号、author:作者、path:路径 或 is:open，可组合使用。</p>
+              {onPageSizeChange && (
+                <label className="flex items-center justify-between border-t border-black/[0.06] pt-2">
+                  每页条数
+                  <select aria-label="每页条数" className="rounded-md px-2 py-1 bg-[#F5F5F7]" value={pageSize}
+                    onChange={(event) => onPageSizeChange(Number(event.target.value))}>
+                    {[5, 25, 50, 100].map(size => <option key={size} value={size}>{size} 条</option>)}
+                  </select>
+                </label>
+              )}
             </div>
           )}
         </div>
@@ -975,9 +1007,15 @@ export function QueueDrawer({
         </div>
       </div>
 
+      {selectedView === "all" && triageFilter === "active" && (githubId
+        ? <PrBrowser repoId={githubId} busy={isSyncing} />
+        : repos.length > 1 && repos.some(r => r.protocol === "github_pr") && (
+          <p className="mx-2 mb-2 text-ui-meta text-[#545963]">当前为本地队列，选择单个仓库可查询远端</p>
+        ))}
       <div className="mx-2 mb-2 h-[1px] bg-black/[0.06] shrink-0" />
 
       <div
+        key={page}
         role="listbox"
         aria-label="补丁与 PR 队列"
         className="flex-1 overflow-y-auto px-1 pb-2 space-y-3.5"
@@ -994,7 +1032,7 @@ export function QueueDrawer({
           </div>
         )}
 
-        {!isLoading && !errorMessage && items.length === 0 && (
+        {!isLoading && !errorMessage && !progress && items.length === 0 && (
           <div className="px-3 py-8 text-center text-[12px] text-[#606067]">
             {triageFilter === "archived"
               ? "暂无已归档条目"
@@ -1008,6 +1046,7 @@ export function QueueDrawer({
           </div>
         )}
 
+        {!isLoading && !errorMessage && personal && <div className="space-y-1">{items.map(renderRow)}</div>}
         {!isLoading &&
           !errorMessage &&
           sections.map((section) => (
@@ -1020,19 +1059,23 @@ export function QueueDrawer({
             </div>
           ))}
 
-        {!isLoading && hasMore && (
-          <div className="pt-1 px-1">
-            <button
-              type="button"
-              disabled={isLoadingMore}
-              className="w-full py-1.5 rounded-[8px] bg-white/60 hover:bg-white border border-black/[0.06] text-[11.5px] font-medium text-[#1D1D1F] transition-colors cursor-pointer disabled:opacity-60"
-              onClick={onLoadMore}
-            >
-              {isLoadingMore ? "正在加载…" : "加载更多"}
-            </button>
-          </div>
-        )}
       </div>
+      {pageCount > 1 && onPageChange && (
+        <nav aria-label="队列分页" className="shrink-0 flex items-center justify-between px-2 py-2 border-t border-black/10 text-ui-meta tabular-nums">
+          <button disabled={page === 1} className="disabled:opacity-40" onClick={() => onPageChange(page-1)}>上一页</button>
+          <form className="flex items-center gap-1" onSubmit={event => {
+            event.preventDefault();
+            const target = Number(new FormData(event.currentTarget).get("page"));
+            if (Number.isInteger(target) && target >= 1 && target <= pageCount) onPageChange(target);
+          }}>
+            <input key={page} name="page" aria-label="跳转页码" type="number" min={1} max={pageCount} defaultValue={page}
+              className="w-14 rounded-md border border-black/10 bg-white/70 py-1 text-center" />
+            <span>/ {pageCount}</span>
+            <button className="px-1 text-[#0058B3]">跳转</button>
+          </form>
+          <button disabled={page === pageCount} className="disabled:opacity-40" onClick={() => onPageChange(page+1)}>下一页</button>
+        </nav>
+      )}
     </aside>
   );
 }

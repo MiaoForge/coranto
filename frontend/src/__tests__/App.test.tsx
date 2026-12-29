@@ -1,6 +1,6 @@
 import { useRepoSync } from "../store/repoSync";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -177,11 +177,13 @@ function installFetchMock(options?: {
   sessionStatus?: number;
   createSessionStatus?: number;
   hasMoreFirstPage?: boolean;
+  lazyPr?: boolean;
   syncFailed?: boolean;
   emptyInbox?: boolean;
 }) {
   let authed = !(options?.startUnauthenticated ?? false);
   let activeCsrf = "hydrated-csrf";
+  let opened = false;
   const inboxCalls: string[] = [];
   const triageCalls: Array<{ url: string; csrf: string | null; body: unknown }> = [];
   const syncCalls: string[] = [];
@@ -279,22 +281,20 @@ function installFetchMock(options?: {
         });
       }
 
-      if (options?.hasMoreFirstPage) {
-        if (offset === 0) {
-          return jsonResponse({
-            items: [SAMPLE_ITEMS[1]!],
-            total: 2,
-            limit: 50,
-            offset: 0,
-            has_more: true,
-          });
-        }
+      if (options?.lazyPr) {
         return jsonResponse({
-          items: [SAMPLE_ITEMS[2]!],
-          total: 2,
+          items: [{ ...SAMPLE_ITEMS[2], detail_pending: !opened }],
+          total: 1, limit: 50, offset, has_more: false,
+        });
+      }
+      if (options?.hasMoreFirstPage) {
+        const passing = parsed.searchParams.get("filters")?.includes('"checks":["passing"]');
+        return jsonResponse({
+          items: [SAMPLE_ITEMS[passing || offset === 50 ? 2 : 1]!],
+          total: passing ? 1 : 51,
           limit: 50,
-          offset: 1,
-          has_more: false,
+          offset,
+          has_more: !passing && offset === 0,
         });
       }
 
@@ -369,7 +369,8 @@ function installFetchMock(options?: {
     }
 
     if (url.startsWith("/api/v1/items/")) {
-      const itemId = url.split("/").pop() ?? "item-1";
+      if (url.endsWith("/open") && method === "POST") opened = true;
+      const itemId = url.replace(/\/open$/, "").split("/").pop() ?? "item-1";
       const item = SAMPLE_ITEMS.find((i) => i.id === itemId) ?? SAMPLE_ITEMS[1]!;
       const navigation_targets =
         item.id === "item-1"
@@ -456,7 +457,7 @@ function renderApp() {
 
 describe("Coranto frontend shell (M1.5a)", () => {
   beforeEach(() => {
-    useRepoSync.setState({recent: {}, pending: {}});
+    useRepoSync.setState({recent: {}, pending: {}, progress: {}});
     vi.stubGlobal("WebSocket", MockWebSocket);
     apiClient.setCsrfToken(null);
     useUiStore.setState({
@@ -727,6 +728,111 @@ describe("Coranto frontend shell (M1.5a)", () => {
     editable.remove();
   });
 
+  it("opens a listed PR only on selection and waits for the snapshot before requesting Diff", async () => {
+    const user = userEvent.setup();
+    const { mock } = installFetchMock({lazyPr: true});
+    renderApp();
+    const title = await screen.findByText(SAMPLE_ITEMS[2]!.title);
+    const calls = () => mock.mock.calls.map(([url]) => String(url));
+    expect(calls().some(url => url.includes("/items/item-2"))).toBe(false);
+    await user.click(title);
+    await screen.findByRole("heading", {name:SAMPLE_ITEMS[2]!.title});
+    await waitFor(() => expect(calls().some(url => url.includes("/items/item-2/diff"))).toBe(true));
+    const open = calls().indexOf("/api/v1/items/item-2/open");
+    expect(open).toBeGreaterThan(-1);
+    expect(calls().findIndex(url => url.includes("/items/item-2/diff"))).toBeGreaterThan(open);
+  });
+
+  it("sends CI filtering before pagination without downloading other pages", async () => {
+    const { inboxCalls } = installFetchMock({ hasMoreFirstPage: true });
+    useUiStore.setState({ searchQuery: "checks:passing" });
+    renderApp();
+    expect(await screen.findByRole("heading", { name: SAMPLE_ITEMS[2]!.title })).toBeInTheDocument();
+    expect(inboxCalls.every((url) => url.includes("offset=0"))).toBe(true);
+  });
+
+  it("keeps progress visible until the repository finishes", async () => {
+    installFetchMock();
+    renderApp();
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
+    const ws = MockWebSocket.instances.at(-1)!;
+    act(() => ws.emitMessage({ type: "sync_progress", payload: {
+      repo_id: "repo-llvm", stage: "pr_detail", message: "正在同步 #42 · 2/8",
+    }}));
+    const tasks = await screen.findByLabelText("后台任务");
+    expect(within(tasks).getByText(/正在同步 #42 · 2\/8/)).toBeVisible();
+    const bar = within(tasks).getByRole("progressbar", {name: "llvm/llvm-project"});
+    expect(bar).not.toHaveAttribute("value");
+    act(() => ws.emitMessage({type:"sync_progress",payload:{
+      repo_id:"repo-llvm",stage:"pr_page",message:"第 2 页 · 完成 40 · 缓存 20 · 失败 0 · 剩余 60",completed:40,total:100,
+    }}));
+    expect(bar).toHaveAttribute("max","100");
+    expect(bar).toHaveAttribute("value","40");
+    const stop=vi.spyOn(apiClient,"stopSync").mockResolvedValue(true);
+    const toggle = within(tasks).getByRole("button",{name:/后台任务/});
+    await userEvent.click(toggle);
+    expect(bar).not.toBeVisible();
+    await userEvent.click(toggle);
+    expect(bar).toBeVisible();
+    await userEvent.click(within(tasks).getByRole("button",{name:"停止 llvm/llvm-project"}));
+    expect(stop).toHaveBeenCalledWith("repo-llvm");
+    act(() => ws.emitMessage({ type: "sync_completed", payload: {
+      repo_id: "repo-llvm", status: "cancelled", items_touched: 8, synced_at: 123,
+    }}));
+    await waitFor(() => expect(screen.queryByLabelText("后台任务")).not.toBeInTheDocument());
+  });
+
+  it("uses the latest Ninja counter only during the matching local build", async () => {
+    installFetchMock();
+    renderApp();
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
+    const ws = MockWebSocket.instances.at(-1)!;
+    const live = {runId: "local", stage: "review_test", revision: "abc", message: "准备中"};
+    act(() => useUiStore.getState().setAgentLiveProgress("test-item", live));
+    const log = (step_id = "clang-basic") => ws.emitMessage({type:"build_step_log",payload:{
+      run_id:"build", item_id:"test-item", step_index:0,step_id,
+      status:"running",stream:"stdout",timestamp:123,chunk:"[1/10] first\n[2/10] next\n",
+    }});
+    act(() => log());
+    const bar = within(screen.getByLabelText("后台任务")).getByRole("progressbar");
+    expect(bar).toHaveAttribute("value","2");
+    expect(bar).toHaveAttribute("max","10");
+    act(() => {
+      useUiStore.getState().setAgentLiveProgress("test-item", {...live,message:"Agent · 构建当前提交"});
+      log("agent-check-local");
+    });
+    expect(within(screen.getByLabelText("后台任务")).getByText(/构建当前提交/)).toBeInTheDocument();
+    expect(bar).toHaveAttribute("value","2");
+    act(() => {
+      useUiStore.getState().setAgentLiveProgress("test-item", {...live,stage:"review_merge"});
+      log();
+    });
+    expect(bar).not.toHaveAttribute("value");
+    act(() => useUiStore.getState().clearAgentLiveProgress("test-item"));
+  });
+
+  it("keeps filters open across page size changes and sends structured search parameters", async () => {
+    const user = userEvent.setup();
+    const { inboxCalls } = installFetchMock();
+    renderApp();
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
+    await user.click(screen.getByLabelText("筛选"));
+    await user.selectOptions(screen.getByLabelText("每页条数"), "5");
+    await waitFor(() => expect(inboxCalls.at(-1)).toContain("limit=5"));
+    expect(screen.getByRole("dialog", { name: "筛选条件" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("检索收件箱"), {
+      target: { value: "is:open author:@Grace path:tests/ #42" },
+    });
+    await waitFor(() => {
+      const params = new URL(inboxCalls.at(-1)!, "http://localhost").searchParams;
+      expect(params.get("open_only")).toBe("true");
+      expect(params.get("author")).toBe("grace");
+      expect(params.get("path")).toBe("tests/");
+      expect(params.get("pr_number")).toBe("42");
+      expect(params.has("q")).toBe(false);
+    });
+  });
+
   it("loads next inbox page when has_more is true", async () => {
     const user = userEvent.setup();
     installFetchMock({ hasMoreFirstPage: true });
@@ -735,12 +841,14 @@ describe("Coranto frontend shell (M1.5a)", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
     });
-    const loadMoreBtn = screen.getByRole("button", { name: "加载更多" });
-    await user.click(loadMoreBtn);
-    await waitFor(() => {
-      expect(screen.getByText(SAMPLE_ITEMS[2]!.title)).toBeInTheDocument();
-    });
-    expect(screen.queryByRole("button", { name: "加载更多" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "下一页" }));
+    expect(await screen.findByRole("heading", {name:SAMPLE_ITEMS[2]!.title})).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
+    const target = screen.getByLabelText("跳转页码");
+    await user.clear(target);
+    await user.type(target,"1");
+    await user.click(screen.getByRole("button", {name:"跳转"}));
+    expect(await screen.findByRole("heading", {name:SAMPLE_ITEMS[1]!.title})).toBeInTheDocument();
   });
 
   it("auto-recreates session once after mid-session 401 expiry without showing AuthGate", async () => {

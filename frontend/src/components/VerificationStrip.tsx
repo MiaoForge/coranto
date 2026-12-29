@@ -85,8 +85,9 @@ export function VerificationStrip({
     );
   }
 
+  const agent = latestRun.source === "agent_mcp_note";
   const invalidated =
-    latestRun.status === "passed" && !latestRun.tested_by_eligible;
+    !agent && latestRun.status === "passed" && !latestRun.tested_by_eligible;
 
   return (
     <div
@@ -96,7 +97,7 @@ export function VerificationStrip({
       {latestRun.steps.map((step) => {
         const dotCls = stepDotClass(step.status, invalidated);
         const textCls = stepTextClass(step.status, invalidated);
-        const label = stepStatusLabel(step.status, invalidated);
+        const label = agent && step.exit_code != null ? `退出码 ${step.exit_code}` : stepStatusLabel(step.status, invalidated);
         return (
           <button
             key={step.id}

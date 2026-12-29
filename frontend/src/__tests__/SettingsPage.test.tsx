@@ -344,10 +344,13 @@ describe("SettingsPage and navigation entry points", () => {
       .mockResolvedValue({repo_id: repo.id, status: "succeeded", synced_at: 123, items_touched: 0, records_processed: 0});
     renderWithQuery(<App />);
     await user.click(await screen.findByRole("button", {name:"配置仓库与订阅"}));
-    await user.type(screen.getByLabelText("仓库标识"), repo.slug);
-    await user.type(screen.getByLabelText("显示名称"), repo.display_name);
+    await user.type(screen.getByLabelText("仓库标识"), "https://github.com/team/playground.git");
+    expect(screen.getByRole("checkbox", {name:"由 Coranto 自动克隆并同步主线"})).toBeChecked();
     await user.click(screen.getByRole("button", {name:"添加仓库"}));
     expect(await screen.findByText("同步失败")).toBeInTheDocument();
+    expect(apiClient.createRepo).toHaveBeenCalledWith(expect.objectContaining({
+      slug:repo.slug, display_name:repo.display_name, managed:true, local_git_path:undefined,
+    }));
     expect(sync).toHaveBeenCalledWith(repo.id);
     expect(screen.getByLabelText("仓库标识")).toHaveValue("");
     await user.click(screen.getByRole("button", {name:"返回工作台"}));
@@ -406,6 +409,7 @@ describe("SettingsPage and navigation entry points", () => {
     await waitFor(() => {
       expect(onCreateRepo).toHaveBeenCalledWith({
         slug: "llvm/llvm-project",
+        managed: true,
         display_name: "LLVM",
         protocol: "github_pr",
         local_git_path: undefined,

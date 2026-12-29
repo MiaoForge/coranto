@@ -298,8 +298,27 @@ function decodeTriageState(value: unknown, label: string): TriageState {
   throw new Error(`Invalid TriageState at ${label}`);
 }
 
+export function decodePrPage(value: unknown) {
+  const obj = asRecord(value, "PrPage");
+  return {
+    next: obj.next === null ? null : reqString(obj,"next","PrPage"),
+    count: reqNumber(obj,"count","PrPage"),
+    total: reqNumber(obj,"total","PrPage"),
+    cached: reqBoolean(obj,"cached","PrPage"),
+    limited: reqBoolean(obj,"limited","PrPage"),
+  };
+}
+export function decodePrLabels(value: unknown) {
+  if (!Array.isArray(value)) throw new Error("Expected labels");
+  return value.map((row:unknown) => {
+    const obj = asRecord(row,"PrLabel");
+    return { name:reqString(obj,"name","PrLabel"), color:reqString(obj,"color","PrLabel") };
+  });
+}
+
 function decodeSyncStatus(value: unknown, label: string): SyncStatus {
   if (
+    value === "cancelled" ||
     value === "idle" ||
     value === "running" ||
     value === "succeeded" ||
@@ -404,6 +423,7 @@ export function decodeInboxItemSummary(
     checks_passed: optNumber(obj, "checks_passed", label),
     checks_total: optNumber(obj, "checks_total", label),
     approval_count: optNumber(obj, "approval_count", label),
+    detail_pending: optBoolean(obj, "detail_pending", label),
     review_requested_for_me: optBoolean(obj, "review_requested_for_me", label),
     created_at: reqNumber(obj, "created_at", label),
     updated_at: reqNumber(obj, "updated_at", label),
@@ -842,6 +862,8 @@ export function decodeRepository(value: unknown, label = "RepositoryDto"): Repos
     display_name: reqString(obj, "display_name", label),
     protocol: decodeProtocolKind(obj.protocol, `${label}.protocol`),
     local_git_path: optString(obj, "local_git_path", label),
+    managed: optBoolean(obj, "managed", label),
+    mainline: optString(obj, "mainline", label),
     pinned_slot: optNumber(obj, "pinned_slot", label),
     created_at: reqNumber(obj, "created_at", label),
     updated_at: reqNumber(obj, "updated_at", label),
@@ -2027,6 +2049,8 @@ export function decodeWsServerEvent(value: unknown): WsServerEvent | null {
               "subscription_id",
               "sync_progress.payload",
             ),
+            completed: optNumber(payload, "completed", "sync_progress.payload"),
+            total: optNumber(payload, "total", "sync_progress.payload"),
             stage: reqString(payload, "stage", "sync_progress.payload"),
             message: reqString(payload, "message", "sync_progress.payload"),
           },
