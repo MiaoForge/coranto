@@ -578,7 +578,7 @@ async fn persist_terminal_run_best_effort(
         None => (status, None, error_message.map(str::to_owned)),
     };
 
-    if let Ok(mut tx) = state.db.begin().await {
+    if let Ok(mut tx) = state.db.begin_immediate().await {
         match complete_ensemble_run_tx(
             &mut tx,
             run_id,
@@ -628,7 +628,7 @@ async fn persist_terminal_run_best_effort(
     } else {
         EnsembleRunStatus::Failed
     };
-    if let Ok(mut tx) = state.db.begin().await {
+    if let Ok(mut tx) = state.db.begin_immediate().await {
         if let Ok(updated) = complete_ensemble_run_tx(
             &mut tx,
             run_id,
@@ -758,7 +758,7 @@ pub async fn start_ensemble_run_handler(
         .active_ensemble_runs
         .register(run_id.clone(), cancel_token.clone());
 
-    let mut start_tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut start_tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     insert_ensemble_run_tx(
         &mut start_tx,
         &EnsembleRunRecord {
@@ -919,7 +919,7 @@ pub async fn cancel_ensemble_run_handler(
     // Reconcile orphaned `running` rows (e.g., left behind after a prior crash)
     // and record an immutable audit summary for traceability.
     let now = now_i64();
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let current = get_ensemble_run_tx(&mut tx, &run_id)
         .await
         .map_err(map_db_err)?;
@@ -1100,7 +1100,7 @@ pub async fn record_ensemble_cluster_decision_handler(
     };
 
     let recorded_at = now_i64();
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let audit_id = match req.decision {
         EnsembleClusterDecisionKind::Adopt => {
             record_ensemble_adoption_tx(&mut tx, recorded_at, "human", &payload).await

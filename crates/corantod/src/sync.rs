@@ -507,7 +507,7 @@ impl SyncManager {
         // Guard last_synced_at update with the exact kind + query captured at sync
         // start so a concurrent PATCH editing this subscription is never stamped by
         // the stale sync.
-        let mut tx = db.begin().await.map_err(|e| e.to_string())?;
+        let mut tx = db.begin_immediate().await.map_err(|e| e.to_string())?;
         let _ = mark_subscription_synced_guarded_tx(
             &mut tx, &repo.id, &sub.id, &sub.kind, &sub.query, synced_at,
         )

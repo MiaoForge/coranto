@@ -22,7 +22,6 @@ use coranto_db::{
     OutboundMailDeliveryRecord,
 };
 use sha2::{Digest, Sha256};
-use sqlx::Connection;
 use tokio_util::sync::CancellationToken;
 
 use crate::b4_verify::verify_b4_generated_series;
@@ -358,11 +357,7 @@ impl OutboundMailSender {
         }
 
         // 5. Atomic gate: duplicate check + token consumption + ledger creation.
-        let mut conn = self.db.pool().acquire().await.map_err(DbError::from)?;
-        let mut tx = conn
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(DbError::from)?;
+        let mut tx = self.db.begin_immediate().await?;
 
         if let Some(existing) =
             find_blocking_delivery_by_payload_tx(&mut tx, &payload_sha256).await?
@@ -1071,7 +1066,7 @@ impl OutboundMailSender {
         let Ok(payload_json) = serde_json::to_string(&payload) else {
             return;
         };
-        let Ok(mut tx) = self.db.begin().await else {
+        let Ok(mut tx) = self.db.begin_immediate().await else {
             return;
         };
         if append_audit_log_tx(
@@ -1125,7 +1120,7 @@ impl OutboundMailSender {
             "error_summary": delivery.error_summary,
             "messages": msg_summaries,
         }))?;
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.db.begin_immediate().await?;
         let audit_id = append_audit_log_tx(
             &mut tx,
             &NewAuditLogEntry {

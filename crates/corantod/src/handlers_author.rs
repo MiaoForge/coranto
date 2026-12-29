@@ -159,7 +159,7 @@ async fn audit_author_block(state: &AppState, item_id: &str, err: &AuthorError) 
         "outcome": "blocked",
         "detail": detail,
     });
-    if let Ok(mut tx) = state.db.begin().await {
+    if let Ok(mut tx) = state.db.begin_immediate().await {
         let _ = append_audit_log_tx(
             &mut tx,
             &NewAuditLogEntry {
@@ -400,7 +400,7 @@ pub async fn author_iterate_handler(
     });
 
     // Non-destructive draft merge inside a single SQLite transaction.
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let existing = get_draft_tx(&mut tx, &draft_id).await.map_err(map_db_err)?;
     let draft = match existing {
         Some(prev) => DraftRecord {
@@ -609,7 +609,7 @@ pub async fn b4_trailers_update_handler(
         "human_manual_count": human_manual_count,
     });
 
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let audit_id = append_audit_log_tx(
         &mut tx,
         &NewAuditLogEntry {

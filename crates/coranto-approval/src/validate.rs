@@ -334,7 +334,7 @@ pub async fn pre_send_dry_run(
         "payload": payload,
     }))?;
 
-    let mut tx = db.begin().await?;
+    let mut tx = db.begin_immediate().await?;
     let audit_id = append_audit_log_tx(
         &mut tx,
         &NewAuditLogEntry {

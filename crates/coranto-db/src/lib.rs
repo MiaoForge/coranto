@@ -102,9 +102,23 @@ impl Database {
         &self.pool
     }
 
-    /// Begins an explicit SQLite transaction for atomic multi-step writes.
+    /// Begins a `DEFERRED` SQLite transaction suitable for read-only snapshots.
+    ///
+    /// For any transaction that writes (especially read-then-write flows), use
+    /// [`Self::begin_immediate`] instead: upgrading a deferred read transaction
+    /// in WAL mode bypasses `busy_timeout` and fails immediately with
+    /// `SQLITE_BUSY` when another connection holds the write lock.
     pub async fn begin(&self) -> Result<Transaction<'_, Sqlite>, DbError> {
         Ok(self.pool.begin().await?)
+    }
+
+    /// Begins a `BEGIN IMMEDIATE` SQLite transaction that acquires the write
+    /// reservation up front so concurrent writers wait up to `busy_timeout`
+    /// instead of failing immediately with `SQLITE_BUSY` during lock upgrade.
+    ///
+    /// Drop-without-commit rolls back the transaction automatically.
+    pub async fn begin_immediate(&self) -> Result<Transaction<'_, Sqlite>, DbError> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
     }
 
     /// Closes all pooled SQLite connections cleanly during daemon shutdown.

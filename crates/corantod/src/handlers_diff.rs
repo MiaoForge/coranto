@@ -878,7 +878,7 @@ pub async fn set_file_viewed_handler(
     };
 
     let updated_at = now_i64();
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let persisted_item = get_item_tx(&mut tx, &item.id)
         .await
         .map_err(map_db_err)?

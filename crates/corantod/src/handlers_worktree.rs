@@ -578,7 +578,7 @@ pub async fn prepare_worktree_handler(
 
     let now = now_i64();
     let disk_bytes_i64 = i64::try_from(prepared.disk_bytes).unwrap_or(i64::MAX);
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let persisted = upsert_worktree_tx(
         &mut tx,
         &WorktreeRecord {
@@ -688,7 +688,7 @@ pub async fn delete_worktree_handler(
         .await
         .map_err(map_worktree_err)?;
 
-    let mut tx = state.db.begin().await.map_err(map_db_err)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
     let Some(_) = get_worktree_tx(&mut tx, &worktree_id)
         .await
         .map_err(map_db_err)?
