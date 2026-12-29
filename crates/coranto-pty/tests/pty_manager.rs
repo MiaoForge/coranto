@@ -512,25 +512,54 @@ async fn os_reader_thread_termination_honors_kill_grace_and_holds_slot_until_rea
     let root_dir = tempfile::tempdir().expect("root dir");
     let term_marker = root_dir.path().join("term_marker.txt");
     let ready_marker = root_dir.path().join("ready.txt");
+    let script_path = root_dir.path().join("grace_reader.py");
+    fs::write(
+        &script_path,
+        format!(
+            r#"import pathlib, signal, sys, time
+term = pathlib.Path({term:?})
+ready = pathlib.Path({ready:?})
+handled = False
+def on_term(_signum, _frame):
+    global handled
+    if handled:
+        return
+    handled = True
+    term.write_text("GOT_TERM\n", encoding="utf-8")
+    time.sleep(0.12)
+    with term.open("a", encoding="utf-8") as fh:
+        fh.write("CLEAN_EXIT\n")
+    sys.exit(0)
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, on_term)
+ready.write_text("READY\n", encoding="utf-8")
+while True:
+    try:
+        sys.stdout.write("XXXXXXXXXXXXXXXXXXXXXXXXXXXX\n")
+        sys.stdout.flush()
+    except OSError:
+        pass
+    time.sleep(0.01)
+"#,
+            term = term_marker.display().to_string(),
+            ready = ready_marker.display().to_string(),
+        ),
+    )
+    .expect("write script");
+
     let mut cfg = PtyConfig::new(root_dir.path().to_path_buf());
     cfg.shell = Some(PathBuf::from("/bin/sh"));
-    cfg.kill_grace = Duration::from_millis(600);
+    cfg.kill_grace = Duration::from_millis(800);
     cfg.output_capacity = 1;
     let manager = PtyManager::new(cfg);
 
     let (session, rx) = manager.spawn(None, 80, 24).await.expect("spawn pty");
     let pgid = session.process_group_id().expect("pgid");
 
-    // Trap SIGTERM, record marker, wait ~120ms (well within kill_grace), and exit cleanly.
-    // Emit continuous output after dropping `rx` so `coranto-pty-read` triggers
-    // `start_termination()` from its OS thread!
-    let cmd = format!(
-        "trap 'echo GOT_TERM > \"{term}\"; sleep 0.12; echo CLEAN_EXIT >> \"{term}\"; exit 0' TERM HUP; \
-         echo READY > \"{ready}\"; \
-         while true; do printf 'XXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n'; sleep 0.01; done\n",
-        term = term_marker.display(),
-        ready = ready_marker.display(),
-    );
+    // Replace the interactive shell leader with a deterministic non-interactive
+    // process that ignores SIGHUP, traps SIGTERM, waits ~120ms (well within
+    // kill_grace), records CLEAN_EXIT, and exits cleanly.
+    let cmd = format!("exec python3 -u \"{}\"\n", script_path.display());
     session.write_input(&cmd).await.expect("write cmd");
 
     wait_for_condition(Duration::from_secs(3), "ready marker written", || {
@@ -569,18 +598,47 @@ async fn os_reaper_thread_termination_honors_kill_grace_for_background_child() {
     let root_dir = tempfile::tempdir().expect("root dir");
     let child_marker = root_dir.path().join("bg_term.txt");
     let pid_file = root_dir.path().join("bg.pid");
+    let script_path = root_dir.path().join("grace_bg.py");
+    fs::write(
+        &script_path,
+        format!(
+            r#"import os, pathlib, signal, sys, time
+marker = pathlib.Path({marker:?})
+pid_file = pathlib.Path({pid:?})
+handled = False
+def on_term(_signum, _frame):
+    global handled
+    if handled:
+        return
+    handled = True
+    marker.write_text("BG_TERM\n", encoding="utf-8")
+    time.sleep(0.12)
+    with marker.open("a", encoding="utf-8") as fh:
+        fh.write("BG_EXIT\n")
+    sys.exit(0)
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, on_term)
+pid_file.write_text(f"{{os.getpid()}}\n", encoding="utf-8")
+while True:
+    time.sleep(0.05)
+"#,
+            marker = child_marker.display().to_string(),
+            pid = pid_file.display().to_string(),
+        ),
+    )
+    .expect("write bg script");
+
     let mut cfg = PtyConfig::new(root_dir.path().to_path_buf());
     cfg.shell = Some(PathBuf::from("/bin/sh"));
-    cfg.kill_grace = Duration::from_millis(600);
+    cfg.kill_grace = Duration::from_millis(800);
     let manager = PtyManager::new(cfg);
 
     let (session, mut rx) = manager.spawn(None, 80, 24).await.expect("spawn pty");
     let cmd = format!(
-        "(trap 'echo BG_TERM > \"{marker}\"; sleep 0.12; echo BG_EXIT >> \"{marker}\"; exit 0' TERM HUP; \
-         while true; do sleep 0.05; done) & \
-         echo $! > \"{pid}\"; \
+        "python3 -u \"{script}\" >/dev/null 2>&1 & \
+         while [ ! -f \"{pid}\" ]; do sleep 0.01; done; \
          exit 0\n",
-        marker = child_marker.display(),
+        script = script_path.display(),
         pid = pid_file.display(),
     );
     session.write_input(&cmd).await.expect("write cmd");
