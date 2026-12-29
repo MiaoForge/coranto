@@ -166,7 +166,8 @@ agent processes. Preserve all four gates.
 
 ## 7. References
 
-- [Product requirements](docs/PRD-zh.md) — scope, architecture, protocols, and milestones.
+- [User documentation](docs/README.md) — installation, workflows, configuration, and security guides.
+- [Product requirements (archived)](docs/archive/PRD-zh.md) — historical scope, architecture, protocols, and milestones.
 - [UI prototype](design/prototype/index.html) — visual design and interactive behavior.
 - [Prototype guide](design/prototype/README.md) — workflows, shortcuts, and local preview.
 - [Project overview](README.md) — features, technology stack, and repository layout.
