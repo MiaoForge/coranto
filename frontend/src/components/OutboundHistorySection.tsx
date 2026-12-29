@@ -1,3 +1,5 @@
+import {decisionLabels, githubSubmissionStatusBadge} from "../utils/githubReview";
+import { isSafeHttpUrl } from "../utils/links";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -10,7 +12,6 @@ import {
 } from "lucide-react";
 import type {
   GithubReviewSubmissionDto,
-  GithubReviewSubmissionStatus,
   OutboundMailDeliveryDto,
   OutboundMailDeliveryStatus,
   OutboundMailMessageStatus,
@@ -24,15 +25,6 @@ function formatTimestamp(unixSecs: number): string {
     hour: "2-digit",
     minute: "2-digit",
   });
-}
-
-function isSafeHttpUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
 }
 
 function mailDeliveryStatusBadge(status: OutboundMailDeliveryStatus): {
@@ -96,34 +88,6 @@ function mailMessageStatusBadge(status: OutboundMailMessageStatus): {
     case "pending":
       return {
         label: "pending",
-        className: "bg-[#F0F7FF] text-[#0058B3] border-[#0071E3]/25",
-      };
-  }
-}
-
-function githubSubmissionStatusBadge(status: GithubReviewSubmissionStatus): {
-  label: string;
-  className: string;
-} {
-  switch (status) {
-    case "submitted":
-      return {
-        label: "submitted",
-        className: "bg-[#F2FBF4] text-[#1A7F37] border-[#34C759]/25",
-      };
-    case "indeterminate":
-      return {
-        label: "indeterminate",
-        className: "bg-[#FFF8EB] text-[#9A5B00] border-[#FF9500]/30",
-      };
-    case "failed":
-      return {
-        label: "failed",
-        className: "bg-[#FFF1F0] text-[#CF222E] border-[#CF222E]/25",
-      };
-    case "in_progress":
-      return {
-        label: "in_progress",
         className: "bg-[#F0F7FF] text-[#0058B3] border-[#0071E3]/25",
       };
   }
@@ -266,12 +230,6 @@ export function MailDeliveryHistory({
                           收件人: {uniqueRecipients.join(", ")}
                         </span>
                       )}
-                      <span
-                        className="font-mono-code"
-                        title={delivery.payload_sha256}
-                      >
-                        sha256: {delivery.payload_sha256.slice(0, 12)}…
-                      </span>
                     </div>
 
                     {delivery.error_summary && (
@@ -435,7 +393,7 @@ export function GithubReviewHistory({
                       {badge.label}
                     </span>
                     <span className="px-1.5 py-0.5 rounded bg-black/[0.04] font-mono-code text-[10.5px] text-[#4E5969]">
-                      {sub.decision}
+                      {decisionLabels[sub.decision]}
                     </span>
                     <span className="text-[11px] text-[#6E6E73]">
                       {sub.inline_comment_count} 条行内评论
@@ -448,7 +406,7 @@ export function GithubReviewHistory({
                       rel="noreferrer noopener"
                       className="inline-flex items-center gap-1 text-[11.5px] text-[#0071E3] hover:underline shrink-0"
                     >
-                      <span>在 GitHub 查看</span>
+                      <span title="浏览器需单独登录有仓库权限的 GitHub 账号，本地 gh 登录不会同步到网页">在 GitHub 查看</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   )}
@@ -458,9 +416,6 @@ export function GithubReviewHistory({
                   <span>{formatTimestamp(sub.created_at)}</span>
                   <span className="font-mono-code" title={sub.head_sha}>
                     head: {sub.head_sha.slice(0, 12)}
-                  </span>
-                  <span className="font-mono-code" title={sub.payload_sha256}>
-                    sha256: {sub.payload_sha256.slice(0, 12)}…
                   </span>
                   {sub.github_review_id && (
                     <span className="font-mono-code">

@@ -1,3 +1,8 @@
+import {decisionLabels, githubSubmissionStatusBadge} from "../utils/githubReview";
+import { refreshReview } from "../utils/refreshReview";
+import { ReviewEditor } from "./ReviewEditor";
+import { GithubReviewPreview } from "./GithubReviewPreview";
+import { isSafeHttpUrl } from "../utils/links";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -98,15 +103,6 @@ interface ReplyConfirmSession {
   resumeDeliveryId?: string;
 }
 
-function isSafeHttpUrl(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
 function marginDraftSeenKey(draft: MarginCommentDraft): string {
   return `${draft.id}:${draft.updatedAt}:${draft.body}`;
 }
@@ -127,6 +123,7 @@ const REVIEW_DECISIONS: ReadonlyArray<{
 ];
 
 export interface ReplyTabProps {
+  prAuthorLogin?: string;
   item: InboxItemSummaryDto;
   activeRevision: string;
   diff: ItemDiffResponse | null;
@@ -141,7 +138,7 @@ function formatLineLabel(c: DraftInlineCommentDto): string {
     c.end_line !== undefined && c.end_line > c.start_line
       ? `${c.file_path}:${c.start_line}-${c.end_line}`
       : `${c.file_path}:${c.start_line}`;
-  return `${range} (${c.diff_side})`;
+  return `${range} (${c.diff_side === "RIGHT" ? "新侧" : "旧侧"})`;
 }
 
 function formatDryRunNotice(result: DraftDryRunResponse): string {
@@ -168,6 +165,7 @@ function findMessageById(
 }
 
 export function ReplyTab({
+  prAuthorLogin,
   item,
   activeRevision,
   diff,
@@ -179,6 +177,16 @@ export function ReplyTab({
   const queryClient = useQueryClient();
   const authenticated = useUiStore((s) => s.authenticated);
   const isML = item.protocol === "mailing_list";
+  const identity = useQuery({
+    queryKey: queryKeys.githubAuth,
+    queryFn: () => apiClient.getGithubAuthStatus(),
+    enabled: authenticated && !isML && !!prAuthorLogin,
+    retry: false,
+    staleTime: 30_000,
+  });
+  const viewer = identity.data?.accounts.find((account) =>
+    account.active && account.host === "github.com")?.username;
+  const selfReview = !!prAuthorLogin && viewer?.toLowerCase() === prAuthorLogin.toLowerCase();
   const allMessages = discussion?.messages ?? EMPTY_MESSAGES;
   const rootMlMessage = useMemo(
     () => (isML ? findDefaultMlRootMessage(allMessages, activeRevision) : null),
@@ -337,6 +345,7 @@ export function ReplyTab({
   }
   const isStaleDraft = hydrated && draftRevision !== activeRevision;
   const uncertainCount = Object.keys(uncertainLocations).length;
+  const invalidDecision = reviewDecision !== "comment" && (selfReview || identity.isLoading);
   const hasUncertainPrLocations = !isML && uncertainCount > 0;
 
   const oldDiffQuery = useQuery({
@@ -1155,7 +1164,7 @@ export function ReplyTab({
   };
 
   const handleRunDryRun = () => {
-    if (isStaleDraft || draftQuery.isError || hasUncertainPrLocations) {
+    if (invalidDecision || isStaleDraft || draftQuery.isError || hasUncertainPrLocations) {
       return;
     }
     cancelPendingDraftSave(item.id);
@@ -1203,7 +1212,7 @@ export function ReplyTab({
     if (
       isStaleDraft ||
       draftQuery.isError ||
-      hasUncertainPrLocations ||
+      invalidDecision || hasUncertainPrLocations ||
       sendPreflightLoading
     ) {
       return;
@@ -1361,6 +1370,21 @@ export function ReplyTab({
           options: session.options,
         });
         setLastGithubOutcome(res);
+        if (res.submission.status === "submitted") {
+          void queryClient.invalidateQueries({queryKey: queryKeys.agentSuggestions(item.id)});
+          void refreshReview(queryClient,item).catch(() => setSaveError("评审已发送，讨论同步失败，请刷新核对。"));
+          const fresh = await apiClient.getReplyDraft(item.id).catch(() => null);
+          if (fresh?.submitted_review_id && fresh.draft && session.snapshotKey === JSON.stringify(latestPayloadRef.current)) {
+            cancelPendingDraftSave(item.id);
+            clearQueueSnapshot(item.id);
+            suppressMarginDrafts(item.id, marginDraftsRef.current);
+            isDirtyRef.current = false;
+            skipNextAutosaveRef.current = true;
+            setDryRunState(null);
+            queryClient.setQueryData(queryKeys.itemDraft(item.id), fresh);
+            applyHydratedDraft(fresh.draft, true);
+          }
+        }
         if (!res.head_freshness.is_fresh) {
           setStaleHeadBanner(
             res.head_freshness.warning ??
@@ -1501,6 +1525,8 @@ export function ReplyTab({
       : null;
   const mailDeliveries = mailDeliveriesQuery.data ?? EMPTY_MAIL_DELIVERIES;
   const githubSubmissions = githubSubmissionsQuery.data ?? [];
+  const sentAndEmpty = Boolean(draftQuery.data?.submitted_review_id) &&
+    !prSummary.trim() && !prInlineComments.length && reviewDecision === "comment";
 
   if (!queueSettled || (draftQuery.isLoading && !hydrated)) {
     return (
@@ -1538,7 +1564,7 @@ export function ReplyTab({
   }
 
   return (
-    <div className="space-y-4">
+    <div className={isML ? "space-y-4" : "space-y-4 max-w-[1040px] mx-auto"}>
       {staleHeadBanner && (
         <div
           role="alert"
@@ -1641,7 +1667,7 @@ export function ReplyTab({
                 spellCheck={false}
                 rows={Math.min(14, Math.max(4, mlQuoteBlock.split("\n").length + 1))}
                 placeholder="> diff --git / 参与者引用内容（可在此直接删除无关行或原位回复）…"
-                className="mail-preview w-full rounded-[8px] border border-black/[0.07] bg-white px-3 py-2 font-mono-code text-[12px] text-[#4E5969] leading-[1.65] outline-none focus:border-[#0071E3] resize-y"
+                className="mail-preview w-full rounded-[8px] border border-black/[0.07] bg-white px-3 py-2 font-mono-code text-code text-[#4E5969] leading-[1.65] outline-none focus:border-[#0071E3] resize-y"
               />
             </div>
 
@@ -1652,7 +1678,7 @@ export function ReplyTab({
               spellCheck={false}
               rows={8}
               placeholder="输入你的回复正文（发送与 Dry-Run 时按 72 列软换行，不会因切换 [...] 裁剪而丢失）…"
-              className="mail-preview flex-1 w-full px-5 py-4 font-mono-code text-[13px] text-[#1D1D1F] leading-[1.7] outline-none resize-y min-h-[180px]"
+              className="mail-preview flex-1 w-full px-5 py-4 font-mono-code text-code text-[#1D1D1F] leading-[1.7] outline-none resize-y min-h-[180px]"
             />
 
             <div className="px-5 py-3 hairline-t bg-[#FAFAFB]/70 space-y-1.5">
@@ -1866,9 +1892,9 @@ export function ReplyTab({
           </aside>
         </div>
       ) : (
-        <section className="w-full rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-5 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
+        <section className="w-full rounded-[12px] border border-black/[0.08] bg-white p-4 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <span className="text-[13px] font-semibold text-[#1D1D1F]">
                 GitHub PR 批量 Review 草稿
               </span>
@@ -1877,14 +1903,24 @@ export function ReplyTab({
                   <button
                     key={d.id}
                     type="button"
+                    disabled={d.id !== "comment" && (selfReview || identity.isLoading)}
                     aria-pressed={reviewDecision === d.id}
-                    className={`seg-btn text-[12px] py-0.5 px-2.5 ${reviewDecision === d.id ? "active" : ""}`}
+                    className={`seg-btn disabled:opacity-40 disabled:cursor-not-allowed text-[12px] py-0.5 px-2.5 ${reviewDecision === d.id ? "active" : ""}`}
                     onClick={() => setReviewDecision(d.id)}
                   >
                     {d.label}
                   </button>
                 ))}
               </div>
+              {selfReview ? (
+                <span className="text-ui-sm text-[#0058B3]">
+                  你是此 PR 的作者，只能选择 Comment 发表评论。
+                </span>
+              ) : viewer && prAuthorLogin ? (
+                <span className="text-ui-sm text-[#6E6E73]">以 @{viewer} 评审 @{prAuthorLogin} 的 PR</span>
+              ) : prAuthorLogin && (
+                <span className="text-ui-sm text-[#6E6E73]">{identity.isLoading ? "正在核对 GitHub 身份…" : "未能确认 GitHub 身份，请检查账号与认证。"}</span>
+              )}
             </div>
 
             {activeTarget && (
@@ -1906,24 +1942,20 @@ export function ReplyTab({
             )}
           </div>
 
-          <label className="block space-y-1.5">
-            <span className="text-[12px] font-medium text-[#6E6E73]">
-              顶层 Review 总结
-            </span>
-            <textarea
-              aria-label="PR Review 总结"
-              rows={4}
-              value={prSummary}
-              onChange={(e) => setPrSummary(e.target.value)}
-              placeholder="输入本次批量 PR Review 的总结…"
-              className="w-full rounded-[8px] border border-black/[0.1] bg-white focus:border-[#0071E3] px-3 py-2 text-[13px] text-[#1D1D1F] outline-none resize-y"
-            />
-          </label>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-ui font-semibold">评审总结</h3>
+              <span className="text-ui-meta text-[#62626B]">支持 Markdown</span>
+            </div>
+            {sentAndEmpty && <p role="status" className="mb-2 text-ui-sm text-[#1A7F37]">上次评审已发送。填写新总结或添加行内评论即可开始下一次评审。</p>}
+            <ReviewEditor summary label="PR Review 总结" value={prSummary}
+              onChange={setPrSummary} placeholder="总结本次改动，说明你的建议或疑问…" />
+          </div>
 
           <div className="space-y-2">
-            <div className="text-[12px] font-medium text-[#6E6E73]">
-              附带行内 Review Threads（{prInlineComments.length} 条）
-            </div>
+            <h3 className="text-ui font-semibold">
+              行内评论（{prInlineComments.length} 条）
+            </h3>
             {hasUncertainPrLocations && (
               <div
                 role="alert"
@@ -1936,8 +1968,8 @@ export function ReplyTab({
               </div>
             )}
             {prInlineComments.length === 0 ? (
-              <div className="rounded-[8px] border border-dashed border-black/[0.12] px-4 py-4 text-[12px] text-[#86868B]">
-                暂无行内评论。在「改动」标签中点击 `+` 或采纳 AI 建议后会自动同步到这里。
+              <div className="rounded-[8px] border border-dashed border-black/[0.12] px-4 py-3 text-[12px] text-[#606067]">
+                暂无行内评论。在「改动」中点击行号旁的「+」添加评论，或采纳 AI 建议。
               </div>
             ) : (
               <ul className="space-y-2">
@@ -1964,7 +1996,7 @@ export function ReplyTab({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                         <div className="flex flex-wrap items-center gap-2 min-w-0">
-                          <span className="font-mono-code text-[#0058B3] font-medium truncate">
+                          <span className="font-mono-code text-ui-sm text-[#0058B3] font-medium [overflow-wrap:anywhere]">
                             {formatLineLabel(c)}
                           </span>
                           {uncertain && (
@@ -2035,14 +2067,11 @@ export function ReplyTab({
                           {relocated.message}
                         </div>
                       )}
-                      <textarea
-                        aria-label={`行内评论 ${formatLineLabel(c)}`}
-                        rows={2}
+                      <ReviewEditor
+                        label={`行内评论 ${formatLineLabel(c)}`}
                         value={c.body}
-                        onChange={(e) =>
-                          handleUpdatePrInlineBody(cid, e.target.value)
-                        }
-                        className="w-full rounded-[6px] border border-black/[0.08] bg-white px-2.5 py-1.5 text-[12px] text-[#1D1D1F] outline-none focus:border-[#0071E3] resize-y"
+                        onChange={(body) => handleUpdatePrInlineBody(cid, body)}
+                        placeholder="针对这段代码发表评论…"
                       />
                     </li>
                   );
@@ -2054,7 +2083,7 @@ export function ReplyTab({
           <div className="flex flex-wrap items-center justify-between gap-3 pt-3 hairline-t">
             <div className="flex items-center gap-3 text-[11.5px] text-[#6E6E73]">
               <span aria-label="草稿保存状态">
-                {saveState === "saving"
+                {sentAndEmpty ? "暂无新草稿" : saveState === "saving"
                   ? "保存中…"
                   : saveState === "saved"
                     ? "已保存到 SQLite"
@@ -2066,7 +2095,8 @@ export function ReplyTab({
               </span>
               <button
                 type="button"
-                className="inline-flex items-center gap-1 text-[#CF222E] hover:underline cursor-pointer"
+                className="inline-flex items-center gap-1 text-[#CF222E] hover:underline cursor-pointer disabled:hidden"
+                disabled={sentAndEmpty}
                 onClick={handleDeleteDraft}
               >
                 <Trash2 className="w-3 h-3" />
@@ -2077,7 +2107,7 @@ export function ReplyTab({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={isStaleDraft || hasUncertainPrLocations}
+                disabled={sentAndEmpty || invalidDecision || isStaleDraft || hasUncertainPrLocations}
                 className="px-4 py-2 rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 onClick={handleRunDryRun}
               >
@@ -2088,7 +2118,7 @@ export function ReplyTab({
                 type="button"
                 disabled={
                   isStaleDraft ||
-                  hasUncertainPrLocations ||
+                  sentAndEmpty || invalidDecision || hasUncertainPrLocations ||
                   sendPreflightLoading
                 }
                 className="px-4 py-2 rounded-[8px] bg-[#0071E3] hover:bg-[#0062C4] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
@@ -2133,9 +2163,6 @@ export function ReplyTab({
             </div>
             <div className="flex flex-wrap items-center gap-3 font-mono-code text-[11px] text-[#6E6E73]">
               <span>audit_log #{visibleDryRun.dry_run_audit_id}</span>
-              <span title={visibleDryRun.payload_sha256}>
-                sha256: {visibleDryRun.payload_sha256.slice(0, 16)}…
-              </span>
             </div>
           </div>
 
@@ -2165,12 +2192,24 @@ export function ReplyTab({
             </ul>
           )}
 
-          <pre
-            aria-label="完整只读预览"
-            className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] px-4 py-3 font-mono-code text-[12px] leading-[1.6] text-[#1D1D1F] overflow-x-auto whitespace-pre"
-          >
-            {visibleDryRun.preview_text}
-          </pre>
+          {visibleDryRun.payload.kind === "github_pr_review" ? (
+            <div className="space-y-3">
+              <GithubReviewPreview payload={visibleDryRun.payload} />
+              <details>
+                <summary className="cursor-pointer text-ui-sm text-[#62626B]">查看原始 JSON</summary>
+                <pre aria-label="完整只读预览" className="mt-2 overflow-x-auto font-mono-code text-code">
+                  {visibleDryRun.preview_text}
+                </pre>
+              </details>
+            </div>
+          ) : (
+            <pre
+              aria-label="完整只读预览"
+              className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] px-4 py-3 font-mono-code text-code leading-[1.6] text-[#1D1D1F] overflow-x-auto whitespace-pre"
+            >
+              {visibleDryRun.preview_text}
+            </pre>
+          )}
         </section>
       )}
 
@@ -2249,8 +2288,8 @@ export function ReplyTab({
               <span>
                 GitHub Review 已处理：{lastGithubOutcome.submission.repo_slug} #
                 {lastGithubOutcome.submission.pr_number} ·{" "}
-                {lastGithubOutcome.submission.status}（
-                {lastGithubOutcome.submission.decision}）
+                {githubSubmissionStatusBadge(lastGithubOutcome.submission.status).label}（
+                {decisionLabels[lastGithubOutcome.submission.decision]}）
               </span>
             </div>
             {lastGithubOutcome.submission.github_html_url &&
