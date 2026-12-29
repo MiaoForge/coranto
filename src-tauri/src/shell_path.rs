@@ -16,16 +16,75 @@ pub const DEFAULT_SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// External system CLI tools checked by the desktop shell for readiness diagnostics.
 pub const DISCOVERED_CLI_TOOLS: &[&str] = &["git", "lei", "b4", "gh"];
 
-/// Environment variables stripped from the login-shell `PATH` probe so profile
-/// hooks cannot observe or print credentials.
-const SCRUBBED_PROBE_ENV: &[&str] = &[
+/// Exact environment variable names stripped from the login-shell `PATH` probe,
+/// aligned with `crates/coranto-sandbox/src/env.rs` so profile hooks cannot
+/// observe or print credentials, signing agents, or Git/mail overrides.
+pub const SCRUBBED_PROBE_KEYS: &[&str] = &[
     "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GH_CONFIG_DIR",
     "GITHUB_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
     "SSH_AUTH_SOCK",
+    "SSH_AGENT_PID",
     "GPG_AGENT_INFO",
+    "GNUPGHOME",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
+    "GIT_SEND_EMAIL_PASSWORD",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "NETRC",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "CORANTO_SESSION_SECRET",
+    "CORANTO_BOOTSTRAP_SECRET",
+    "CORANTO_BOOTSTRAP_SECRET_FILE",
 ];
+
+/// Environment variable name prefixes stripped from the login-shell `PATH` probe,
+/// aligned with `crates/coranto-sandbox/src/env.rs`.
+pub const SCRUBBED_PROBE_PREFIXES: &[&str] = &[
+    "SMTP_",
+    "SMTPS_",
+    "GIT_SMTP_",
+    "GIT_SEND_EMAIL_",
+    "MSMTP_",
+    "SENDEMAIL_",
+    "MAIL_",
+    "SENDMAIL_",
+    "AWS_",
+    "GIT_CONFIG_KEY_",
+    "GIT_CONFIG_VALUE_",
+];
+
+/// Returns `true` when `key` matches any credential, signing agent, mail
+/// transport, Git config override, or Coranto secret/token variable (ASCII
+/// case-insensitive), mirroring `coranto-sandbox::env::is_sensitive_env_key`.
+pub fn is_sensitive_probe_env_key(key: &std::ffi::OsStr) -> bool {
+    let upper = key.as_encoded_bytes().to_ascii_uppercase();
+    if SCRUBBED_PROBE_KEYS
+        .iter()
+        .any(|blocked| upper.as_slice() == blocked.as_bytes())
+    {
+        return true;
+    }
+    if SCRUBBED_PROBE_PREFIXES
+        .iter()
+        .any(|prefix| upper.starts_with(prefix.as_bytes()))
+    {
+        return true;
+    }
+    if upper.ends_with(b"ASKPASS") {
+        return true;
+    }
+    upper.starts_with(b"CORANTO_") && (upper.ends_with(b"_TOKEN") || upper.ends_with(b"_SECRET"))
+}
 
 /// Availability status of a single external CLI tool on `PATH`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,8 +220,13 @@ fn discover_login_shell_path_unix(
         .stderr(Stdio::null())
         .process_group(0);
 
-    for var in SCRUBBED_PROBE_ENV {
+    for var in SCRUBBED_PROBE_KEYS {
         cmd.env_remove(var);
+    }
+    for (key, _) in std::env::vars_os() {
+        if is_sensitive_probe_env_key(&key) {
+            cmd.env_remove(&key);
+        }
     }
 
     let mut child = cmd.spawn().ok()?;

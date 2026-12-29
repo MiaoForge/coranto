@@ -50,37 +50,46 @@ modes. Business logic, SQLite WAL/FTS5 state, CLI orchestration (`git`, `lei`,
   ensures the primary `Build, Test & Lint` CI job on `ubuntu-latest` stays green
   without requiring GTK/WebKitGTK dev headers, while the dedicated `tauri-shell`
   CI job verifies formatting, Clippy, and offline tests for `src-tauri/`.
-- **Bundled frontend resources**: `src-tauri/tauri.conf.json` maps
-  `bundle.resources` (`{ "../frontend/dist": "dist" }`) so packaged desktop
-  builds include `<resource_dir>/dist/index.html` and do not depend on the
-  launch working directory. At runtime, `resolve_static_dir_from` checks
-  `CORANTO_STATIC_DIR` (if non-empty), `<resource_dir>/dist`,
-  `<cwd>/frontend/dist`, and `<cwd>/../frontend/dist` (for running from
-  `src-tauri/`).
+- **Bundled frontend resources (single copy)**: `src-tauri/tauri.conf.json`
+  uses the tiny static placeholder `src-tauri/shell-dist` as `frontendDist` and
+  maps `bundle.resources` (`{ "../frontend/dist": "dist" }`) so `frontend/dist`
+  is packaged **once** and loaded from `<resource_dir>/dist/index.html` by
+  `corantod`. At runtime, `resolve_static_dir_from` checks `CORANTO_STATIC_DIR`
+  (if non-empty), `<resource_dir>/dist`, `<cwd>/frontend/dist`, and
+  `<cwd>/../frontend/dist`.
+- **Bundled sidecars (`externalBin`)**: `src-tauri/tauri.conf.json` declares
+  `binaries/corantod` and `binaries/coranto-mcp-stdio`, and
+  `src-tauri/tauri.linux.conf.json` adds `binaries/coranto-landlock-exec` on
+  Linux. `src-tauri/scripts/prepare-sidecars.sh` builds and copies the
+  target-triple-suffixed binaries into `src-tauri/binaries/` (gitignored).
+- **Structured daemon readiness (`--ready-file`)**: `coranto-desktop` passes
+  `--ready-file <private_dir>/ready.json` so ephemeral port discovery works even
+  when `RUST_LOG=corantod::=off`. `corantod` removes both the ready file and
+  any auto-generated bootstrap secret file on graceful shutdown.
 - **Development vs packaged runs**:
-  - `cargo tauri dev` runs `beforeDevCommand`
-    (`pnpm --dir ../frontend build && pnpm --dir ../frontend dev`) so
-    `../frontend/dist/index.html` exists before `corantod` starts; the Tauri
-    WebView CSP permits loopback HTTP/WS on `127.0.0.1`, `localhost`, and
-    `[::1]`.
+  - `cargo tauri dev` runs `beforeDevCommand` (`pnpm --dir ../frontend dev`)
+    without an unnecessary production build. In debug builds,
+    `select_webview_target_url` preserves Vite HMR at `http://127.0.0.1:5173`
+    (or navigates to `CORANTO_DEV_URL`), adds that origin to `--trusted-origin`,
+    and aligns the spawned daemon bind address with `CORANTO_API_TARGET` (or
+    `127.0.0.1:3737` by default, unless `CORANTO_BIND` overrides it) so Vite's
+    `/api` proxy reaches the desktop-managed daemon out of the box.
   - When running plain `cargo check`/`clippy`/`test` inside `src-tauri/` in a
-    fresh checkout where `frontend/dist` has not been built yet (and
-    `custom-protocol` is off), `src-tauri/build.rs` temporarily clears
-    `bundle.resources` via `TAURI_CONFIG` while emitting
-    `cargo:rerun-if-changed=../frontend/dist`. Packaged builds
-    (`custom-protocol` enabled by `cargo tauri build`) always require and bundle
-    `../frontend/dist`.
+    fresh checkout where `frontend/dist` or `src-tauri/binaries/` has not been
+    built yet (and `custom-protocol` is off), `src-tauri/build.rs` temporarily
+    clears missing `bundle.resources` / `bundle.externalBin` via `TAURI_CONFIG`.
+    Packaged builds (`custom-protocol` enabled by `cargo tauri build`) always
+    enforce strict validation.
 - **Packaging command**: Once `cargo-tauri` (`tauri-cli`) and `pnpm` are
-  installed, build the desktop bundle with:
+  installed, prepare sidecars and build the desktop bundle with:
 
   ```bash
-  cargo build --release -p corantod
+  src-tauri/scripts/prepare-sidecars.sh
   cd src-tauri && cargo tauri build
   ```
 
-  Copy or package the built `corantod` binary alongside the desktop executable
-  (or set `CORANTO_DAEMON_BIN`) so `resolve_corantod_bin` finds it without
-  depending on `PATH`.
+  `resolve_corantod_bin` checks `CORANTO_DAEMON_BIN`, sibling `corantod[.exe]`,
+  unambiguous sibling `corantod-<target>[.exe]`, and `PATH`.
 
 ## Known Gaps (Offline Verification Scope)
 

@@ -31,6 +31,9 @@ pub use config::{
     DEFAULT_CLI_TIMEOUT, DEFAULT_SESSION_TTL, DEFAULT_STATIC_DIR,
 };
 pub use error::{DaemonError, HttpError};
-pub use secret_file::{default_bootstrap_secret_path, ensure_private_dir, write_secret_file};
+pub use secret_file::{
+    default_bootstrap_secret_path, ensure_private_dir, remove_private_file,
+    resolve_bootstrap_secret_path_from, write_secret_file,
+};
 pub use server::{build_router, start_server, AppState, DaemonHandle};
 pub use sync::{SyncCliPaths, SyncManager};

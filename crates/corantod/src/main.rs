@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use corantod::{
-    default_bootstrap_secret_path, ensure_private_dir, start_server, write_secret_file,
-    DaemonConfig, DaemonError, DEFAULT_BIND_ADDR, DEFAULT_STATIC_DIR,
+    default_bootstrap_secret_path, ensure_private_dir, remove_private_file, start_server,
+    write_secret_file, DaemonConfig, DaemonError, DEFAULT_BIND_ADDR, DEFAULT_STATIC_DIR,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -44,6 +44,12 @@ struct CliArgs {
     /// without an explicit --bootstrap-secret.
     #[arg(long, env = "CORANTO_BOOTSTRAP_SECRET_FILE")]
     bootstrap_secret_file: Option<PathBuf>,
+
+    /// Optional file path where structured readiness JSON (`{"listen_addr":...,"pid":...}`)
+    /// is written atomically once the server is bound and ready (mode 0600 on Unix).
+    /// Independent of `RUST_LOG` filtering and removed on graceful shutdown.
+    #[arg(long, env = "CORANTO_READY_FILE")]
+    ready_file: Option<PathBuf>,
 
     /// SQLite database path (defaults to `~/.coranto/coranto.db`).
     #[arg(long, env = "CORANTO_DB_PATH")]
@@ -153,12 +159,36 @@ async fn run() -> Result<(), DaemonError> {
         None => None,
     };
 
+    let mut wrote_auto_secret_file = false;
     if let Some(path) = secret_file_path.as_deref() {
-        write_secret_file(path, handle.bootstrap_secret())?;
+        if let Err(err) = write_secret_file(path, handle.bootstrap_secret()) {
+            let _ = handle.shutdown().await;
+            return Err(err);
+        }
+        wrote_auto_secret_file = !secret_was_explicit;
         info!(
             bootstrap_secret_file = %path.display(),
             "wrote bootstrap secret file (mode 0600); secret value is never logged"
         );
+    }
+
+    let mut wrote_ready_file = false;
+    if let Some(path) = args.ready_file.as_deref() {
+        let ready_payload = serde_json::json!({
+            "listen_addr": handle.addr().to_string(),
+            "pid": std::process::id(),
+        })
+        .to_string();
+        if let Err(err) = write_secret_file(path, &ready_payload) {
+            if wrote_auto_secret_file {
+                if let Some(secret_path) = secret_file_path.as_deref() {
+                    let _ = remove_private_file(secret_path);
+                }
+            }
+            let _ = handle.shutdown().await;
+            return Err(err);
+        }
+        wrote_ready_file = true;
     }
 
     info!(
@@ -174,7 +204,22 @@ async fn run() -> Result<(), DaemonError> {
 
     wait_for_shutdown_signal().await;
     info!("shutdown signal received, stopping corantod");
-    handle.shutdown().await?;
+    let shutdown_res = handle.shutdown().await;
+    if wrote_ready_file {
+        if let Some(path) = args.ready_file.as_deref() {
+            if let Err(err) = remove_private_file(path) {
+                warn!(ready_file = %path.display(), error = %err, "failed to remove ready file on shutdown");
+            }
+        }
+    }
+    if wrote_auto_secret_file {
+        if let Some(path) = secret_file_path.as_deref() {
+            if let Err(err) = remove_private_file(path) {
+                warn!(bootstrap_secret_file = %path.display(), error = %err, "failed to remove auto-generated bootstrap secret file on shutdown");
+            }
+        }
+    }
+    shutdown_res?;
     Ok(())
 }
 

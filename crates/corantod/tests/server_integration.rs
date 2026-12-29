@@ -1308,3 +1308,150 @@ async fn secret_is_enforced_when_explicitly_required_or_non_loopback_enabled() {
         handle.shutdown().await.expect("clean shutdown");
     }
 }
+
+#[test]
+fn resolve_bootstrap_secret_path_supports_unix_and_windows_fallbacks() {
+    use corantod::resolve_bootstrap_secret_path_from;
+    use std::ffi::OsStr;
+
+    assert_eq!(
+        resolve_bootstrap_secret_path_from(
+            Some(OsStr::new("/run/user/1000")),
+            Some(OsStr::new("/home/ada")),
+            None,
+            None,
+        )
+        .expect("xdg"),
+        PathBuf::from("/run/user/1000/coranto/bootstrap-secret")
+    );
+    assert_eq!(
+        resolve_bootstrap_secret_path_from(
+            None,
+            Some(OsStr::new("/home/ada")),
+            Some(OsStr::new(r"C:\Users\Ada\AppData\Local")),
+            None,
+        )
+        .expect("home"),
+        PathBuf::from("/home/ada/.coranto/run/bootstrap-secret")
+    );
+    assert_eq!(
+        resolve_bootstrap_secret_path_from(
+            None,
+            None,
+            Some(OsStr::new(r"C:\Users\Ada\AppData\Local")),
+            Some(OsStr::new(r"C:\Users\Ada")),
+        )
+        .expect("localappdata"),
+        PathBuf::from(r"C:\Users\Ada\AppData\Local")
+            .join("Coranto")
+            .join("run")
+            .join("bootstrap-secret")
+    );
+    assert_eq!(
+        resolve_bootstrap_secret_path_from(None, None, None, Some(OsStr::new(r"C:\Users\Ada")),)
+            .expect("userprofile"),
+        PathBuf::from(r"C:\Users\Ada")
+            .join(".coranto")
+            .join("run")
+            .join("bootstrap-secret")
+    );
+    assert!(resolve_bootstrap_secret_path_from(
+        Some(OsStr::new("relative")),
+        None,
+        Some(OsStr::new("also/relative")),
+        None
+    )
+    .is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ready_file_and_auto_secret_file_are_written_and_cleaned_on_sigterm() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime_dir = dir.path().join("xdg-run");
+    let ready_file = runtime_dir.join("ready.json");
+    let db_path = dir.path().join("coranto.db");
+    let wt_root = dir.path().join("wt");
+    std::fs::create_dir_all(&runtime_dir).expect("mkdir runtime");
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod runtime");
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_corantod"))
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--require-bootstrap-secret",
+            "--db-path",
+        ])
+        .arg(&db_path)
+        .args(["--worktree-root"])
+        .arg(&wt_root)
+        .args(["--ready-file"])
+        .arg(&ready_file)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("RUST_LOG", "corantod::=off")
+        .env_remove("CORANTO_BOOTSTRAP_SECRET")
+        .env_remove("CORANTO_BOOTSTRAP_SECRET_FILE")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn corantod");
+
+    let expected_secret = runtime_dir.join("coranto").join("bootstrap-secret");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !ready_file.is_file() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        ready_file.is_file(),
+        "ready_file should be created even with RUST_LOG=corantod::=off"
+    );
+    assert!(
+        expected_secret.is_file(),
+        "auto bootstrap secret file should be created"
+    );
+    assert_eq!(
+        std::fs::metadata(&ready_file)
+            .expect("ready meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&expected_secret)
+            .expect("secret meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let ready_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ready_file).expect("read ready"))
+            .expect("parse ready json");
+    let addr: SocketAddr = ready_json["listen_addr"]
+        .as_str()
+        .expect("listen_addr")
+        .parse()
+        .expect("valid SocketAddr");
+    assert!(addr.ip().is_loopback());
+    assert_eq!(ready_json["pid"].as_u64(), Some(u64::from(child.id())));
+
+    // Send SIGTERM and verify graceful shutdown removes both files.
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    let status = child.wait().expect("wait corantod");
+    assert!(status.success(), "corantod exited with {status:?}");
+    assert!(
+        !ready_file.exists(),
+        "ready_file must be removed on graceful shutdown"
+    );
+    assert!(
+        !expected_secret.exists(),
+        "auto-generated bootstrap secret file must be removed on graceful shutdown"
+    );
+}

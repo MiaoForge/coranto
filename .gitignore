@@ -4,6 +4,7 @@
 **/*.rs.bk
 *.pdb
 src-tauri/gen/
+src-tauri/binaries/
 
 # Frontend / Node / Vite / pnpm
 node_modules/

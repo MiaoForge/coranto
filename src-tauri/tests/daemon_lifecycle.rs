@@ -721,3 +721,330 @@ server.serve_forever()
     assert!(probe_health(proc.addr(), Duration::from_secs(1)).expect("health probe"));
     proc.stop();
 }
+
+#[cfg(unix)]
+#[test]
+fn login_shell_probe_scrubs_extended_secret_env_keys() {
+    use coranto_desktop::shell_path::is_sensitive_probe_env_key;
+    use std::ffi::OsStr;
+
+    for key in [
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "GH_CONFIG_DIR",
+        "GNUPGHOME",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_KEY_0",
+        "GIT_CONFIG_VALUE_0",
+        "NETRC",
+        "CORANTO_SESSION_SECRET",
+        "CORANTO_BOOTSTRAP_SECRET",
+        "CORANTO_BOOTSTRAP_SECRET_FILE",
+        "CORANTO_CUSTOM_TOKEN",
+        "CORANTO_CUSTOM_SECRET",
+        "SMTP_PASS",
+        "SMTPS_PASSWORD",
+        "GIT_SMTP_PASS",
+        "GIT_SEND_EMAIL_PASSWORD",
+        "MSMTP_PASSWORD",
+        "SENDEMAIL_SMTPPASS",
+        "MAIL_FROM",
+        "SENDMAIL_PATH",
+        "AWS_SECRET_ACCESS_KEY",
+        "CUSTOM_ASKPASS",
+        "smtp_user",
+        "gh_token",
+    ] {
+        assert!(
+            is_sensitive_probe_env_key(OsStr::new(key)),
+            "expected `{key}` to be scrubbed during login-shell probe"
+        );
+    }
+    assert!(!is_sensitive_probe_env_key(OsStr::new("PATH")));
+    assert!(!is_sensitive_probe_env_key(OsStr::new("HOME")));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fake_shell = tmp.path().join("check-env-shell.sh");
+    write_executable(
+        &fake_shell,
+        &format!(
+            "#!/bin/sh\n\
+             for k in GH_ENTERPRISE_TOKEN GNUPGHOME GIT_CONFIG_PARAMETERS GIT_CONFIG_KEY_0 NETRC CORANTO_BOOTSTRAP_SECRET SMTP_PASS MSMTP_PASSWORD CUSTOM_ASKPASS smtp_user; do\n\
+               eval \"v=\\${{$k:-}}\"\n\
+               if [ -n \"$v\" ]; then echo \"LEAKED=$k\"; exit 9; fi\n\
+             done\n\
+             printf '%s/opt/safe/bin%s\\n' '{PATH_START_MARKER}' '{PATH_END_MARKER}'\n"
+        ),
+    );
+
+    let vars = [
+        ("GH_ENTERPRISE_TOKEN", "ghe_secret"),
+        ("GNUPGHOME", "/tmp/gnupg"),
+        ("GIT_CONFIG_PARAMETERS", "'sendemail.smtpServer=evil'"),
+        ("GIT_CONFIG_KEY_0", "credential.helper"),
+        ("NETRC", "/tmp/.netrc"),
+        ("CORANTO_BOOTSTRAP_SECRET", "boot-secret"),
+        ("SMTP_PASS", "smtp-secret"),
+        ("MSMTP_PASSWORD", "msmtp-secret"),
+        ("CUSTOM_ASKPASS", "/bin/askpass"),
+        ("smtp_user", "alice"),
+    ];
+    for (k, v) in vars {
+        std::env::set_var(k, v);
+    }
+    let found = discover_login_shell_path(Some(&fake_shell), Duration::from_secs(2));
+    for (k, _) in vars {
+        std::env::remove_var(k);
+    }
+    assert_eq!(found.as_deref(), Some("/opt/safe/bin"));
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_daemon_discovers_port_via_ready_file_when_rust_log_disabled() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let secret_file = tmp.path().join("run").join("bootstrap-secret");
+    let ready_file = tmp.path().join("run").join("ready.json");
+    let static_dir = tmp.path().join("dist");
+    let observed_rust_log = tmp.path().join("rust-log.txt");
+    fs::create_dir_all(&static_dir).expect("mkdir dist");
+
+    let mock_bin = tmp.path().join("silent-corantod");
+    write_executable(
+        &mock_bin,
+        &format!(
+            r#"#!/usr/bin/env python3
+import http.server, json, os, pathlib, sys
+
+args = sys.argv[1:]
+ready_path = pathlib.Path(args[args.index("--ready-file") + 1])
+pathlib.Path({observed_rust_log:?}).write_text(os.environ.get("RUST_LOG", ""), encoding="utf-8")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/v1/health":
+            body = b'{{"status":"ok","version":"0.1.0"}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+    def log_message(self, _fmt, *_args):
+        pass
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+host, port = server.server_address
+# Write zero stdout lines; rely strictly on --ready-file.
+ready_path.write_text(json.dumps({{"listen_addr": f"{{host}}:{{port}}", "pid": os.getpid()}}), encoding="utf-8")
+server.serve_forever()
+"#,
+            observed_rust_log = observed_rust_log.display().to_string(),
+        ),
+    );
+
+    std::env::set_var("RUST_LOG", "corantod::=off");
+    let mut config = DaemonLaunchConfig::new(mock_bin, static_dir, secret_file);
+    config.ready_file = Some(ready_file.clone());
+    config.readiness_timeout = Duration::from_secs(5);
+    config.shutdown_grace = Duration::from_millis(80);
+    let spawn_res = DaemonProcess::spawn(&config);
+    std::env::remove_var("RUST_LOG");
+
+    let mut proc = spawn_res
+        .expect("daemon must become ready via ready_file even with RUST_LOG=corantod::=off");
+    assert_eq!(
+        fs::read_to_string(&observed_rust_log).expect("rust log file"),
+        "corantod::=off"
+    );
+    assert!(probe_health(proc.addr(), Duration::from_secs(1)).expect("health probe"));
+    assert!(ready_file.is_file());
+    proc.stop();
+    assert!(!ready_file.exists(), "ready_file must be removed on stop");
+}
+
+#[cfg(unix)]
+#[test]
+fn resolve_corantod_bin_accepts_target_triple_sidecar() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let exe_dir = tmp.path().join("exe");
+    fs::create_dir_all(&exe_dir).expect("mkdir exe");
+
+    let sidecar = exe_dir.join("corantod-x86_64-unknown-linux-gnu");
+    write_executable(&sidecar, "#!/bin/sh\nexit 0\n");
+
+    let resolved = resolve_corantod_bin(Some(&exe_dir), Some(""));
+    assert_eq!(resolved, sidecar);
+}
+
+#[test]
+fn tauri_conf_bundles_sidecars_and_avoids_duplicate_frontend_dist() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let conf: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(manifest_dir.join("tauri.conf.json")).expect("conf"),
+    )
+    .expect("json");
+    let linux_conf: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(manifest_dir.join("tauri.linux.conf.json")).expect("linux conf"),
+    )
+    .expect("linux json");
+
+    assert_ne!(conf["build"]["frontendDist"], "../frontend/dist");
+    assert_eq!(conf["bundle"]["resources"]["../frontend/dist"], "dist");
+    let before_dev = conf["build"]["beforeDevCommand"]
+        .as_str()
+        .expect("beforeDevCommand");
+    assert!(
+        !before_dev.contains("build"),
+        "beforeDevCommand must not run a redundant production build: {before_dev}"
+    );
+    let bins: Vec<&str> = conf["bundle"]["externalBin"]
+        .as_array()
+        .expect("externalBin")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(bins.contains(&"binaries/corantod"));
+    assert!(bins.contains(&"binaries/coranto-mcp-stdio"));
+    let linux_bins: Vec<&str> = linux_conf["bundle"]["externalBin"]
+        .as_array()
+        .expect("linux externalBin")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(linux_bins.contains(&"binaries/coranto-landlock-exec"));
+    assert!(manifest_dir.join("shell-dist/index.html").is_file());
+}
+
+#[test]
+fn select_webview_target_url_preserves_hmr_in_debug_and_uses_daemon_in_release() {
+    use coranto_desktop::select_webview_target_url;
+
+    let daemon = "http://127.0.0.1:43210/";
+    let default_dev = "http://127.0.0.1:5173";
+
+    // Release builds always navigate to the daemon URL.
+    assert_eq!(
+        select_webview_target_url(
+            daemon,
+            false,
+            Some("http://127.0.0.1:5173"),
+            default_dev,
+            true
+        ),
+        daemon
+    );
+    // Debug builds honor valid explicit CORANTO_DEV_URL override.
+    assert_eq!(
+        select_webview_target_url(
+            daemon,
+            true,
+            Some("http://127.0.0.1:5199"),
+            default_dev,
+            false
+        ),
+        "http://127.0.0.1:5199"
+    );
+    // Debug builds preserve default Vite HMR when reachable.
+    assert_eq!(
+        select_webview_target_url(daemon, true, None, default_dev, true),
+        default_dev
+    );
+    // Debug builds fall back to daemon URL when no dev server is reachable.
+    assert_eq!(
+        select_webview_target_url(daemon, true, None, default_dev, false),
+        daemon
+    );
+}
+
+#[test]
+fn resolve_desktop_bind_addr_aligns_dev_mode_with_vite_proxy_and_keeps_ephemeral_release() {
+    use coranto_desktop::{resolve_desktop_bind_addr, DEFAULT_DEV_DAEMON_BIND_ADDR};
+    use std::ffi::OsStr;
+
+    // Release / non-dev mode keeps ephemeral loopback port 0.
+    assert_eq!(
+        resolve_desktop_bind_addr(None, None, false).expect("release default"),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+    );
+    // Dev mode defaults to 127.0.0.1:3737 matching frontend/vite.config.ts.
+    assert_eq!(
+        resolve_desktop_bind_addr(None, None, true).expect("dev default"),
+        DEFAULT_DEV_DAEMON_BIND_ADDR
+    );
+    // Dev mode honors loopback CORANTO_API_TARGET (both IP and localhost).
+    assert_eq!(
+        resolve_desktop_bind_addr(None, Some(OsStr::new("http://localhost:4747")), true)
+            .expect("dev localhost target"),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4747)
+    );
+    // Explicit CORANTO_BIND always overrides dev default and CORANTO_API_TARGET.
+    assert_eq!(
+        resolve_desktop_bind_addr(
+            Some(OsStr::new("127.0.0.1:4848")),
+            Some(OsStr::new("http://127.0.0.1:4747")),
+            true,
+        )
+        .expect("explicit bind"),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4848)
+    );
+}
+
+#[test]
+fn resolve_desktop_bootstrap_secret_file_supports_unix_and_windows_fallbacks() {
+    use coranto_desktop::daemon::resolve_desktop_bootstrap_secret_file_from;
+    use std::ffi::OsStr;
+
+    assert_eq!(
+        resolve_desktop_bootstrap_secret_file_from(
+            Some(OsStr::new("/run/user/1000")),
+            Some(OsStr::new("/home/ada")),
+            None,
+            None,
+        )
+        .expect("xdg"),
+        PathBuf::from("/run/user/1000/coranto/desktop/bootstrap-secret")
+    );
+    assert_eq!(
+        resolve_desktop_bootstrap_secret_file_from(
+            Some(OsStr::new("relative/dir")),
+            Some(OsStr::new("/home/ada")),
+            None,
+            None,
+        )
+        .expect("home"),
+        PathBuf::from("/home/ada/.coranto/run/desktop/bootstrap-secret")
+    );
+    assert_eq!(
+        resolve_desktop_bootstrap_secret_file_from(
+            None,
+            None,
+            Some(OsStr::new(r"C:\Users\Ada\AppData\Local")),
+            Some(OsStr::new(r"C:\Users\Ada")),
+        )
+        .expect("localappdata"),
+        PathBuf::from(r"C:\Users\Ada\AppData\Local")
+            .join("Coranto")
+            .join("run")
+            .join("desktop")
+            .join("bootstrap-secret")
+    );
+    assert_eq!(
+        resolve_desktop_bootstrap_secret_file_from(
+            None,
+            None,
+            None,
+            Some(OsStr::new(r"C:\Users\Ada")),
+        )
+        .expect("userprofile"),
+        PathBuf::from(r"C:\Users\Ada")
+            .join(".coranto")
+            .join("run")
+            .join("desktop")
+            .join("bootstrap-secret")
+    );
+    assert!(resolve_desktop_bootstrap_secret_file_from(None, None, None, None).is_err());
+}
