@@ -163,11 +163,15 @@ impl AcpClient {
         }
 
         let launch = driver.build_acp_launch(launch_req)?;
-        let sandboxed = validated.sandbox().wrap(
+        let mut sandboxed = validated.sandbox().wrap(
             &launch.program,
             &launch.args,
             validated.worktree().worktree_path(),
         )?;
+        let mut lifetime_guards = Vec::new();
+        if let Some(guard) = sandboxed.guard.take() {
+            lifetime_guards.push(guard);
+        }
 
         // Reject any driver-supplied or sandbox-supplied env key that attempts
         // to re-inject scrubbed credentials or keys removed by the sandbox wrapper.
@@ -234,14 +238,14 @@ impl AcpClient {
         })?;
 
         let Some(stdin) = child.stdin.take() else {
-            let mut guard = AcpProcessGuard::new(child, config.kill_grace, None);
+            let mut guard = AcpProcessGuard::new(child, config.kill_grace, None, lifetime_guards);
             guard.terminate_and_reap().await;
             return Err(AcpError::Io(std::io::Error::other(
                 "spawned ACP child missing stdin",
             )));
         };
         let Some(stdout) = child.stdout.take() else {
-            let mut guard = AcpProcessGuard::new(child, config.kill_grace, None);
+            let mut guard = AcpProcessGuard::new(child, config.kill_grace, None, lifetime_guards);
             guard.terminate_and_reap().await;
             return Err(AcpError::Io(std::io::Error::other(
                 "spawned ACP child missing stdout",
@@ -251,7 +255,7 @@ impl AcpClient {
 
         let stderr = StderrCapture::new(config.max_stderr_bytes);
         let stderr_task = stderr.spawn_reader(stderr_pipe);
-        let guard = AcpProcessGuard::new(child, config.kill_grace, stderr_task);
+        let guard = AcpProcessGuard::new(child, config.kill_grace, stderr_task, lifetime_guards);
 
         Ok(Self::from_streams(
             stdout,
@@ -387,6 +391,16 @@ impl AcpClient {
     /// Number of `session/update` events dropped because the event channel was full.
     pub fn dropped_events(&self) -> u64 {
         self.dropped_events.load(Ordering::Relaxed)
+    }
+
+    /// Attaches an external RAII lifetime guard (such as a `WorktreeLease`)
+    /// so it stays alive until after the underlying ACP child process group has
+    /// been terminated and fully reaped (including on drop or cancellation).
+    pub fn attach_lifetime_guard(&self, guard: Box<dyn std::any::Any + Send + Sync>) {
+        let mut proc_lock = self.process.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(proc_guard) = proc_lock.as_mut() {
+            proc_guard.attach_lifetime_guard(guard);
+        }
     }
 
     /// Returns the child process PID when backed by an OS subprocess.

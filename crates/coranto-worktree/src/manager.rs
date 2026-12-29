@@ -16,6 +16,27 @@ use crate::path::{
 
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 
+async fn compute_dir_disk_bytes_async(path: PathBuf) -> Result<u64, WorktreeError> {
+    tokio::task::spawn_blocking(move || compute_dir_disk_bytes(&path))
+        .await
+        .map_err(|err| {
+            WorktreeError::Io(std::io::Error::other(format!(
+                "worktree disk usage task failed: {err}"
+            )))
+        })?
+}
+
+async fn remove_dir_all_async(path: PathBuf) -> Result<(), WorktreeError> {
+    tokio::task::spawn_blocking(move || fs::remove_dir_all(&path))
+        .await
+        .map_err(|err| {
+            WorktreeError::Io(std::io::Error::other(format!(
+                "worktree directory removal task failed: {err}"
+            )))
+        })??;
+    Ok(())
+}
+
 /// Configuration for [`WorktreeManager`].
 #[derive(Debug, Clone)]
 pub struct WorktreeConfig {
@@ -180,7 +201,7 @@ impl WorktreeManager {
                 .await
             {
                 if current_head == commit_sha {
-                    let disk_bytes = compute_dir_disk_bytes(&target_path)?;
+                    let disk_bytes = compute_dir_disk_bytes_async(target_path.clone()).await?;
                     return Ok(PreparedWorktree {
                         path: target_path,
                         base_commit: commit_sha,
@@ -206,7 +227,7 @@ impl WorktreeManager {
                 .await;
             return Err(err);
         }
-        let disk_bytes = compute_dir_disk_bytes(&target_path)?;
+        let disk_bytes = compute_dir_disk_bytes_async(target_path.clone()).await?;
 
         Ok(PreparedWorktree {
             path: target_path,
@@ -294,7 +315,7 @@ impl WorktreeManager {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .unwrap_or(base_commit);
-                let disk_bytes = compute_dir_disk_bytes(&target_path)?;
+                let disk_bytes = compute_dir_disk_bytes_async(target_path.clone()).await?;
                 return Ok(PreparedWorktree {
                     path: target_path,
                     base_commit: preserved_base,
@@ -367,7 +388,7 @@ impl WorktreeManager {
         }
 
         drop(mbox_file);
-        let disk_bytes = compute_dir_disk_bytes(&target_path)?;
+        let disk_bytes = compute_dir_disk_bytes_async(target_path.clone()).await?;
 
         Ok(PreparedWorktree {
             path: target_path,
@@ -476,7 +497,7 @@ impl WorktreeManager {
             if verified.exists() {
                 // Re-verify strict depth-2 target immediately before recursive deletion.
                 let rechecked = verify_leaf_worktree_path(wt_root, &verified)?;
-                fs::remove_dir_all(&rechecked)?;
+                remove_dir_all_async(rechecked).await?;
             }
         }
 
@@ -515,7 +536,7 @@ impl WorktreeManager {
 
         if target_path.exists() {
             if let Ok(rechecked) = verify_leaf_worktree_path(canon_root, target_path) {
-                let _ = fs::remove_dir_all(rechecked);
+                let _ = remove_dir_all_async(rechecked).await;
             }
         }
         let _ = self

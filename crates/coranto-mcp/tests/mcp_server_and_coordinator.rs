@@ -745,3 +745,92 @@ fn gate2_trailer_check_and_strip_use_shared_strict_normalization() {
         assert_eq!(cleaned, "Keep this line.");
     }
 }
+
+#[tokio::test]
+async fn coordinator_start_run_atomic_registration_and_bounded_retention() {
+    use coranto_mcp::coordinator::MAX_RETAINED_TERMINAL_RUNS;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let factory = Arc::new(MockAgentTransportFactory::new(|_| {
+        MockAcpTransport::new("sess-fast").with_steps(vec![MockPromptStep::TextChunk {
+            text: "ok".to_owned(),
+            is_thought: false,
+        }])
+    }));
+    let coord = AgentSessionCoordinator::new(Some(factory), None);
+
+    // Stress immediate stop/shutdown after start_run to verify no spawn-then-register race.
+    for i in 0..30 {
+        let run_id = format!("race-{i}");
+        coord
+            .start_run(StartAgentSessionInput {
+                run_id: run_id.clone(),
+                session_id: format!("sess-race-{i}"),
+                session_token: format!("tok-race-{i}"),
+                item_id: "item-race".to_owned(),
+                revision: "v1".to_owned(),
+                worktree_path: Some(tmp.path().to_path_buf()),
+                provider: AgentProviderChoice::Codex,
+                contexts: Vec::new(),
+                prompt: "fast check".to_owned(),
+                started_at: i as i64,
+                resource_guard: None,
+            })
+            .expect("start_run");
+        let stopped = coord.stop_run(&run_id).await.expect("stop_run");
+        assert!(
+            matches!(
+                stopped.status,
+                AgentRunStatus::Completed | AgentRunStatus::Cancelled | AgentRunStatus::Failed
+            ),
+            "expected terminal status after stop_run, got {:?}",
+            stopped.status
+        );
+        assert!(
+            coord
+                .verify_session_token(&format!("tok-race-{i}"))
+                .is_err(),
+            "token must be revoked after stop_run"
+        );
+    }
+
+    // Complete more than MAX_RETAINED_TERMINAL_RUNS runs and verify oldest eviction.
+    let total = MAX_RETAINED_TERMINAL_RUNS + 16;
+    for i in 0..total {
+        let run_id = format!("cap-{i}");
+        coord
+            .start_run(StartAgentSessionInput {
+                run_id: run_id.clone(),
+                session_id: format!("sess-cap-{i}"),
+                session_token: format!("tok-cap-{i}"),
+                item_id: "item-cap".to_owned(),
+                revision: "v1".to_owned(),
+                worktree_path: Some(tmp.path().to_path_buf()),
+                provider: AgentProviderChoice::Codex,
+                contexts: Vec::new(),
+                prompt: "bounded retention".to_owned(),
+                started_at: i as i64,
+                resource_guard: None,
+            })
+            .expect("start_run");
+        let _ = coord.stop_run(&run_id).await.expect("stop_run");
+    }
+
+    assert!(
+        coord.retained_run_count() <= MAX_RETAINED_TERMINAL_RUNS,
+        "retained runs {} exceeded cap {}",
+        coord.retained_run_count(),
+        MAX_RETAINED_TERMINAL_RUNS
+    );
+    assert!(
+        coord.get_run("race-0").is_none(),
+        "oldest completed run must be evicted"
+    );
+    let last_id = format!("cap-{}", total - 1);
+    assert!(
+        coord.get_run(&last_id).is_some(),
+        "most recent run must be retained"
+    );
+
+    coord.shutdown().await;
+}

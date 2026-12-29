@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::ffi::OsStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -189,6 +190,8 @@ pub(crate) struct AcpProcessGuard {
     pgid: Option<i32>,
     pid: Option<u32>,
     kill_grace: Duration,
+    runtime_handle: Option<tokio::runtime::Handle>,
+    lifetime_guards: Vec<Box<dyn Any + Send + Sync>>,
     cleanup_task: Option<JoinHandle<()>>,
     stderr_task: Option<JoinHandle<()>>,
 }
@@ -198,19 +201,27 @@ impl AcpProcessGuard {
         child: Child,
         kill_grace: Duration,
         stderr_task: Option<JoinHandle<()>>,
+        lifetime_guards: Vec<Box<dyn Any + Send + Sync>>,
     ) -> Self {
         let pid = child.id();
         #[cfg(unix)]
         let pgid = pid.and_then(|id| i32::try_from(id).ok());
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
         Self {
             child: Some(child),
             #[cfg(unix)]
             pgid,
             pid,
             kill_grace,
+            runtime_handle,
+            lifetime_guards,
             cleanup_task: None,
             stderr_task,
         }
+    }
+
+    pub(crate) fn attach_lifetime_guard(&mut self, guard: Box<dyn Any + Send + Sync>) {
+        self.lifetime_guards.push(guard);
     }
 
     pub(crate) fn pid(&self) -> Option<u32> {
@@ -234,6 +245,9 @@ impl AcpProcessGuard {
                 let _ = stderr_task.await;
             }
         }
+        // Any guards attached after spawn_cleanup_task started are dropped only
+        // once the child process group has been terminated and reaped.
+        self.lifetime_guards.clear();
     }
 
     fn spawn_cleanup_task(&mut self) -> Option<JoinHandle<()>> {
@@ -248,6 +262,7 @@ impl AcpProcessGuard {
         }
 
         let kill_grace = self.kill_grace;
+        let lifetime_guards = std::mem::take(&mut self.lifetime_guards);
 
         // Deliver SIGTERM synchronously before the background cleanup task is polled.
         #[cfg(unix)]
@@ -255,9 +270,16 @@ impl AcpProcessGuard {
             send_signal_to_group(pgid, libc::SIGTERM);
         }
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.clone());
+        if let Some(handle) = handle {
             Some(handle.spawn(async move {
+                // Keep sandbox temp dirs, RO mask files, and external leases
+                // alive until AFTER the child process group has been reaped.
+                let _lifetime_guards = lifetime_guards;
                 terminate_group_and_reap(child, pgid, kill_grace).await;
+                drop(_lifetime_guards);
             }))
         } else {
             #[cfg(unix)]
@@ -268,6 +290,7 @@ impl AcpProcessGuard {
             if let Some(mut child) = child {
                 let _ = child.start_kill();
             }
+            drop(lifetime_guards);
             None
         }
     }

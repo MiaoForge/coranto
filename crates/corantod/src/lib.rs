@@ -1,4 +1,6 @@
 pub mod broadcast;
+pub mod build_orchestrator;
+pub mod checklist;
 pub mod config;
 pub mod diff_parser;
 pub mod ensemble_acp;
@@ -26,6 +28,10 @@ pub mod sync;
 pub mod ws;
 
 pub use broadcast::EventBus;
+pub use build_orchestrator::{
+    build_registry, BuildOrchestrator, BuildOrchestratorError, BuildTaskTracker,
+};
+pub use checklist::build_author_checklist;
 pub use config::{
     default_pty_root, DaemonConfig, EnsembleProviderRegistry, DEFAULT_BIND_ADDR,
     DEFAULT_CLI_TIMEOUT, DEFAULT_SESSION_TTL, DEFAULT_STATIC_DIR,

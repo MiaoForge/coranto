@@ -414,6 +414,15 @@ where
     // fails with `409 Conflict` while a build is executing.
     let _lease = leases.acquire(&params.worktree_id, &params.worktree_path)?;
 
+    // Probe sandbox availability once per recipe on a blocking worker thread
+    // (using the cached probe result) so multi-step builds never stall Tokio
+    // workers or spawn redundant `bwrap`/Landlock probe subprocesses.
+    let probe_cfg = params.sandbox.clone();
+    let sandbox_probe =
+        tokio::task::spawn_blocking(move || coranto_sandbox::probe_sandbox_cached(&probe_cfg))
+            .await
+            .ok();
+
     let callback = Arc::new(on_event);
     let total = params.steps.len();
     let mut passed_count = 0usize;
@@ -474,13 +483,15 @@ where
         let inner_spec = build_step_spec(&params.worktree_path, step);
         // Wrap EVERY recipe step with `coranto-sandbox` (fail-closed: never fall
         // back to unsandboxed execution when Linux write confinement is unavailable).
-        let prepared = match SandboxSpec::new(
+        let mut spec = SandboxSpec::new(
             params.sandbox.clone(),
             &params.wt_root,
             &params.worktree_path,
-        )
-        .wrap_cli_spec(&inner_spec)
-        {
+        );
+        if let Some(ref probe) = sandbox_probe {
+            spec = spec.with_probe(probe.clone());
+        }
+        let prepared = match spec.wrap_cli_spec(&inner_spec) {
             Ok(mut p) => {
                 // `SandboxSpec::wrap_cli_spec` preserves timeout/kill_grace; keep
                 // bounded per-stream output capture enforced on the wrapped spec.

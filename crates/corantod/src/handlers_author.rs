@@ -21,8 +21,9 @@ use coranto_db::{DbError, DraftKind, DraftRecord, MailMessageRecord, NewAuditLog
 use coranto_guardrail::redact_json_secrets;
 use serde_json::json;
 
+use crate::checklist::build_author_checklist;
 use crate::error::HttpError;
-use crate::handlers::{build_author_checklist, require_mutation_auth};
+use crate::handlers::{inbox_row_to_item_record, require_mutation_auth};
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -246,7 +247,10 @@ pub async fn author_iterate_handler(
         ));
     }
 
-    let checklist = build_author_checklist(&state, &item).await?;
+    let item_record = inbox_row_to_item_record(&item);
+    let checklist = build_author_checklist(&state.db, &item_record)
+        .await
+        .map_err(map_db_err)?;
     let entry_map: HashMap<&str, _> = checklist
         .entries
         .iter()

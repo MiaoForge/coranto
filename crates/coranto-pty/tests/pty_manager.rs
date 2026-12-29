@@ -506,3 +506,119 @@ fn parses_markers_with_dash_and_bash_prompts_and_ignores_echoes() {
         None
     );
 }
+
+#[tokio::test]
+async fn os_reader_thread_termination_honors_kill_grace_and_holds_slot_until_reap() {
+    let root_dir = tempfile::tempdir().expect("root dir");
+    let term_marker = root_dir.path().join("term_marker.txt");
+    let ready_marker = root_dir.path().join("ready.txt");
+    let mut cfg = PtyConfig::new(root_dir.path().to_path_buf());
+    cfg.shell = Some(PathBuf::from("/bin/sh"));
+    cfg.kill_grace = Duration::from_millis(600);
+    cfg.output_capacity = 1;
+    let manager = PtyManager::new(cfg);
+
+    let (session, rx) = manager.spawn(None, 80, 24).await.expect("spawn pty");
+    let pgid = session.process_group_id().expect("pgid");
+
+    // Trap SIGTERM, record marker, wait ~120ms (well within kill_grace), and exit cleanly.
+    // Emit continuous output after dropping `rx` so `coranto-pty-read` triggers
+    // `start_termination()` from its OS thread!
+    let cmd = format!(
+        "trap 'echo GOT_TERM > \"{term}\"; sleep 0.12; echo CLEAN_EXIT >> \"{term}\"; exit 0' TERM HUP; \
+         echo READY > \"{ready}\"; \
+         while true; do printf 'XXXXXXXXXXXXXXXXXXXXXXXXXXXX\\n'; sleep 0.01; done\n",
+        term = term_marker.display(),
+        ready = ready_marker.display(),
+    );
+    session.write_input(&cmd).await.expect("write cmd");
+
+    wait_for_condition(Duration::from_secs(3), "ready marker written", || {
+        ready_marker.exists()
+    })
+    .await;
+
+    // Drop consumer receiver so `coranto-pty-read` detects Closed and calls
+    // `start_termination()` from the raw OS reader thread.
+    drop(rx);
+
+    // Wait for the child to receive SIGTERM and finish gracefully.
+    wait_for_condition(Duration::from_secs(3), "clean SIGTERM exit marker", || {
+        fs::read_to_string(&term_marker)
+            .map(|s| s.contains("CLEAN_EXIT"))
+            .unwrap_or(false)
+    })
+    .await;
+
+    let marker_contents = fs::read_to_string(&term_marker).expect("read term marker");
+    assert!(
+        marker_contents.contains("GOT_TERM") && marker_contents.contains("CLEAN_EXIT"),
+        "expected child to survive grace period and exit cleanly on SIGTERM, got: {marker_contents:?}"
+    );
+
+    wait_for_condition(Duration::from_secs(3), "slot released after reap", || {
+        manager.active_count() == 0
+    })
+    .await;
+    assert!(!process_group_alive(pgid));
+    drop(session);
+}
+
+#[tokio::test]
+async fn os_reaper_thread_termination_honors_kill_grace_for_background_child() {
+    let root_dir = tempfile::tempdir().expect("root dir");
+    let child_marker = root_dir.path().join("bg_term.txt");
+    let pid_file = root_dir.path().join("bg.pid");
+    let mut cfg = PtyConfig::new(root_dir.path().to_path_buf());
+    cfg.shell = Some(PathBuf::from("/bin/sh"));
+    cfg.kill_grace = Duration::from_millis(600);
+    let manager = PtyManager::new(cfg);
+
+    let (session, mut rx) = manager.spawn(None, 80, 24).await.expect("spawn pty");
+    let cmd = format!(
+        "(trap 'echo BG_TERM > \"{marker}\"; sleep 0.12; echo BG_EXIT >> \"{marker}\"; exit 0' TERM HUP; \
+         while true; do sleep 0.05; done) & \
+         echo $! > \"{pid}\"; \
+         exit 0\n",
+        marker = child_marker.display(),
+        pid = pid_file.display(),
+    );
+    session.write_input(&cmd).await.expect("write cmd");
+
+    // Drain until the shell leader exits naturally (triggering `coranto-pty-reap`
+    // to call `start_termination()` from its raw OS thread).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(PtyEvent::Exited(_))) | Ok(None) => break,
+            Ok(Some(PtyEvent::Output(_))) => continue,
+            Err(_) => panic!("timed out waiting for shell exit"),
+        }
+    }
+
+    wait_for_condition(
+        Duration::from_secs(3),
+        "background child clean exit",
+        || {
+            fs::read_to_string(&child_marker)
+                .map(|s| s.contains("BG_EXIT"))
+                .unwrap_or(false)
+        },
+    )
+    .await;
+
+    let bg_pid: i32 = fs::read_to_string(&pid_file)
+        .expect("read bg pid")
+        .trim()
+        .parse()
+        .expect("numeric pid");
+    wait_for_condition(Duration::from_secs(3), "background child dead", || {
+        !pid_alive(bg_pid)
+    })
+    .await;
+    wait_for_condition(Duration::from_secs(3), "slot released", || {
+        manager.active_count() == 0
+    })
+    .await;
+    drop(session);
+}

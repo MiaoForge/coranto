@@ -5,15 +5,15 @@ use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::Json;
 use coranto_core::{
     format_recipe_command_summary, is_sensitive_cli_flag, redact_cli_arg_secrets,
-    redact_recipe_env, AuditEventKind, AuthorChecklistEntryDto, AuthorFeedbackChecklistDto,
-    AuthorFeedbackKind, BuildRecipeStepDto, CreateRepositoryRequest, CreateSubscriptionRequest,
-    ExportBuildRecipeDto, ExportDraftDto, ExportRepositoryDto, ExportRoleOverrideDto,
-    ExportSubscriptionDto, ExportTriageOverrideDto, ExportViewedFileDto, FileLineRef,
-    InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView, ItemDetailResponse,
-    ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse, ProtocolKind,
-    RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus,
-    TriageAction, TriageActionRequest, TriageMutationResponse, TriageState, UpdateItemRoleRequest,
-    UpdateRepositoryRequest, UpdateSubscriptionRequest, WsServerEvent, REDACTED_VALUE,
+    redact_recipe_env, AuditEventKind, AuthorFeedbackChecklistDto, BuildRecipeStepDto,
+    CreateRepositoryRequest, CreateSubscriptionRequest, ExportBuildRecipeDto, ExportDraftDto,
+    ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto,
+    ExportViewedFileDto, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView,
+    ItemDetailResponse, ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse,
+    ProtocolKind, RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind,
+    SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest, TriageMutationResponse,
+    TriageState, UpdateItemRoleRequest, UpdateRepositoryRequest, UpdateSubscriptionRequest,
+    WsServerEvent, REDACTED_VALUE,
 };
 use coranto_db::build::list_all_build_recipes_tx;
 use coranto_db::inbox::{
@@ -26,8 +26,10 @@ use coranto_db::inbox::{
 use coranto_db::store::{
     append_audit_log_tx, get_repository_tx, update_item_role_tx, update_item_triage_tx,
 };
-use coranto_db::{DbError, NewAuditLogEntry, RepositoryRecord, SubscriptionRecord};
+use coranto_db::{DbError, ItemRecord, NewAuditLogEntry, RepositoryRecord, SubscriptionRecord};
 use serde::Deserialize;
+
+use crate::checklist::build_author_checklist;
 
 use crate::diff_parser::parse_unified_diff;
 use crate::error::HttpError;
@@ -61,8 +63,6 @@ pub struct SubscriptionsQuery {
 struct StoredMailMetaPartial {
     #[serde(default)]
     is_reply: bool,
-    #[serde(default)]
-    file_line_refs: Vec<FileLineRef>,
 }
 
 pub fn require_session(state: &AppState, headers: &HeaderMap) -> Result<String, HttpError> {
@@ -445,173 +445,23 @@ fn validate_subscription_query(
     Ok(trimmed.to_owned())
 }
 
-fn is_failing_conclusion(conclusion: Option<&str>) -> bool {
-    let lower = conclusion.unwrap_or("").to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "failure" | "error" | "timed_out" | "action_required" | "startup_failure"
-    )
-}
-
-pub(crate) async fn build_author_checklist(
-    state: &AppState,
-    item: &InboxItemRow,
-) -> Result<AuthorFeedbackChecklistDto, HttpError> {
-    let mut entries = Vec::new();
-    let mut failing_check_count = 0u32;
-    let mut feedback_comment_count = 0u32;
-
-    match item.protocol {
-        ProtocolKind::GithubPr => {
-            let pr_rec = state
-                .db
-                .get_pr_record(&item.id)
-                .await
-                .map_err(map_db_error)?;
-            // Compare reviewer comments strictly against the stored stable `author_login`
-            // (never against display name `item.author_name`).
-            let pr_author_login = pr_rec
-                .as_ref()
-                .map(|p| p.author_login.trim().to_owned())
-                .filter(|s| !s.is_empty());
-
-            let checks = state
-                .db
-                .list_pr_checks(&item.id)
-                .await
-                .map_err(map_db_error)?;
-            for check in checks {
-                if !is_failing_conclusion(check.conclusion.as_deref()) {
-                    continue;
-                }
-                failing_check_count = failing_check_count.saturating_add(1);
-                let conclusion = check.conclusion.unwrap_or_else(|| "failure".to_owned());
-                entries.push(AuthorChecklistEntryDto {
-                    id: format!("check:{}", check.id),
-                    kind: AuthorFeedbackKind::FailingCheck,
-                    title: format!("CI failed: {}", check.name),
-                    author: None,
-                    body: format!("status={} conclusion={conclusion}", check.status),
-                    source_id: check.external_check_id,
-                    file_path: None,
-                    start_line: None,
-                    end_line: None,
-                    details_url: check.details_url,
-                    is_resolved: false,
-                    is_outdated: false,
-                    file_refs: Vec::new(),
-                    timestamp: check.updated_at,
-                });
-            }
-
-            let comments = state
-                .db
-                .list_pr_comments(&item.id)
-                .await
-                .map_err(map_db_error)?;
-            for comment in comments {
-                if comment.is_resolved {
-                    continue;
-                }
-                if pr_author_login
-                    .as_deref()
-                    .is_some_and(|login| comment.author_login.eq_ignore_ascii_case(login))
-                {
-                    continue;
-                }
-                feedback_comment_count = feedback_comment_count.saturating_add(1);
-                let title = match (&comment.file_path, comment.start_line) {
-                    (Some(path), Some(line)) => {
-                        format!("{} on {path}:{line}", comment.author_login)
-                    }
-                    (Some(path), None) => format!("{} on {path}", comment.author_login),
-                    _ => format!("{} commented", comment.author_login),
-                };
-                entries.push(AuthorChecklistEntryDto {
-                    id: format!("comment:{}", comment.id),
-                    kind: AuthorFeedbackKind::ReviewerComment,
-                    title,
-                    author: Some(comment.author_login),
-                    body: comment.body_markdown,
-                    source_id: comment.external_comment_id,
-                    file_path: comment.file_path,
-                    start_line: comment.start_line,
-                    end_line: comment.end_line,
-                    details_url: None,
-                    is_resolved: comment.is_resolved,
-                    is_outdated: comment.is_outdated,
-                    file_refs: Vec::new(),
-                    timestamp: comment.updated_at,
-                });
-            }
-        }
-        ProtocolKind::MailingList => {
-            let messages = state
-                .db
-                .list_mail_messages(&item.id)
-                .await
-                .map_err(map_db_error)?;
-            let author_email_lower = item
-                .author_email
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase());
-            let author_name_lower = item.author_name.trim().to_ascii_lowercase();
-
-            for msg in messages {
-                let is_author = match &author_email_lower {
-                    Some(email) if !email.is_empty() && !msg.from_addr.trim().is_empty() => {
-                        msg.from_addr.trim().eq_ignore_ascii_case(email)
-                    }
-                    _ => msg.from_name.trim().to_ascii_lowercase() == author_name_lower,
-                };
-                if is_author {
-                    continue;
-                }
-
-                let meta: StoredMailMetaPartial =
-                    serde_json::from_str(&msg.raw_headers_json).unwrap_or_default();
-                let is_feedback_reply =
-                    msg.in_reply_to.is_some() || meta.is_reply || msg.patch_index.is_none();
-                if !is_feedback_reply {
-                    continue;
-                }
-
-                feedback_comment_count = feedback_comment_count.saturating_add(1);
-                let sender = if !msg.from_name.trim().is_empty() {
-                    msg.from_name.clone()
-                } else {
-                    msg.from_addr.clone()
-                };
-                entries.push(AuthorChecklistEntryDto {
-                    id: format!("mail:{}", msg.id),
-                    kind: AuthorFeedbackKind::ReviewerReply,
-                    title: format!("Reply from {sender}: {}", msg.subject),
-                    author: Some(sender),
-                    body: msg.body_text,
-                    source_id: msg.message_id,
-                    file_path: meta.file_line_refs.first().map(|r| r.path.clone()),
-                    start_line: meta.file_line_refs.first().map(|r| i64::from(r.start_line)),
-                    end_line: meta
-                        .file_line_refs
-                        .first()
-                        .and_then(|r| r.end_line.map(i64::from)),
-                    details_url: None,
-                    is_resolved: false,
-                    is_outdated: false,
-                    file_refs: meta.file_line_refs,
-                    timestamp: msg.sent_at,
-                });
-            }
-        }
+pub(crate) fn inbox_row_to_item_record(row: &InboxItemRow) -> ItemRecord {
+    ItemRecord {
+        id: row.id.clone(),
+        repo_id: row.repo_id.clone(),
+        protocol: row.protocol,
+        external_id: row.external_id.clone(),
+        role: row.role,
+        title: row.title.clone(),
+        author_name: row.author_name.clone(),
+        author_email: row.author_email.clone(),
+        latest_revision: row.latest_revision.clone(),
+        status: row.status.clone(),
+        triage_state: row.triage_state,
+        snooze_until: row.snooze_until,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
     }
-
-    Ok(AuthorFeedbackChecklistDto {
-        item_id: item.id.clone(),
-        protocol: item.protocol,
-        entries,
-        failing_check_count,
-        feedback_comment_count,
-    })
 }
 
 /// `GET /api/v1/inbox`
@@ -840,7 +690,12 @@ pub async fn get_item_detail_handler(
     };
 
     let author_checklist = if item.role == ItemRole::Authored {
-        Some(build_author_checklist(&state, &item).await?)
+        let item_record = inbox_row_to_item_record(&item);
+        Some(
+            build_author_checklist(&state.db, &item_record)
+                .await
+                .map_err(map_db_error)?,
+        )
     } else {
         None
     };
@@ -888,7 +743,10 @@ pub async fn get_item_checklist_handler(
             feedback_comment_count: 0,
         }));
     }
-    let checklist = build_author_checklist(&state, &item).await?;
+    let item_record = inbox_row_to_item_record(&item);
+    let checklist = build_author_checklist(&state.db, &item_record)
+        .await
+        .map_err(map_db_error)?;
     Ok(Json(checklist))
 }
 

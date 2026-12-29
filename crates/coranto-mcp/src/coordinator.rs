@@ -122,6 +122,9 @@ pub struct StartAgentSessionInput {
     pub resource_guard: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
+/// Maximum number of completed/cancelled/failed runs retained in memory.
+pub const MAX_RETAINED_TERMINAL_RUNS: usize = 256;
+
 struct ManagedRunEntry {
     dto: AgentRunDto,
     binding: McpSessionBinding,
@@ -129,11 +132,13 @@ struct ManagedRunEntry {
     token_active: bool,
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
+    terminal_seq: Option<u64>,
 }
 
 #[derive(Default)]
 struct CoordinatorState {
     shutting_down: bool,
+    next_terminal_seq: u64,
     runs: HashMap<String, ManagedRunEntry>,
 }
 
@@ -308,34 +313,23 @@ impl AgentSessionCoordinator {
         let bridge_config = self.mcp_bridge();
         let mut session_token_for_mcp = bridge_config.as_ref().map(|_| input.session_token.clone());
 
-        // Insert BEFORE spawning so fast completion, failure, or concurrent
-        // shutdown/stop can never race ahead of registration and leak tokens.
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down {
-                return Err(McpError::ShuttingDown);
-            }
-            if state.runs.contains_key(&input.run_id) {
-                return Err(McpError::DuplicateRun(input.run_id));
-            }
-            state.runs.insert(
-                input.run_id.clone(),
-                ManagedRunEntry {
-                    dto: dto.clone(),
-                    binding,
-                    token: input.session_token,
-                    token_active: true,
-                    cancel: cancel.clone(),
-                    task: None,
-                },
-            );
+        // Spawn and register atomically under `self.state` lock so fast
+        // completion, failure, `stop_run`, or `shutdown` can never race ahead of
+        // task-handle registration and miss an active run or leak tokens.
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down {
+            return Err(McpError::ShuttingDown);
         }
+        if state.runs.contains_key(&input.run_id) {
+            return Err(McpError::DuplicateRun(input.run_id));
+        }
+        prune_terminal_runs(&mut state, MAX_RETAINED_TERMINAL_RUNS);
 
         let state_map = Arc::clone(&self.state);
         let observer = self.observer.clone();
         let run_id = input.run_id.clone();
         let run_id_for_store = input.run_id;
-        let run_cancel = cancel;
+        let run_cancel = cancel.clone();
         let initial_dto = dto.clone();
         let resource_guard = input.resource_guard;
 
@@ -507,10 +501,19 @@ impl AgentSessionCoordinator {
             }
         });
 
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(entry) = state.runs.get_mut(&run_id_for_store) {
-            entry.task = Some(task);
-        }
+        state.runs.insert(
+            run_id_for_store,
+            ManagedRunEntry {
+                dto: dto.clone(),
+                binding,
+                token: input.session_token,
+                token_active: true,
+                cancel,
+                task: Some(task),
+                terminal_seq: None,
+            },
+        );
+        drop(state);
 
         Ok(dto)
     }
@@ -597,6 +600,15 @@ impl AgentSessionCoordinator {
         state.runs.get(run_id).map(|e| e.dto.clone())
     }
 
+    /// Returns the total number of runs currently retained in memory.
+    pub fn retained_run_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .runs
+            .len()
+    }
+
     /// Marks shutdown, cancels all active runs, and awaits every task join handle.
     pub async fn shutdown(&self) {
         let handles: Vec<JoinHandle<()>> = {
@@ -667,6 +679,33 @@ fn update_progress(
     }
 }
 
+fn is_terminal_status(status: AgentRunStatus) -> bool {
+    matches!(
+        status,
+        AgentRunStatus::Completed | AgentRunStatus::Cancelled | AgentRunStatus::Failed
+    )
+}
+
+fn prune_terminal_runs(state: &mut CoordinatorState, max_retained: usize) {
+    let mut terminal_entries: Vec<(u64, String)> = state
+        .runs
+        .iter()
+        .filter(|(_, entry)| {
+            is_terminal_status(entry.dto.status)
+                && entry.task.as_ref().is_none_or(JoinHandle::is_finished)
+        })
+        .map(|(id, entry)| (entry.terminal_seq.unwrap_or(0), id.clone()))
+        .collect();
+    if terminal_entries.len() <= max_retained {
+        return;
+    }
+    terminal_entries.sort_by_key(|(seq, _)| *seq);
+    let to_evict = terminal_entries.len() - max_retained;
+    for (_, id) in terminal_entries.into_iter().take(to_evict) {
+        state.runs.remove(&id);
+    }
+}
+
 fn finish_run(
     state: &Arc<Mutex<CoordinatorState>>,
     run_id: &str,
@@ -676,14 +715,13 @@ fn finish_run(
 ) {
     let snapshot = {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.next_terminal_seq = guard.next_terminal_seq.wrapping_add(1);
+        let seq = guard.next_terminal_seq;
         let Some(entry) = guard.runs.get_mut(run_id) else {
             return;
         };
         revoke_entry_token(entry);
-        if matches!(
-            entry.dto.status,
-            AgentRunStatus::Completed | AgentRunStatus::Cancelled | AgentRunStatus::Failed
-        ) {
+        if is_terminal_status(entry.dto.status) {
             return;
         }
         entry.dto.status = status;
@@ -696,7 +734,10 @@ fn finish_run(
         };
         entry.dto.error = error;
         entry.dto.completed_at = Some(now_unix_secs());
-        entry.dto.clone()
+        entry.terminal_seq = Some(seq);
+        let snapshot = entry.dto.clone();
+        prune_terminal_runs(&mut guard, MAX_RETAINED_TERMINAL_RUNS);
+        snapshot
     };
     if let Some(obs) = observer {
         obs.on_completed(&snapshot);
