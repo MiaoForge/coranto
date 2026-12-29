@@ -519,7 +519,6 @@ fn is_path_within_worktree(raw_path: &str, worktree: &Path) -> bool {
 struct CorantoSandboxWrapper {
     config: SandboxConfig,
     wt_root: PathBuf,
-    worktree_dir: PathBuf,
     temp_dir: TempDir,
     canon_temp: PathBuf,
     backend: AcpSandboxBackend,
@@ -527,11 +526,7 @@ struct CorantoSandboxWrapper {
 }
 
 impl CorantoSandboxWrapper {
-    fn try_new(
-        config: SandboxConfig,
-        wt_root: PathBuf,
-        worktree_dir: PathBuf,
-    ) -> Result<Self, EnsembleProviderError> {
+    fn try_new(config: SandboxConfig, wt_root: PathBuf) -> Result<Self, EnsembleProviderError> {
         let probe = probe_sandbox(&config);
         let backend = match probe.diagnostics.backend {
             SandboxBackendKind::Bwrap => AcpSandboxBackend::Bubblewrap,
@@ -558,7 +553,6 @@ impl CorantoSandboxWrapper {
         Ok(Self {
             config,
             wt_root,
-            worktree_dir,
             temp_dir,
             canon_temp,
             backend,
@@ -571,7 +565,7 @@ impl SandboxWrapper for CorantoSandboxWrapper {
     fn proof(&self) -> SandboxProof {
         SandboxProof {
             backend: self.backend,
-            writable_roots: vec![self.worktree_dir.clone(), self.canon_temp.clone()],
+            writable_roots: vec![self.canon_temp.clone()],
             credentials_stripped: true,
         }
     }
@@ -583,6 +577,7 @@ impl SandboxWrapper for CorantoSandboxWrapper {
         worktree: &Path,
     ) -> Result<SandboxedCommand, AcpError> {
         let prepared = SandboxSpec::new(self.config.clone(), &self.wt_root, worktree)
+            .read_only_worktree(true)
             .temp_dir(self.temp_dir.path())
             .cwd(worktree)
             .prepare(program.to_os_string(), args.iter().cloned())
@@ -658,6 +653,11 @@ impl AcpEnsembleProvider {
     pub fn with_client_config(mut self, client_config: AcpClientConfig) -> Self {
         self.client_config = client_config;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sandbox_config(&self) -> &SandboxConfig {
+        &self.sandbox_config
     }
 
     async fn run_live(
@@ -756,7 +756,6 @@ impl AcpEnsembleProvider {
         let sandbox_wrapper = Arc::new(CorantoSandboxWrapper::try_new(
             self.sandbox_config.clone(),
             wt_isolation.worktree_root().to_path_buf(),
-            wt_isolation.worktree_path().to_path_buf(),
         )?);
         let permission_hook = PermissionPolicyHook::new(
             "ensemble_read_only",
@@ -819,7 +818,19 @@ pub fn default_acp_ensemble_providers(
     worktree_leases: ActiveWorktreeLeases,
     sandbox_config: SandboxConfig,
 ) -> Vec<Arc<dyn EnsembleProvider>> {
-    let mut providers: Vec<Arc<dyn EnsembleProvider>> = default_drivers()
+    build_default_acp_providers(db, worktree_root, worktree_leases, sandbox_config)
+        .into_iter()
+        .map(|provider| provider as Arc<dyn EnsembleProvider>)
+        .collect()
+}
+
+pub(crate) fn build_default_acp_providers(
+    db: Database,
+    worktree_root: PathBuf,
+    worktree_leases: ActiveWorktreeLeases,
+    sandbox_config: SandboxConfig,
+) -> Vec<Arc<AcpEnsembleProvider>> {
+    let mut providers: Vec<Arc<AcpEnsembleProvider>> = default_drivers()
         .into_iter()
         .map(|driver| {
             Arc::new(AcpEnsembleProvider::new(
@@ -828,7 +839,7 @@ pub fn default_acp_ensemble_providers(
                 worktree_root.clone(),
                 worktree_leases.clone(),
                 sandbox_config.clone(),
-            )) as Arc<dyn EnsembleProvider>
+            ))
         })
         .collect();
 
@@ -1261,7 +1272,7 @@ mod tests {
         std::fs::create_dir_all(&wt_dir).expect("create wt");
 
         let config = SandboxConfig::default();
-        let wrapper = match CorantoSandboxWrapper::try_new(config, wt_root, wt_dir.clone()) {
+        let wrapper = match CorantoSandboxWrapper::try_new(config, wt_root) {
             Ok(w) => w,
             Err(EnsembleProviderError::Unavailable(_)) => {
                 // Host environment has neither bwrap nor Landlock; nothing to wrap here.
@@ -1287,6 +1298,66 @@ mod tests {
             .extra_env_set
             .iter()
             .any(|(k, v)| k == OsStr::new("GIT_CONFIG_NOSYSTEM") && v == OsStr::new("1")));
+    }
+
+    #[test]
+    fn sandbox_wrapper_mounts_worktree_read_only_for_ensemble() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt_root = dir.path().join("wt");
+        let wt_dir = wt_root.join("repo").join("item-ro");
+        std::fs::create_dir_all(&wt_dir).expect("create wt");
+        let canon_wt = std::fs::canonicalize(&wt_dir).expect("canon wt");
+
+        let config = SandboxConfig::default();
+        let wrapper = match CorantoSandboxWrapper::try_new(config, wt_root) {
+            Ok(w) => w,
+            Err(EnsembleProviderError::Unavailable(_)) => {
+                // Host environment has neither bwrap nor Landlock; nothing to wrap here.
+                return;
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        };
+
+        let proof = wrapper.proof();
+        assert!(
+            !proof.writable_roots.contains(&canon_wt) && !proof.writable_roots.contains(&wt_dir),
+            "read-only ensemble proof must not list worktree as writable: {:?}",
+            proof.writable_roots
+        );
+        assert_eq!(proof.writable_roots.len(), 1);
+
+        let wrapped = wrapper
+            .wrap(OsStr::new("/bin/echo"), &[OsString::from("ok")], &wt_dir)
+            .expect("wrap succeeded");
+        match proof.backend {
+            AcpSandboxBackend::Bubblewrap => {
+                assert!(
+                    wrapped.args.windows(3).any(|w| {
+                        w[0] == "--ro-bind"
+                            && w[1] == canon_wt.as_os_str()
+                            && w[2] == canon_wt.as_os_str()
+                    }),
+                    "bwrap args must mount worktree with --ro-bind: {:?}",
+                    wrapped.args
+                );
+                assert!(
+                    !wrapped.args.windows(3).any(|w| {
+                        w[0] == "--bind"
+                            && w[1] == canon_wt.as_os_str()
+                            && w[2] == canon_wt.as_os_str()
+                    }),
+                    "bwrap args must not mount worktree read-write: {:?}",
+                    wrapped.args
+                );
+            }
+            AcpSandboxBackend::Landlock => {
+                assert!(
+                    wrapped.args.iter().any(|a| a == "--ro-worktree"),
+                    "landlock args must include --ro-worktree: {:?}",
+                    wrapped.args
+                );
+            }
+        }
     }
 
     #[tokio::test]

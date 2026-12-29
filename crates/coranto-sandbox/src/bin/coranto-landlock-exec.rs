@@ -8,6 +8,7 @@ struct ParsedArgs {
     temp_dir: PathBuf,
     chdir: Option<PathBuf>,
     ro_worktree: bool,
+    unshare_net: bool,
     program: OsString,
     args: Vec<OsString>,
 }
@@ -17,6 +18,7 @@ fn parse_args() -> Result<ParsedArgs, String> {
     let mut temp_dir: Option<PathBuf> = None;
     let mut chdir: Option<PathBuf> = None;
     let mut ro_worktree = false;
+    let mut unshare_net = false;
     let mut saw_separator = false;
     let mut iter = std::env::args_os().skip(1);
 
@@ -55,6 +57,12 @@ fn parse_args() -> Result<ParsedArgs, String> {
                 }
                 ro_worktree = true;
             }
+            Some("--unshare-net") => {
+                if unshare_net {
+                    return Err("duplicate --unshare-net option".to_owned());
+                }
+                unshare_net = true;
+            }
             Some("--") => {
                 saw_separator = true;
                 break;
@@ -82,6 +90,7 @@ fn parse_args() -> Result<ParsedArgs, String> {
         temp_dir: temp_dir.ok_or_else(|| "missing required --temp-dir option".to_owned())?,
         chdir,
         ro_worktree,
+        unshare_net,
         program,
         args,
     })
@@ -192,10 +201,11 @@ fn exec_confined(parsed: ParsedArgs) -> Result<(), String> {
     let target_cwd = validate_chdir(parsed.chdir.as_deref(), &worktree, &temp_dir)?;
 
     // Fail closed: apply Landlock BEFORE chdir/exec; never execute if confinement fails.
-    coranto_sandbox::landlock::apply_landlock_policy_with_mode(
+    coranto_sandbox::landlock::apply_landlock_policy_with_options(
         &worktree,
         &temp_dir,
         parsed.ro_worktree,
+        parsed.unshare_net,
     )
     .map_err(|err| err.to_string())?;
 
@@ -217,10 +227,20 @@ fn exec_confined(_parsed: ParsedArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let mut raw_args = std::env::args_os().skip(1);
-    if let (Some(first), None) = (raw_args.next(), raw_args.next()) {
+    let raw_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if let Some(first) = raw_args.first() {
         if first == "--probe" {
-            return match coranto_sandbox::landlock::probe_mount_ns_in_helper() {
+            let unshare_net = match raw_args.get(1..) {
+                Some([]) => false,
+                Some([opt]) if opt == "--unshare-net" => true,
+                _ => {
+                    eprintln!("coranto-landlock-exec: unexpected arguments for --probe");
+                    return ExitCode::from(126);
+                }
+            };
+            return match coranto_sandbox::landlock::probe_mount_ns_in_helper_with_options(
+                unshare_net,
+            ) {
                 Ok(_) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("coranto-landlock-exec: {err}");

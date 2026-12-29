@@ -15,6 +15,7 @@ pub const STRIPPED_ENV_KEYS: &[&str] = &[
     "GNUPGHOME",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
+    "GIT_SEND_EMAIL_PASSWORD",
     "GIT_CONFIG",
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
@@ -25,6 +26,7 @@ pub const STRIPPED_ENV_KEYS: &[&str] = &[
     "NETRC",
     "XDG_RUNTIME_DIR",
     "DBUS_SESSION_BUS_ADDRESS",
+    "CORANTO_SESSION_SECRET",
     "CORANTO_BOOTSTRAP_SECRET",
     "CORANTO_BOOTSTRAP_SECRET_FILE",
 ];
@@ -33,6 +35,10 @@ pub const STRIPPED_ENV_KEYS: &[&str] = &[
 pub const STRIPPED_ENV_PREFIXES: &[&str] = &[
     "SMTP_",
     "SMTPS_",
+    "GIT_SMTP_",
+    "GIT_SEND_EMAIL_",
+    "MSMTP_",
+    "SENDEMAIL_",
     "MAIL_",
     "SENDMAIL_",
     "AWS_",
@@ -58,9 +64,18 @@ pub fn is_sensitive_env_key(key: &OsStr) -> bool {
         return true;
     }
 
-    STRIPPED_ENV_PREFIXES
+    if STRIPPED_ENV_PREFIXES
         .iter()
         .any(|prefix| upper.starts_with(prefix.as_bytes()))
+    {
+        return true;
+    }
+
+    if upper.ends_with(b"ASKPASS") {
+        return true;
+    }
+
+    upper.starts_with(b"CORANTO_") && (upper.ends_with(b"_TOKEN") || upper.ends_with(b"_SECRET"))
 }
 
 fn is_protected_invariant_key(key: &OsStr) -> bool {
@@ -218,10 +233,25 @@ mod tests {
             ("SMTP_HOST", "smtp.example.com"),
             ("SMTP_PASS", "hunter2"),
             ("SMTPS_PASSWORD", "smtps-secret"),
+            ("GIT_SEND_EMAIL_PASSWORD", "send-email-secret"),
+            ("GIT_SEND_EMAIL_SMTP_USER", "smtp-user"),
+            ("GIT_SMTP_PASS", "git-smtp-secret"),
+            ("GIT_SMTP_SERVER", "smtp.git.example"),
+            ("git_smtp_user", "git-smtp-lower"),
+            ("MSMTP_PASSWORD", "msmtp-secret"),
+            ("msmtp_account", "work"),
+            ("SENDEMAIL_SMTPPASS", "sendemail-secret"),
+            ("sendemail_identity", "dev"),
             ("MAIL_FROM", "alice@example.com"),
             ("SENDMAIL_PATH", "/usr/sbin/sendmail"),
+            ("CORANTO_SESSION_SECRET", "session-secret"),
             ("CORANTO_BOOTSTRAP_SECRET", "bootsecret"),
             ("CORANTO_BOOTSTRAP_SECRET_FILE", "/run/coranto/secret"),
+            ("CORANTO_CUSTOM_TOKEN", "custom-token"),
+            ("CORANTO_CUSTOM_SECRET", "custom-secret"),
+            ("SUDO_ASKPASS", "/bin/sudo-askpass"),
+            ("CUSTOM_ASKPASS", "/bin/custom-askpass"),
+            ("my_askpass", "/bin/lower-askpass"),
             ("GIT_CONFIG_NOSYSTEM", "0"),
             ("smtp_user", "alice"),
             ("gh_token", "lower_secret"),
@@ -263,10 +293,25 @@ mod tests {
             "SMTP_HOST",
             "SMTP_PASS",
             "SMTPS_PASSWORD",
+            "GIT_SEND_EMAIL_PASSWORD",
+            "GIT_SEND_EMAIL_SMTP_USER",
+            "GIT_SMTP_PASS",
+            "GIT_SMTP_SERVER",
+            "git_smtp_user",
+            "MSMTP_PASSWORD",
+            "msmtp_account",
+            "SENDEMAIL_SMTPPASS",
+            "sendemail_identity",
             "MAIL_FROM",
             "SENDMAIL_PATH",
+            "CORANTO_SESSION_SECRET",
             "CORANTO_BOOTSTRAP_SECRET",
             "CORANTO_BOOTSTRAP_SECRET_FILE",
+            "CORANTO_CUSTOM_TOKEN",
+            "CORANTO_CUSTOM_SECRET",
+            "SUDO_ASKPASS",
+            "CUSTOM_ASKPASS",
+            "my_askpass",
             "smtp_user",
             "gh_token",
         ] {
@@ -285,6 +330,12 @@ mod tests {
         assert!(!env.insert("GH_ENTERPRISE_TOKEN", "nope"));
         assert!(!env.insert("SMTP_PASSWORD", "nope"));
         assert!(!env.insert("SMTPS_USER", "nope"));
+        assert!(!env.insert("GIT_SEND_EMAIL_PASSWORD", "nope"));
+        assert!(!env.insert("GIT_SMTP_PASS", "nope"));
+        assert!(!env.insert("MSMTP_PASS", "nope"));
+        assert!(!env.insert("SENDEMAIL_SMTPPASS", "nope"));
+        assert!(!env.insert("CORANTO_SESSION_SECRET", "nope"));
+        assert!(!env.insert("CUSTOM_ASKPASS", "nope"));
         assert!(!env.insert("AWS_SESSION_TOKEN", "nope"));
         assert!(!env.insert("GIT_CONFIG_KEY_9", "credential.helper"));
         assert!(!env.insert("GIT_CONFIG_NOSYSTEM", "0"));

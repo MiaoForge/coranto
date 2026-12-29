@@ -148,16 +148,18 @@ pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
     };
 
     let landlock_probe = match config.preference {
-        BackendPreference::LandlockOnly => Some(landlock::probe_landlock(
+        BackendPreference::LandlockOnly => Some(landlock::probe_landlock_with_options(
             config.landlock_exec_bin.as_deref(),
+            config.unshare_net,
         )),
         BackendPreference::Auto => {
             let bwrap_ok = bwrap_probe.as_ref().is_some_and(|p| p.available);
             if bwrap_ok {
                 None
             } else {
-                Some(landlock::probe_landlock(
+                Some(landlock::probe_landlock_with_options(
                     config.landlock_exec_bin.as_deref(),
+                    config.unshare_net,
                 ))
             }
         }
@@ -524,11 +526,12 @@ impl SandboxSpec {
                 (spec, mask_file)
             }
             SandboxBackend::Landlock { helper_bin, .. } => {
-                let spec = landlock::build_landlock_cli_spec(
+                let spec = landlock::build_landlock_cli_spec_with_options(
                     helper_bin,
                     &validated,
                     &sanitized_env,
                     self.read_only_worktree,
+                    self.config.unshare_net,
                     &program_os,
                     &args_os,
                 );
@@ -549,8 +552,8 @@ impl SandboxSpec {
 
     /// Convenience wrapper around [`Self::prepare`] for wrapping an existing [`CliSpec`].
     ///
-    /// Preserves `timeout` and `kill_grace` from `inner` while replacing its
-    /// environment with the strictly sanitized allowlist.
+    /// Preserves `stdin`, `timeout`, `kill_grace`, and `max_output_bytes` from
+    /// `inner` while replacing its environment with the strictly sanitized allowlist.
     pub fn wrap_cli_spec(self, inner: &CliSpec) -> Result<PreparedSandbox, SandboxError> {
         let base_env = self
             .env
@@ -583,8 +586,10 @@ impl SandboxSpec {
         }
         // `extra_ro_binds` were already preserved inside `self.ro_binds` via `self.env(env)`.
         let mut prepared = builder.prepare(inner.program.clone(), inner.args.clone())?;
+        prepared.cli_spec.stdin = inner.stdin.clone();
         prepared.cli_spec.timeout = inner.timeout;
         prepared.cli_spec.kill_grace = inner.kill_grace;
+        prepared.cli_spec.max_output_bytes = inner.max_output_bytes;
         Ok(prepared)
     }
 }

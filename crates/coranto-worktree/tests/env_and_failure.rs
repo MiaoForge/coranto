@@ -87,7 +87,7 @@ async fn failed_worktree_add_cleans_up_leftover_dir_and_stale_admin_entry_and_st
         format!(
             concat!(
                 "#!/bin/sh\n",
-                "if [ -n \"$GIT_DIR\" ] || [ -n \"$GIT_WORK_TREE\" ] || [ -n \"$GIT_COMMON_DIR\" ] || [ -n \"$GIT_INDEX_FILE\" ] || [ -n \"$GIT_CONFIG_COUNT\" ] || [ -n \"$GIT_CONFIG_KEY_0\" ] || [ -n \"$GIT_CONFIG_VALUE_0\" ]; then\n",
+                "if [ -n \"$GIT_DIR\" ] || [ -n \"$GIT_WORK_TREE\" ] || [ -n \"$GIT_COMMON_DIR\" ] || [ -n \"$GIT_INDEX_FILE\" ] || [ -n \"$GIT_CONFIG\" ] || [ -n \"$GIT_CONFIG_PARAMETERS\" ] || [ -n \"$GIT_CONFIG_GLOBAL\" ] || [ -n \"$GIT_CONFIG_SYSTEM\" ] || [ -n \"$GIT_CONFIG_COUNT\" ] || [ -n \"$GIT_CONFIG_KEY_0\" ] || [ -n \"$GIT_CONFIG_VALUE_0\" ] || [ \"$GIT_CONFIG_NOSYSTEM\" != \"1\" ]; then\n",
                 "  echo leaked > \"{marker}\"\n",
                 "  exit 98\n",
                 "fi\n",
@@ -113,6 +113,11 @@ async fn failed_worktree_add_cleans_up_leftover_dir_and_stale_admin_entry_and_st
     std::env::set_var("GIT_WORK_TREE", "/tmp/bogus-wt");
     std::env::set_var("GIT_COMMON_DIR", "/tmp/bogus-common");
     std::env::set_var("GIT_INDEX_FILE", "/tmp/bogus-index");
+    std::env::set_var("GIT_CONFIG", "/tmp/bogus-gitconfig");
+    std::env::set_var("GIT_CONFIG_PARAMETERS", "'core.hooksPath=/tmp/evil'");
+    std::env::set_var("GIT_CONFIG_GLOBAL", "/tmp/bogus-global");
+    std::env::set_var("GIT_CONFIG_SYSTEM", "/tmp/bogus-system");
+    std::env::set_var("GIT_CONFIG_NOSYSTEM", "0");
     std::env::set_var("GIT_CONFIG_COUNT", "1");
     std::env::set_var("GIT_CONFIG_KEY_0", "core.pager");
     std::env::set_var("GIT_CONFIG_VALUE_0", "bad");
@@ -146,6 +151,11 @@ async fn failed_worktree_add_cleans_up_leftover_dir_and_stale_admin_entry_and_st
     std::env::remove_var("GIT_WORK_TREE");
     std::env::remove_var("GIT_COMMON_DIR");
     std::env::remove_var("GIT_INDEX_FILE");
+    std::env::remove_var("GIT_CONFIG");
+    std::env::remove_var("GIT_CONFIG_PARAMETERS");
+    std::env::remove_var("GIT_CONFIG_GLOBAL");
+    std::env::remove_var("GIT_CONFIG_SYSTEM");
+    std::env::remove_var("GIT_CONFIG_NOSYSTEM");
     std::env::remove_var("GIT_CONFIG_COUNT");
     std::env::remove_var("GIT_CONFIG_KEY_0");
     std::env::remove_var("GIT_CONFIG_VALUE_0");

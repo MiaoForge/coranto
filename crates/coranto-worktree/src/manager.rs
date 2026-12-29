@@ -656,6 +656,7 @@ impl WorktreeManager {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("SSH_AUTH_SOCK")
@@ -676,14 +677,19 @@ impl WorktreeManager {
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_CONFIG")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .env_remove("GIT_CONFIG_COUNT")
             .timeout(self.config.timeout);
 
         for (key, _) in std::env::vars_os() {
-            if let Some(name) = key.to_str() {
-                if name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_") {
-                    spec = spec.env_remove(key);
-                }
+            let upper = key.as_encoded_bytes().to_ascii_uppercase();
+            if upper != b"GIT_CONFIG_NOSYSTEM"
+                && (upper == b"GIT_CONFIG" || upper.starts_with(b"GIT_CONFIG_"))
+            {
+                spec = spec.env_remove(key);
             }
         }
 
@@ -700,4 +706,41 @@ fn write_temp_mbox(bytes: &[u8]) -> Result<NamedTempFile, WorktreeError> {
     file.write_all(bytes)?;
     file.flush()?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn git_spec_strips_config_overrides_and_pins_nosystem() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = WorktreeManager::new(
+            WorktreeConfig::new(
+                dir.path().join("wt"),
+                PathBuf::from("git"),
+                Duration::from_secs(5),
+            ),
+            CliRunner::new(),
+            ActiveWorktreeLeases::new(),
+        );
+        let spec = manager.git_spec(None);
+        assert_eq!(
+            spec.env_set.get(OsStr::new("GIT_CONFIG_NOSYSTEM")),
+            Some(&std::ffi::OsString::from("1"))
+        );
+        for key in [
+            "GIT_CONFIG",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_COUNT",
+        ] {
+            assert!(
+                spec.env_remove.contains(OsStr::new(key)),
+                "git_spec must remove `{key}`"
+            );
+        }
+    }
 }
