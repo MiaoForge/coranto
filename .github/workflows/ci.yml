@@ -82,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s AGENTS.md
-          test -s docs/PRD-zh.md
+          test -s docs/README.md
           test -s design/prototype/index.html
 
           python3 - <<'PY'

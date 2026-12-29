@@ -11,6 +11,7 @@
   <a href="README.md">English</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#第一次评审">第一次评审</a> ·
+  <a href="docs/README.md">文档</a> ·
   <a href="#参与开发">参与开发</a>
 </p>
 
@@ -21,6 +22,10 @@ Coranto 把讨论、代码差异、测试日志和回信草稿放在同一个工
 **PR 自己的测试通过了，合入目标分支后还能通过吗？** Coranto 可以分别验证 PR 当前版本
 和本地试合并的结果。遇到冲突，可以查看涉及的文件。测试失败时，可以对照日志和改动，
 把复现步骤写成行内评论。试合并不会向目标分支推送代码。
+
+<p align="center">
+  <img alt="Coranto 评审工作台：统一收纳 GitHub PR 与邮件列表补丁、语法高亮 Diff、右侧行内讨论卡片与 Agent 指令栏" src="docs/assets/workbench-preview.png" width="100%" />
+</p>
 
 ## 快速开始
 
@@ -33,8 +38,8 @@ git clone https://github.com/MiaoForge/coranto.git
 cd coranto
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build
-cargo build --locked --workspace
-./target/debug/corantod --static-dir frontend/dist
+cargo build --release --locked --workspace
+./target/release/corantod --static-dir frontend/dist
 ```
 
 打开 **[127.0.0.1:3737](http://127.0.0.1:3737)**。守护进程在同一端口提供网页和 API。
@@ -100,13 +105,19 @@ Agent 会话和沙箱构建需要 Linux 上的 Bubblewrap（`bwrap`）或 Landlo
 
 | 方式 | 如何启动 |
 | --- | --- |
-| 本地浏览器 | 按照[快速开始](#快速开始)运行。用 `./target/debug/corantod --help` 查看配置项。 |
+| 本地浏览器 | 按照[快速开始](#快速开始)运行。用 `./target/release/corantod --help` 查看配置项。 |
 | 远程构建机 | 在远端运行 Coranto，本机执行 `ssh -N -L 13737:127.0.0.1:3737 user@host`，然后打开 [localhost:13737](http://localhost:13737)。 |
-| 桌面应用 | 安装 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/) 和 Tauri CLI v2，然后运行 `(cd src-tauri && cargo tauri dev)`。 |
+| 桌面应用 | 安装 [Tauri 系统依赖](https://v2.tauri.app/start/prerequisites/) 和 Tauri CLI v2，然后运行 `(cd src-tauri && cargo tauri dev)`（本地打包见[部署与访问方式](docs/deployment.md)）。 |
 
 数据库、工作树和日志默认分别位于 `~/.coranto/coranto.db`、`~/.coranto/wt/` 和
 `~/.coranto/logs/`。Linux 上的托管仓库存放在 `$XDG_DATA_HOME/coranto/repositories/`，
 通常是 `~/.local/share/coranto/repositories/`。通过 SSH 转发访问时，这些文件都留在远端。
+
+## 文档
+
+- [文档总览（英文）](docs/README.md) · [快速入门](docs/getting-started.md) · [评审工作流](docs/workflows.md)
+- [AI 评审与聚合评审](docs/ai-agents.md) · [部署与访问方式](docs/deployment.md)
+- [配置与数据](docs/configuration.md) · [安全与护栏](docs/security.md) · [常见问题排查](docs/troubleshooting.md)
 
 ## 参与开发
 
@@ -131,10 +142,6 @@ pnpm --dir frontend build
 ```
 
 </details>
-
-[访问方式对照](docs/parity-matrix.md) ·
-[仓库管理与构建缓存](docs/managed-repositories-zh.md) ·
-[产品需求与设计](docs/PRD-zh.md)
 
 ## 许可证
 

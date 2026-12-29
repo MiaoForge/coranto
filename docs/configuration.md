@@ -1,0 +1,108 @@
+# Configuration & Data
+
+Most runtime settings are configured via `corantod` command-line flags or
+matching `CORANTO_*` environment variables. Run `corantod --help` at any time
+to see the exact options built into your binary.
+
+> **Settings UI note:** Repositories, subscriptions, backups, logs, shortcuts,
+> and read-only environment status are managed inside the web UI (**Settings**
+> / `Cmd/Ctrl + ,`). Editing CLI paths, identity lists, and sandbox toggles
+> from the UI is not yet wired—set those via the CLI flags or environment
+> variables below.
+
+## `corantod` CLI Flags & Environment Variables
+
+### Network & Authentication
+
+| CLI Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--bind <addr>` | `CORANTO_BIND` | `127.0.0.1:3737` | Listen socket address (loopback required unless `--allow-non-loopback` is set) |
+| `--allow-non-loopback` | `CORANTO_ALLOW_NON_LOOPBACK` | `false` | Opt into binding a non-loopback address (automatically requires a bootstrap secret) |
+| `--static-dir <path>` | `CORANTO_STATIC_DIR` | `frontend/dist` | Directory containing built frontend assets |
+| `--bootstrap-secret <secret>` | `CORANTO_BOOTSTRAP_SECRET` | *(unset)* | Require this token to create a browser session (even on loopback) |
+| `--require-bootstrap-secret` | `CORANTO_REQUIRE_BOOTSTRAP_SECRET` | `false` | Require a bootstrap secret on loopback; auto-generates one if `--bootstrap-secret` is omitted |
+| `--bootstrap-secret-file <path>` | `CORANTO_BOOTSTRAP_SECRET_FILE` | *(auto when needed)* | Path where the active bootstrap secret is written with mode `0600` (never logged) |
+| `--trusted-origin <origin>` | `CORANTO_TRUSTED_ORIGINS` | *(empty)* | Comma-separated extra allowed origins (e.g., `http://localhost:5173`, `tauri://localhost`) |
+| `--ready-file <path>` | `CORANTO_READY_FILE` | *(unset)* | Write `{"listen_addr":...,"pid":...}` atomically once bound (mode `0600`, removed on exit) |
+
+### Identity & Paths
+
+| CLI Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--github-login <login>` | `CORANTO_GITHUB_LOGINS` | *(empty)* | Comma-separated GitHub login(s) for automatic **Authored** role detection |
+| `--mail-address <addr>` | `CORANTO_MAIL_ADDRESSES` | *(empty)* | Comma-separated email address(es) for automatic **Authored** role detection |
+| `--db-path <path>` | `CORANTO_DB_PATH` | `~/.coranto/coranto.db` | SQLite database file path |
+| `--worktree-root <path>` | `CORANTO_WORKTREE_ROOT` | `~/.coranto/wt` | Root directory for isolated detached review worktrees |
+| `--wt-root <path>` | `CORANTO_WT_ROOT` | `--worktree-root` | Root directory confining interactive PTY terminal sessions |
+| `--pty-shell <path>` | `CORANTO_PTY_SHELL` | *(user shell)* | Shell executable override for the embedded PTY terminal |
+
+### External Toolchains & ACP Providers
+
+| CLI Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--git-bin <path>` | `CORANTO_GIT_BIN` | `git` | Path to system `git` |
+| `--gh-bin <path>` | `CORANTO_GH_BIN` | `gh` | Path to system GitHub CLI (`gh`) |
+| `--lei-bin <path>` | `CORANTO_LEI_BIN` | `lei` | Path to system `lei` |
+| `--b4-bin <path>` | `CORANTO_B4_BIN` | `b4` | Path to system `b4` |
+| `--generic-acp-bin <path>` | `CORANTO_GENERIC_ACP_BIN` | *(unset)* | Path or binary name for a custom `generic_acp` provider |
+
+### Logging
+
+| CLI Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--log-level <level>` | `CORANTO_LOG_LEVEL` | `info` (or `RUST_LOG`) | Baseline structured log level: `trace`, `debug`, `info`, `warn`, `error` |
+| `--log-format <format>` | `CORANTO_LOG_FORMAT` | `text` | Stderr output format: `text` or `json` |
+| `--log-dir <path>` | `CORANTO_LOG_DIR` | `~/.coranto/logs` | Directory for private rolling redacted JSONL log files |
+| `--log-retention-days <days>` | `CORANTO_LOG_RETENTION_DAYS` | `14` | Days to retain stored logs (`0` disables time-based expiry) |
+
+### Advanced Environment Variables
+
+These optional environment variables tune cloning, sandboxing, and build
+caches:
+
+| Environment Variable | Purpose |
+| --- | --- |
+| `CORANTO_GIT_REFERENCE` | Path to a trusted local clone with the same upstream remote; initial managed clones reuse its objects via `--reference-if-able --dissociate` and do not depend on it afterward. |
+| `CORANTO_LLVM_BUILD_DIR` | Path to an existing LLVM build directory so `llvm/llvm-project` PRs touching `clang/test` or `clang/unittests/Basic/` can reuse local `clang` and `FileCheck` inside the sandbox. |
+| `CORANTO_LANDLOCK_EXEC` | Explicit path to the `coranto-landlock-exec` helper binary on Linux. |
+| `CORANTO_DAEMON_BIN` | Explicit path to `corantod` when launched by `coranto-desktop`. |
+| `CORANTO_API_TARGET` | Daemon URL proxied by Vite in dev mode (default `http://127.0.0.1:3737`). |
+
+## Data & Cache Locations
+
+All persistent files live on the machine running `corantod`:
+
+| Path | Contents |
+| --- | --- |
+| `~/.coranto/coranto.db` | SQLite WAL + FTS5 database (items, cached discussions/diffs, drafts, outbound history, agent turns, audit log) |
+| `~/.coranto/wt/<repo>/<item-id>/` | Isolated detached Git worktrees for builds, terminal sessions, and agent runs |
+| `~/.coranto/logs/` | Private rolling redacted JSONL logs |
+| `$XDG_DATA_HOME/coranto/repositories/<repo-id>/repository.git` | Managed bare Git clones on Linux (defaults to `~/.local/share/coranto/repositories/`) |
+
+- **Project storage overview & cleanup:** The inbox footer shows a floating
+  storage breakdown bar per repository (or across all repositories) covering
+  managed Git repos, shared caches, worktree source files, `build-review`
+  outputs, and SQLite metadata. Open **Settings → Workspace & Sync → Storage
+  Management** (设置 → 工作区与同步 → 存储管理) to inspect worktrees and
+  cache generations, pin worktrees you want to keep, manually remove clean
+  managed worktrees or confirmed `build-review` directories, and set optional
+  per-project logical size caps (in MB; `0` disables automatic pruning) for
+  shared caches and build outputs.
+- **Managed repository caches:** Managed Python bytecode caches are capped at
+  ~128 MiB per store and mounted read-only into test views. Managed CMake
+  baseline caches (`cmake-v1/`) persist per project, reuse `ccache` across
+  generations (including cross-generation read-only cache reuse on `ccache`
+  4.14+), and are mounted read-only during PR and trial-merge runs.
+- **Local checkouts are never modified:** If you attach an existing local Git
+  directory instead of a managed clone, Coranto does not rewrite its branches
+  and removing the repository from Settings does not delete your local files.
+
+## Backups & Diagnostic Exports
+
+From **Settings** (`Cmd/Ctrl + ,`):
+
+- **Data & Backup:** Export a redacted JSON snapshot of your Coranto state
+  (`GET /api/v1/export`). Secrets are stripped before export.
+- **Logs & Diagnostics:** Inspect live structured logs (`GET /api/v1/logs`)
+  and download a redacted diagnostic bundle (`GET /api/v1/logs/export`) when
+  filing a bug report.

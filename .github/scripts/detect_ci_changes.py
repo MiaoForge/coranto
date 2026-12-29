@@ -23,7 +23,7 @@ SHARED_INFRA_FILES = frozenset({
 })
 
 SCRIPTS_PREFIXES = (".github/scripts/",)
-HYGIENE_FILES = frozenset({"AGENTS.md", "docs/PRD-zh.md"})
+HYGIENE_FILES = frozenset({"AGENTS.md", "docs/README.md"})
 HYGIENE_PREFIXES = ("design/prototype/",)
 RUST_WORKSPACE_FILES = frozenset({"Cargo.toml", "Cargo.lock"})
 RUST_PREFIXES = ("crates/",)

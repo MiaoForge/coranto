@@ -47,7 +47,7 @@ class ClassifyChangesTest(unittest.TestCase):
     def test_hygiene_paths_only_run_hygiene(self):
         for path in (
             "AGENTS.md",
-            "docs/PRD-zh.md",
+            "docs/README.md",
             "design/prototype/index.html",
             "design/prototype/README.md",
         ):
