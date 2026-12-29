@@ -168,6 +168,49 @@ impl GithubIngestor {
 
         let mut keep_comment_ids = Vec::new();
         let mut comments_upserted = 0usize;
+        for review in &pr.reviews {
+            let state_upper = review.state.to_ascii_uppercase();
+            let body_trimmed = review.body.trim();
+            let body_markdown = match state_upper.as_str() {
+                "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED" => {
+                    if body_trimmed.is_empty() {
+                        format!("**Review decision: {state_upper}**")
+                    } else {
+                        format!("**Review decision: {state_upper}**\n\n{}", review.body)
+                    }
+                }
+                "COMMENTED" if !body_trimmed.is_empty() => review.body.clone(),
+                _ => continue,
+            };
+            let row_id = format!(
+                "prc-{}",
+                &sha256_hex(&format!("gh-comment:{item_id}:{}", review.id))[..16]
+            );
+            upsert_synced_pr_comment_tx(
+                &mut tx,
+                &PrCommentRecord {
+                    id: row_id,
+                    item_id: item_id.clone(),
+                    external_comment_id: review.id.clone(),
+                    thread_id: None,
+                    in_reply_to_id: None,
+                    author_login: review.author_login.clone(),
+                    file_path: None,
+                    diff_side: None,
+                    start_line: None,
+                    end_line: None,
+                    body_markdown,
+                    is_resolved: false,
+                    is_outdated: false,
+                    created_at: review.submitted_at.unwrap_or(review.created_at),
+                    updated_at: review.updated_at,
+                },
+            )
+            .await?;
+            keep_comment_ids.push(review.id.clone());
+            comments_upserted += 1;
+        }
+
         for thread in &pr.review_threads {
             for comment in &thread.comments {
                 let row_id = format!(

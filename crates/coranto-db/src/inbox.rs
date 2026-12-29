@@ -87,6 +87,60 @@ pub async fn get_repository(
     row.map(repo_from_row).transpose()
 }
 
+/// Cached metadata for a GitHub PR used for incremental sync skipping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPrSyncState {
+    pub pr_number: u64,
+    pub status: String,
+    pub updated_at: i64,
+    pub has_current_diff: bool,
+}
+
+/// Returns cached sync state for all PRs stored under `repo_id` so incremental
+/// syncs can skip unchanged PRs whose current diff is already persisted.
+pub async fn list_cached_pr_sync_states_for_repo(
+    pool: &SqlitePool,
+    repo_id: &str,
+) -> Result<Vec<CachedPrSyncState>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT
+          pr.pr_number,
+          i.status,
+          pr.updated_at,
+          EXISTS (
+            SELECT 1 FROM pr_diffs d
+            WHERE d.item_id = pr.item_id
+              AND d.head_sha = pr.head_sha
+              AND LENGTH(pr.head_sha) > 0
+          ) AS has_current_diff
+        FROM pr_records pr
+        JOIN items i ON i.id = pr.item_id
+        WHERE i.repo_id = ?1
+        ORDER BY pr.pr_number ASC
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let num: i64 = row.try_get("pr_number")?;
+        let Ok(pr_number) = u64::try_from(num) else {
+            continue;
+        };
+        let has_diff_i64: i64 = row.try_get("has_current_diff")?;
+        out.push(CachedPrSyncState {
+            pr_number,
+            status: row.try_get("status")?,
+            updated_at: row.try_get("updated_at")?,
+            has_current_diff: has_diff_i64 != 0,
+        });
+    }
+    Ok(out)
+}
+
 /// Returns PR numbers currently cached as `OPEN` for `repo_id` so subsequent
 /// syncs can still refresh PRs that closed or merged remotely and stopped
 /// matching an `is:open` discovery query.

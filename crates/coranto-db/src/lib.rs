@@ -18,7 +18,9 @@ pub mod store;
 pub mod worktree;
 
 pub use error::DbError;
-pub use inbox::{InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow};
+pub use inbox::{
+    CachedPrSyncState, InboxItemRow, InboxQueryParams, PinnedRepoTileRow, PrDiffMetaRow,
+};
 pub use models::{
     AuditLogRecord, BuildRecipeRecord, DraftKind, DraftRecord, EnsembleRunRecord,
     FileViewedStateRecord, GithubReviewSubmissionRecord, ItemRecord, MailMessageRecord,
@@ -278,6 +280,13 @@ impl Database {
 
     pub async fn list_open_pr_numbers_for_repo(&self, repo_id: &str) -> Result<Vec<u64>, DbError> {
         inbox::list_open_pr_numbers_for_repo(&self.pool, repo_id).await
+    }
+
+    pub async fn list_cached_pr_sync_states_for_repo(
+        &self,
+        repo_id: &str,
+    ) -> Result<Vec<CachedPrSyncState>, DbError> {
+        inbox::list_cached_pr_sync_states_for_repo(&self.pool, repo_id).await
     }
 
     pub async fn list_pr_comments(&self, item_id: &str) -> Result<Vec<PrCommentRecord>, DbError> {

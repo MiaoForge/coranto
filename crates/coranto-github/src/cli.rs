@@ -9,12 +9,14 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{classify_graphql_error, GithubError, SnapshotMismatchDetails};
 use crate::models::{
     parse_rfc3339_unix_secs, summarize_checks, FetchedCheck, FetchedIssueComment, FetchedPrCommit,
-    FetchedPullRequest, FetchedReviewComment, FetchedReviewThread, GithubRepoSlug,
+    FetchedPullRequest, FetchedReview, FetchedReviewComment, FetchedReviewThread, GithubRepoSlug,
     PullRequestSummary,
 };
 
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_PAGES: usize = 20;
+/// Maximum allowed byte length for a GitHub PR `--search=<query>` argument.
+pub const MAX_PR_SEARCH_QUERY_LEN: usize = 1024;
 
 const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -44,6 +46,21 @@ const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: Strin
           }
         }
       }
+      reviews(first: 100) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          databaseId
+          author { login ... on User { name } }
+          body
+          state
+          submittedAt
+          createdAt
+          updatedAt
+          commit { oid }
+          url
+        }
+      }
       reviewThreads(first: 100) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -51,7 +68,9 @@ const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: Strin
           path
           diffSide
           startLine
+          originalStartLine
           line
+          originalLine
           isResolved
           isOutdated
           comments(first: 100) {
@@ -130,6 +149,28 @@ const PR_COMMITS_PAGE_QUERY: &str = r#"query CorantoPrCommits($owner: String!, $
   }
 }"#;
 
+const PR_REVIEWS_PAGE_QUERY: &str = r#"query CorantoPrReviews($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          databaseId
+          author { login ... on User { name } }
+          body
+          state
+          submittedAt
+          createdAt
+          updatedAt
+          commit { oid }
+          url
+        }
+      }
+    }
+  }
+}"#;
+
 const PR_THREADS_PAGE_QUERY: &str = r#"query CorantoPrThreads($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -140,7 +181,9 @@ const PR_THREADS_PAGE_QUERY: &str = r#"query CorantoPrThreads($owner: String!, $
           path
           diffSide
           startLine
+          originalStartLine
           line
+          originalLine
           isResolved
           isOutdated
           comments(first: 100) {
@@ -318,12 +361,14 @@ impl GhClient {
             .kill_grace(self.config.kill_grace);
 
         if let Some(raw) = normalized_search {
-            if raw.starts_with('-') || raw.contains('\0') {
+            if raw.len() > MAX_PR_SEARCH_QUERY_LEN || raw.chars().any(char::is_control) {
                 return Err(GithubError::InvalidInput(format!(
                     "invalid GitHub PR search query `{raw}`"
                 )));
             }
-            spec = spec.args(["--search", raw]);
+            // Pass `--search=<query>` as a single argv token so leading negation
+            // qualifiers like `-is:draft -label:wip` are never parsed as CLI flags.
+            spec = spec.args([&format!("--search={raw}")]);
         }
 
         let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
@@ -409,7 +454,32 @@ impl GhClient {
         })
         .await?;
 
-        let mut raw_threads = pr.review_threads.nodes;
+        let mut reviews = parse_reviews(pr.reviews.nodes)?;
+        let mut reviews_page = pr.reviews.page_info;
+        self.paginate_connection("reviews", &mut reviews_page, &mut reviews, |cursor| {
+            let cancel = cancel.clone();
+            async move {
+                let data = self
+                    .run_graphql_query(
+                        PR_REVIEWS_PAGE_QUERY,
+                        &[
+                            GqlVar::Str("owner", repo.owner()),
+                            GqlVar::Str("name", repo.repo()),
+                            GqlVar::Int("number", pr_number),
+                            GqlVar::Str("cursor", &cursor),
+                        ],
+                        cancel,
+                    )
+                    .await?;
+                let conn: RawConnection<RawReview> =
+                    parse_pointer(&data, "/repository/pullRequest/reviews")?;
+                Ok((parse_reviews(conn.nodes)?, conn.page_info))
+            }
+        })
+        .await?;
+
+        let mut raw_threads: Vec<RawReviewThread> =
+            pr.review_threads.nodes.into_iter().flatten().collect();
         let mut threads_page = pr.review_threads.page_info;
         self.paginate_connection(
             "reviewThreads",
@@ -432,7 +502,7 @@ impl GhClient {
                         .await?;
                     let conn: RawConnection<RawReviewThread> =
                         parse_pointer(&data, "/repository/pullRequest/reviewThreads")?;
-                    Ok((conn.nodes, conn.page_info))
+                    Ok((conn.nodes.into_iter().flatten().collect(), conn.page_info))
                 }
             },
         )
@@ -469,12 +539,23 @@ impl GhClient {
             )
             .await?;
 
+            // Preserve line anchors for outdated threads by falling back to
+            // `originalLine` / `originalStartLine` only when `line` is null.
+            let (start_line, line) = if raw_thread.line.is_some() {
+                (raw_thread.start_line, raw_thread.line)
+            } else {
+                (
+                    raw_thread.start_line.or(raw_thread.original_start_line),
+                    raw_thread.original_line,
+                )
+            };
+
             review_threads.push(FetchedReviewThread {
                 id: raw_thread.id,
                 path: raw_thread.path,
                 diff_side: raw_thread.diff_side,
-                start_line: raw_thread.start_line,
-                line: raw_thread.line,
+                start_line,
+                line,
                 is_resolved: raw_thread.is_resolved,
                 is_outdated: raw_thread.is_outdated,
                 comments,
@@ -587,6 +668,7 @@ impl GhClient {
             updated_at: parse_rfc3339_unix_secs(&pr.updated_at)?,
             commits,
             raw_diff,
+            reviews,
             review_threads,
             issue_comments,
             checks,
@@ -731,9 +813,11 @@ fn parse_pointer<T: for<'de> Deserialize<'de>>(
         .map_err(|err| GithubError::ParseFailed(format!("invalid `{pointer}` payload: {err}")))
 }
 
-fn parse_commits_nodes(nodes: Vec<RawCommitNode>) -> Result<Vec<FetchedPrCommit>, GithubError> {
+fn parse_commits_nodes(
+    nodes: Vec<Option<RawCommitNode>>,
+) -> Result<Vec<FetchedPrCommit>, GithubError> {
     let mut out = Vec::with_capacity(nodes.len());
-    for node in nodes {
+    for node in nodes.into_iter().flatten() {
         let c = node.commit;
         let (author_name, author_email) = match c.author {
             Some(a) => (a.name.unwrap_or_default(), a.email),
@@ -751,11 +835,47 @@ fn parse_commits_nodes(nodes: Vec<RawCommitNode>) -> Result<Vec<FetchedPrCommit>
     Ok(out)
 }
 
+fn parse_reviews(nodes: Vec<Option<RawReview>>) -> Result<Vec<FetchedReview>, GithubError> {
+    let mut out = Vec::new();
+    for r in nodes.into_iter().flatten() {
+        let state_upper = r.state.to_ascii_uppercase();
+        let body_trimmed = r.body.trim();
+        let keep = match state_upper.as_str() {
+            "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED" => true,
+            "COMMENTED" => !body_trimmed.is_empty(),
+            _ => false,
+        };
+        if !keep {
+            continue;
+        }
+        let submitted_at = match r.submitted_at {
+            Some(ref s) if !s.trim().is_empty() => Some(parse_rfc3339_unix_secs(s)?),
+            _ => None,
+        };
+        out.push(FetchedReview {
+            id: r.id,
+            database_id: r.database_id,
+            author_login: r
+                .author
+                .and_then(|a| a.login)
+                .unwrap_or_else(|| "ghost".to_owned()),
+            body: r.body,
+            state: state_upper,
+            submitted_at,
+            created_at: parse_rfc3339_unix_secs(&r.created_at)?,
+            updated_at: parse_rfc3339_unix_secs(&r.updated_at)?,
+            commit_oid: r.commit.map(|c| c.oid),
+            url: r.url,
+        });
+    }
+    Ok(out)
+}
+
 fn parse_review_comments(
-    nodes: Vec<RawReviewComment>,
+    nodes: Vec<Option<RawReviewComment>>,
 ) -> Result<Vec<FetchedReviewComment>, GithubError> {
     let mut out = Vec::with_capacity(nodes.len());
-    for c in nodes {
+    for c in nodes.into_iter().flatten() {
         out.push(FetchedReviewComment {
             id: c.id,
             reply_to_id: c.reply_to.map(|r| r.id),
@@ -772,10 +892,10 @@ fn parse_review_comments(
 }
 
 fn parse_issue_comments(
-    nodes: Vec<RawIssueComment>,
+    nodes: Vec<Option<RawIssueComment>>,
 ) -> Result<Vec<FetchedIssueComment>, GithubError> {
     let mut out = Vec::with_capacity(nodes.len());
-    for c in nodes {
+    for c in nodes.into_iter().flatten() {
         out.push(FetchedIssueComment {
             id: c.id,
             author_login: c
@@ -807,7 +927,7 @@ fn extract_checks_rollup(
     rollup: RawStatusRollupCommits,
     expect_commit_node: bool,
 ) -> Result<(Vec<FetchedCheck>, PageInfo), GithubError> {
-    let Some(node) = rollup.nodes.into_iter().next() else {
+    let Some(node) = rollup.nodes.into_iter().flatten().next() else {
         if expect_commit_node {
             return Err(GithubError::ParseFailed(
                 "missing commit node in `statusCheckRollup`".to_owned(),
@@ -820,7 +940,7 @@ fn extract_checks_rollup(
     };
     let page_info = status_rollup.contexts.page_info;
     let mut checks = Vec::with_capacity(status_rollup.contexts.nodes.len());
-    for ctx in status_rollup.contexts.nodes {
+    for ctx in status_rollup.contexts.nodes.into_iter().flatten() {
         match ctx.typename.as_str() {
             "CheckRun" => {
                 let name = ctx.name.unwrap_or_default();
@@ -882,9 +1002,10 @@ struct RawGraphQlError {
     message: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageInfo {
+    #[serde(default)]
     has_next_page: bool,
     end_cursor: Option<String>,
 }
@@ -893,7 +1014,16 @@ struct PageInfo {
 #[serde(rename_all = "camelCase")]
 struct RawConnection<T> {
     page_info: PageInfo,
-    nodes: Vec<T>,
+    nodes: Vec<Option<T>>,
+}
+
+impl<T> Default for RawConnection<T> {
+    fn default() -> Self {
+        Self {
+            page_info: PageInfo::default(),
+            nodes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -946,9 +1076,32 @@ struct RawPullRequest {
     updated_at: String,
     author: Option<RawAuthor>,
     commits: RawConnection<RawCommitNode>,
+    #[serde(default)]
+    reviews: RawConnection<RawReview>,
     review_threads: RawConnection<RawReviewThread>,
     comments: RawConnection<RawIssueComment>,
     status_check_rollup: RawStatusRollupCommits,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReview {
+    id: String,
+    database_id: Option<i64>,
+    author: Option<RawAuthor>,
+    #[serde(default)]
+    body: String,
+    state: String,
+    submitted_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+    commit: Option<RawReviewCommit>,
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawReviewCommit {
+    oid: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -975,7 +1128,9 @@ struct RawReviewThread {
     path: Option<String>,
     diff_side: Option<String>,
     start_line: Option<i64>,
+    original_start_line: Option<i64>,
     line: Option<i64>,
+    original_line: Option<i64>,
     #[serde(default)]
     is_resolved: bool,
     #[serde(default)]
@@ -1013,7 +1168,8 @@ struct RawIssueComment {
 
 #[derive(Debug, Deserialize)]
 struct RawStatusRollupCommits {
-    nodes: Vec<RawStatusRollupCommitNode>,
+    #[serde(default)]
+    nodes: Vec<Option<RawStatusRollupCommitNode>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1160,6 +1316,11 @@ mod tests {
             (
                 "CorantoPrCommits",
                 PR_COMMITS_PAGE_QUERY,
+                &["owner", "name", "number", "cursor"],
+            ),
+            (
+                "CorantoPrReviews",
+                PR_REVIEWS_PAGE_QUERY,
                 &["owner", "name", "number", "cursor"],
             ),
             (

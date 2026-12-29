@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -9,13 +9,16 @@ use coranto_core::{
     ItemRole, ProtocolKind, SubscriptionKind, SyncRunResultDto, SyncStatus, WsServerEvent,
 };
 use coranto_db::inbox::mark_subscription_synced_guarded_tx;
-use coranto_db::{Database, RepositoryRecord, SubscriptionRecord};
+use coranto_db::{CachedPrSyncState, Database, RepositoryRecord, SubscriptionRecord};
 use coranto_github::{
     GhClient, GhConfig, GithubError, GithubIngestRequest, GithubIngestor, GithubRepoSlug,
+    PullRequestSummary,
 };
 use coranto_mail::{
     parse_mbox, B4Client, B4Config, IngestRequest, LeiClient, LeiConfig, MailIngestor,
 };
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::broadcast::EventBus;
@@ -101,6 +104,7 @@ pub struct SyncManager {
     github_logins: Arc<HashSet<String>>,
     mail_addresses: Arc<Vec<String>>,
     state: Arc<Mutex<HashMap<String, SyncStatus>>>,
+    tasks: Arc<Mutex<JoinSet<()>>>,
 }
 
 impl SyncManager {
@@ -122,7 +126,37 @@ impl SyncManager {
             github_logins: Arc::new(github_logins),
             mail_addresses: Arc::new(mail_addresses),
             state: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(JoinSet::new())),
         }
+    }
+
+    /// Awaits all currently tracked background sync tasks without holding the
+    /// internal lock across `.await`. Must be called after `shutdown` is
+    /// cancelled and the HTTP server has drained so no new syncs can spawn.
+    pub async fn shutdown(&self) {
+        loop {
+            let mut batch = {
+                let mut set = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if set.is_empty() {
+                    break;
+                }
+                std::mem::take(&mut *set)
+            };
+            while batch.join_next().await.is_some() {}
+        }
+    }
+
+    fn spawn_tracked(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut set = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Reap already-finished tasks so long-lived daemons do not retain JoinHandles.
+        while set.try_join_next().is_some() {}
+        set.spawn(fut);
     }
 
     pub fn status_for(&self, repo_id: &str) -> SyncStatus {
@@ -174,6 +208,63 @@ impl SyncManager {
         }
     }
 
+    /// Spawns a daemon-owned background sync for a single subscription so an
+    /// HTTP client disconnect or timeout never cancels an in-flight sync.
+    ///
+    /// Acquires the repository sync lock synchronously before spawning so
+    /// concurrent requests fail fast with `409 sync_in_progress`.
+    pub fn spawn_subscription_sync(
+        &self,
+        db: Database,
+        runner: CliRunner,
+        events: EventBus,
+        shutdown: CancellationToken,
+        repo: RepositoryRecord,
+        sub: SubscriptionRecord,
+    ) -> Result<(SyncRunResultDto, oneshot::Receiver<SyncRunResultDto>), HttpError> {
+        let synced_at = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+        let mut guard = self.begin_guard(&repo.id, Some(sub.id.clone()), &events, synced_at)?;
+        let initial = SyncRunResultDto {
+            repo_id: repo.id.clone(),
+            subscription_id: Some(sub.id.clone()),
+            status: SyncStatus::Running,
+            items_touched: 0,
+            records_processed: 0,
+            error: None,
+            synced_at,
+        };
+        events.publish(WsServerEvent::SyncProgress {
+            repo_id: repo.id.clone(),
+            subscription_id: Some(sub.id.clone()),
+            stage: "starting".to_owned(),
+            message: format!("starting read-only sync for `{}`", repo.slug),
+        });
+        let (tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.spawn_tracked(async move {
+            let result = this
+                .execute_subscription_with_guard(
+                    &db, &runner, &events, shutdown, &repo, &sub, synced_at, &mut guard,
+                )
+                .await;
+            let (status, error) = match result {
+                Ok(()) => (SyncStatus::Succeeded, None),
+                Err(err_msg) => (SyncStatus::Failed, Some(err_msg)),
+            };
+            let (items_touched, records_processed, error) = guard.finish(status, error);
+            let _ = tx.send(SyncRunResultDto {
+                repo_id: repo.id,
+                subscription_id: Some(sub.id),
+                status,
+                items_touched,
+                records_processed,
+                error,
+                synced_at,
+            });
+        });
+        Ok((initial, rx))
+    }
+
     /// Runs read-only sync for a single subscription, emitting typed WS progress
     /// and completion events. Always cancels cleanly on drop or `shutdown`.
     pub async fn sync_subscription(
@@ -195,7 +286,9 @@ impl SyncManager {
         });
 
         let outcome = self
-            .run_single_subscription(db, runner, shutdown, repo, sub, synced_at, &mut guard)
+            .execute_subscription_with_guard(
+                db, runner, events, shutdown, repo, sub, synced_at, &mut guard,
+            )
             .await;
 
         let (status, error) = match outcome {
@@ -215,6 +308,72 @@ impl SyncManager {
         })
     }
 
+    /// Spawns a daemon-owned background sync for all enabled subscriptions of a
+    /// repository so an HTTP client disconnect or timeout never aborts it.
+    pub fn spawn_repository_sync(
+        &self,
+        db: Database,
+        runner: CliRunner,
+        events: EventBus,
+        shutdown: CancellationToken,
+        repo: RepositoryRecord,
+        subscriptions: Vec<SubscriptionRecord>,
+    ) -> Result<(SyncRunResultDto, oneshot::Receiver<SyncRunResultDto>), HttpError> {
+        let synced_at = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+        let mut guard = self.begin_guard(&repo.id, None, &events, synced_at)?;
+        let enabled_count = subscriptions.iter().filter(|s| s.enabled).count();
+        let initial = SyncRunResultDto {
+            repo_id: repo.id.clone(),
+            subscription_id: None,
+            status: SyncStatus::Running,
+            items_touched: 0,
+            records_processed: 0,
+            error: None,
+            synced_at,
+        };
+        events.publish(WsServerEvent::SyncProgress {
+            repo_id: repo.id.clone(),
+            subscription_id: None,
+            stage: "starting".to_owned(),
+            message: format!(
+                "starting read-only sync for `{}` ({enabled_count} enabled subscriptions)",
+                repo.slug
+            ),
+        });
+        let (tx, rx) = oneshot::channel();
+        let this = self.clone();
+        self.spawn_tracked(async move {
+            let first_error = this
+                .execute_repository_with_guard(
+                    &db,
+                    &runner,
+                    &events,
+                    shutdown,
+                    &repo,
+                    &subscriptions,
+                    synced_at,
+                    &mut guard,
+                )
+                .await;
+            let status = if first_error.is_some() {
+                SyncStatus::Failed
+            } else {
+                SyncStatus::Succeeded
+            };
+            let (items_touched, records_processed, error) = guard.finish(status, first_error);
+            let _ = tx.send(SyncRunResultDto {
+                repo_id: repo.id,
+                subscription_id: None,
+                status,
+                items_touched,
+                records_processed,
+                error,
+                synced_at,
+            });
+        });
+        Ok((initial, rx))
+    }
+
     /// Runs read-only sync for all enabled subscriptions of a repository.
     pub async fn sync_repository(
         &self,
@@ -227,50 +386,30 @@ impl SyncManager {
     ) -> Result<SyncRunResultDto, HttpError> {
         let synced_at = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
         let mut guard = self.begin_guard(&repo.id, None, events, synced_at)?;
-        let enabled: Vec<&SubscriptionRecord> =
-            subscriptions.iter().filter(|s| s.enabled).collect();
+        let enabled_count = subscriptions.iter().filter(|s| s.enabled).count();
 
         events.publish(WsServerEvent::SyncProgress {
             repo_id: repo.id.clone(),
             subscription_id: None,
             stage: "starting".to_owned(),
             message: format!(
-                "starting read-only sync for `{}` ({} enabled subscriptions)",
-                repo.slug,
-                enabled.len()
+                "starting read-only sync for `{}` ({enabled_count} enabled subscriptions)",
+                repo.slug
             ),
         });
 
-        let mut first_error: Option<String> = None;
-
-        for sub in enabled {
-            if shutdown.is_cancelled() {
-                first_error = Some("sync cancelled due to daemon shutdown".to_owned());
-                break;
-            }
-            // Never broadcast raw subscription queries over WebSocket.
-            events.publish(WsServerEvent::SyncProgress {
-                repo_id: repo.id.clone(),
-                subscription_id: Some(sub.id.clone()),
-                stage: "fetching".to_owned(),
-                message: format!("fetching subscription `{}`", sub.id),
-            });
-            if let Err(err_msg) = self
-                .run_single_subscription(
-                    db,
-                    runner,
-                    shutdown.clone(),
-                    repo,
-                    sub,
-                    synced_at,
-                    &mut guard,
-                )
-                .await
-            {
-                first_error = Some(err_msg);
-                break;
-            }
-        }
+        let first_error = self
+            .execute_repository_with_guard(
+                db,
+                runner,
+                events,
+                shutdown,
+                repo,
+                subscriptions,
+                synced_at,
+                &mut guard,
+            )
+            .await;
 
         let status = if first_error.is_some() {
             SyncStatus::Failed
@@ -291,10 +430,78 @@ impl SyncManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn execute_repository_with_guard(
+        &self,
+        db: &Database,
+        runner: &CliRunner,
+        events: &EventBus,
+        shutdown: CancellationToken,
+        repo: &RepositoryRecord,
+        subscriptions: &[SubscriptionRecord],
+        synced_at: i64,
+        guard: &mut SyncRunGuard,
+    ) -> Option<String> {
+        let mut first_error: Option<String> = None;
+        for sub in subscriptions.iter().filter(|s| s.enabled) {
+            if shutdown.is_cancelled() {
+                if first_error.is_none() {
+                    first_error = Some("sync cancelled due to daemon shutdown".to_owned());
+                }
+                break;
+            }
+            // Never broadcast raw subscription queries over WebSocket.
+            events.publish(WsServerEvent::SyncProgress {
+                repo_id: repo.id.clone(),
+                subscription_id: Some(sub.id.clone()),
+                stage: "fetching".to_owned(),
+                message: format!("fetching subscription `{}`", sub.id),
+            });
+            if let Err(err_msg) = self
+                .run_single_subscription(
+                    db,
+                    runner,
+                    events,
+                    shutdown.clone(),
+                    repo,
+                    sub,
+                    synced_at,
+                    guard,
+                )
+                .await
+            {
+                if first_error.is_none() {
+                    first_error = Some(err_msg);
+                }
+                if shutdown.is_cancelled() {
+                    break;
+                }
+            }
+        }
+        first_error
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_subscription_with_guard(
+        &self,
+        db: &Database,
+        runner: &CliRunner,
+        events: &EventBus,
+        shutdown: CancellationToken,
+        repo: &RepositoryRecord,
+        sub: &SubscriptionRecord,
+        synced_at: i64,
+        guard: &mut SyncRunGuard,
+    ) -> Result<(), String> {
+        self.run_single_subscription(db, runner, events, shutdown, repo, sub, synced_at, guard)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_single_subscription(
         &self,
         db: &Database,
         runner: &CliRunner,
+        events: &EventBus,
         shutdown: CancellationToken,
         repo: &RepositoryRecord,
         sub: &SubscriptionRecord,
@@ -446,19 +653,51 @@ impl SyncManager {
                     .map_err(|e| e.to_string())?;
                 let truncated = list.len() > DEFAULT_PR_LIST_LIMIT as usize;
 
-                let discovered: BTreeSet<u64> = list
+                let discovered_map: BTreeMap<u64, PullRequestSummary> = list
                     .into_iter()
                     .take(DEFAULT_PR_LIST_LIMIT as usize)
-                    .map(|item| item.number)
+                    .map(|item| (item.number, item))
                     .collect();
-                let tracked_open = db
-                    .list_open_pr_numbers_for_repo(&repo.id)
+                let cached_states = db
+                    .list_cached_pr_sync_states_for_repo(&repo.id)
                     .await
                     .map_err(|e| e.to_string())?;
-                let mut pr_numbers: BTreeSet<u64> = discovered.clone();
-                pr_numbers.extend(tracked_open);
+                let mut cached_by_pr: HashMap<u64, CachedPrSyncState> =
+                    HashMap::with_capacity(cached_states.len());
+                let mut pr_numbers: BTreeSet<u64> = discovered_map.keys().copied().collect();
+                for cached in cached_states {
+                    if matches!(
+                        cached.status.to_ascii_lowercase().as_str(),
+                        "open" | "draft"
+                    ) {
+                        pr_numbers.insert(cached.pr_number);
+                    }
+                    cached_by_pr.insert(cached.pr_number, cached);
+                }
 
+                let mut healthy_prs = 0usize;
+                let mut pr_errors: Vec<String> = Vec::new();
                 for pr_number in pr_numbers {
+                    if shutdown.is_cancelled() {
+                        return Err("sync cancelled due to daemon shutdown".to_owned());
+                    }
+                    // Skip unchanged PRs whose complete snapshot (including diff
+                    // for the current `head_sha`) is already persisted locally.
+                    // Tracked open PRs absent from search results are still
+                    // fetched so closed/merged/unlabeled PRs reconcile cleanly.
+                    if let (Some(remote), Some(cached)) =
+                        (discovered_map.get(&pr_number), cached_by_pr.get(&pr_number))
+                    {
+                        let remote_status = pr_summary_status(remote);
+                        if cached.has_current_diff
+                            && remote.updated_at > 0
+                            && cached.updated_at >= remote.updated_at
+                            && cached.status.eq_ignore_ascii_case(&remote_status)
+                        {
+                            continue;
+                        }
+                    }
+
                     let pr = match client
                         .fetch_pull_request(&slug, pr_number, shutdown.clone())
                         .await
@@ -466,13 +705,28 @@ impl SyncManager {
                         Ok(pr) => pr,
                         // If a previously tracked PR disappeared remotely (deleted/transferred),
                         // skip it rather than aborting the rest of the repository refresh.
-                        Err(GithubError::NotFound(_)) if !discovered.contains(&pr_number) => {
+                        Err(GithubError::NotFound(_))
+                            if !discovered_map.contains_key(&pr_number) =>
+                        {
                             continue;
                         }
-                        Err(err) => return Err(err.to_string()),
+                        Err(err) => {
+                            if shutdown.is_cancelled() {
+                                return Err("sync cancelled due to daemon shutdown".to_owned());
+                            }
+                            let msg = format!("PR #{pr_number}: {err}");
+                            events.publish(WsServerEvent::SyncProgress {
+                                repo_id: repo.id.clone(),
+                                subscription_id: Some(sub.id.clone()),
+                                stage: "pr_error".to_owned(),
+                                message: format!("failed to sync {msg}"),
+                            });
+                            pr_errors.push(msg);
+                            continue;
+                        }
                     };
                     let initial_role = self.github_role_for(&pr.author_login);
-                    let summary = GithubIngestor::ingest_pull_request_with_role(
+                    let summary = match GithubIngestor::ingest_pull_request_with_role(
                         db,
                         &GithubIngestRequest {
                             repo_id: repo.id.clone(),
@@ -483,7 +737,21 @@ impl SyncManager {
                         initial_role,
                     )
                     .await
-                    .map_err(|e| e.to_string())?;
+                    {
+                        Ok(summary) => summary,
+                        Err(err) => {
+                            let msg = format!("PR #{pr_number}: {err}");
+                            events.publish(WsServerEvent::SyncProgress {
+                                repo_id: repo.id.clone(),
+                                subscription_id: Some(sub.id.clone()),
+                                stage: "pr_error".to_owned(),
+                                message: format!("failed to ingest {msg}"),
+                            });
+                            pr_errors.push(msg);
+                            continue;
+                        }
+                    };
+                    healthy_prs += 1;
                     guard.add_items(1);
                     guard.add_records(
                         u64::try_from(
@@ -501,6 +769,22 @@ impl SyncManager {
                          narrow the subscription query to avoid incomplete sync"
                     ));
                 }
+                if !pr_errors.is_empty() {
+                    if healthy_prs > 0 {
+                        let mut tx = db.begin_immediate().await.map_err(|e| e.to_string())?;
+                        let _ = mark_subscription_synced_guarded_tx(
+                            &mut tx, &repo.id, &sub.id, &sub.kind, &sub.query, synced_at,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        tx.commit().await.map_err(|e| e.to_string())?;
+                    }
+                    return Err(format!(
+                        "failed to sync {} PR(s): {}",
+                        pr_errors.len(),
+                        pr_errors.join("; ")
+                    ));
+                }
             }
         }
 
@@ -516,6 +800,14 @@ impl SyncManager {
         tx.commit().await.map_err(|e| e.to_string())?;
 
         Ok(())
+    }
+}
+
+fn pr_summary_status(summary: &PullRequestSummary) -> String {
+    if summary.is_draft && summary.state.eq_ignore_ascii_case("OPEN") {
+        "draft".to_owned()
+    } else {
+        summary.state.to_ascii_lowercase()
     }
 }
 

@@ -689,3 +689,196 @@ async fn github_thread_preserves_explicit_parent_on_same_timestamp_and_reads_ato
     writer.await.expect("writer done");
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn github_discussion_groups_orphaned_thread_replies_under_thread_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = start_server(test_config(dir.path().join("disc_orphan.db")))
+        .await
+        .expect("start server");
+    let addr = handle.addr();
+    let cookie = login(&handle).await;
+    let auth = [("Cookie", cookie.as_str())];
+
+    let mut tx = handle.db().begin().await.expect("tx");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "r-gh-o".to_owned(),
+            slug: "org/orphan".to_owned(),
+            display_name: "Orphan".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "pr-o".to_owned(),
+            repo_id: "r-gh-o".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:12".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Orphaned replies PR".to_owned(),
+            author_name: "Alice".to_owned(),
+            author_email: None,
+            latest_revision: "sha-o".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("item");
+    upsert_pr_record_tx(
+        &mut tx,
+        &PrRecord {
+            item_id: "pr-o".to_owned(),
+            pr_number: 12,
+            author_login: "alice".to_owned(),
+            base_ref: "main".to_owned(),
+            base_sha: "base-o".to_owned(),
+            head_ref: "feat".to_owned(),
+            head_sha: "sha-o".to_owned(),
+            mergeable_state: None,
+            ci_summary: None,
+            body_markdown: "Root PR body".to_owned(),
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("pr");
+
+    // Thread 1: surviving root + orphaned reply whose parent was deleted + reply to orphan.
+    // Thread 2: original root deleted, two surviving orphaned replies.
+    let comments = [
+        PrCommentRecord {
+            id: "o-1".to_owned(),
+            item_id: "pr-o".to_owned(),
+            external_comment_id: "T1_root".to_owned(),
+            thread_id: Some("thread-1".to_owned()),
+            in_reply_to_id: None,
+            author_login: "bob".to_owned(),
+            file_path: Some("src/a.rs".to_owned()),
+            diff_side: Some("RIGHT".to_owned()),
+            start_line: Some(10),
+            end_line: Some(10),
+            body_markdown: "thread 1 root".to_owned(),
+            is_resolved: false,
+            is_outdated: false,
+            created_at: 110,
+            updated_at: 110,
+        },
+        PrCommentRecord {
+            id: "o-2".to_owned(),
+            item_id: "pr-o".to_owned(),
+            external_comment_id: "T1_orphan".to_owned(),
+            thread_id: Some("thread-1".to_owned()),
+            in_reply_to_id: Some("T1_deleted".to_owned()),
+            author_login: "carol".to_owned(),
+            file_path: Some("src/a.rs".to_owned()),
+            diff_side: Some("RIGHT".to_owned()),
+            start_line: Some(10),
+            end_line: Some(10),
+            body_markdown: "orphan reply".to_owned(),
+            is_resolved: false,
+            is_outdated: false,
+            created_at: 120,
+            updated_at: 120,
+        },
+        PrCommentRecord {
+            id: "o-3".to_owned(),
+            item_id: "pr-o".to_owned(),
+            external_comment_id: "T1_child".to_owned(),
+            thread_id: Some("thread-1".to_owned()),
+            in_reply_to_id: Some("T1_orphan".to_owned()),
+            author_login: "dave".to_owned(),
+            file_path: Some("src/a.rs".to_owned()),
+            diff_side: Some("RIGHT".to_owned()),
+            start_line: Some(10),
+            end_line: Some(10),
+            body_markdown: "reply to orphan".to_owned(),
+            is_resolved: false,
+            is_outdated: false,
+            created_at: 130,
+            updated_at: 130,
+        },
+        PrCommentRecord {
+            id: "o-4".to_owned(),
+            item_id: "pr-o".to_owned(),
+            external_comment_id: "T2_first".to_owned(),
+            thread_id: Some("thread-2".to_owned()),
+            in_reply_to_id: Some("T2_deleted_root".to_owned()),
+            author_login: "eve".to_owned(),
+            file_path: Some("src/b.rs".to_owned()),
+            diff_side: Some("RIGHT".to_owned()),
+            start_line: Some(20),
+            end_line: Some(20),
+            body_markdown: "first surviving".to_owned(),
+            is_resolved: false,
+            is_outdated: false,
+            created_at: 140,
+            updated_at: 140,
+        },
+        PrCommentRecord {
+            id: "o-5".to_owned(),
+            item_id: "pr-o".to_owned(),
+            external_comment_id: "T2_second".to_owned(),
+            thread_id: Some("thread-2".to_owned()),
+            in_reply_to_id: Some("T2_deleted_root".to_owned()),
+            author_login: "frank".to_owned(),
+            file_path: Some("src/b.rs".to_owned()),
+            diff_side: Some("RIGHT".to_owned()),
+            start_line: Some(20),
+            end_line: Some(20),
+            body_markdown: "second surviving".to_owned(),
+            is_resolved: false,
+            is_outdated: false,
+            created_at: 150,
+            updated_at: 150,
+        },
+    ];
+    for c in &comments {
+        upsert_pr_comment_tx(&mut tx, c).await.expect("comment");
+    }
+    tx.commit().await.expect("commit");
+
+    let resp = send_http(addr, "GET", "/api/v1/items/pr-o/discussion", &auth, None).await;
+    assert_eq!(resp.status, 200);
+    let disc: ItemDiscussionResponse = serde_json::from_str(&resp.body).expect("json");
+    let find = |id: &str| {
+        disc.messages
+            .iter()
+            .find(|m| m.id == id)
+            .expect("message present")
+    };
+
+    let t1_root = find("T1_root");
+    assert_eq!(t1_root.parent_id.as_deref(), Some("pr-body:pr-o"));
+    assert_eq!(t1_root.depth, 1);
+
+    let t1_orphan = find("T1_orphan");
+    assert_eq!(t1_orphan.parent_id.as_deref(), Some("T1_root"));
+    assert_eq!(t1_orphan.depth, 2);
+
+    let t1_child = find("T1_child");
+    assert_eq!(t1_child.parent_id.as_deref(), Some("T1_orphan"));
+    assert_eq!(t1_child.depth, 3);
+
+    let t2_first = find("T2_first");
+    assert_eq!(t2_first.parent_id.as_deref(), Some("pr-body:pr-o"));
+    assert_eq!(t2_first.depth, 1);
+
+    let t2_second = find("T2_second");
+    assert_eq!(t2_second.parent_id.as_deref(), Some("T2_first"));
+    assert_eq!(t2_second.depth, 2);
+
+    handle.shutdown().await.expect("shutdown");
+}

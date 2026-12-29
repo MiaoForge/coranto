@@ -1145,3 +1145,130 @@ fn rejects_unsafe_slugs_bad_shas_and_invalid_comment_anchors() {
     ))
     .is_err());
 }
+
+#[tokio::test]
+async fn head_check_classifies_http_403_rate_limits_before_auth_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = setup_db(dir.path()).await;
+    let slug = coranto_github::GithubRepoSlug::parse("org/coranto").expect("slug");
+
+    // 1. Primary HTTP 403 rate limit (plain stderr) -> GithubRateLimited
+    let gh_primary_stderr = write_mock_gh(
+        dir.path(),
+        "echo 'gh: API rate limit exceeded for installation ID 42 (HTTP 403)' >&2\nexit 1\n",
+    );
+    let err = GithubReviewSubmitter::new(
+        GithubReviewSubmitConfig {
+            gh_bin: gh_primary_stderr,
+            timeout: Duration::from_secs(5),
+            check_live_head_sha: true,
+        },
+        CliRunner::new(),
+    )
+    .check_head_freshness(
+        &db,
+        "item-gh-1",
+        &slug,
+        7,
+        HEAD_SHA,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("primary 403 rate limit must fail");
+    assert!(
+        matches!(err, GithubOutboundError::GithubRateLimited(_)),
+        "expected GithubRateLimited, got {err:?}"
+    );
+
+    // 2. Secondary HTTP 403 rate limit (JSON stdout) -> GithubRateLimited
+    let gh_secondary_json = write_mock_gh(
+        dir.path(),
+        r#"printf '%s\n' '{"message":"You have exceeded a secondary rate limit.","status":"403"}'
+exit 1
+"#,
+    );
+    let err = GithubReviewSubmitter::new(
+        GithubReviewSubmitConfig {
+            gh_bin: gh_secondary_json,
+            timeout: Duration::from_secs(5),
+            check_live_head_sha: true,
+        },
+        CliRunner::new(),
+    )
+    .check_head_freshness(
+        &db,
+        "item-gh-1",
+        &slug,
+        7,
+        HEAD_SHA,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("secondary 403 rate limit must fail");
+    assert!(
+        matches!(err, GithubOutboundError::GithubRateLimited(_)),
+        "expected GithubRateLimited, got {err:?}"
+    );
+
+    // 3. Genuine HTTP 403 forbidden -> GithubAuthRequired
+    let gh_forbidden = write_mock_gh(
+        dir.path(),
+        r#"printf '%s\n' '{"message":"Resource not accessible by integration","status":"403"}'
+exit 1
+"#,
+    );
+    let err = GithubReviewSubmitter::new(
+        GithubReviewSubmitConfig {
+            gh_bin: gh_forbidden,
+            timeout: Duration::from_secs(5),
+            check_live_head_sha: true,
+        },
+        CliRunner::new(),
+    )
+    .check_head_freshness(
+        &db,
+        "item-gh-1",
+        &slug,
+        7,
+        HEAD_SHA,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("genuine 403 must fail");
+    assert!(
+        matches!(err, GithubOutboundError::GithubAuthRequired(_)),
+        "expected GithubAuthRequired, got {err:?}"
+    );
+
+    // 4. Genuine HTTP 401 bad credentials -> GithubAuthRequired
+    let gh_401 = write_mock_gh(
+        dir.path(),
+        r#"printf '%s\n' '{"message":"Bad credentials","status":"401"}'
+exit 1
+"#,
+    );
+    let err = GithubReviewSubmitter::new(
+        GithubReviewSubmitConfig {
+            gh_bin: gh_401,
+            timeout: Duration::from_secs(5),
+            check_live_head_sha: true,
+        },
+        CliRunner::new(),
+    )
+    .check_head_freshness(
+        &db,
+        "item-gh-1",
+        &slug,
+        7,
+        HEAD_SHA,
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("genuine 401 must fail");
+    assert!(
+        matches!(err, GithubOutboundError::GithubAuthRequired(_)),
+        "expected GithubAuthRequired, got {err:?}"
+    );
+
+    db.close().await;
+}
