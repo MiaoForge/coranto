@@ -1381,4 +1381,144 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     const mailBody = screen.getByLabelText("Mailing List 72 列回信正文");
     expect(mailBody instanceof HTMLTextAreaElement ? mailBody.value : "").not.toContain("@Linus");
   });
+
+  it("persists PR inline draft add/edit/delete from Changes without opening Reply and hydrates on a second client", async () => {
+    const user = userEvent.setup();
+    let serverDraft: {
+      id: string;
+      item_id: string;
+      protocol: "github_pr";
+      target_revision: string;
+      to: string[];
+      cc: string[];
+      review_decision: "request_changes";
+      body_text: string;
+      inline_comments: Array<{
+        id?: string;
+        file_path: string;
+        diff_side: "LEFT" | "RIGHT";
+        start_line: number;
+        end_line?: number;
+        body: string;
+        origin?: string;
+        code_context?: string;
+      }>;
+      dismissed_inline_ids: string[];
+      trim_context: boolean;
+      trailers: [];
+      updated_at: number;
+    } = {
+      id: "reply-draft:pr-margin-1",
+      item_id: "pr-margin-1",
+      protocol: "github_pr",
+      target_revision: "sha-v2",
+      to: [],
+      cc: [],
+      review_decision: "request_changes",
+      body_text: "Existing top-level PR summary",
+      inline_comments: [],
+      dismissed_inline_ids: ["prev-dismissed"],
+      trim_context: false,
+      trailers: [],
+      updated_at: 300,
+    };
+    const putCalls: Array<typeof serverDraft> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-sync", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/pr-margin-1/draft" && method === "GET") {
+        return jsonResponse({ draft: serverDraft });
+      }
+      if (url === "/api/v1/items/pr-margin-1/draft" && method === "PUT") {
+        const parsed = JSON.parse(String(init?.body)) as typeof serverDraft;
+        putCalls.push(parsed);
+        serverDraft = {
+          ...serverDraft,
+          ...parsed,
+          updated_at: serverDraft.updated_at + 10,
+        };
+        return jsonResponse({ draft: serverDraft, audit_id: putCalls.length });
+      }
+      if (url === "/api/v1/items/pr-margin-1/discussion") {
+        return jsonResponse(PR_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
+        return jsonResponse(PR_DIFF);
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "pr-margin-1",
+          revision: "sha-v2",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url === "/api/v1/items/pr-margin-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    // Client A stays purely on Changes (`DiffTab`), never opens Reply.
+    const clientA = renderApp();
+    await user.click(
+      await screen.findByRole("button", { name: "在 src/tlb.rs:12 (new) 添加评论" }),
+    );
+    await user.type(
+      screen.getByLabelText("人工行间评论输入"),
+      "Saved from Changes tab",
+    );
+    await user.click(screen.getByRole("button", { name: "保存草稿" }));
+
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(1);
+    });
+    expect(putCalls[0]!.body_text).toBe("Existing top-level PR summary");
+    expect(putCalls[0]!.review_decision).toBe("request_changes");
+    expect(putCalls[0]!.dismissed_inline_ids).toEqual(["prev-dismissed"]);
+    expect(putCalls[0]!.inline_comments).toHaveLength(1);
+    expect(putCalls[0]!.inline_comments[0]!.body).toBe("Saved from Changes tab");
+    expect(putCalls[0]!.inline_comments[0]!.code_context).toBe("  let len = end - start;");
+    const savedId = putCalls[0]!.inline_comments[0]!.id!;
+
+    // Edit inline draft in Changes -> persists updated body via PUT /draft.
+    await user.click(screen.getByRole("button", { name: "编辑" }));
+    const editBox = screen.getByLabelText("编辑行间草稿");
+    await user.clear(editBox);
+    await user.type(editBox, "Edited from Changes tab");
+    await user.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(2);
+    });
+    expect(putCalls[1]!.inline_comments[0]!.body).toBe("Edited from Changes tab");
+    clientA.unmount();
+
+    // Client B starts with completely empty local marginStore -> hydrates from itemDraft on Changes.
+    useMarginStore.getState().resetAll();
+    const clientB = renderApp();
+    expect(await screen.findByText("Edited from Changes tab")).toBeInTheDocument();
+
+    // Deleting on Client B persists removal and adds ID to dismissed_inline_ids.
+    await user.click(screen.getByRole("button", { name: "删除" }));
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(3);
+    });
+    expect(putCalls[2]!.inline_comments).toHaveLength(0);
+    expect(putCalls[2]!.dismissed_inline_ids).toEqual(
+      expect.arrayContaining(["prev-dismissed", savedId]),
+    );
+    clientB.unmount();
+  });
 });

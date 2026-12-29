@@ -42,6 +42,9 @@ pub struct DraftInlineCommentDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub user_edited: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub code_context: Option<String>,
 }
 
 /// Persisted reply draft returned by `GET /api/v1/items/:item_id/draft`.

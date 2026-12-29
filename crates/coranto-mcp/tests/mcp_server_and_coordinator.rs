@@ -595,6 +595,41 @@ async fn translation_helper_wraps_72col_strips_wrapped_trailers_and_times_out_cl
     // Sanity check wrapper preserves quotes.
     let wrapped = wrap_72_columns("> this is a quoted line");
     assert_eq!(wrapped, "> this is a quoted line");
+
+    // Regression (#89): long `>` quotes (> 72 cols) and repeated internal spaces
+    // on short lines must be preserved verbatim in both wrapper and fallback.
+    let long_quote = "> This quoted mailing list line is deliberately longer than seventy-two columns and must remain intact on a single line.";
+    let spaced_short = "foo    bar";
+    let long_prose = "This ordinary prose line is deliberately longer than seventy-two columns so it wraps cleanly across lines.";
+    let combined = format!("{long_quote}\n{spaced_short}\n{long_prose}");
+    let wrapped_combined = wrap_72_columns(&combined);
+    let wrapped_lines: Vec<&str> = wrapped_combined.lines().collect();
+    assert_eq!(wrapped_lines[0], long_quote);
+    assert_eq!(wrapped_lines[1], spaced_short);
+    assert!(wrapped_lines.len() >= 4);
+    for line in &wrapped_lines[2..] {
+        assert!(
+            line.chars().count() <= 72,
+            "prose line exceeded 72 cols: {line}"
+        );
+    }
+
+    let fallback_res = translate_draft(
+        None,
+        "item-1",
+        None,
+        &TranslateDraftRequest {
+            target: TranslateTargetKind::MailingList72Col,
+            source_text: combined,
+            context_hint: None,
+            provider: Some(AgentProviderChoice::Codex),
+        },
+        &cancel,
+    )
+    .await
+    .expect("fallback translate ok");
+    assert!(fallback_res.used_fallback);
+    assert_eq!(fallback_res.suggested_text, wrapped_combined);
 }
 
 struct CapturingMockFactory {

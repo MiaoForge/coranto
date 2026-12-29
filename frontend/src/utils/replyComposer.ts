@@ -4,7 +4,10 @@ import type {
   DiscussionMessageDto,
   DraftInlineCommentDto,
   ItemDiffResponse,
+  ReplyDraftDto,
+  SaveReplyDraftRequest,
 } from "../generated";
+import { normalizeRepoPath } from "./discussion";
 import { marginDraftFingerprint } from "./draftQueue";
 import type { MarginCommentDraft } from "./marginLayout";
 
@@ -37,31 +40,37 @@ export function wrap72(text: string): string {
     .replace(/\r\n/g, "\n")
     .split("\n")
     .map((line) => {
-      const trimmed = line.trim();
+      const trimmedEnd = line.trimEnd();
+      const trimmed = trimmedEnd.trim();
       if (
-        trimmed.length <= WRAP_COLS ||
+        trimmedEnd.length <= WRAP_COLS ||
         trimmed.startsWith(">") ||
         trimmed === "[...]" ||
         /^https?:\/\/\S+$/i.test(trimmed) ||
         /^[A-Za-z][A-Za-z0-9-]*:\s+\S/.test(trimmed)
       ) {
-        return line;
+        return trimmedEnd;
       }
+      const leadingWs = trimmedEnd.slice(
+        0,
+        trimmedEnd.length - trimmedEnd.trimStart().length,
+      );
+      const maxContent = Math.max(16, WRAP_COLS - leadingWs.length);
       const words = trimmed.split(/\s+/);
       const out: string[] = [];
       let current = "";
       for (const word of words) {
         if (!current) {
           current = word;
-        } else if (current.length + 1 + word.length <= WRAP_COLS) {
+        } else if (current.length + 1 + word.length <= maxContent) {
           current = `${current} ${word}`;
         } else {
-          out.push(current);
+          out.push(`${leadingWs}${current}`);
           current = word;
         }
       }
       if (current) {
-        out.push(current);
+        out.push(`${leadingWs}${current}`);
       }
       return out.join("\n");
     })
@@ -143,10 +152,20 @@ export function buildQuotedMessageBody(msg: DiscussionMessageDto): string {
   return `${header}\n${quoted}`;
 }
 
+export function extractEvidenceSnippet(evidence?: string): string | undefined {
+  if (!evidence) {
+    return undefined;
+  }
+  const match = evidence.match(/^[^\s]+:\d+(?:-\d+)?\s{2}(.+)$/);
+  const snippet = match?.[1] ?? evidence;
+  return snippet.length > 0 ? snippet : undefined;
+}
+
 export function marginDraftToInlineComment(
   d: MarginCommentDraft,
   threadId?: string,
 ): DraftInlineCommentDto {
+  const codeContext = d.anchorLineContent ?? extractEvidenceSnippet(d.sourceEvidence);
   return {
     id: d.id,
     file_path: d.filePath,
@@ -159,13 +178,38 @@ export function marginDraftToInlineComment(
     thread_id: threadId,
     patch_index: d.patchIndex,
     message_id: d.messageId,
+    code_context: codeContext,
   };
 }
 
-export function marginDraftsToInlineComments(
-  drafts: ReadonlyArray<MarginCommentDraft>,
-): DraftInlineCommentDto[] {
-  return drafts.map((d) => marginDraftToInlineComment(d));
+export function inlineCommentToMarginDraft(
+  comment: DraftInlineCommentDto,
+  itemId: string,
+  revision: string,
+  updatedAt: number,
+  fallbackIndex = 0,
+): MarginCommentDraft {
+  const startLine = comment.start_line;
+  const endLine =
+    comment.end_line !== undefined && comment.end_line >= startLine
+      ? comment.end_line
+      : startLine;
+  return {
+    id: comment.id ?? `saved-pr-${fallbackIndex}`,
+    itemId,
+    revision,
+    filePath: comment.file_path,
+    side: comment.diff_side === "LEFT" ? "old" : "new",
+    startLine,
+    endLine,
+    patchIndex: comment.patch_index,
+    messageId: comment.message_id,
+    body: comment.body,
+    origin: comment.origin === "ai" ? "ai" : "manual",
+    sourceLabel: comment.source_label,
+    anchorLineContent: comment.code_context,
+    updatedAt,
+  };
 }
 
 function fileMatchesDraft(file: DiffFileDto, draft: MarginCommentDraft): boolean {
@@ -436,6 +480,10 @@ export function syncPrInlineComments(params: {
     }
     result.push({
       ...marginDraftToInlineComment(matchingMargin, existing.thread_id),
+      code_context:
+        matchingMargin.anchorLineContent ??
+        extractEvidenceSnippet(matchingMargin.sourceEvidence) ??
+        existing.code_context,
       user_edited: existing.user_edited,
     });
   }
@@ -539,4 +587,482 @@ export function applyPrTargetedReply(
     editedId: fallbackId,
     unremovedId: fallbackId,
   };
+}
+
+/**
+ * Extracts exact line content(s) for a diff range so manual and adopted AI
+ * inline drafts record anchor context for PR head migration checks.
+ */
+export function extractDiffLineContent(
+  diff: ItemDiffResponse | null,
+  filePath: string,
+  side: "old" | "new",
+  startLine: number,
+  endLine: number,
+  patchIndex?: number,
+  messageId?: string,
+): string | undefined {
+  if (!diff) {
+    return undefined;
+  }
+  const norm = normalizeRepoPath(filePath);
+  const file =
+    diff.files.find(
+      (f) =>
+        normalizeRepoPath(f.display_path) === norm &&
+        ((messageId !== undefined && f.message_id === messageId) ||
+          (patchIndex !== undefined && f.patch_index === patchIndex)),
+    ) ??
+    diff.files.find((f) =>
+      [f.display_path, f.new_path, f.old_path].some(
+        (p) => p !== undefined && normalizeRepoPath(p) === norm,
+      ),
+    );
+  if (!file) {
+    return undefined;
+  }
+  const byLine = new Map<number, string>();
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      const ln = lineNumberForSide(line, side);
+      if (ln !== undefined && ln >= startLine && ln <= endLine && !byLine.has(ln)) {
+        byLine.set(ln, line.content);
+      }
+    }
+  }
+  if (byLine.size === 0) {
+    return undefined;
+  }
+  const lines: string[] = [];
+  for (let ln = startLine; ln <= endLine; ln += 1) {
+    const content = byLine.get(ln);
+    if (content === undefined) {
+      return undefined;
+    }
+    lines.push(content);
+  }
+  return lines.join("\n");
+}
+
+export type PrInlineDraftMutation =
+  | { kind: "upsert"; draft: MarginCommentDraft }
+  | { kind: "delete"; draftId: string };
+
+export type MergePrInlineDraftMutationResult =
+  | { skippedReason: "stale_revision" }
+  | { skippedReason?: undefined; payload: SaveReplyDraftRequest };
+
+/**
+ * Merges a single Changes (`DiffTab`) inline draft mutation into the latest
+ * persisted PR reply draft without clobbering `body_text`, `review_decision`,
+ * or comments authored on another client. Refuses to overwrite stale-head
+ * drafts silently.
+ */
+export function mergePrInlineDraftMutation(params: {
+  existing: ReplyDraftDto | null | undefined;
+  revision: string;
+  mutation: PrInlineDraftMutation;
+  protocol?: "github_pr" | "mailing_list";
+}): MergePrInlineDraftMutationResult {
+  const { existing, revision, mutation, protocol = "github_pr" } = params;
+  if (
+    existing?.target_revision &&
+    existing.target_revision.length > 0 &&
+    existing.target_revision !== revision
+  ) {
+    return { skippedReason: "stale_revision" };
+  }
+
+  const existingComments = existing?.inline_comments ?? [];
+  const dismissedSet = new Set(existing?.dismissed_inline_ids ?? []);
+  let nextComments: DraftInlineCommentDto[];
+
+  if (mutation.kind === "upsert") {
+    const target = mutation.draft;
+    const matchIdx = existingComments.findIndex((c) => c.id === target.id);
+    if (matchIdx >= 0) {
+      const prev = existingComments[matchIdx]!;
+      const updated = marginDraftToInlineComment(target, prev.thread_id);
+      nextComments = existingComments.map((c, idx) =>
+        idx === matchIdx
+          ? {
+              ...updated,
+              code_context: updated.code_context ?? prev.code_context,
+              user_edited: prev.user_edited,
+            }
+          : c,
+      );
+    } else {
+      nextComments = [...existingComments, marginDraftToInlineComment(target)];
+    }
+    dismissedSet.delete(target.id);
+  } else {
+    nextComments = existingComments.filter((c) => c.id !== mutation.draftId);
+    if (mutation.draftId.trim().length > 0) {
+      dismissedSet.add(mutation.draftId);
+    }
+  }
+
+  if (protocol === "mailing_list") {
+    return {
+      payload: {
+        target_revision: existing?.target_revision ?? revision,
+        target_message_id: existing?.target_message_id,
+        reply_to_addr: existing?.reply_to_addr,
+        subject: existing?.subject,
+        to: existing?.to ?? [],
+        cc: existing?.cc ?? [],
+        body_text: existing?.body_text ?? "",
+        quote_block: existing?.quote_block,
+        manual_body: existing?.manual_body,
+        closing_note: existing?.closing_note,
+        inline_comments: nextComments,
+        dismissed_inline_ids: Array.from(dismissedSet).sort(),
+        trim_context: existing?.trim_context ?? false,
+        trailers: existing?.trailers ?? [],
+      },
+    };
+  }
+
+  return {
+    payload: {
+      target_revision: existing?.target_revision ?? revision,
+      to: [],
+      cc: [],
+      review_decision: existing?.review_decision ?? "comment",
+      body_text: existing?.body_text ?? "",
+      inline_comments: nextComments,
+      dismissed_inline_ids: Array.from(dismissedSet).sort(),
+      trim_context: false,
+      trailers: [],
+    },
+  };
+}
+
+export type PrCommentMigrationReason =
+  | "unchanged"
+  | "remapped"
+  | "diff_unavailable"
+  | "file_missing"
+  | "line_missing"
+  | "content_changed"
+  | "ambiguous_match"
+  | "no_anchor_context";
+
+export interface PrCommentLocationNotice {
+  reason: Exclude<PrCommentMigrationReason, "unchanged">;
+  originalFilePath: string;
+  originalStartLine: number;
+  originalEndLine?: number;
+  message: string;
+}
+
+export interface MigratePrInlineCommentsResult {
+  comments: DraftInlineCommentDto[];
+  uncertainById: Record<string, PrCommentLocationNotice>;
+  relocatedById: Record<string, PrCommentLocationNotice>;
+}
+
+interface NumberedDiffLine {
+  lineNumber: number;
+  content: string;
+}
+
+function formatLineRangeText(
+  filePath: string,
+  startLine: number,
+  endLine?: number,
+): string {
+  return endLine !== undefined && endLine > startLine
+    ? `${filePath}:${startLine}-${endLine}`
+    : `${filePath}:${startLine}`;
+}
+
+function findMatchingDiffFile(
+  diff: ItemDiffResponse,
+  filePath: string,
+): DiffFileDto | undefined {
+  const norm = normalizeRepoPath(filePath);
+  const direct = diff.files.find((f) => {
+    const newPath = f.new_path ? normalizeRepoPath(f.new_path) : undefined;
+    const displayPath = normalizeRepoPath(f.display_path);
+    return newPath === norm || displayPath === norm;
+  });
+  if (direct) {
+    return direct;
+  }
+  return diff.files.find(
+    (f) => f.old_path !== undefined && normalizeRepoPath(f.old_path) === norm,
+  );
+}
+
+function collectOrderedLinesForSide(
+  file: DiffFileDto,
+  side: "old" | "new",
+): NumberedDiffLine[] {
+  const byLine = new Map<number, string>();
+  for (const hunk of file.hunks) {
+    for (const line of hunk.lines) {
+      const ln = lineNumberForSide(line, side);
+      if (ln !== undefined && !byLine.has(ln)) {
+        byLine.set(ln, line.content);
+      }
+    }
+  }
+  return Array.from(byLine.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([lineNumber, content]) => ({ lineNumber, content }));
+}
+
+function findContiguousLineMatches(
+  lines: ReadonlyArray<NumberedDiffLine>,
+  expectedLines: ReadonlyArray<string>,
+  trimCompare: boolean,
+): NumberedDiffLine[][] {
+  const span = expectedLines.length;
+  if (span === 0 || lines.length < span) {
+    return [];
+  }
+  const matches: NumberedDiffLine[][] = [];
+  for (let i = 0; i <= lines.length - span; i += 1) {
+    let ok = true;
+    const startNo = lines[i]!.lineNumber;
+    for (let k = 0; k < span; k += 1) {
+      const candidate = lines[i + k]!;
+      const expected = expectedLines[k]!;
+      if (candidate.lineNumber !== startNo + k) {
+        ok = false;
+        break;
+      }
+      const same = trimCompare
+        ? candidate.content.trim() === expected.trim()
+        : candidate.content === expected;
+      if (!same) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      matches.push(lines.slice(i, i + span));
+    }
+  }
+  return matches;
+}
+
+function linesMatchContext(
+  actualLines: ReadonlyArray<string>,
+  expectedLines: ReadonlyArray<string>,
+): boolean {
+  if (actualLines.length !== expectedLines.length) {
+    return false;
+  }
+  const exact = actualLines.every((line, idx) => line === expectedLines[idx]);
+  if (exact) {
+    return true;
+  }
+  const allNonEmpty = expectedLines.every((line) => line.trim().length > 0);
+  return (
+    allNonEmpty &&
+    actualLines.every((line, idx) => line.trim() === expectedLines[idx]!.trim())
+  );
+}
+
+/**
+ * Revalidates PR inline review comments when migrating a draft to a new
+ * `head_sha`.
+ *
+ * - Preserves comment text unconditionally.
+ * - Remaps uniquely matched shifted code anchors to the new line (and renamed
+ *   file path when applicable) and reports them in `relocatedById`.
+ * - Flags removed files, missing lines, changed content, ambiguous duplicate
+ *   matches, or comments lacking anchor context in `uncertainById` so the UI
+ *   blocks blind submission until the reviewer checks or removes them.
+ */
+export function migratePrInlineComments(params: {
+  comments: ReadonlyArray<DraftInlineCommentDto>;
+  newDiff: ItemDiffResponse | null;
+  oldDiff?: ItemDiffResponse | null;
+  oldRevision?: string;
+  localMarginDrafts?: ReadonlyArray<MarginCommentDraft>;
+}): MigratePrInlineCommentsResult {
+  const { comments, newDiff, oldDiff, oldRevision, localMarginDrafts } = params;
+  const localById = new Map((localMarginDrafts ?? []).map((d) => [d.id, d]));
+  const usableOldDiff =
+    oldDiff && (!oldRevision || oldDiff.revision === oldRevision)
+      ? oldDiff
+      : null;
+
+  const migrated: DraftInlineCommentDto[] = [];
+  const uncertainById: Record<string, PrCommentLocationNotice> = {};
+  const relocatedById: Record<string, PrCommentLocationNotice> = {};
+
+  for (let idx = 0; idx < comments.length; idx += 1) {
+    const comment = comments[idx]!;
+    const cid = comment.id ?? `saved-pr-${idx}`;
+    const startLine = comment.start_line;
+    const endLine =
+      comment.end_line !== undefined && comment.end_line >= startLine
+        ? comment.end_line
+        : startLine;
+    const side: "old" | "new" = comment.diff_side === "LEFT" ? "old" : "new";
+    const localDraft = comment.id ? localById.get(comment.id) : undefined;
+    const expectedContext =
+      comment.code_context ??
+      localDraft?.anchorLineContent ??
+      extractEvidenceSnippet(localDraft?.sourceEvidence) ??
+      extractDiffLineContent(
+        usableOldDiff,
+        comment.file_path,
+        side,
+        startLine,
+        endLine,
+        comment.patch_index,
+        comment.message_id,
+      );
+
+    const baseNotice = {
+      originalFilePath: comment.file_path,
+      originalStartLine: startLine,
+      originalEndLine: endLine > startLine ? endLine : undefined,
+    };
+
+    if (!newDiff) {
+      migrated.push({ ...comment, id: cid, code_context: expectedContext });
+      uncertainById[cid] = {
+        ...baseNotice,
+        reason: "diff_unavailable",
+        message: "无法读取新版本 Diff，请人工确认评论位置后再提交。",
+      };
+      continue;
+    }
+
+    const newFile = findMatchingDiffFile(newDiff, comment.file_path);
+    if (
+      !newFile ||
+      newFile.status === "deleted" ||
+      newFile.status === "binary" ||
+      newFile.hunks.length === 0
+    ) {
+      migrated.push({ ...comment, id: cid, code_context: expectedContext });
+      uncertainById[cid] = {
+        ...baseNotice,
+        reason: "file_missing",
+        message: `目标文件 ${comment.file_path} 在新版本 Diff 中已移除或不可用，请核对或删除。`,
+      };
+      continue;
+    }
+
+    const orderedLines = collectOrderedLinesForSide(newFile, side);
+    const byLineNo = new Map(orderedLines.map((l) => [l.lineNumber, l.content]));
+    const actualAtRange: string[] = [];
+    let rangePresent = true;
+    for (let ln = startLine; ln <= endLine; ln += 1) {
+      const content = byLineNo.get(ln);
+      if (content === undefined) {
+        rangePresent = false;
+        break;
+      }
+      actualAtRange.push(content);
+    }
+
+    const expectedLines =
+      expectedContext !== undefined
+        ? expectedContext.replace(/\r\n/g, "\n").split("\n")
+        : null;
+
+    if (rangePresent && expectedLines) {
+      if (linesMatchContext(actualAtRange, expectedLines)) {
+        const renamed =
+          normalizeRepoPath(newFile.display_path) !==
+          normalizeRepoPath(comment.file_path);
+        const updatedComment: DraftInlineCommentDto = {
+          ...comment,
+          id: cid,
+          file_path: newFile.display_path,
+          code_context: actualAtRange.join("\n"),
+        };
+        migrated.push(updatedComment);
+        if (renamed) {
+          relocatedById[cid] = {
+            ...baseNotice,
+            reason: "remapped",
+            message: `文件已重命名：原 ${comment.file_path} → 新 ${newFile.display_path}`,
+          };
+        }
+        continue;
+      }
+    }
+
+    if (expectedLines) {
+      let matches = findContiguousLineMatches(orderedLines, expectedLines, false);
+      if (
+        matches.length === 0 &&
+        expectedLines.every((line) => line.trim().length > 0)
+      ) {
+        matches = findContiguousLineMatches(orderedLines, expectedLines, true);
+      }
+
+      if (matches.length === 1) {
+        const match = matches[0]!;
+        const newStart = match[0]!.lineNumber;
+        const newEnd = match[match.length - 1]!.lineNumber;
+        const oldLoc = formatLineRangeText(
+          comment.file_path,
+          startLine,
+          baseNotice.originalEndLine,
+        );
+        const newLoc = formatLineRangeText(
+          newFile.display_path,
+          newStart,
+          newEnd > newStart ? newEnd : undefined,
+        );
+        migrated.push({
+          ...comment,
+          id: cid,
+          file_path: newFile.display_path,
+          start_line: newStart,
+          end_line: newEnd > newStart ? newEnd : undefined,
+          code_context: match.map((l) => l.content).join("\n"),
+        });
+        relocatedById[cid] = {
+          ...baseNotice,
+          reason: "remapped",
+          message: `代码已移动，已重映射：原 ${oldLoc} → 新 ${newLoc}`,
+        };
+        continue;
+      }
+
+      if (matches.length > 1) {
+        migrated.push({ ...comment, id: cid, code_context: expectedContext });
+        uncertainById[cid] = {
+          ...baseNotice,
+          reason: "ambiguous_match",
+          message: `在新版本 ${newFile.display_path} 中找到 ${matches.length} 处相同代码，无法唯一确定位置，请人工核对。`,
+        };
+        continue;
+      }
+
+      migrated.push({ ...comment, id: cid, code_context: expectedContext });
+      uncertainById[cid] = {
+        ...baseNotice,
+        reason: rangePresent ? "content_changed" : "line_missing",
+        message: rangePresent
+          ? "原行代码在新版本中已变更且未找到唯一匹配，请核对位置后再提交。"
+          : "原行号已不在新版本 Diff 中且未找到匹配代码，请核对或删除。",
+      };
+      continue;
+    }
+
+    // No anchor code context available to confirm line content stayed identical.
+    migrated.push({ ...comment, id: cid });
+    uncertainById[cid] = {
+      ...baseNotice,
+      reason: rangePresent ? "no_anchor_context" : "line_missing",
+      message: rangePresent
+        ? "缺少原行代码快照，无法自动确认内容是否变化，请人工确认位置。"
+        : "原行号已不在新版本 Diff 中，且缺少代码快照，请核对或删除。",
+    };
+  }
+
+  return { comments: migrated, uncertainById, relocatedById };
 }

@@ -103,6 +103,10 @@ function decodeDraft(value: unknown): MarginCommentDraft | null {
       typeof value.sourceEvidence === "string"
         ? value.sourceEvidence
         : undefined,
+    anchorLineContent:
+      typeof value.anchorLineContent === "string"
+        ? value.anchorLineContent
+        : undefined,
     severity: decodeSeverity(value.severity),
     updatedAt,
   };
@@ -194,12 +198,24 @@ export interface MarginStoreState extends PersistedMarginState {
   editingDraftsByScope: Record<string, Record<string, string>>;
   saveDraft: (draft: MarginCommentDraft) => void;
   deleteDraft: (scopeKey: string, draftId: string) => void;
-  adoptSuggestion: (suggestion: AiSuggestionFixture) => MarginCommentDraft;
+  adoptSuggestion: (
+    suggestion: AiSuggestionFixture,
+    anchorLineContent?: string,
+  ) => MarginCommentDraft;
   returnDraftToMargin: (scopeKey: string, draftId: string) => void;
   dismissSuggestion: (scopeKey: string, suggestionId: string) => void;
   startEditingDraft: (scopeKey: string, draftId: string, initialBody: string) => void;
   updateEditingDraft: (scopeKey: string, draftId: string, body: string) => void;
   cancelEditingDraft: (scopeKey: string, draftId: string) => void;
+  /** Merges daemon-persisted PR inline drafts into local margin state without
+   * writing deletion tombstones or clobbering active edit buffers or newer
+   * local drafts. Optionally removes IDs listed in `dismissedIds` unless
+   * actively being edited. */
+  hydrateServerDrafts: (
+    scopeKey: string,
+    serverDrafts: ReadonlyArray<MarginCommentDraft>,
+    dismissedIds?: ReadonlyArray<string>,
+  ) => void;
   hydrateFromStorage: () => void;
   resetAll: () => void;
 }
@@ -307,7 +323,7 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
     });
   },
 
-  adoptSuggestion: (suggestion) => {
+  adoptSuggestion: (suggestion, anchorLineContent) => {
     const scope = marginScopeKey(suggestion.itemId, suggestion.revision);
     const existing = get().draftsByScope[scope] ?? [];
     const already = existing.find(
@@ -333,6 +349,7 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
       sourceLabel: suggestion.sourceLabel,
       sourceTitle: suggestion.title,
       sourceEvidence: suggestion.evidence,
+      anchorLineContent,
       severity: suggestion.severity,
       updatedAt: Math.floor(Date.now() / 1000),
     };
@@ -438,6 +455,83 @@ export const useMarginStore = create<MarginStoreState>((set, get) => ({
         delete nextEditing[scopeKey];
       }
       return { editingDraftsByScope: nextEditing };
+    });
+  },
+
+  hydrateServerDrafts: (scopeKey, serverDrafts, dismissedIds = []) => {
+    set((state) => {
+      const existing = state.draftsByScope[scopeKey] ?? [];
+      const activeEdits = state.editingDraftsByScope[scopeKey] ?? {};
+      const localDeleted = new Set(
+        state.deletedDraftIdsByScope[scopeKey] ?? [],
+      );
+      const dismissedSet = new Set(dismissedIds);
+      const serverById = new Map(serverDrafts.map((d) => [d.id, d]));
+
+      let changed = false;
+      const merged: MarginCommentDraft[] = [];
+      const seenIds = new Set<string>();
+
+      for (const local of existing) {
+        seenIds.add(local.id);
+        const isEditing = local.id in activeEdits;
+        const server = serverById.get(local.id);
+        if (dismissedSet.has(local.id) && !server && !isEditing) {
+          changed = true;
+          continue;
+        }
+        if (
+          server &&
+          !isEditing &&
+          server.updatedAt >= local.updatedAt &&
+          (server.body !== local.body ||
+            server.startLine !== local.startLine ||
+            server.endLine !== local.endLine ||
+            server.side !== local.side ||
+            server.filePath !== local.filePath ||
+            server.anchorLineContent !== local.anchorLineContent)
+        ) {
+          merged.push({
+            ...local,
+            ...server,
+            sourceSuggestionId: local.sourceSuggestionId ?? server.sourceSuggestionId,
+            sourceTitle: local.sourceTitle ?? server.sourceTitle,
+            sourceEvidence: local.sourceEvidence ?? server.sourceEvidence,
+            anchorLineContent: server.anchorLineContent ?? local.anchorLineContent,
+            severity: local.severity ?? server.severity,
+          });
+          changed = true;
+          continue;
+        }
+        merged.push(local);
+      }
+
+      for (const server of serverDrafts) {
+        if (seenIds.has(server.id) || localDeleted.has(server.id) || dismissedSet.has(server.id)) {
+          continue;
+        }
+        merged.push(server);
+        changed = true;
+      }
+
+      if (!changed) {
+        return state;
+      }
+
+      const nextDrafts = { ...state.draftsByScope };
+      if (merged.length > 0) {
+        nextDrafts[scopeKey] = merged;
+      } else {
+        delete nextDrafts[scopeKey];
+      }
+      const next: PersistedMarginState = {
+        draftsByScope: nextDrafts,
+        adoptedSuggestionIdsByScope: state.adoptedSuggestionIdsByScope,
+        dismissedSuggestionIdsByScope: state.dismissedSuggestionIdsByScope,
+        deletedDraftIdsByScope: state.deletedDraftIdsByScope,
+      };
+      persistMarginState(next);
+      return next;
     });
   },
 

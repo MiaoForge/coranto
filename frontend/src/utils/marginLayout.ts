@@ -59,6 +59,9 @@ export interface MarginCommentDraft {
   sourceLabel?: string;
   sourceTitle?: string;
   sourceEvidence?: string;
+  /** Exact diff line content(s) captured when the draft was created so PR head
+   * migration can distinguish unchanged anchors, line shifts, and edits. */
+  anchorLineContent?: string;
   severity?: MarginSeverity;
   updatedAt: number;
 }

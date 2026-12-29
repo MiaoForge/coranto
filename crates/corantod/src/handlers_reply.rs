@@ -19,7 +19,7 @@ use crate::server::AppState;
 use crate::session::unix_secs_now;
 
 const READ_ONLY_DRY_RUN_NOTICE: &str =
-    "只读演练（Dry-Run）：校验快照已写入 SQLite audit_log，不会向外部发送任何邮件或 GitHub 评论。";
+    "Dry-run preview only; validation snapshot recorded in SQLite audit_log and no email or GitHub review was sent.";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct MlSectionsEnvelope {

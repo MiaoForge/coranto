@@ -44,6 +44,7 @@ import {
   type VirtualDiffRow,
 } from "../utils/diffLayout";
 import { diffLineKey, normalizeRepoPath, resolveDiffAnchor } from "../utils/discussion";
+import { enqueueDraftOperation } from "../utils/draftQueue";
 import {
   agentCommentToMarginSuggestion,
   buildBezierConnectorPaths,
@@ -53,6 +54,12 @@ import {
   type MarginCommentDraft,
   type MarginConnectorPath,
 } from "../utils/marginLayout";
+import {
+  extractDiffLineContent,
+  inlineCommentToMarginDraft,
+  mergePrInlineDraftMutation,
+  type PrInlineDraftMutation,
+} from "../utils/replyComposer";
 import { useHighlightedLines } from "../utils/shiki";
 import {
   InlineCommentComposer,
@@ -603,6 +610,7 @@ export function DiffTab({
   const jumpToCodeAnchor = useUiStore((s) => s.jumpToCodeAnchor);
   const authenticated = useUiStore((s) => s.authenticated);
   const notifyError = useUiStore((s) => s.notifyError);
+  const notifyWarning = useUiStore((s) => s.notifyWarning);
 
   const queryClient = useQueryClient();
   const [ensembleOpen, setEnsembleOpen] = useState(false);
@@ -735,6 +743,85 @@ export function DiffTab({
   const startEditingDraft = useMarginStore((s) => s.startEditingDraft);
   const updateEditingDraft = useMarginStore((s) => s.updateEditingDraft);
   const cancelEditingDraft = useMarginStore((s) => s.cancelEditingDraft);
+  const hydrateServerDrafts = useMarginStore((s) => s.hydrateServerDrafts);
+
+  const draftQueryKey = useMemo(() => queryKeys.itemDraft(itemId), [itemId]);
+  const prDraftQuery = useQuery({
+    queryKey: draftQueryKey,
+    queryFn: () => apiClient.getReplyDraft(itemId),
+    enabled: authenticated && itemId.length > 0,
+    retry: false,
+  });
+
+  // Hydrate daemon-persisted inline drafts into `marginStore` across both
+  // GitHub PR and Mailing List workflows so another client immediately sees
+  // saved comments on Changes without opening Reply.
+  useEffect(() => {
+    if (revision.length === 0) {
+      return;
+    }
+    const saved = prDraftQuery.data?.draft;
+    if (!saved) {
+      return;
+    }
+    if (
+      saved.target_revision &&
+      saved.target_revision.length > 0 &&
+      saved.target_revision !== revision
+    ) {
+      return;
+    }
+    const mapped = saved.inline_comments.map((c, idx) =>
+      inlineCommentToMarginDraft(c, itemId, revision, saved.updated_at, idx),
+    );
+    hydrateServerDrafts(scopeKey, mapped, saved.dismissed_inline_ids);
+  }, [
+    hydrateServerDrafts,
+    itemId,
+    prDraftQuery.data?.draft,
+    revision,
+    scopeKey,
+  ]);
+
+  const persistPrDraftMutation = useCallback(
+    (mutation: PrInlineDraftMutation) => {
+      if (!authenticated || revision.length === 0) {
+        return;
+      }
+      void enqueueDraftOperation(itemId, async () => {
+        try {
+          const current = await apiClient.getReplyDraft(itemId);
+          const merged = mergePrInlineDraftMutation({
+            existing: current.draft,
+            revision,
+            mutation,
+            protocol,
+          });
+          if (merged.skippedReason === "stale_revision") {
+            notifyWarning("草稿基于旧版本，请先在「回信」页迁移草稿后再同步行间评论。");
+            return;
+          }
+          const saved = await apiClient.saveReplyDraft(itemId, merged.payload);
+          queryClient.setQueryData(draftQueryKey, { draft: saved.draft });
+          void queryClient.invalidateQueries({ queryKey: draftQueryKey });
+        } catch (err) {
+          notifyError(
+            err instanceof Error ? err.message : "同步行间评论草稿失败",
+          );
+        }
+      });
+    },
+    [
+      authenticated,
+      draftQueryKey,
+      itemId,
+      notifyError,
+      notifyWarning,
+      protocol,
+      queryClient,
+      revision,
+    ],
+  );
 
   const mountedRef = useRef(true);
   const scopeKeyRef = useRef(scopeKey);
@@ -1540,7 +1627,16 @@ export function DiffTab({
     if (!trimmed) {
       return;
     }
-    saveDraft({
+    const anchorLineContent = extractDiffLineContent(
+      diff,
+      composer.filePath,
+      composer.side,
+      composer.startLine,
+      composer.endLine,
+      composer.patchIndex,
+      composer.messageId,
+    );
+    const nextDraft: MarginCommentDraft = {
       id: generateDraftId("manual"),
       itemId,
       revision: diff.revision,
@@ -1552,33 +1648,60 @@ export function DiffTab({
       messageId: composer.messageId,
       body: trimmed,
       origin: "manual",
+      anchorLineContent,
       updatedAt: Math.floor(Date.now() / 1000),
-    });
+    };
+    saveDraft(nextDraft);
+    persistPrDraftMutation({ kind: "upsert", draft: nextDraft });
     setComposer(null);
     setComposerBody("");
-  }, [composer, composerBody, diff, itemId, saveDraft]);
+  }, [composer, composerBody, diff, itemId, persistPrDraftMutation, saveDraft]);
 
   const handleUpdateDraftBody = useCallback(
     (draft: MarginCommentDraft, nextBody: string) => {
-      saveDraft({
+      const updated: MarginCommentDraft = {
         ...draft,
         body: nextBody,
+        anchorLineContent:
+          draft.anchorLineContent ??
+          extractDiffLineContent(
+            diff,
+            draft.filePath,
+            draft.side,
+            draft.startLine,
+            draft.endLine,
+            draft.patchIndex,
+            draft.messageId,
+          ),
         updatedAt: Math.floor(Date.now() / 1000),
-      });
+      };
+      saveDraft(updated);
+      persistPrDraftMutation({ kind: "upsert", draft: updated });
     },
-    [saveDraft],
+    [diff, persistPrDraftMutation, saveDraft],
   );
 
   const handleDeleteDraft = useCallback(
     (draftId: string) => {
       deleteDraft(scopeKey, draftId);
+      persistPrDraftMutation({ kind: "delete", draftId });
     },
-    [deleteDraft, scopeKey],
+    [deleteDraft, persistPrDraftMutation, scopeKey],
   );
 
   const handleAdoptSuggestion = useCallback(
     (sug: AiSuggestionFixture) => {
-      const draft = adoptSuggestion(sug);
+      const anchorLineContent = extractDiffLineContent(
+        diff,
+        sug.filePath,
+        sug.side,
+        sug.startLine,
+        sug.endLine,
+        sug.patchIndex,
+        sug.messageId,
+      );
+      const draft = adoptSuggestion(sug, anchorLineContent);
+      persistPrDraftMutation({ kind: "upsert", draft });
       if (sug.id.startsWith("ensemble:")) {
         return;
       }
@@ -1589,12 +1712,15 @@ export function DiffTab({
         })
         .catch((err: unknown) => {
           returnDraftToMargin(scopeKey, draft.id);
+          persistPrDraftMutation({ kind: "delete", draftId: draft.id });
           notifyError(err instanceof Error ? err.message : "采纳建议失败");
         });
     },
     [
       adoptSuggestion,
+      diff,
       notifyError,
+      persistPrDraftMutation,
       queryClient,
       returnDraftToMargin,
       scopeKey,
@@ -1606,6 +1732,7 @@ export function DiffTab({
     (draftId: string) => {
       const existing = drafts.find((d) => d.id === draftId);
       returnDraftToMargin(scopeKey, draftId);
+      persistPrDraftMutation({ kind: "delete", draftId });
       if (
         existing?.sourceSuggestionId &&
         !existing.sourceSuggestionId.startsWith("ensemble:")
@@ -1622,7 +1749,15 @@ export function DiffTab({
           });
       }
     },
-    [drafts, notifyError, queryClient, returnDraftToMargin, scopeKey, suggestionsKey],
+    [
+      drafts,
+      notifyError,
+      persistPrDraftMutation,
+      queryClient,
+      returnDraftToMargin,
+      scopeKey,
+      suggestionsKey,
+    ],
   );
 
   const handleDismissSuggestion = useCallback(

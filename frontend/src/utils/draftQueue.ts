@@ -112,12 +112,6 @@ export function recordDraftEdit(
   return st.generation;
 }
 
-export function nextDraftGeneration(itemId: string): number {
-  const st = getOrCreate(itemId);
-  st.generation += 1;
-  return st.generation;
-}
-
 /**
  * Marks a DELETE request as in-flight and explicitly records the current
  * editor snapshot so a DELETE failure rolls back to the actual pre-delete
@@ -182,13 +176,6 @@ export function rollbackDraftDelete(
   st.latestCleared = false;
   st.lastDeleteError = errorMessage;
   return true;
-}
-
-export function clearDraftDeleteError(itemId: string): void {
-  const st = stateByItem.get(itemId);
-  if (st) {
-    st.lastDeleteError = null;
-  }
 }
 
 export function markDraftSaved(itemId: string, gen: number): boolean {
