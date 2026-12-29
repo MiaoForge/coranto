@@ -136,6 +136,13 @@ function installAppFetchMock(options?: { emptyInbox?: boolean }) {
     if (url.startsWith("/api/v1/subscriptions")) {
       return jsonResponse(SAMPLE_SUBS);
     }
+    if (url.endsWith("/mailing-lists")) {
+      return jsonResponse({
+        repo_id: "repo-linux",
+        slug: "torvalds/linux",
+        items: [],
+      });
+    }
     if (url.startsWith("/api/v1/inbox")) {
       const items = options?.emptyInbox ? [] : SAMPLE_ITEMS;
       return jsonResponse({
@@ -387,5 +394,245 @@ describe("SettingsPage and navigation entry points", () => {
     await user.click(within(nav).getByRole("button", { name: "快捷键" }));
     expect(screen.getByText("打开或切换设置页面")).toBeInTheDocument();
     expect(screen.getByText("⌘, / Ctrl+,")).toBeInTheDocument();
+  });
+
+  it("supports GitHub search prefill, local fork upstream confirmation, and opt-in mailing list toggles", async () => {
+    const user = userEvent.setup();
+    const mlRepo: RepositoryDto = {
+      id: "repo-linux-ml",
+      slug: "torvalds/linux",
+      display_name: "Linux ML",
+      protocol: "mailing_list",
+      local_git_path: "/src/linux",
+      created_at: 100,
+      updated_at: 100,
+    };
+    const disabledSub: SubscriptionDto = {
+      id: "sub-riscv-off",
+      repo_id: "repo-linux-ml",
+      kind: "lei_query",
+      query: "l:linux-riscv.lists.infradead.org",
+      enabled: false,
+      created_at: 100,
+      updated_at: 100,
+    };
+
+    let mailingListItems = [
+      {
+        id: "ml-linux-kernel",
+        name: "linux-kernel",
+        list_address: "linux-kernel@vger.kernel.org",
+        description: "Linux kernel main development list (LKML).",
+        kind: "lei_query",
+        query_expr: "l:linux-kernel.vger.kernel.org",
+        source: "catalog",
+        subscribed: false,
+      },
+      {
+        id: "ml-linux-riscv",
+        name: "linux-riscv",
+        list_address: "linux-riscv@lists.infradead.org",
+        description: "Linux RISC-V architecture mailing list.",
+        kind: "lei_query",
+        query_expr: "l:linux-riscv.lists.infradead.org",
+        source: "catalog",
+        subscribed: false,
+        subscription_id: "sub-riscv-off",
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/api/v1/onboarding/github-repos?q=llvm")) {
+        return jsonResponse({
+          query: "llvm",
+          items: [
+            {
+              full_name: "llvm/llvm-project",
+              name: "llvm-project",
+              description: "The LLVM Project",
+              url: "https://github.com/llvm/llvm-project",
+              stargazers_count: 32000,
+              is_private: false,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/onboarding/inspect-local-repo") {
+        return jsonResponse({
+          local_path: "/src/linux-fork",
+          remotes: [
+            {
+              name: "origin",
+              fetch_url: "git@github.com:alice/linux.git",
+              github_slug: "alice/linux",
+            },
+          ],
+          detected_slug: "alice/linux",
+          upstream_slug: "torvalds/linux",
+          is_fork: true,
+          suggested_display_name: "linux",
+          suggested_protocol: "github_pr",
+          discovered_mailing_lists: [
+            {
+              id: "ml-linux-kernel",
+              name: "linux-kernel",
+              list_address: "linux-kernel@vger.kernel.org",
+              description: "LKML",
+              kind: "lei_query",
+              query_expr: "l:linux-kernel.vger.kernel.org",
+              source: "catalog",
+              subscribed: false,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/repos/repo-linux-ml/mailing-lists") {
+        return jsonResponse({
+          repo_id: "repo-linux-ml",
+          slug: "torvalds/linux",
+          items: mailingListItems,
+        });
+      }
+      if (url.endsWith("/mailing-lists")) {
+        return jsonResponse({
+          repo_id: "repo-linux",
+          slug: "torvalds/linux",
+          items: mailingListItems.map((i) => ({
+            ...i,
+            subscribed: false,
+            subscription_id: undefined,
+          })),
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    useUiStore.setState({
+      authenticated: true,
+      wsConnected: true,
+      settingsOpen: true,
+      settingsSection: "repositories",
+    });
+
+    const onCreateRepo = vi.fn().mockResolvedValue(undefined);
+    const onCreateSubscription = vi.fn().mockImplementation(async () => {
+      mailingListItems = mailingListItems.map((item) =>
+        item.id === "ml-linux-kernel"
+          ? {
+              ...item,
+              subscribed: true,
+              subscription_id: "sub-lkml-new",
+            }
+          : item,
+      );
+    });
+    const onToggleSubscription = vi.fn().mockImplementation(async (sub: SubscriptionDto) => {
+      mailingListItems = mailingListItems.map((item) =>
+        item.subscription_id === sub.id
+          ? { ...item, subscribed: !sub.enabled }
+          : item,
+      );
+    });
+    const onDeleteSubscription = vi.fn().mockResolvedValue(undefined);
+
+    renderWithQuery(
+      <SettingsPage
+        repos={[SAMPLE_REPOS[0]!, mlRepo]}
+        subscriptions={[disabledSub]}
+        onCreateRepo={onCreateRepo}
+        onDeleteRepo={vi.fn().mockResolvedValue(undefined)}
+        onSyncRepo={vi.fn().mockResolvedValue(undefined)}
+        onCreateSubscription={onCreateSubscription}
+        onToggleSubscription={onToggleSubscription}
+        onDeleteSubscription={onDeleteSubscription}
+        onExportJson={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    // 1. GitHub search-to-prefill.
+    await user.type(screen.getByLabelText("搜索 GitHub 仓库"), "llvm");
+    await user.click(screen.getByRole("button", { name: "搜索 GitHub" }));
+    const results = await screen.findByLabelText("GitHub 搜索结果");
+    await user.click(within(results).getByText("llvm/llvm-project"));
+
+    const slugInput = screen.getByPlaceholderText("Slug（如 torvalds/linux）");
+    const nameInput = screen.getByPlaceholderText("显示名（如 Linux）");
+    expect(slugInput).toHaveValue("llvm/llvm-project");
+    expect(nameInput).toHaveValue("llvm-project");
+
+    // 2. Local Git checkout upstream inspection + confirmation card.
+    const pathInput = screen.getByPlaceholderText("可选本地 Git 路径");
+    await user.type(pathInput, "/src/linux-fork");
+    await user.click(screen.getByRole("button", { name: "检测上游" }));
+
+    const inspectCard = await screen.findByLabelText("本地仓库检测结果");
+    expect(within(inspectCard).getByText("alice/linux")).toBeInTheDocument();
+    expect(within(inspectCard).getByText("torvalds/linux")).toBeInTheDocument();
+
+    // Form values should not be overwritten until the user confirms/applies.
+    expect(slugInput).toHaveValue("llvm/llvm-project");
+    await user.click(within(inspectCard).getByRole("button", { name: "应用推荐配置" }));
+    expect(slugInput).toHaveValue("torvalds/linux");
+    expect(nameInput).toHaveValue("linux");
+
+    await user.click(screen.getByRole("button", { name: "添加仓库" }));
+    await waitFor(() => {
+      expect(onCreateRepo).toHaveBeenCalledWith({
+        slug: "torvalds/linux",
+        display_name: "linux",
+        protocol: "github_pr",
+        local_git_path: "/src/linux-fork",
+        pinned_slot: undefined,
+      });
+    });
+
+    // 3. Opt-in discovered mailing lists in Subscriptions.
+    const nav = screen.getByRole("navigation", { name: "设置导航" });
+    await user.click(within(nav).getByRole("button", { name: "订阅规则" }));
+
+    // Initially GitHub PR repo is selected -> hint shown & checkbox disabled.
+    expect(
+      await screen.findByText(/当前仓库为 GitHub PR 协议/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByLabelText("订阅邮件列表 linux-kernel@vger.kernel.org"),
+    ).toBeDisabled();
+
+    // Switch to Mailing List repo -> checkboxes become enabled & never auto-subscribe.
+    await user.selectOptions(
+      screen.getByLabelText("选择要查看邮件列表的仓库"),
+      "repo-linux-ml",
+    );
+    const lkmlCheckbox = await screen.findByLabelText(
+      "订阅邮件列表 linux-kernel@vger.kernel.org",
+    );
+    const riscvCheckbox = screen.getByLabelText(
+      "订阅邮件列表 linux-riscv@lists.infradead.org",
+    );
+    expect(lkmlCheckbox).not.toBeDisabled();
+    expect(lkmlCheckbox).not.toBeChecked();
+    expect(riscvCheckbox).not.toBeChecked();
+    expect(onCreateSubscription).not.toHaveBeenCalled();
+
+    // Toggle ON new discovered list -> creates subscription.
+    await user.click(lkmlCheckbox);
+    await waitFor(() => {
+      expect(onCreateSubscription).toHaveBeenCalledWith({
+        repo_id: "repo-linux-ml",
+        kind: "lei_query",
+        query: "l:linux-kernel.vger.kernel.org",
+        enabled: true,
+      });
+    });
+
+    // Toggle ON previously disabled list -> re-enables existing subscription.
+    await user.click(riscvCheckbox);
+    await waitFor(() => {
+      expect(onToggleSubscription).toHaveBeenCalledWith(disabledSub);
+    });
+
+    // Manual custom subscription rule form remains available below.
+    expect(screen.getByText("手动添加自定义订阅规则")).toBeInTheDocument();
   });
 });

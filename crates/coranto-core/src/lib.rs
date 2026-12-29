@@ -9,6 +9,7 @@ pub mod env;
 pub mod git_ref;
 pub mod inbox;
 pub mod mcp;
+pub mod onboarding;
 pub mod outbound;
 pub mod reply;
 pub mod sandbox;
@@ -77,6 +78,10 @@ pub use mcp::{
     AgentSuggestionStatus, AgentSuggestionsResponse, StartAgentRunRequest, TranslateDraftRequest,
     TranslateDraftResponse, TranslateTargetKind, UpdateAgentSuggestionRequest,
     UpdateAgentSuggestionResponse, AGENT_BUILD_NOTE_SOURCE,
+};
+pub use onboarding::{
+    DiscoveredMailingListDto, DiscoveredMailingListsResponse, GithubRepoSearchItemDto,
+    GithubRepoSearchResponse, InspectLocalRepoRequest, InspectLocalRepoResponse, LocalGitRemoteDto,
 };
 pub use outbound::{
     has_header_control_chars, is_valid_commit_sha_40, split_optional_cover_subject,

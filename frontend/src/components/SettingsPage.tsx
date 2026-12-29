@@ -1,20 +1,31 @@
 import { useState, type FormEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  Check,
   Database,
   Download,
   FolderGit2,
+  GitFork,
   Keyboard,
+  Loader2,
+  Lock,
+  Mail,
   Plus,
   Radio,
   RefreshCw,
+  Search,
   Server,
+  Star,
   Trash2,
+  X,
 } from "lucide-react";
 import type {
   CreateRepositoryRequest,
   CreateSubscriptionRequest,
+  DiscoveredMailingListDto,
+  GithubRepoSearchItemDto,
+  InspectLocalRepoResponse,
   ProtocolKind,
   RepositoryDto,
   SubscriptionDto,
@@ -24,6 +35,21 @@ import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import { type SettingsSection, useUiStore } from "../store/uiStore";
 import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
+
+function formatMailingListSource(source: string): string {
+  switch (source) {
+    case "catalog":
+      return "内置目录";
+    case "git_config":
+      return "git config";
+    case "b4_config":
+      return ".b4-config";
+    case "maintainers":
+      return "MAINTAINERS";
+    default:
+      return source;
+  }
+}
 
 interface SettingsPageProps {
   repos: ReadonlyArray<RepositoryDto>;
@@ -99,6 +125,7 @@ export function SettingsPage({
   const notifyError = useUiStore((s) => s.notifyError);
   const authenticated = useUiStore((s) => s.authenticated);
   const wsConnected = useUiStore((s) => s.wsConnected);
+  const queryClient = useQueryClient();
 
   const [repoSlug, setRepoSlug] = useState("");
   const [repoName, setRepoName] = useState("");
@@ -106,9 +133,22 @@ export function SettingsPage({
   const [repoLocalPath, setRepoLocalPath] = useState("");
   const [repoSlot, setRepoSlot] = useState<string>("");
 
+  const [ghSearchQuery, setGhSearchQuery] = useState("");
+  const [ghSearching, setGhSearching] = useState(false);
+  const [ghSearchError, setGhSearchError] = useState<string | null>(null);
+  const [ghSearchResults, setGhSearchResults] = useState<
+    GithubRepoSearchItemDto[] | null
+  >(null);
+
+  const [inspectingLocal, setInspectingLocal] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspectedRepo, setInspectedRepo] =
+    useState<InspectLocalRepoResponse | null>(null);
+
   const [subRepoId, setSubRepoId] = useState("");
   const [subKind, setSubKind] = useState<SubscriptionKind>("github_pr_query");
   const [subQuery, setSubQuery] = useState("");
+  const [togglingMlId, setTogglingMlId] = useState<string | null>(null);
 
   const infoQuery = useQuery({
     queryKey: queryKeys.info,
@@ -120,6 +160,16 @@ export function SettingsPage({
     SETTINGS_NAV_ITEMS.find((item) => item.id === section) ??
     SETTINGS_NAV_ITEMS[0]!;
   const effectiveSubRepoId = subRepoId || repos[0]?.id || "";
+  const selectedSubRepo = repos.find((r) => r.id === effectiveSubRepoId);
+
+  const mailingListsQuery = useQuery({
+    queryKey: queryKeys.discoveredMailingLists(effectiveSubRepoId),
+    queryFn: () => apiClient.listRepoMailingLists(effectiveSubRepoId),
+    enabled:
+      authenticated &&
+      section === "subscriptions" &&
+      effectiveSubRepoId.length > 0,
+  });
 
   const runAction = async (
     action: () => Promise<void>,
@@ -130,6 +180,75 @@ export function SettingsPage({
     } catch (err) {
       notifyError(err instanceof Error ? err.message : fallbackMessage);
     }
+  };
+
+  const handleSearchGithub = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = ghSearchQuery.trim();
+    if (!trimmed) {
+      setGhSearchError("请输入 GitHub 仓库搜索关键词");
+      return;
+    }
+    setGhSearching(true);
+    setGhSearchError(null);
+    try {
+      const resp = await apiClient.searchGithubRepos(trimmed);
+      setGhSearchResults(resp.items);
+    } catch (err) {
+      setGhSearchResults(null);
+      const message =
+        err instanceof Error ? err.message : "搜索 GitHub 仓库失败";
+      setGhSearchError(message);
+    } finally {
+      setGhSearching(false);
+    }
+  };
+
+  const handleSelectGithubRepo = (item: GithubRepoSearchItemDto) => {
+    setRepoSlug(item.full_name);
+    setRepoName(item.name);
+    setRepoProtocol("github_pr");
+    setGhSearchResults(null);
+    setGhSearchError(null);
+  };
+
+  const handleInspectLocalRepo = async () => {
+    const trimmed = repoLocalPath.trim();
+    if (!trimmed) {
+      setInspectError("请先填写本地 Git 仓库路径");
+      return;
+    }
+    setInspectingLocal(true);
+    setInspectError(null);
+    try {
+      const result = await apiClient.inspectLocalRepo({
+        local_git_path: trimmed,
+      });
+      setInspectedRepo(result);
+    } catch (err) {
+      setInspectedRepo(null);
+      const message =
+        err instanceof Error ? err.message : "检测本地仓库上游失败";
+      setInspectError(message);
+    } finally {
+      setInspectingLocal(false);
+    }
+  };
+
+  const handleApplyInspectedRepo = () => {
+    if (!inspectedRepo) {
+      return;
+    }
+    const targetSlug =
+      inspectedRepo.upstream_slug ?? inspectedRepo.detected_slug ?? "";
+    if (targetSlug) {
+      setRepoSlug(targetSlug);
+    }
+    if (inspectedRepo.suggested_display_name) {
+      setRepoName(inspectedRepo.suggested_display_name);
+    }
+    setRepoProtocol(inspectedRepo.suggested_protocol);
+    setRepoLocalPath(inspectedRepo.local_path);
   };
 
   const handleAddRepo = async (e: FormEvent<HTMLFormElement>) => {
@@ -154,7 +273,47 @@ export function SettingsPage({
       setRepoName("");
       setRepoLocalPath("");
       setRepoSlot("");
+      setInspectedRepo(null);
+      setInspectError(null);
     }, "添加仓库失败");
+  };
+
+  const handleToggleDiscoveredList = async (
+    item: DiscoveredMailingListDto,
+    checked: boolean,
+  ) => {
+    if (!effectiveSubRepoId) {
+      return;
+    }
+    setTogglingMlId(item.id);
+    try {
+      const existingSub = item.subscription_id
+        ? subscriptions.find((s) => s.id === item.subscription_id)
+        : undefined;
+      if (checked) {
+        if (existingSub && !existingSub.enabled) {
+          await onToggleSubscription(existingSub);
+        } else if (!existingSub) {
+          await onCreateSubscription({
+            repo_id: effectiveSubRepoId,
+            kind: item.kind,
+            query: item.query_expr,
+            enabled: true,
+          });
+        }
+      } else if (existingSub && existingSub.enabled) {
+        await onToggleSubscription(existingSub);
+      } else if (item.subscription_id) {
+        await onDeleteSubscription(item.subscription_id);
+      }
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.discoveredMailingLists(effectiveSubRepoId),
+      });
+    } catch (err) {
+      notifyError(err instanceof Error ? err.message : "更新邮件列表订阅失败");
+    } finally {
+      setTogglingMlId(null);
+    }
   };
 
   const handleAddSub = async (e: FormEvent<HTMLFormElement>) => {
@@ -171,6 +330,9 @@ export function SettingsPage({
         enabled: true,
       });
       setSubQuery("");
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.discoveredMailingLists(effectiveSubRepoId),
+      });
     }, "添加订阅失败");
   };
 
@@ -316,6 +478,104 @@ export function SettingsPage({
                   ))}
                 </div>
 
+                <div className="p-4 rounded-[10px] bg-[#FAFAFC] border border-black/[0.06] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-[12.5px] font-semibold text-[#1D1D1F]">
+                      从 GitHub 搜索并预填
+                    </h3>
+                    <span className="text-[11px] text-[#86868B]">
+                      通过本机只读 `gh search repos` 查询
+                    </span>
+                  </div>
+                  <form
+                    onSubmit={(e) => void handleSearchGithub(e)}
+                    className="flex gap-2"
+                  >
+                    <div className="relative flex-1 min-w-0">
+                      <Search className="w-3.5 h-3.5 text-[#86868B] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        aria-label="搜索 GitHub 仓库"
+                        placeholder="搜索 GitHub 仓库（如 torvalds/linux）"
+                        value={ghSearchQuery}
+                        onChange={(e) => setGhSearchQuery(e.target.value)}
+                        className="w-full h-[34px] pl-8 pr-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={ghSearching}
+                      className="h-[34px] px-3 rounded-[7px] bg-white hover:bg-black/[0.04] border border-black/[0.10] text-[12.5px] font-medium text-[#1D1D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60 shrink-0"
+                    >
+                      {ghSearching ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Search className="w-3.5 h-3.5" />
+                      )}
+                      搜索 GitHub
+                    </button>
+                  </form>
+
+                  {ghSearchError && (
+                    <p
+                      role="alert"
+                      className="text-[12px] text-[#CF222E] bg-[#FFF3F2] border border-[#CF222E]/20 rounded-[7px] px-3 py-2"
+                    >
+                      {ghSearchError}
+                    </p>
+                  )}
+
+                  {ghSearchResults !== null && (
+                    <div
+                      aria-label="GitHub 搜索结果"
+                      className="rounded-[8px] border border-black/[0.08] bg-white divide-y divide-black/[0.05] max-h-[260px] overflow-y-auto"
+                    >
+                      {ghSearchResults.length === 0 ? (
+                        <p className="px-3 py-3 text-[12px] text-[#86868B]">
+                          未找到匹配的 GitHub 仓库。
+                        </p>
+                      ) : (
+                        ghSearchResults.map((item) => (
+                          <button
+                            key={item.full_name}
+                            type="button"
+                            className="w-full px-3 py-2.5 text-left hover:bg-[#0071E3]/[0.05] transition-colors flex items-start justify-between gap-3 cursor-pointer"
+                            onClick={() => handleSelectGithubRepo(item)}
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-mono-code text-[12.5px] font-medium text-[#1D1D1F] truncate">
+                                  {item.full_name}
+                                </span>
+                                {item.is_private && (
+                                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-black/[0.05] text-[10.5px] text-[#6E6E73] shrink-0">
+                                    <Lock className="w-2.5 h-2.5" />
+                                    私有
+                                  </span>
+                                )}
+                              </div>
+                              {item.description && (
+                                <p className="text-[11.5px] text-[#6E6E73] line-clamp-1">
+                                  {item.description}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0 text-[11.5px] text-[#86868B]">
+                              <span className="inline-flex items-center gap-1">
+                                <Star className="w-3 h-3" />
+                                {item.stargazers_count.toLocaleString()}
+                              </span>
+                              <span className="text-[#0071E3] font-medium">
+                                选择
+                              </span>
+                            </div>
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <form
                   onSubmit={(e) => void handleAddRepo(e)}
                   className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-4 rounded-[10px] bg-black/[0.02] border border-black/[0.06]"
@@ -361,20 +621,157 @@ export function SettingsPage({
                     <option value="2">槽位 3</option>
                     <option value="3">槽位 4</option>
                   </select>
-                  <input
-                    type="text"
-                    placeholder="可选本地 Git 路径"
-                    value={repoLocalPath}
-                    onChange={(e) => setRepoLocalPath(e.target.value)}
-                    className="h-[34px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
-                  />
-                  <button
-                    type="submit"
-                    className="h-[34px] px-3 rounded-[7px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    添加仓库
-                  </button>
+                  <div className="sm:col-span-2 flex gap-2">
+                    <input
+                      type="text"
+                      placeholder="可选本地 Git 路径"
+                      value={repoLocalPath}
+                      onChange={(e) => setRepoLocalPath(e.target.value)}
+                      className="flex-1 min-w-0 h-[34px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] font-mono-code outline-none focus:border-[#0071E3]"
+                    />
+                    <button
+                      type="button"
+                      disabled={inspectingLocal || !repoLocalPath.trim()}
+                      onClick={() => void handleInspectLocalRepo()}
+                      className="h-[34px] px-3 rounded-[7px] bg-white hover:bg-black/[0.04] border border-black/[0.10] text-[12.5px] font-medium text-[#1D1D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                    >
+                      {inspectingLocal ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <GitFork className="w-3.5 h-3.5" />
+                      )}
+                      检测上游
+                    </button>
+                  </div>
+
+                  {inspectError && (
+                    <p
+                      role="alert"
+                      className="sm:col-span-2 text-[12px] text-[#CF222E] bg-[#FFF3F2] border border-[#CF222E]/20 rounded-[7px] px-3 py-2"
+                    >
+                      {inspectError}
+                    </p>
+                  )}
+
+                  {inspectedRepo && (
+                    <div
+                      aria-label="本地仓库检测结果"
+                      className="sm:col-span-2 p-3.5 rounded-[8px] bg-white border border-[#0071E3]/25 space-y-2.5 text-[12px]"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-1.5 flex-wrap font-medium text-[#1D1D1F]">
+                            {inspectedRepo.is_fork &&
+                            inspectedRepo.upstream_slug ? (
+                              <>
+                                <GitFork className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
+                                <span>检测到 Fork 上游：</span>
+                                {inspectedRepo.detected_slug && (
+                                  <span className="font-mono-code text-[#6E6E73]">
+                                    {inspectedRepo.detected_slug}
+                                  </span>
+                                )}
+                                <span className="text-[#86868B]">→</span>
+                                <span className="font-mono-code text-[#0071E3]">
+                                  {inspectedRepo.upstream_slug}
+                                </span>
+                              </>
+                            ) : inspectedRepo.detected_slug ? (
+                              <>
+                                <FolderGit2 className="w-3.5 h-3.5 text-[#1A7F37] shrink-0" />
+                                <span>检测到仓库：</span>
+                                <span className="font-mono-code text-[#1D1D1F]">
+                                  {inspectedRepo.detected_slug}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <Mail className="w-3.5 h-3.5 text-[#6E6E73] shrink-0" />
+                                <span>
+                                  未检测到 GitHub 远端
+                                  {inspectedRepo.discovered_mailing_lists
+                                    .length > 0
+                                    ? `（发现 ${inspectedRepo.discovered_mailing_lists.length} 个邮件列表）`
+                                    : ""}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                          <div className="font-mono-code text-[11px] text-[#86868B] truncate">
+                            {inspectedRepo.local_path}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label="关闭检测结果"
+                          onClick={() => setInspectedRepo(null)}
+                          className="p-1 rounded text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
+                      {inspectedRepo.remotes.length > 0 && (
+                        <ul className="space-y-1 border-t border-black/[0.06] pt-2">
+                          {inspectedRepo.remotes.map((remote) => (
+                            <li
+                              key={remote.name}
+                              className="flex items-center justify-between gap-2 text-[11.5px]"
+                            >
+                              <span className="font-mono-code font-medium text-[#1D1D1F] shrink-0">
+                                {remote.name}
+                              </span>
+                              <span className="font-mono-code text-[#6E6E73] truncate">
+                                {remote.fetch_url}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+
+                      {inspectedRepo.gh_lookup_note && (
+                        <p className="text-[11.5px] text-[#9A6700] bg-[#FFF8E6] border border-[#9A6700]/20 rounded-[6px] px-2.5 py-1.5">
+                          {inspectedRepo.gh_lookup_note}
+                        </p>
+                      )}
+
+                      {inspectedRepo.discovered_mailing_lists.length > 0 && (
+                        <div className="text-[11.5px] text-[#6E6E73] border-t border-black/[0.06] pt-2">
+                          已发现邮件列表：{" "}
+                          <span className="font-mono-code text-[#1D1D1F]">
+                            {inspectedRepo.discovered_mailing_lists
+                              .slice(0, 4)
+                              .map((ml) => ml.list_address)
+                              .join("、")}
+                            {inspectedRepo.discovered_mailing_lists.length > 4
+                              ? ` 等 ${inspectedRepo.discovered_mailing_lists.length} 个`
+                              : ""}
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={handleApplyInspectedRepo}
+                          className="h-[30px] px-3 rounded-[6px] bg-[#0071E3] hover:bg-[#0062C4] text-white text-[12px] font-medium inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          应用推荐配置
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="sm:col-span-2 flex justify-end">
+                    <button
+                      type="submit"
+                      className="h-[34px] px-4 rounded-[7px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      添加仓库
+                    </button>
+                  </div>
                 </form>
               </section>
             )}
@@ -415,10 +812,14 @@ export function SettingsPage({
                                 : "bg-black/[0.05] text-[#6E6E73]"
                             }`}
                             onClick={() =>
-                              void runAction(
-                                () => onToggleSubscription(sub),
-                                "更新订阅状态失败",
-                              )
+                              void runAction(async () => {
+                                await onToggleSubscription(sub);
+                                await queryClient.invalidateQueries({
+                                  queryKey: queryKeys.discoveredMailingLists(
+                                    sub.repo_id,
+                                  ),
+                                });
+                              }, "更新订阅状态失败")
                             }
                           >
                             {sub.enabled ? "已启用" : "已停用"}
@@ -428,10 +829,14 @@ export function SettingsPage({
                             aria-label={`删除订阅 ${sub.query}`}
                             className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
                             onClick={() =>
-                              void runAction(
-                                () => onDeleteSubscription(sub.id),
-                                "删除订阅失败",
-                              )
+                              void runAction(async () => {
+                                await onDeleteSubscription(sub.id);
+                                await queryClient.invalidateQueries({
+                                  queryKey: queryKeys.discoveredMailingLists(
+                                    sub.repo_id,
+                                  ),
+                                });
+                              }, "删除订阅失败")
                             }
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -443,56 +848,185 @@ export function SettingsPage({
                 </div>
 
                 {repos.length > 0 ? (
-                  <form
-                    onSubmit={(e) => void handleAddSub(e)}
-                    className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 p-4 rounded-[10px] bg-black/[0.02] border border-black/[0.06]"
-                  >
-                    <select
-                      value={effectiveSubRepoId}
-                      onChange={(e) => setSubRepoId(e.target.value)}
-                      aria-label="订阅所属仓库"
-                      className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
-                    >
-                      {repos.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.display_name}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      value={subKind}
-                      onChange={(e) => {
-                        const matched = SUB_KINDS.find(
-                          (k) => k.value === e.target.value,
-                        );
-                        if (matched) {
-                          setSubKind(matched.value);
-                        }
-                      }}
-                      aria-label="订阅类型"
-                      className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
-                    >
-                      {SUB_KINDS.map((k) => (
-                        <option key={k.value} value={k.value}>
-                          {k.label}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      placeholder="查询表达式或 PR 号"
-                      value={subQuery}
-                      onChange={(e) => setSubQuery(e.target.value)}
-                      className="h-[34px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
-                    />
-                    <button
-                      type="submit"
-                      className="h-[34px] px-3 rounded-[7px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      添加订阅
-                    </button>
-                  </form>
+                  <div className="space-y-4">
+                    <div className="p-4 rounded-[10px] bg-[#FAFAFC] border border-black/[0.06] space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <h3 className="text-[12.5px] font-semibold text-[#1D1D1F] flex items-center gap-1.5">
+                            <Mail className="w-3.5 h-3.5 text-[#6E6E73]" />
+                            发现的邮件列表（可选订阅）
+                          </h3>
+                          <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
+                            仅根据目录与本地仓库配置给出候选，勾选后才会创建订阅，不会自动订阅。
+                          </p>
+                        </div>
+                        <select
+                          value={effectiveSubRepoId}
+                          onChange={(e) => setSubRepoId(e.target.value)}
+                          aria-label="选择要查看邮件列表的仓库"
+                          className="h-[30px] px-2.5 rounded-[6px] bg-white border border-black/[0.10] text-[12px] outline-none shrink-0"
+                        >
+                          {repos.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.display_name}（
+                              {r.protocol === "mailing_list"
+                                ? "Mailing List"
+                                : "GitHub PR"}
+                              ）
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {selectedSubRepo?.protocol === "github_pr" && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[7px] bg-[#FFF8E6] border border-[#9A6700]/20 text-[11.5px] text-[#9A6700]">
+                          <span>
+                            当前仓库为 GitHub PR 协议；订阅 `lei` 邮件列表需要以 Mailing List 协议接入对应仓库。
+                          </span>
+                          <button
+                            type="button"
+                            className="px-2.5 py-1 rounded-[6px] bg-white border border-[#9A6700]/30 text-[#9A6700] hover:bg-[#FFF3D1] font-medium cursor-pointer shrink-0"
+                            onClick={() => {
+                              setRepoSlug(selectedSubRepo.slug);
+                              setRepoName(selectedSubRepo.display_name);
+                              setRepoProtocol("mailing_list");
+                              setRepoLocalPath(
+                                selectedSubRepo.local_git_path ?? "",
+                              );
+                              setSettingsSection("repositories");
+                            }}
+                          >
+                            以 Mailing List 协议接入
+                          </button>
+                        </div>
+                      )}
+
+                      {mailingListsQuery.isLoading ? (
+                        <div className="flex items-center gap-2 text-[12px] text-[#86868B] py-2">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          正在检测邮件列表…
+                        </div>
+                      ) : mailingListsQuery.isError ? (
+                        <p className="text-[12px] text-[#CF222E]">
+                          {mailingListsQuery.error instanceof Error
+                            ? mailingListsQuery.error.message
+                            : "加载邮件列表候选失败"}
+                        </p>
+                      ) : (mailingListsQuery.data?.items.length ?? 0) === 0 ? (
+                        <p className="text-[12px] text-[#86868B] py-1">
+                          未发现匹配的邮件列表，可在下方手动添加自定义订阅规则。
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-black/[0.06] rounded-[8px] border border-black/[0.08] bg-white">
+                          {mailingListsQuery.data?.items.map((item) => {
+                            const isGithubRepo =
+                              selectedSubRepo?.protocol === "github_pr";
+                            const isBusy = togglingMlId === item.id;
+                            return (
+                              <li
+                                key={item.id}
+                                className="px-3 py-2.5 flex items-start gap-3 text-[12.5px]"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={item.subscribed}
+                                  disabled={isGithubRepo || isBusy}
+                                  aria-label={`订阅邮件列表 ${item.list_address}`}
+                                  onChange={(e) =>
+                                    void handleToggleDiscoveredList(
+                                      item,
+                                      e.target.checked,
+                                    )
+                                  }
+                                  className="mt-1 h-4 w-4 rounded border-black/[0.2] accent-[#0071E3] cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+                                />
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-medium text-[#1D1D1F]">
+                                      {item.name}
+                                    </span>
+                                    <span className="font-mono-code text-[11.5px] text-[#6E6E73]">
+                                      {item.list_address}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded bg-black/[0.05] text-[10.5px] text-[#6E6E73]">
+                                      {formatMailingListSource(item.source)}
+                                    </span>
+                                    {item.subscribed && (
+                                      <span className="px-1.5 py-0.5 rounded bg-[#34C759]/12 text-[10.5px] font-medium text-[#1A7F37]">
+                                        已订阅
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11.5px] text-[#6E6E73]">
+                                    {item.description}
+                                  </p>
+                                  <div className="font-mono-code text-[11px] text-[#86868B]">
+                                    {item.query_expr}
+                                  </div>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+
+                    <div className="space-y-2">
+                      <h3 className="text-[12px] font-semibold text-[#6E6E73] uppercase tracking-[0.04em]">
+                        手动添加自定义订阅规则
+                      </h3>
+                      <form
+                        onSubmit={(e) => void handleAddSub(e)}
+                        className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 p-4 rounded-[10px] bg-black/[0.02] border border-black/[0.06]"
+                      >
+                        <select
+                          value={effectiveSubRepoId}
+                          onChange={(e) => setSubRepoId(e.target.value)}
+                          aria-label="订阅所属仓库"
+                          className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
+                        >
+                          {repos.map((r) => (
+                            <option key={r.id} value={r.id}>
+                              {r.display_name}
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          value={subKind}
+                          onChange={(e) => {
+                            const matched = SUB_KINDS.find(
+                              (k) => k.value === e.target.value,
+                            );
+                            if (matched) {
+                              setSubKind(matched.value);
+                            }
+                          }}
+                          aria-label="订阅类型"
+                          className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
+                        >
+                          {SUB_KINDS.map((k) => (
+                            <option key={k.value} value={k.value}>
+                              {k.label}
+                            </option>
+                          ))}
+                        </select>
+                        <input
+                          type="text"
+                          placeholder="查询表达式或 PR 号"
+                          value={subQuery}
+                          onChange={(e) => setSubQuery(e.target.value)}
+                          className="h-[34px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
+                        />
+                        <button
+                          type="submit"
+                          className="h-[34px] px-3 rounded-[7px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium flex items-center justify-center gap-1.5 cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          添加订阅
+                        </button>
+                      </form>
+                    </div>
+                  </div>
                 ) : (
                   <div className="p-4 rounded-[10px] bg-black/[0.02] border border-black/[0.06] flex items-center justify-between gap-3 text-[12.5px] text-[#6E6E73]">
                     <span>添加订阅规则前请先接入至少一个仓库。</span>

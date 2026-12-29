@@ -68,6 +68,10 @@ use crate::handlers_ensemble::{
     record_ensemble_cluster_decision_handler, start_ensemble_run_handler, ActiveEnsembleRuns,
     EnsembleTaskTracker,
 };
+use crate::handlers_onboarding::{
+    discover_onboarding_mailing_lists_handler, inspect_local_repo_handler,
+    list_repo_mailing_lists_handler, search_github_repos_handler,
+};
 use crate::handlers_outbound::{outbound_approve_handler, outbound_dry_run_handler};
 use crate::handlers_outbound_github::{
     list_github_review_submissions_handler, submit_github_pr_review_handler,
@@ -135,6 +139,7 @@ pub struct AppState {
     pub cli_runner: CliRunner,
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
+    pub gh_bin: PathBuf,
     pub cli_timeout: Duration,
     pub sandbox_config: coranto_sandbox::SandboxConfig,
     pub author_verify_hook: coranto_author::VerifyHook,
@@ -472,7 +477,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     });
     let github_review_submitter = GithubReviewSubmitter::new(
         GithubReviewSubmitConfig {
-            gh_bin: config.gh_bin,
+            gh_bin: config.gh_bin.clone(),
             timeout: config.cli_timeout,
             check_live_head_sha: true,
         },
@@ -525,6 +530,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         cli_runner: cli_runner.clone(),
         b4_bin: config.b4_bin,
         git_bin: config.git_bin,
+        gh_bin: config.gh_bin,
         cli_timeout: config.cli_timeout,
         sandbox_config: sandbox_config.clone(),
         author_verify_hook: config.author_verify_hook,
@@ -648,12 +654,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/confirm/check", post(confirm_check_handler))
         .route("/inbox", get(list_inbox_handler))
         .route("/repos/pinned", get(list_pinned_repos_handler))
+        .route("/onboarding/github-repos", get(search_github_repos_handler))
+        .route(
+            "/onboarding/inspect-local-repo",
+            post(inspect_local_repo_handler),
+        )
+        .route(
+            "/onboarding/mailing-lists",
+            get(discover_onboarding_mailing_lists_handler),
+        )
         .route("/repos", get(list_repos_handler).post(create_repo_handler))
         .route(
             "/repos/:repo_id",
             get(get_repo_handler)
                 .patch(update_repo_handler)
                 .delete(delete_repo_handler),
+        )
+        .route(
+            "/repos/:repo_id/mailing-lists",
+            get(list_repo_mailing_lists_handler),
         )
         .route("/repos/:repo_id/sync", post(sync_repo_handler))
         .route(
