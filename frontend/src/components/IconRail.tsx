@@ -1,11 +1,10 @@
 import {
   Archive,
-  GitPullRequest,
   Inbox,
+  MessagesSquare,
   Keyboard,
   PackageCheck,
   Search,
-  Send,
   Settings,
   Terminal,
 } from "lucide-react";
@@ -25,9 +24,8 @@ const VIEW_ITEMS: ReadonlyArray<{
   label: string;
   Icon: typeof Inbox;
 }> = [
+  { view: "involved", label: "与我相关", Icon: MessagesSquare },
   { view: "all", label: "全部信箱", Icon: Inbox },
-  { view: "to_review", label: "待我评审", Icon: GitPullRequest },
-  { view: "authored", label: "我提交的", Icon: Send },
 ];
 
 export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProps) {

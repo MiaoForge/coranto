@@ -281,7 +281,15 @@ export function invalidateQueriesForWsEvent(
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
       break;
     case "sync_progress":
-      void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+      if (event.payload.stage === "discovering") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.repos });
+      }
+      if (event.payload.stage === "pr_summary" || event.payload.stage === "pr_page" || event.payload.stage === "pr_detail") {
+        // A page becomes available immediately after its transaction commits.
+        void queryClient.invalidateQueries({ queryKey: queryKeys.inbox }, { cancelRefetch: false });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+      }
       break;
     case "sync_completed":
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });

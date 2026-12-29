@@ -283,13 +283,13 @@ function loadCustomSavedViews(): SavedInboxView[] {
         continue;
       }
       const sortField: QueueSortField =
-        entry.sortField === "created" ||
+        entry.sortField === "created" || entry.sortField === "oldest" || entry.sortField === "smallest" ||
         entry.sortField === "diff_size" ||
         entry.sortField === "title"
           ? entry.sortField
           : "updated";
       const view: InboxView =
-        entry.view === "to_review" || entry.view === "authored" ? entry.view : "all";
+        entry.view === "involved" || entry.view === "to_review" || entry.view === "authored" ? entry.view : "all";
       const triage: QueueTriageFilter =
         entry.triage === "snoozed" ||
         entry.triage === "muted" ||
