@@ -188,26 +188,29 @@ mod linux_impl {
         Ok(())
     }
 
-    /// Enters a private unprivileged user + mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`)
-    /// where every existing mountpoint is remounted read-only except dedicated RW
-    /// bind mounts at `temp_dir` and (unless `read_only_worktree` is set) `worktree_dir`,
-    /// then applies Landlock ABI v3+ as defense-in-depth.
+    /// Enters a private unprivileged user + mount namespace (`CLONE_NEWUSER | CLONE_NEWNS`,
+    /// plus `CLONE_NEWNET` when `unshare_net` is set) where every existing mountpoint
+    /// is remounted read-only except dedicated RW bind mounts at `temp_dir` and
+    /// (unless `read_only_worktree` is set) `worktree_dir`, then applies Landlock
+    /// ABI v3+ as defense-in-depth.
     ///
     /// This blocks writes, truncates, `chmod`, `chown`, and `xattr` mutations on
     /// host paths outside writable targets with `EROFS`, while preserving
     /// `chmod +x` and normal workflows inside writable targets.
-    pub fn apply_landlock_policy_with_mode(
+    pub fn apply_landlock_policy_with_options(
         worktree_dir: &Path,
         temp_dir: &Path,
         read_only_worktree: bool,
+        unshare_net: bool,
     ) -> Result<u32, SandboxError> {
         let abi = probe_kernel_abi()
             .and_then(crate::landlock::validate_abi_supported)
             .map_err(SandboxError::Landlock)?;
 
-        // Establish the read-only mount namespace FIRST so host paths outside
-        // writable targets reject `chmod`, `chown`, and `xattr` with `EROFS`.
-        mount_ns::isolate_readonly_except(worktree_dir, temp_dir, read_only_worktree)
+        // Establish the read-only mount namespace (and optional netns) FIRST so
+        // host paths outside writable targets reject `chmod`, `chown`, and `xattr`
+        // with `EROFS`, and `unshare_net` fails closed if `CLONE_NEWNET` is denied.
+        mount_ns::isolate_readonly_except(worktree_dir, temp_dir, read_only_worktree, unshare_net)
             .map_err(SandboxError::Landlock)?;
 
         let handled_fs = handled_fs_access_for_abi(abi);
@@ -287,15 +290,28 @@ mod linux_impl {
     }
 
     /// Probes Landlock ABI >= v3 and unprivileged `CLONE_NEWUSER | CLONE_NEWNS`
-    /// read-only remount support. Must only be called from a single-threaded
-    /// helper process (e.g. `coranto-landlock-exec --probe`) because it mutates
-    /// the calling process's namespaces.
-    pub fn probe_mount_ns_in_helper() -> Result<u32, SandboxError> {
+    /// (plus `CLONE_NEWNET` when `unshare_net` is set) read-only remount support.
+    /// Must only be called from a single-threaded helper process (e.g.
+    /// `coranto-landlock-exec --probe`) because it mutates the calling process's
+    /// namespaces.
+    pub fn probe_mount_ns_in_helper_with_options(unshare_net: bool) -> Result<u32, SandboxError> {
         let abi = probe_kernel_abi()
             .and_then(crate::landlock::validate_abi_supported)
             .map_err(SandboxError::Landlock)?;
-        mount_ns::probe_readonly_mount_ns().map_err(SandboxError::Landlock)?;
+        mount_ns::probe_readonly_mount_ns(unshare_net).map_err(SandboxError::Landlock)?;
         Ok(abi)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_remount_all_readonly_except<F>(
+        mounts: &std::collections::BTreeMap<std::path::PathBuf, u64>,
+        exempt: &[&Path],
+        do_remount: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&Path, u64) -> Result<(), String>,
+    {
+        mount_ns::remount_all_readonly_except(mounts, exempt, do_remount)
     }
 
     mod mount_ns {
@@ -306,16 +322,25 @@ mod linux_impl {
         use std::os::unix::ffi::OsStrExt;
         use std::path::{Path, PathBuf};
 
-        fn enter_user_and_mount_ns() -> Result<(), String> {
+        fn enter_user_and_mount_ns(unshare_net: bool) -> Result<(), String> {
             // SAFETY: `getuid`/`getgid` have no preconditions and always succeed.
             let uid = unsafe { libc::getuid() };
             let gid = unsafe { libc::getgid() };
 
+            let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS;
+            if unshare_net {
+                flags |= libc::CLONE_NEWNET;
+            }
             // SAFETY: Called from a single-threaded helper process prior to exec.
-            let rc = unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) };
+            let rc = unsafe { libc::unshare(flags) };
             if rc != 0 {
+                let ns_desc = if unshare_net {
+                    "CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET"
+                } else {
+                    "CLONE_NEWUSER | CLONE_NEWNS"
+                };
                 return Err(format!(
-                    "unshare(CLONE_NEWUSER | CLONE_NEWNS) failed: {}",
+                    "unshare({ns_desc}) failed: {}",
                     io::Error::last_os_error()
                 ));
             }
@@ -459,77 +484,116 @@ mod linux_impl {
             Ok(())
         }
 
-        pub(super) fn isolate_readonly_except(
-            worktree_dir: &Path,
-            temp_dir: &Path,
-            read_only_worktree: bool,
-        ) -> Result<(), String> {
-            enter_user_and_mount_ns()?;
-            let mounts = read_top_mounts()?;
-
-            // Bind writable targets onto themselves first so they keep independent
-            // RW mounts when their parent mountpoints are remounted RO.
-            if !read_only_worktree {
-                bind_self(worktree_dir)?;
-            }
-            if read_only_worktree || !temp_dir.starts_with(worktree_dir) {
-                bind_self(temp_dir)?;
-            }
-
-            for (mp, flags) in mounts {
+        /// Shared mountpoint remount logic used identically by both runtime
+        /// isolation and `--probe` so probe never reports `available: true` when
+        /// runtime fails closed on a mountpoint such as `/dev/pts`,
+        /// `/sys/fs/cgroup`, or a FUSE mount.
+        pub(super) fn remount_all_readonly_except<F>(
+            mounts: &BTreeMap<PathBuf, u64>,
+            exempt: &[&Path],
+            mut do_remount: F,
+        ) -> Result<(), String>
+        where
+            F: FnMut(&Path, u64) -> Result<(), String>,
+        {
+            for (mp, &flags) in mounts {
                 if (flags & libc::MS_RDONLY) != 0 {
                     continue;
                 }
-                if (!read_only_worktree && mp == worktree_dir) || mp == temp_dir {
+                if exempt.iter().any(|e| mp == e) {
                     continue;
                 }
-                remount_ro(&mp, flags)?;
+                do_remount(mp, flags)?;
             }
             Ok(())
         }
 
-        pub(super) fn probe_readonly_mount_ns() -> Result<(), String> {
-            enter_user_and_mount_ns()?;
+        pub(super) fn isolate_readonly_except(
+            worktree_dir: &Path,
+            temp_dir: &Path,
+            read_only_worktree: bool,
+            unshare_net: bool,
+        ) -> Result<(), String> {
+            enter_user_and_mount_ns(unshare_net)?;
             let mounts = read_top_mounts()?;
-            let root_flags = mounts.get(Path::new("/")).copied().unwrap_or(0);
-            if (root_flags & libc::MS_RDONLY) == 0 {
-                remount_ro(Path::new("/"), root_flags)?;
+
+            // Bind writable targets onto themselves first so they keep independent
+            // RW mounts when their parent mountpoints are remounted RO.
+            let mut exempt = Vec::with_capacity(2);
+            if !read_only_worktree {
+                bind_self(worktree_dir)?;
+                exempt.push(worktree_dir);
             }
-            Ok(())
+            if read_only_worktree || !temp_dir.starts_with(worktree_dir) {
+                bind_self(temp_dir)?;
+                exempt.push(temp_dir);
+            }
+
+            remount_all_readonly_except(&mounts, &exempt, remount_ro)
+        }
+
+        pub(super) fn probe_readonly_mount_ns(unshare_net: bool) -> Result<(), String> {
+            enter_user_and_mount_ns(unshare_net)?;
+            let mounts = read_top_mounts()?;
+            remount_all_readonly_except(&mounts, &[], remount_ro)
         }
     }
 }
 
 /// Applies Linux kernel Landlock write confinement to the current process,
-/// optionally keeping `worktree_dir` read-only.
+/// with optional read-only worktree and `CLONE_NEWNET` network namespace isolation.
 #[cfg(target_os = "linux")]
-pub fn apply_landlock_policy_with_mode(
+pub fn apply_landlock_policy_with_options(
     worktree_dir: &Path,
     temp_dir: &Path,
     read_only_worktree: bool,
+    unshare_net: bool,
 ) -> Result<u32, SandboxError> {
-    linux_impl::apply_landlock_policy_with_mode(worktree_dir, temp_dir, read_only_worktree)
+    linux_impl::apply_landlock_policy_with_options(
+        worktree_dir,
+        temp_dir,
+        read_only_worktree,
+        unshare_net,
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn apply_landlock_policy_with_mode(
+pub fn apply_landlock_policy_with_options(
     _worktree_dir: &Path,
     _temp_dir: &Path,
     _read_only_worktree: bool,
+    _unshare_net: bool,
 ) -> Result<u32, SandboxError> {
     Err(SandboxError::Landlock(
         "Landlock is only supported on Linux".to_owned(),
     ))
 }
 
+/// Applies Linux kernel Landlock write confinement to the current process,
+/// optionally keeping `worktree_dir` read-only.
+pub fn apply_landlock_policy_with_mode(
+    worktree_dir: &Path,
+    temp_dir: &Path,
+    read_only_worktree: bool,
+) -> Result<u32, SandboxError> {
+    apply_landlock_policy_with_options(worktree_dir, temp_dir, read_only_worktree, false)
+}
+
 /// Applies Linux kernel Landlock write confinement to the current process.
-#[cfg(target_os = "linux")]
 pub fn apply_landlock_policy(worktree_dir: &Path, temp_dir: &Path) -> Result<u32, SandboxError> {
-    apply_landlock_policy_with_mode(worktree_dir, temp_dir, false)
+    apply_landlock_policy_with_options(worktree_dir, temp_dir, false, false)
+}
+
+/// Probes Landlock ABI >= v3 and unprivileged user/mount namespace read-only
+/// remount support (plus `CLONE_NEWNET` when `unshare_net` is set) in the
+/// current (single-threaded) helper process.
+#[cfg(target_os = "linux")]
+pub fn probe_mount_ns_in_helper_with_options(unshare_net: bool) -> Result<u32, SandboxError> {
+    linux_impl::probe_mount_ns_in_helper_with_options(unshare_net)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn apply_landlock_policy(_worktree_dir: &Path, _temp_dir: &Path) -> Result<u32, SandboxError> {
+pub fn probe_mount_ns_in_helper_with_options(_unshare_net: bool) -> Result<u32, SandboxError> {
     Err(SandboxError::Landlock(
         "Landlock is only supported on Linux".to_owned(),
     ))
@@ -537,24 +601,16 @@ pub fn apply_landlock_policy(_worktree_dir: &Path, _temp_dir: &Path) -> Result<u
 
 /// Probes Landlock ABI >= v3 and unprivileged user/mount namespace read-only
 /// remount support in the current (single-threaded) helper process.
-#[cfg(target_os = "linux")]
 pub fn probe_mount_ns_in_helper() -> Result<u32, SandboxError> {
-    linux_impl::probe_mount_ns_in_helper()
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn probe_mount_ns_in_helper() -> Result<u32, SandboxError> {
-    Err(SandboxError::Landlock(
-        "Landlock is only supported on Linux".to_owned(),
-    ))
+    probe_mount_ns_in_helper_with_options(false)
 }
 
 /// Probes kernel Landlock ABI support, verifies `coranto-landlock-exec` exists
-/// and is executable, and runs `<helper> --probe` in a child process to confirm
-/// unprivileged `CLONE_NEWUSER | CLONE_NEWNS` read-only remount support without
-/// mutating the caller's namespaces.
+/// and is executable, and runs `<helper> --probe` (plus `--unshare-net` when
+/// requested) in a child process to confirm unprivileged namespace support
+/// without mutating the caller's namespaces.
 #[cfg(target_os = "linux")]
-pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
+pub fn probe_landlock_with_options(helper_bin: Option<&Path>, unshare_net: bool) -> LandlockProbe {
     let abi_version = match linux_impl::probe_kernel_abi() {
         Ok(abi) => abi,
         Err(err) => {
@@ -614,7 +670,7 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
         };
     }
 
-    if let Err(err) = run_helper_probe(&helper) {
+    if let Err(err) = run_helper_probe(&helper, unshare_net) {
         return LandlockProbe {
             available: false,
             abi_version: Some(abi_version),
@@ -637,14 +693,18 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
 }
 
 #[cfg(target_os = "linux")]
-fn run_helper_probe(helper: &Path) -> Result<(), String> {
+fn run_helper_probe(helper: &Path, unshare_net: bool) -> Result<(), String> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-    let mut child = Command::new(helper)
-        .arg("--probe")
+    let mut cmd = Command::new(helper);
+    cmd.arg("--probe");
+    if unshare_net {
+        cmd.arg("--unshare-net");
+    }
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -685,7 +745,7 @@ fn run_helper_probe(helper: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
+pub fn probe_landlock_with_options(helper_bin: Option<&Path>, _unshare_net: bool) -> LandlockProbe {
     LandlockProbe {
         available: false,
         abi_version: None,
@@ -695,6 +755,12 @@ pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
             "Run Coranto on Linux with bubblewrap (`bwrap`) or Landlock enabled.".to_owned(),
         ],
     }
+}
+
+/// Probes kernel Landlock ABI support and helper binary readiness without
+/// requiring `CLONE_NEWNET`.
+pub fn probe_landlock(helper_bin: Option<&Path>) -> LandlockProbe {
+    probe_landlock_with_options(helper_bin, false)
 }
 
 #[cfg(target_os = "linux")]
@@ -737,12 +803,14 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Builds a [`CliSpec`] invoking `coranto-landlock-exec` to apply kernel
-/// Landlock write confinement before `execvp`-ing `program`.
-pub fn build_landlock_cli_spec(
+/// Landlock write confinement (and optional read-only worktree / `CLONE_NEWNET`
+/// network isolation) before `execvp`-ing `program`.
+pub fn build_landlock_cli_spec_with_options(
     helper_bin: &Path,
     paths: &ValidatedSandboxPaths,
     sanitized_env: &SanitizedEnv,
     read_only_worktree: bool,
+    unshare_net: bool,
     program: &OsString,
     args: &[OsString],
 ) -> CliSpec {
@@ -764,11 +832,34 @@ pub fn build_landlock_cli_spec(
     if read_only_worktree {
         spec.args.push(OsString::from("--ro-worktree"));
     }
+    if unshare_net {
+        spec.args.push(OsString::from("--unshare-net"));
+    }
     spec.args.push(OsString::from("--"));
     spec.args.push(program.clone());
     spec.args.extend(args.iter().cloned());
 
     spec
+}
+
+/// Builds a [`CliSpec`] invoking `coranto-landlock-exec` without `CLONE_NEWNET`.
+pub fn build_landlock_cli_spec(
+    helper_bin: &Path,
+    paths: &ValidatedSandboxPaths,
+    sanitized_env: &SanitizedEnv,
+    read_only_worktree: bool,
+    program: &OsString,
+    args: &[OsString],
+) -> CliSpec {
+    build_landlock_cli_spec_with_options(
+        helper_bin,
+        paths,
+        sanitized_env,
+        read_only_worktree,
+        false,
+        program,
+        args,
+    )
 }
 
 #[cfg(test)]
@@ -795,5 +886,111 @@ mod tests {
                 abi
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remount_all_readonly_except_shares_enumeration_and_fail_closed_policy() {
+        use std::collections::BTreeMap;
+
+        let mut mounts = BTreeMap::new();
+        mounts.insert(PathBuf::from("/"), 0u64);
+        mounts.insert(PathBuf::from("/proc"), libc::MS_RDONLY);
+        mounts.insert(PathBuf::from("/dev/pts"), libc::MS_NOSUID);
+        mounts.insert(PathBuf::from("/sys/fs/cgroup"), libc::MS_NODEV);
+        mounts.insert(PathBuf::from("/mnt/fuse"), 0u64);
+        mounts.insert(PathBuf::from("/wt/item-1"), 0u64);
+        mounts.insert(PathBuf::from("/tmp/sbx"), 0u64);
+
+        // Probe mode (no exemptions) attempts every non-MS_RDONLY mountpoint.
+        let mut probed = Vec::new();
+        linux_impl::test_remount_all_readonly_except(&mounts, &[], |mp, _| {
+            probed.push(mp.to_path_buf());
+            Ok(())
+        })
+        .expect("probe remount succeeds when all mounts allow RO");
+        assert!(!probed.contains(&PathBuf::from("/proc")));
+        for required in [
+            "/",
+            "/dev/pts",
+            "/sys/fs/cgroup",
+            "/mnt/fuse",
+            "/wt/item-1",
+            "/tmp/sbx",
+        ] {
+            assert!(
+                probed.contains(&PathBuf::from(required)),
+                "probe must check `{required}`, got {probed:?}"
+            );
+        }
+
+        // Runtime mode skips only explicit writable exemptions and checks the rest.
+        let wt = Path::new("/wt/item-1");
+        let tmp = Path::new("/tmp/sbx");
+        let mut runtime_visited = Vec::new();
+        linux_impl::test_remount_all_readonly_except(&mounts, &[wt, tmp], |mp, _| {
+            runtime_visited.push(mp.to_path_buf());
+            Ok(())
+        })
+        .expect("runtime remount succeeds");
+        assert!(!runtime_visited.contains(&wt.to_path_buf()));
+        assert!(!runtime_visited.contains(&tmp.to_path_buf()));
+        assert!(!runtime_visited.contains(&PathBuf::from("/proc")));
+        assert!(runtime_visited.contains(&PathBuf::from("/dev/pts")));
+        assert!(runtime_visited.contains(&PathBuf::from("/sys/fs/cgroup")));
+        assert!(runtime_visited.contains(&PathBuf::from("/mnt/fuse")));
+
+        // Failure on /dev/pts, /sys/fs/cgroup, or FUSE fails closed in both modes.
+        for failing in ["/dev/pts", "/sys/fs/cgroup", "/mnt/fuse"] {
+            let probe_err = linux_impl::test_remount_all_readonly_except(&mounts, &[], |mp, _| {
+                if mp == Path::new(failing) {
+                    return Err(format!("EPERM on {failing}"));
+                }
+                Ok(())
+            })
+            .expect_err("probe must fail closed when non-root mount fails");
+            let runtime_err =
+                linux_impl::test_remount_all_readonly_except(&mounts, &[wt, tmp], |mp, _| {
+                    if mp == Path::new(failing) {
+                        return Err(format!("EPERM on {failing}"));
+                    }
+                    Ok(())
+                })
+                .expect_err("runtime must fail closed when non-root mount fails");
+            assert_eq!(probe_err, runtime_err);
+        }
+    }
+
+    #[test]
+    fn build_landlock_cli_spec_with_options_emits_unshare_net_flag() {
+        let paths = ValidatedSandboxPaths {
+            wt_root: PathBuf::from("/wt"),
+            worktree_dir: PathBuf::from("/wt/repo/item"),
+            temp_dir: PathBuf::from("/tmp/sbx"),
+            cwd: PathBuf::from("/wt/repo/item"),
+        };
+        let env = SanitizedEnv::from_pairs([("PATH", "/usr/bin")]);
+        let spec_without = build_landlock_cli_spec_with_options(
+            Path::new("/usr/bin/coranto-landlock-exec"),
+            &paths,
+            &env,
+            false,
+            false,
+            &OsString::from("/bin/true"),
+            &[],
+        );
+        assert!(!spec_without.args.iter().any(|a| a == "--unshare-net"));
+
+        let spec_with = build_landlock_cli_spec_with_options(
+            Path::new("/usr/bin/coranto-landlock-exec"),
+            &paths,
+            &env,
+            true,
+            true,
+            &OsString::from("/bin/true"),
+            &[],
+        );
+        assert!(spec_with.args.iter().any(|a| a == "--ro-worktree"));
+        assert!(spec_with.args.iter().any(|a| a == "--unshare-net"));
     }
 }

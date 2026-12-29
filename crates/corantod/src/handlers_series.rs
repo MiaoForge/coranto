@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
@@ -16,7 +16,7 @@ use coranto_db::{DbError, DraftRecord, ItemRecord, NewAuditLogEntry, WorktreeRec
 use coranto_series::{
     format_patches_to_dir, list_series_commits, probe_tools, reorder_series_commits,
     run_checkpatch, run_get_maintainer, run_series_preflight, validate_cover_letter_draft,
-    verify_worktree_dir, SandboxConfig, SeriesConfig, SeriesError, SeriesPreflightInput,
+    verify_worktree_dir, SeriesConfig, SeriesError, SeriesPreflightInput,
 };
 use coranto_worktree::verify_leaf_worktree_path;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -50,25 +50,13 @@ fn cover_letter_draft_id(item_id: &str) -> String {
     format!("{COVER_LETTER_DRAFT_PREFIX}{item_id}")
 }
 
-fn series_config(state: &AppState) -> SeriesConfig {
-    let coranto_home = state
-        .worktrees
-        .root()
-        .parent()
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()) == Some(".coranto")
-                || p.join("coranto.db").is_file()
-        })
-        .map(Path::to_path_buf);
+pub(crate) fn series_config(state: &AppState) -> SeriesConfig {
     SeriesConfig {
         git_bin: state.git_bin.clone(),
         b4_bin: state.b4_bin.clone(),
         timeout: state.cli_timeout,
         wt_root: Some(state.worktrees.root().to_path_buf()),
-        sandbox: SandboxConfig {
-            coranto_home,
-            ..SandboxConfig::default()
-        },
+        sandbox: state.sandbox_config.clone(),
         ..SeriesConfig::default()
     }
 }

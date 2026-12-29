@@ -1308,3 +1308,210 @@ async fn read_only_dir_in_tmp_is_readable_and_non_writable() {
         );
     }
 }
+
+#[tokio::test]
+async fn bwrap_masks_custom_coranto_home_outside_default_and_worktree_root() {
+    let fx = TestFixture::new();
+    let cfg = fx.base_config(BackendPreference::BwrapOnly);
+    if probe_sandbox(&cfg).backend.is_none() {
+        eprintln!("skipping custom coranto_home bwrap test (bwrap unavailable)");
+        return;
+    }
+
+    let custom_state = fx.parent_repo.parent().unwrap().join("custom-state");
+    let independent_wt_root = fx.parent_repo.parent().unwrap().join("independent-wt");
+    let independent_wt = independent_wt_root.join("repo").join("item-7");
+    fs::create_dir_all(&custom_state).unwrap();
+    fs::create_dir_all(&independent_wt).unwrap();
+    let custom_db = custom_state.join("coranto.db");
+    fs::write(&custom_db, "CUSTOM_STATE_SECRET_DB").unwrap();
+    let canon_custom_state = fs::canonicalize(&custom_state).unwrap();
+    let canon_default_coranto = fs::canonicalize(&fx.coranto_home).unwrap();
+
+    let mut custom_cfg = cfg;
+    custom_cfg.coranto_home = Some(custom_state.clone());
+
+    let prepared = SandboxSpec::new(custom_cfg, &independent_wt_root, &independent_wt)
+        .prepare(
+            "/bin/sh",
+            [
+                "-c",
+                "if [ -e \"$1\" ]; then exit 21; fi; echo masked-ok",
+                "sh",
+                custom_db.to_str().unwrap(),
+            ],
+        )
+        .expect("prepare bwrap with custom coranto_home");
+
+    assert!(
+        prepared.cli_spec.args.windows(4).any(|w| {
+            w[0] == "--tmpfs"
+                && w[1] == canon_custom_state.as_os_str()
+                && w[2] == "--remount-ro"
+                && w[3] == canon_custom_state.as_os_str()
+        }),
+        "bwrap args must mask custom coranto_home: {:?}",
+        prepared.cli_spec.args
+    );
+    assert!(
+        prepared
+            .cli_spec
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--tmpfs" && w[1] == canon_default_coranto.as_os_str()),
+        "bwrap args must keep default ~/.coranto masked: {:?}",
+        prepared.cli_spec.args
+    );
+
+    let runner = CliRunner::new();
+    let out = runner.run_checked(&prepared.cli_spec).await.unwrap();
+    assert!(out.stdout_lossy().contains("masked-ok"));
+}
+
+#[tokio::test]
+async fn wrap_cli_spec_preserves_stdin_and_max_output_bytes() {
+    let fx = TestFixture::new();
+    let cfg = fx.base_config(BackendPreference::Auto);
+    if probe_sandbox(&cfg).backend.is_none() {
+        eprintln!("skipping wrap_cli_spec execution test (sandbox unavailable)");
+        return;
+    }
+
+    let payload = b"hello-through-stdin\n".to_vec();
+    let echo_inner = CliSpec::new("/bin/cat").stdin_bytes(payload.clone());
+    let prepared_echo = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .wrap_cli_spec(&echo_inner)
+        .expect("wrap cat cli spec");
+    assert_eq!(
+        prepared_echo.cli_spec.stdin.as_deref(),
+        Some(payload.as_slice())
+    );
+    let runner = CliRunner::new();
+    let echo_out = runner.run_checked(&prepared_echo.cli_spec).await.unwrap();
+    assert_eq!(echo_out.stdout, payload);
+
+    let trunc_inner = CliSpec::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz'",
+        ])
+        .max_output_bytes(48);
+
+    let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+        .wrap_cli_spec(&trunc_inner)
+        .expect("wrap cli spec");
+
+    assert_eq!(prepared.cli_spec.max_output_bytes, Some(48));
+
+    let out = runner.run_checked(&prepared.cli_spec).await.unwrap();
+    assert!(
+        out.stdout.len() <= 48,
+        "output exceeded max_output_bytes: len={}",
+        out.stdout.len()
+    );
+    assert!(
+        out.stdout_lossy().contains("truncated"),
+        "expected truncation marker, got: {:?}",
+        out.stdout_lossy()
+    );
+}
+
+#[tokio::test]
+async fn landlock_unshare_net_isolates_or_fails_closed() {
+    let fx = TestFixture::new();
+
+    // Even if a helper succeeds on plain `--probe`, refusing `--probe --unshare-net`
+    // must fail closed with Unavailable rather than silently ignoring `unshare_net: true`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_helper = fx
+            .parent_repo
+            .parent()
+            .unwrap()
+            .join("fake-landlock-helper");
+        fs::write(
+            &fake_helper,
+            "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--unshare-net\" ]; then\n    echo 'netns unsupported' >&2\n    exit 126\n  fi\ndone\nexit 0\n",
+        )
+        .expect("write fake helper");
+        let mut perms = fs::metadata(&fake_helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_helper, perms).unwrap();
+
+        let mut mock_cfg = fx.base_config(BackendPreference::LandlockOnly);
+        mock_cfg.landlock_exec_bin = Some(fake_helper);
+        mock_cfg.unshare_net = true;
+        let mock_probe = probe_sandbox(&mock_cfg);
+        assert_eq!(
+            mock_probe.diagnostics.backend,
+            SandboxBackendKind::Unavailable,
+            "unshare_net=true must fail closed when helper rejects --unshare-net"
+        );
+        assert!(
+            mock_probe
+                .diagnostics
+                .landlock_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("netns unsupported"),
+            "unexpected probe error: {:?}",
+            mock_probe.diagnostics.landlock_error
+        );
+    }
+
+    let mut cfg = fx.base_config(BackendPreference::LandlockOnly);
+    cfg.unshare_net = true;
+
+    let probe = probe_sandbox(&cfg);
+    if probe.backend.is_none() {
+        // Must explicitly fail closed rather than silently accepting unshare_net.
+        assert_eq!(probe.diagnostics.backend, SandboxBackendKind::Unavailable);
+        let err = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+            .prepare("/bin/true", Vec::<&str>::new())
+            .expect_err("landlock with unsupported unshare_net must fail closed");
+        assert!(matches!(err, SandboxError::Unavailable { .. }));
+        return;
+    }
+
+    let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+        .prepare("/usr/bin/readlink", ["/proc/self/ns/net"])
+        .expect("prepare landlock with unshare_net");
+    assert!(
+        prepared.cli_spec.args.iter().any(|a| a == "--unshare-net"),
+        "landlock helper invocation must include --unshare-net: {:?}",
+        prepared.cli_spec.args
+    );
+
+    let host_netns = fs::read_link("/proc/self/ns/net").expect("read host netns");
+    let runner = CliRunner::new();
+    let out = runner.run_checked(&prepared.cli_spec).await.unwrap();
+    let child_netns = out.stdout_lossy().trim().to_owned();
+    assert_ne!(
+        child_netns,
+        host_netns.display().to_string(),
+        "landlock --unshare-net must place child in a distinct network namespace"
+    );
+
+    // Reject unknown arguments in --probe mode and duplicate --unshare-net.
+    let bad_probe = Command::new(LANDLOCK_HELPER)
+        .args(["--probe", "--bogus"])
+        .status()
+        .expect("run bad probe");
+    assert!(!bad_probe.success());
+
+    let dup_net = Command::new(LANDLOCK_HELPER)
+        .args([
+            "--worktree",
+            fx.worktree.to_str().unwrap(),
+            "--temp-dir",
+            fx.runtime_dir.to_str().unwrap(),
+            "--unshare-net",
+            "--unshare-net",
+            "--",
+            "/bin/true",
+        ])
+        .status()
+        .expect("run dup unshare-net");
+    assert!(!dup_net.success());
+}

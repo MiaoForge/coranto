@@ -310,17 +310,7 @@ pub async fn author_iterate_handler(
         .map_err(map_author_err)?;
 
     let wt_root = state.worktrees.root().to_path_buf();
-    let coranto_home = wt_root
-        .parent()
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()) == Some(".coranto")
-                || p.join("coranto.db").is_file()
-        })
-        .map(Path::to_path_buf);
-    let sandbox = coranto_sandbox::SandboxConfig {
-        coranto_home,
-        ..coranto_sandbox::SandboxConfig::default()
-    };
+    let sandbox = state.sandbox_config.clone();
 
     let verify_hook: VerifyHook = state.author_verify_hook.clone();
     let input = AuthorIterationInput {

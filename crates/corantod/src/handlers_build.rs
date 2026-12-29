@@ -8,7 +8,6 @@ use axum::Json;
 use coranto_build::{
     compute_worktree_fingerprint, execute_recipe_steps, validate_recipe_name,
     validate_recipe_steps, ActiveBuildRegistry, BuildError, BuildExecutionEvent, RunRecipeParams,
-    SandboxConfig,
 };
 use coranto_core::{
     evaluate_tested_by_eligibility, AuditEventKind, BuildLogStream, BuildRecipeDto,
@@ -902,17 +901,7 @@ async fn run_build_background(
     let row_ids_cb = step_row_ids;
 
     let wt_root = state.worktrees.root().to_path_buf();
-    let coranto_home = wt_root
-        .parent()
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()) == Some(".coranto")
-                || p.join("coranto.db").is_file()
-        })
-        .map(Path::to_path_buf);
-    let sandbox = SandboxConfig {
-        coranto_home,
-        ..SandboxConfig::default()
-    };
+    let sandbox = state.sandbox_config.clone();
 
     let exec_result = execute_recipe_steps(
         &state.cli_runner,

@@ -94,6 +94,30 @@ use crate::session::{
 use crate::sync::{SyncCliPaths, SyncManager};
 use crate::ws::ws_handler;
 
+/// Derives the canonical Coranto state directory from a resolved SQLite `db_path`.
+///
+/// Ignores in-memory databases and bare system roots (`/`, `/tmp`, `/var/tmp`)
+/// so setting `--db-path /tmp/coranto.db` never causes sandbox temp validation
+/// to reject every subdirectory under `/tmp`.
+pub fn derive_state_dir(db_path: &std::path::Path) -> Option<PathBuf> {
+    if db_path.as_os_str().is_empty() || db_path.to_str() == Some(":memory:") {
+        return None;
+    }
+    let parent = db_path.parent()?;
+    let resolved = if parent.as_os_str().is_empty() {
+        std::env::current_dir().ok()?
+    } else {
+        std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+    };
+    if resolved == std::path::Path::new("/")
+        || resolved == std::path::Path::new("/tmp")
+        || resolved == std::path::Path::new("/var/tmp")
+    {
+        return None;
+    }
+    Some(resolved)
+}
+
 /// Shared runtime state injected into all Axum handlers and middleware.
 #[derive(Clone)]
 pub struct AppState {
@@ -111,6 +135,7 @@ pub struct AppState {
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
     pub cli_timeout: Duration,
+    pub sandbox_config: coranto_sandbox::SandboxConfig,
     pub author_verify_hook: coranto_author::VerifyHook,
     pub author_agent_factory: Arc<dyn AuthorAgentFactory>,
     pub db: Database,
@@ -142,6 +167,7 @@ pub struct DaemonHandle {
     pty_manager: PtyManager,
     db: Database,
     worktrees: WorktreeManager,
+    sandbox_config: coranto_sandbox::SandboxConfig,
     build_tasks: BuildTaskTracker,
     agent_coordinator: Arc<AgentSessionCoordinator>,
     ensemble_tasks: EnsembleTaskTracker,
@@ -182,6 +208,10 @@ impl DaemonHandle {
 
     pub fn worktrees(&self) -> &WorktreeManager {
         &self.worktrees
+    }
+
+    pub fn sandbox_config(&self) -> &coranto_sandbox::SandboxConfig {
+        &self.sandbox_config
     }
 
     pub fn pty_manager(&self) -> &PtyManager {
@@ -325,12 +355,18 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         build_mcp_components(db.clone(), events.clone(), config.agent_transport_factory);
     agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
 
+    let state_dir = derive_state_dir(&db_path);
+    let sandbox_config = coranto_sandbox::SandboxConfig {
+        coranto_home: state_dir,
+        ..coranto_sandbox::SandboxConfig::default()
+    };
+
     let ensemble_providers = if config.ensemble_providers.is_empty() {
         EnsembleProviderRegistry::with_default_acp_providers(
             db.clone(),
             worktrees.root().to_path_buf(),
             worktrees.leases().clone(),
-            coranto_sandbox::SandboxConfig::default(),
+            sandbox_config.clone(),
         )
     } else {
         config.ensemble_providers
@@ -351,6 +387,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         b4_bin: config.b4_bin,
         git_bin: config.git_bin,
         cli_timeout: config.cli_timeout,
+        sandbox_config: sandbox_config.clone(),
         author_verify_hook: config.author_verify_hook,
         author_agent_factory: config
             .author_agent_factory
@@ -390,6 +427,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         pty_manager,
         db,
         worktrees,
+        sandbox_config,
         build_tasks,
         agent_coordinator,
         ensemble_tasks,
@@ -795,5 +833,75 @@ async fn missing_static_assets_handler(req: Request) -> Response {
         HttpError::service_unavailable("frontend_not_built", message).into_response()
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DaemonConfig;
+
+    #[test]
+    fn derive_state_dir_handles_custom_relative_memory_and_system_roots() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let custom_state = dir.path().join("custom-state");
+        std::fs::create_dir_all(&custom_state).expect("mkdir custom state");
+        let canon = std::fs::canonicalize(&custom_state).expect("canon");
+
+        assert_eq!(
+            derive_state_dir(&custom_state.join("coranto.db")),
+            Some(canon)
+        );
+        assert_eq!(derive_state_dir(std::path::Path::new(":memory:")), None);
+        assert_eq!(derive_state_dir(std::path::Path::new("/coranto.db")), None);
+        assert_eq!(
+            derive_state_dir(std::path::Path::new("/tmp/coranto.db")),
+            None
+        );
+        if std::path::Path::new("/var/tmp").is_dir() {
+            assert_eq!(
+                derive_state_dir(std::path::Path::new("/var/tmp/coranto.db")),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn start_server_propagates_custom_db_state_dir_to_sandbox_and_default_ensemble() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let custom_state = dir.path().join("custom-state");
+        let independent_wt = dir.path().join("independent-wt");
+        std::fs::create_dir_all(&independent_wt).expect("mkdir wt");
+        let db_path = custom_state.join("coranto.db");
+
+        let config = DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_path: Some(db_path),
+            worktree_root: Some(independent_wt),
+            ..DaemonConfig::default()
+        };
+
+        let handle = start_server(config).await.expect("start server");
+        let expected_state_dir = std::fs::canonicalize(&custom_state).expect("canon state");
+        assert_eq!(
+            handle.sandbox_config().coranto_home.as_deref(),
+            Some(expected_state_dir.as_path())
+        );
+
+        let providers = crate::ensemble_acp::build_default_acp_providers(
+            handle.db().clone(),
+            handle.worktrees().root().to_path_buf(),
+            handle.worktrees().leases().clone(),
+            handle.sandbox_config().clone(),
+        );
+        assert_eq!(providers.len(), 4);
+        for provider in &providers {
+            assert_eq!(
+                provider.sandbox_config().coranto_home.as_deref(),
+                Some(expected_state_dir.as_path())
+            );
+        }
+
+        handle.shutdown().await.expect("shutdown");
     }
 }
