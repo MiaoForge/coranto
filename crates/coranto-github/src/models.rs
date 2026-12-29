@@ -100,6 +100,12 @@ pub struct FetchedPullRequest {
     pub head_ref: String,
     pub head_sha: String,
     pub mergeable: Option<String>,
+    pub review_decision: Option<String>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub labels: Vec<String>,
+    pub review_requests: Vec<String>,
+    pub approval_count: u64,
     pub created_at: i64,
     pub updated_at: i64,
     pub commits: Vec<FetchedPrCommit>,
@@ -185,6 +191,50 @@ pub struct PullRequestSummary {
     pub is_draft: bool,
     pub author_login: String,
     pub updated_at: i64,
+}
+
+/// Computes the number of distinct reviewers whose latest decision-bearing
+/// review (`APPROVED`, `CHANGES_REQUESTED`, or `DISMISSED`) is `APPROVED`.
+///
+/// `COMMENTED` reviews do not clear or override an earlier approval decision.
+pub fn compute_approval_count(reviews: &[FetchedReview]) -> u64 {
+    use std::collections::HashMap;
+
+    let mut latest_by_reviewer: HashMap<String, ((i64, i64, &str), &str)> = HashMap::new();
+    for review in reviews {
+        let state = review.state.to_ascii_uppercase();
+        if !matches!(
+            state.as_str(),
+            "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
+        ) {
+            continue;
+        }
+        let reviewer_key = review.author_login.trim().to_ascii_lowercase();
+        if reviewer_key.is_empty() {
+            continue;
+        }
+        let sort_key = (
+            review.submitted_at.unwrap_or(review.created_at),
+            review.updated_at,
+            review.id.as_str(),
+        );
+        let state_ref = match state.as_str() {
+            "APPROVED" => "APPROVED",
+            "CHANGES_REQUESTED" => "CHANGES_REQUESTED",
+            _ => "DISMISSED",
+        };
+        match latest_by_reviewer.get(&reviewer_key) {
+            Some((prev_key, _)) if *prev_key > sort_key => {}
+            _ => {
+                latest_by_reviewer.insert(reviewer_key, (sort_key, state_ref));
+            }
+        }
+    }
+
+    latest_by_reviewer
+        .values()
+        .filter(|(_, state)| *state == "APPROVED")
+        .count() as u64
 }
 
 /// Computes a deterministic human-readable CI summary string from normalized checks.

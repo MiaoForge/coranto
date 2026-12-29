@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
-use coranto_core::{InboxTriageFilter, InboxView, ItemRole, ProtocolKind, TriageState};
+use coranto_core::{
+    InboxTriageFilter, InboxView, ItemRole, PrChecksState, ProtocolKind, TriageState,
+};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, Transaction};
 
 use crate::error::DbError;
@@ -42,6 +44,18 @@ pub struct InboxItemRow {
     pub message_or_comment_count: u64,
     pub search_snippet: Option<String>,
     pub search_score: Option<f64>,
+    pub pr_number: Option<u64>,
+    pub is_draft: Option<bool>,
+    pub has_conflicts: Option<bool>,
+    pub review_decision: Option<String>,
+    pub labels_json: Option<String>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub checks_state: Option<PrChecksState>,
+    pub checks_passed: Option<u64>,
+    pub checks_total: Option<u64>,
+    pub approval_count: Option<u64>,
+    pub review_requested_for_me: Option<bool>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -98,6 +112,8 @@ pub struct CachedPrSyncState {
     pub last_synced_at: Option<i64>,
     /// True when cached CI checks are still non-terminal (`queued`/`in_progress`/`pending`).
     pub has_pending_checks: bool,
+    /// Cached `review_requested_for_me` flag so changes in review-request status trigger refresh.
+    pub review_requested_for_me: bool,
 }
 
 /// Returns cached sync state for all PRs stored under `repo_id` so incremental
@@ -125,7 +141,8 @@ pub async fn list_cached_pr_sync_states_for_repo(
               WHERE c.item_id = pr.item_id
                 AND LOWER(c.status) != 'completed'
             )
-          ) AS has_pending_checks
+          ) AS has_pending_checks,
+          pr.review_requested_for_me AS review_requested_for_me
         FROM pr_records pr
         JOIN items i ON i.id = pr.item_id
         WHERE i.repo_id = ?1
@@ -144,6 +161,7 @@ pub async fn list_cached_pr_sync_states_for_repo(
         };
         let last_synced_at: Option<i64> = row.try_get("diff_synced_at")?;
         let has_pending_i64: i64 = row.try_get("has_pending_checks")?;
+        let review_requested_i64: i64 = row.try_get("review_requested_for_me")?;
         out.push(CachedPrSyncState {
             pr_number,
             status: row.try_get("status")?,
@@ -151,6 +169,7 @@ pub async fn list_cached_pr_sync_states_for_repo(
             has_current_diff: last_synced_at.is_some(),
             last_synced_at,
             has_pending_checks: has_pending_i64 != 0,
+            review_requested_for_me: review_requested_i64 != 0,
         });
     }
     Ok(out)
@@ -699,6 +718,19 @@ pub async fn query_inbox(
            i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email, \
            i.latest_revision, i.status, i.triage_state, i.snooze_until, \
            pr.ci_summary, \
+           pr.pr_number AS pr_number, \
+           pr.is_draft AS pr_is_draft, \
+           COALESCE(pr.mergeable, pr.mergeable_state) AS pr_mergeable, \
+           pr.review_decision AS pr_review_decision, \
+           pr.labels_json AS pr_labels_json, \
+           pr.additions AS pr_additions, \
+           pr.deletions AS pr_deletions, \
+           pr.approval_count AS pr_approval_count, \
+           pr.review_requested_for_me AS pr_review_requested_for_me, \
+           COALESCE(chk.checks_total, 0) AS pr_checks_total, \
+           COALESCE(chk.checks_passed, 0) AS pr_checks_passed, \
+           COALESCE(chk.checks_failed, 0) AS pr_checks_failed, \
+           COALESCE(chk.checks_running, 0) AS pr_checks_running, \
            CASE \
              WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id) \
              ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) \
@@ -713,7 +745,17 @@ pub async fn query_inbox(
         "i.created_at, i.updated_at \
          FROM items i \
          INNER JOIN repositories r ON r.id = i.repo_id \
-         LEFT JOIN pr_records pr ON pr.item_id = i.id ",
+         LEFT JOIN pr_records pr ON pr.item_id = i.id \
+         LEFT JOIN ( \
+           SELECT \
+             item_id, \
+             COUNT(*) AS checks_total, \
+             SUM(CASE WHEN LOWER(status) = 'completed' AND LOWER(COALESCE(conclusion, '')) IN ('success', 'neutral', 'skipped') THEN 1 ELSE 0 END) AS checks_passed, \
+             SUM(CASE WHEN LOWER(status) = 'completed' AND LOWER(COALESCE(conclusion, '')) IN ('failure', 'error', 'timed_out', 'action_required', 'startup_failure') THEN 1 ELSE 0 END) AS checks_failed, \
+             SUM(CASE WHEN (LOWER(status) != 'completed' AND LENGTH(TRIM(status)) > 0) OR (TRIM(status) = '' AND TRIM(COALESCE(conclusion, '')) = '') THEN 1 ELSE 0 END) AS checks_running \
+           FROM pr_checks \
+           GROUP BY item_id \
+         ) chk ON chk.item_id = i.id ",
     );
     if fts_query.is_some() {
         qb.push("INNER JOIN fts_ranked f ON f.item_id = i.id AND f.rn = 1 ");
@@ -748,6 +790,19 @@ pub async fn get_inbox_item_summary_tx(
           i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email,
           i.latest_revision, i.status, i.triage_state, i.snooze_until,
           pr.ci_summary,
+          pr.pr_number AS pr_number,
+          pr.is_draft AS pr_is_draft,
+          COALESCE(pr.mergeable, pr.mergeable_state) AS pr_mergeable,
+          pr.review_decision AS pr_review_decision,
+          pr.labels_json AS pr_labels_json,
+          pr.additions AS pr_additions,
+          pr.deletions AS pr_deletions,
+          pr.approval_count AS pr_approval_count,
+          pr.review_requested_for_me AS pr_review_requested_for_me,
+          COALESCE(chk.checks_total, 0) AS pr_checks_total,
+          COALESCE(chk.checks_passed, 0) AS pr_checks_passed,
+          COALESCE(chk.checks_failed, 0) AS pr_checks_failed,
+          COALESCE(chk.checks_running, 0) AS pr_checks_running,
           CASE
             WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id)
             ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
@@ -758,6 +813,16 @@ pub async fn get_inbox_item_summary_tx(
         FROM items i
         INNER JOIN repositories r ON r.id = i.repo_id
         LEFT JOIN pr_records pr ON pr.item_id = i.id
+        LEFT JOIN (
+          SELECT
+            item_id,
+            COUNT(*) AS checks_total,
+            SUM(CASE WHEN LOWER(status) = 'completed' AND LOWER(COALESCE(conclusion, '')) IN ('success', 'neutral', 'skipped') THEN 1 ELSE 0 END) AS checks_passed,
+            SUM(CASE WHEN LOWER(status) = 'completed' AND LOWER(COALESCE(conclusion, '')) IN ('failure', 'error', 'timed_out', 'action_required', 'startup_failure') THEN 1 ELSE 0 END) AS checks_failed,
+            SUM(CASE WHEN (LOWER(status) != 'completed' AND LENGTH(TRIM(status)) > 0) OR (TRIM(status) = '' AND TRIM(COALESCE(conclusion, '')) = '') THEN 1 ELSE 0 END) AS checks_running
+          FROM pr_checks
+          GROUP BY item_id
+        ) chk ON chk.item_id = i.id
         WHERE i.id = ?1
         "#,
     )
@@ -983,27 +1048,122 @@ fn subscription_from_row(row: sqlx::sqlite::SqliteRow) -> Result<SubscriptionRec
 
 fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbError> {
     let protocol_raw: String = row.try_get("protocol")?;
+    let protocol = ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?;
     let role_raw: String = row.try_get("role")?;
     let triage_raw: String = row.try_get("triage_state")?;
+    let status: String = row.try_get("status")?;
+    let pr_number_opt: Option<i64> = row.try_get("pr_number")?;
+    let is_pr = protocol == ProtocolKind::GithubPr && pr_number_opt.is_some();
+
+    let (
+        pr_number,
+        is_draft,
+        has_conflicts,
+        review_decision,
+        labels_json,
+        additions,
+        deletions,
+        checks_state,
+        checks_passed,
+        checks_total,
+        approval_count,
+        review_requested_for_me,
+    ) = if is_pr {
+        let num = pr_number_opt.map(non_neg_u64);
+        let pr_is_draft: i64 = row.try_get::<Option<i64>, _>("pr_is_draft")?.unwrap_or(0);
+        let draft = Some(pr_is_draft != 0 || status.eq_ignore_ascii_case("draft"));
+        let mergeable: Option<String> = row.try_get("pr_mergeable")?;
+        let conflicts = Some(
+            mergeable
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("CONFLICTING")),
+        );
+        let decision: Option<String> = row
+            .try_get::<Option<String>, _>("pr_review_decision")?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let labels_raw: String = row
+            .try_get::<Option<String>, _>("pr_labels_json")?
+            .unwrap_or_else(|| "[]".to_owned());
+        let additions = Some(non_neg_u64(
+            row.try_get::<Option<i64>, _>("pr_additions")?.unwrap_or(0),
+        ));
+        let deletions = Some(non_neg_u64(
+            row.try_get::<Option<i64>, _>("pr_deletions")?.unwrap_or(0),
+        ));
+        let total = non_neg_u64(row.try_get("pr_checks_total")?);
+        let passed = non_neg_u64(row.try_get("pr_checks_passed")?);
+        let failed = non_neg_u64(row.try_get("pr_checks_failed")?);
+        let running = non_neg_u64(row.try_get("pr_checks_running")?);
+        let state = if total == 0 {
+            PrChecksState::None
+        } else if failed > 0 {
+            PrChecksState::Failing
+        } else if running > 0 {
+            PrChecksState::Running
+        } else if passed > 0 {
+            PrChecksState::Passing
+        } else {
+            PrChecksState::None
+        };
+        let approvals = Some(non_neg_u64(
+            row.try_get::<Option<i64>, _>("pr_approval_count")?
+                .unwrap_or(0),
+        ));
+        let requested_i64: i64 = row
+            .try_get::<Option<i64>, _>("pr_review_requested_for_me")?
+            .unwrap_or(0);
+        (
+            num,
+            draft,
+            conflicts,
+            decision,
+            Some(labels_raw),
+            additions,
+            deletions,
+            Some(state),
+            Some(passed),
+            Some(total),
+            approvals,
+            Some(requested_i64 != 0),
+        )
+    } else {
+        (
+            None, None, None, None, None, None, None, None, None, None, None, None,
+        )
+    };
+
     Ok(InboxItemRow {
         id: row.try_get("id")?,
         repo_id: row.try_get("repo_id")?,
         repo_slug: row.try_get("repo_slug")?,
         repo_display_name: row.try_get("repo_display_name")?,
-        protocol: ProtocolKind::from_str(&protocol_raw).map_err(DbError::InvalidData)?,
+        protocol,
         external_id: row.try_get("external_id")?,
         role: ItemRole::from_str(&role_raw).map_err(DbError::InvalidData)?,
         title: row.try_get("title")?,
         author_name: row.try_get("author_name")?,
         author_email: row.try_get("author_email")?,
         latest_revision: row.try_get("latest_revision")?,
-        status: row.try_get("status")?,
+        status,
         triage_state: TriageState::from_str(&triage_raw).map_err(DbError::InvalidData)?,
         snooze_until: row.try_get("snooze_until")?,
         ci_summary: row.try_get("ci_summary")?,
         message_or_comment_count: non_neg_u64(row.try_get("message_or_comment_count")?),
         search_snippet: row.try_get("search_snippet")?,
         search_score: row.try_get("search_score")?,
+        pr_number,
+        is_draft,
+        has_conflicts,
+        review_decision,
+        labels_json,
+        additions,
+        deletions,
+        checks_state,
+        checks_passed,
+        checks_total,
+        approval_count,
+        review_requested_for_me,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

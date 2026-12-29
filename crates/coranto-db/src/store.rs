@@ -922,12 +922,15 @@ pub async fn upsert_pr_record_tx(
     tx: &mut Transaction<'_, Sqlite>,
     pr: &PrRecord,
 ) -> Result<(), DbError> {
+    let mergeable = pr.mergeable.as_deref().or(pr.mergeable_state.as_deref());
     sqlx::query(
         r#"
         INSERT INTO pr_records (
           item_id, pr_number, author_login, base_ref, base_sha, head_ref, head_sha,
-          mergeable_state, ci_summary, body_markdown, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+          mergeable_state, ci_summary, body_markdown, updated_at,
+          is_draft, mergeable, review_decision, additions, deletions,
+          labels_json, approval_count, review_requested_for_me
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
         ON CONFLICT(item_id) DO UPDATE SET
           pr_number = excluded.pr_number,
           author_login = excluded.author_login,
@@ -938,7 +941,15 @@ pub async fn upsert_pr_record_tx(
           mergeable_state = excluded.mergeable_state,
           ci_summary = excluded.ci_summary,
           body_markdown = excluded.body_markdown,
-          updated_at = excluded.updated_at
+          updated_at = excluded.updated_at,
+          is_draft = excluded.is_draft,
+          mergeable = excluded.mergeable,
+          review_decision = excluded.review_decision,
+          additions = excluded.additions,
+          deletions = excluded.deletions,
+          labels_json = excluded.labels_json,
+          approval_count = excluded.approval_count,
+          review_requested_for_me = excluded.review_requested_for_me
         "#,
     )
     .bind(&pr.item_id)
@@ -952,6 +963,14 @@ pub async fn upsert_pr_record_tx(
     .bind(&pr.ci_summary)
     .bind(&pr.body_markdown)
     .bind(pr.updated_at)
+    .bind(i64::from(pr.is_draft))
+    .bind(mergeable)
+    .bind(&pr.review_decision)
+    .bind(pr.additions)
+    .bind(pr.deletions)
+    .bind(&pr.labels_json)
+    .bind(pr.approval_count)
+    .bind(i64::from(pr.review_requested_for_me))
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -975,7 +994,9 @@ where
     let row = sqlx::query(
         r#"
         SELECT item_id, pr_number, author_login, base_ref, base_sha, head_ref, head_sha,
-               mergeable_state, ci_summary, body_markdown, updated_at
+               mergeable_state, ci_summary, body_markdown, updated_at,
+               is_draft, mergeable, review_decision, additions, deletions,
+               labels_json, approval_count, review_requested_for_me
         FROM pr_records
         WHERE item_id = ?1
         "#,
@@ -985,19 +1006,31 @@ where
     .await?;
 
     match row {
-        Some(row) => Ok(Some(PrRecord {
-            item_id: row.try_get("item_id")?,
-            pr_number: row.try_get("pr_number")?,
-            author_login: row.try_get("author_login")?,
-            base_ref: row.try_get("base_ref")?,
-            base_sha: row.try_get("base_sha")?,
-            head_ref: row.try_get("head_ref")?,
-            head_sha: row.try_get("head_sha")?,
-            mergeable_state: row.try_get("mergeable_state")?,
-            ci_summary: row.try_get("ci_summary")?,
-            body_markdown: row.try_get("body_markdown")?,
-            updated_at: row.try_get("updated_at")?,
-        })),
+        Some(row) => {
+            let is_draft: i64 = row.try_get("is_draft")?;
+            let review_requested_for_me: i64 = row.try_get("review_requested_for_me")?;
+            Ok(Some(PrRecord {
+                item_id: row.try_get("item_id")?,
+                pr_number: row.try_get("pr_number")?,
+                author_login: row.try_get("author_login")?,
+                base_ref: row.try_get("base_ref")?,
+                base_sha: row.try_get("base_sha")?,
+                head_ref: row.try_get("head_ref")?,
+                head_sha: row.try_get("head_sha")?,
+                mergeable_state: row.try_get("mergeable_state")?,
+                ci_summary: row.try_get("ci_summary")?,
+                body_markdown: row.try_get("body_markdown")?,
+                updated_at: row.try_get("updated_at")?,
+                is_draft: is_draft != 0,
+                mergeable: row.try_get("mergeable")?,
+                review_decision: row.try_get("review_decision")?,
+                additions: row.try_get("additions")?,
+                deletions: row.try_get("deletions")?,
+                labels_json: row.try_get("labels_json")?,
+                approval_count: row.try_get("approval_count")?,
+                review_requested_for_me: review_requested_for_me != 0,
+            }))
+        }
         None => Ok(None),
     }
 }
