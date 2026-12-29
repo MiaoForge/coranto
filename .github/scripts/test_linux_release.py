@@ -22,6 +22,7 @@ class LinuxReleaseTest(unittest.TestCase):
             self.write(path)
         for binary in release.PROGRAMS:
             self.write(f"src-tauri/binaries/{binary}-{release.TARGET}").chmod(0o755)
+        self.notes = self.write("docs/release/releasenote-v1.2.3.md", "# Release")
         self.bundle = "src-tauri/target/release/bundle/"
         self.deb = self.write(self.bundle + "deb/Coranto_1.2.3_amd64.deb")
         self.write(self.bundle + "rpm/Coranto-1.2.3-1.x86_64.rpm")
@@ -39,7 +40,8 @@ class LinuxReleaseTest(unittest.TestCase):
     def test_assets_and_server_contents(self):
         self.stage()
         sums = (self.out / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(sums), 4)
+        self.assertEqual(len(sums), 5)
+        self.assertEqual((self.out / self.notes.name).read_bytes(), self.notes.read_bytes())
         for line in sums:
             digest, name = line.split()
             self.assertEqual(hashlib.sha256((self.out / name).read_bytes()).hexdigest(), digest)
@@ -49,6 +51,20 @@ class LinuxReleaseTest(unittest.TestCase):
                 self.assertTrue(archive.getmember(f"{prefix}/{name}").mode & 0o111)
             self.assertIn(f"{prefix}/dist/assets/app.js", archive.getnames())
         with self.assertRaisesRegex(ValueError, "mix artifacts"):
+            self.stage()
+
+    def test_only_matching_notes_and_translations_are_staged(self):
+        translation = self.write("docs/release/releasenote-v1.2.3-zh.md", "说明")
+        self.write("docs/release/releasenote-v1.2.30.md")
+        self.write("docs/release/releasenote-v1.2.3-rc.1.md")
+        self.stage()
+        self.assertEqual(sorted(p.name for p in self.out.glob("*.md")),
+                         sorted([self.notes.name, translation.name]))
+        self.assertIn(translation.name, (self.out / "SHA256SUMS").read_text())
+
+    def test_missing_release_notes(self):
+        self.notes.unlink()
+        with self.assertRaisesRegex(ValueError, "releasenote"):
             self.stage()
 
     def test_tag_and_manifest_mismatch(self):

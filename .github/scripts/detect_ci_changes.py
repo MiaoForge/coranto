@@ -75,10 +75,11 @@ def classify_changes(paths: Iterable[str]) -> dict[str, bool]:
             result["run_frontend"] = True
         if path.startswith(FRONTEND_PREFIXES):
             result["run_frontend"] = True
-        if path in {
+        if path.startswith("docs/release/releasenote-") or path in {
             ".github/workflows/linux-packages.yml",
             ".github/workflows/release.yml",
             ".github/scripts/linux_release.py",
+            ".github/scripts/release_candidate.py",
             ".github/scripts/check_linux_packages.sh",
             "src-tauri/scripts/prepare-sidecars.sh",
             "src-tauri/tauri.conf.json",

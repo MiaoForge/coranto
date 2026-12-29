@@ -110,6 +110,20 @@ agent processes. Preserve all four gates.
   - Never commit, push, amend, rebase, force-push, or create PRs/Issues
     (including drafts) unless explicitly requested by the user.
   - Never overwrite or discard uncommitted user changes.
+- **Release preparation and publication**:
+  - Open a dedicated PR from `release/vX.Y.Z` to `main` titled
+    `chore: prepare vX.Y.Z release`. Keep packaging infrastructure changes separate.
+    Merging this PR authorizes automatic publication after the release checks pass.
+  - Align workspace, desktop, Tauri and frontend versions and affected lockfiles.
+    Include `docs/release/releasenote-vX.Y.Z.md` in that PR. Compare with the previous
+    tag (or use the full history for the first release). Lead with what changed for
+    users, concrete workflows, important fixes and links to the relevant PRs. Document
+    breaking changes, migration steps, limitations and installation where applicable.
+  - Require PR review, CI and a packaging rehearsal. The release workflow rebuilds
+    the merged revision, checks the packages and automatically publishes the tag and
+    GitHub Release with the English notes as its body. Attach those notes and matching
+    translations alongside the packages and checksums. Never move an existing tag
+    or publish an existing draft as part of this automation.
 - **Commit conventions (Conventional Commits, English)**:
   - Format: `<type>(<scope>): <imperative summary>` (scope optional).
   - Standard types: `feat`, `fix`, `refactor`, `docs`, `test`, `build`, `ci`,
