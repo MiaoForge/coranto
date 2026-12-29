@@ -573,7 +573,43 @@ pub fn parse_session_update(params: Option<&Value>) -> Option<AcpSessionEvent> {
                         .and_then(Value::as_str)
                 })
                 .map(str::to_owned);
+            // Codex streams terminal text before the final (often title-less)
+            // status. Classify it here so no raw terminal bytes reach history.
+            let raw = update.get("rawOutput").or_else(|| update.get("raw_output"));
+            let meta = update.get("_meta");
+            let code = raw
+                .and_then(|v| v.get("exitCode").or_else(|| v.get("exit_code")))
+                .or_else(|| update.get("exitCode"))
+                .or_else(|| meta?.get("terminal_exit")?.get("exit_code"))
+                .and_then(Value::as_i64);
+            let terminal = meta
+                .and_then(|v| {
+                    v.get("terminal_output_delta")
+                        .or_else(|| v.get("terminal_output"))
+                })
+                .and_then(|v| v.get("data"))
+                .and_then(Value::as_str);
+            let failure_reason = if status.as_deref() == Some("failed")
+                || terminal.is_some()
+                || code.is_some_and(|c| c != 0)
+            {
+                let diagnostic = [raw, update.get("content"), update.get("error")]
+                    .into_iter()
+                    .flatten()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                coranto_core::git_ref::git_diagnostic(&format!(
+                    "{} {diagnostic}",
+                    terminal.unwrap_or_default()
+                ))
+                .map(str::to_owned)
+            } else {
+                None
+            };
             Some(AcpSessionEvent::ToolCall {
+                failure_reason,
+                exit_code: code.and_then(|n| i32::try_from(n).ok()),
                 session_id,
                 tool_call_id,
                 title,
@@ -616,4 +652,34 @@ fn extract_update_text(update: &serde_json::Map<String, Value>) -> Option<String
         }
     }
     None
+}
+
+#[test]
+fn git_failure_never_echoes_provider_output() {
+    let params = json!({"update":{"sessionUpdate":"tool_call_update","status":"failed","rawOutput":{"exitCode":128},"content":[{"content":{"text":"fatal: bad object private-token"}}]}});
+    let Some(AcpSessionEvent::ToolCall {
+        failure_reason: Some(reason),
+        exit_code: Some(128),
+        ..
+    }) = parse_session_update(Some(&params))
+    else {
+        panic!("missing diagnostic")
+    };
+    assert_eq!(reason, "缺少 Git 对象");
+}
+
+#[test]
+fn streamed_git_error_and_separate_terminal_exit() {
+    let delta = json!({"update":{"sessionUpdate":"tool_call_update","toolCallId":"abc","_meta":{"terminal_output_delta":{"data":"fatal: not a git repository: private/path"}}}});
+    assert!(
+        matches!(parse_session_update(Some(&delta)),Some(AcpSessionEvent::ToolCall{failure_reason:Some(reason),..}) if reason=="当前目录无法访问 Git 仓库")
+    );
+    let end = json!({"update":{"sessionUpdate":"tool_call_update","toolCallId":"abc","status":"failed","_meta":{"terminal_exit":{"exit_code":128}}}});
+    assert!(matches!(
+        parse_session_update(Some(&end)),
+        Some(AcpSessionEvent::ToolCall {
+            exit_code: Some(128),
+            ..
+        })
+    ));
 }
