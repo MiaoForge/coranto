@@ -1,0 +1,18 @@
+name: PR review activity
+
+# Review events run in the PR context. Never give this workflow write access,
+# check out code, or pass artifacts to the privileged workflow.
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  pull_request_review_comment:
+    types: [created, edited, deleted]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - run: echo "The Codex gate reads the live PR via workflow_run."
