@@ -516,6 +516,16 @@ impl AcpClient {
             .config
             .prompt_timeout
             .unwrap_or(self.config.request_timeout);
+        self.session_prompt_with_timeout(params, timeout).await
+    }
+
+    /// Allow an individual turn to wait for a long-running build without
+    /// changing the deadlines for chat, handshake or session restoration.
+    pub async fn session_prompt_with_timeout(
+        &self,
+        params: SessionPromptParams,
+        timeout: Duration,
+    ) -> Result<SessionPromptResult, AcpError> {
         self.send_request(methods::SESSION_PROMPT, params, timeout)
             .await
     }

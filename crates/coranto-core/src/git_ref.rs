@@ -65,6 +65,53 @@ fn validate_git_ref_with_mode(raw: &str, allow_rev_operators: bool) -> Result<St
     Ok(trimmed.to_owned())
 }
 
+/// Remote diagnostics can include credentials, commands and private paths.
+/// Only forward fixed categories and numeric exit codes to activity logs.
+pub fn git_failure_reason(stderr: &str, code: Option<i64>) -> String {
+    format_git_failure(git_diagnostic(stderr), code)
+}
+
+pub fn git_diagnostic(stderr: &str) -> Option<&'static str> {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        ("not a git repository", "当前目录无法访问 Git 仓库"),
+        ("dubious ownership", "Git 不信任仓库目录的所有者"),
+        ("couldn't find remote ref", "远端没有该引用"),
+        ("could not resolve host", "远端域名解析失败"),
+        ("failed to connect", "无法连接远端"),
+        ("authentication failed", "远端认证失败"),
+        ("repository not found", "仓库不存在或无权访问"),
+        ("permission denied", "访问被拒绝"),
+        ("read-only file system", "文件系统只读"),
+        ("no space left", "磁盘空间不足"),
+        ("index.lock", "Git 索引已锁定"),
+        ("unknown revision", "无法解析版本"),
+        ("bad revision", "版本无效或对象缺失"),
+        ("bad object", "缺少 Git 对象"),
+        ("invalid object", "对象或引用无效"),
+        ("not a valid object", "对象或引用无效"),
+        ("bad tree", "缺少目录树对象"),
+        ("does not exist in", "指定版本中不存在该路径"),
+        ("exists on disk, but not in", "指定版本中不存在该路径"),
+        ("pathspec", "路径未匹配"),
+        ("unknown option", "当前 Git 不支持该选项"),
+        ("no such file", "文件或目录不存在"),
+        ("timed out", "操作超时"),
+        ("conflict", "存在合并冲突"),
+    ]
+    .into_iter()
+    .find_map(|(needle, label)| lower.contains(needle).then_some(label))
+}
+
+pub fn format_git_failure(reason: Option<&str>, code: Option<i64>) -> String {
+    match (reason, code) {
+        (Some(r), Some(c)) => format!("{r}（退出码 {c}）"),
+        (Some(r), None) => r.to_owned(),
+        (None, Some(c)) => format!("退出码 {c}，未识别到具体原因"),
+        _ => "未获得可安全展示的诊断".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

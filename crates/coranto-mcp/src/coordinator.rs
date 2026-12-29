@@ -956,6 +956,7 @@ fn spawn_turn_events(
     tokio::spawn(async move {
         if let Some(mut rx) = event_rx.take() {
             let mut calls = HashMap::new();
+            let mut diagnostics = HashMap::<String, GitActivity>::new();
             let mut activity = Vec::new();
             while let Some(ev) = rx.recv().await {
                 let mut chunk = None;
@@ -967,6 +968,8 @@ fn spawn_turn_events(
                         title,
                         status,
                         tool_call_id,
+                        failure_reason,
+                        exit_code,
                         command,
                         ..
                     } => {
@@ -977,9 +980,33 @@ fn spawn_turn_events(
                         let name = name
                             .or_else(|| prior.map(|(_, label)| label))
                             .unwrap_or("Tool");
+                        let mut current = GitActivity::default();
+                        let diagnostic = if name == "git"
+                            && !tool_call_id.is_empty()
+                            && tool_call_id.len() <= 256
+                            && (prior.is_some() || activity.len() < 128)
+                        {
+                            diagnostics.entry(tool_call_id.clone()).or_default()
+                        } else {
+                            &mut current
+                        };
+                        if name == "git" {
+                            diagnostic.update(
+                                command.as_deref().unwrap_or(&title),
+                                failure_reason,
+                                exit_code,
+                            );
+                        }
                         let message = match status.as_deref() {
                             Some("completed") => format!("{name} · completed"),
-                            Some("failed") => format!("{name} · failed"),
+                            Some("failed") if name == "git" => diagnostic.message(),
+                            Some("failed") => match exit_code {
+                                Some(1) if matches!(name, "rg" | "grep") => {
+                                    format!("{name} · failed · 未匹配或组合命令返回 1")
+                                }
+                                Some(code) => format!("{name} · failed · 退出码 {code}"),
+                                None => format!("{name} · failed"),
+                            },
                             _ => format!("{name} · running"),
                         };
                         // Updates may omit the title and arrive interleaved.
@@ -1032,10 +1059,109 @@ fn spawn_turn_events(
     })
 }
 
+#[derive(Default)]
+struct GitActivity {
+    operation: Option<&'static str>,
+    combined: bool,
+    search: bool,
+    reason: Option<String>,
+    code: Option<i32>,
+}
+
+impl GitActivity {
+    fn update(&mut self, cmd: &str, reason: Option<String>, code: Option<i32>) {
+        self.reason = reason.or(self.reason.take());
+        self.code = code.or(self.code);
+        self.combined |= cmd.contains(['|', ';', '&', '\n']);
+        self.search |= cmd
+            .split(['|', ';', '&', '\n'])
+            .any(|part| matches!(part.split_whitespace().next(), Some("rg" | "grep")));
+        if let Some((_, args)) = cmd.split_once("git ") {
+            self.operation = [
+                "diff",
+                "show",
+                "log",
+                "grep",
+                "rev-parse",
+                "status",
+                "merge-base",
+                "ls-files",
+                "cat-file",
+                "branch",
+                "ls-tree",
+                "describe",
+            ]
+            .into_iter()
+            .find(|name| Some(*name) == args.split_whitespace().next());
+        }
+    }
+
+    fn message(&self) -> String {
+        let tool = self
+            .operation
+            .map(|op| format!("git {op}"))
+            .unwrap_or_else(|| "git".into());
+        let name = if self.combined {
+            format!("组合命令（含 {tool}）")
+        } else {
+            tool
+        };
+        let reason = self
+            .reason
+            .as_deref()
+            .or(match (self.combined, self.operation, self.code) {
+                (false, Some("grep"), Some(1)) => Some("未找到匹配项"),
+                (false, Some("merge-base"), Some(1)) => Some("没有共同祖先或祖先关系不成立"),
+                (true, _, Some(1)) if self.search => {
+                    Some("含 rg/grep，可能未找到匹配项，无法据此判断 Git 失败")
+                }
+                (true, _, _) => Some("组合命令返回非零，未定位到具体子命令"),
+                _ => None,
+            });
+        format!(
+            "{name} · failed · {}",
+            coranto_core::git_ref::format_git_failure(reason, self.code.map(i64::from))
+        )
+    }
+}
+
+#[test]
+fn git_activity_combines_events_without_disclosing_arguments() {
+    let mut entry = GitActivity::default();
+    entry.update("git show private", None, None);
+    entry.update("", Some("缺少 Git 对象".into()), None);
+    entry.update("", None, Some(128));
+    assert_eq!(
+        entry.message(),
+        "git show · failed · 缺少 Git 对象（退出码 128）"
+    );
+    let mut shell = GitActivity::default();
+    shell.update("git status && rg private", None, Some(1));
+    assert!(shell.message().starts_with("组合命令（含 git status）"));
+    assert!(!shell.message().contains("private"));
+    assert!(shell.message().contains("rg/grep"));
+}
+
 fn safe_tool_name(title: &str) -> Option<&'static str> {
     const TOOLS: &[&str] = &[
         "emit_review_comment",
         "report_build_result",
+        "run_verification",
+        "verify_cmake",
+        "wait_verification",
+        "cmake",
+        "ninja",
+        "clang",
+        "ctest",
+        "find",
+        "grep",
+        "awk",
+        "head",
+        "tail",
+        "wc",
+        "pwd",
+        "which",
+        "diff",
         "git",
         "python3",
         "python",
