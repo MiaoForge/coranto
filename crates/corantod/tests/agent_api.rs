@@ -279,6 +279,7 @@ async fn agent_mcp_end_to_end_persists_audit_streams_ws_and_handles_reversible_d
             item_id: "item-1".to_owned(),
             revision: "v3".to_owned(),
             worktree_path: Some(wt_dir),
+            read_only: false,
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
             context_contents: Vec::new(),
@@ -633,13 +634,65 @@ async fn agent_mcp_end_to_end_persists_audit_streams_ws_and_handles_reversible_d
 }
 
 #[tokio::test]
-async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls_back() {
+async fn agent_runs_work_without_prepared_worktree_validate_revision_and_translate_falls_back() {
     // Use an isolated empty override PATH so this test stays deterministic even
     // when real `codex`/`omp`/`agy` CLIs are installed on the host machine.
     let empty_bin_dir = tempfile::tempdir().expect("empty bin dir");
     let empty_path = empty_bin_dir.path().to_path_buf();
 
-    // 1. Without a ready worktree, POST /agent/runs returns 409 worktree_not_ready.
+    // 1. Without a prepared worktree, POST /agent/runs uses an ephemeral read-only workspace
+    //    and succeeds (202 Accepted) when a transport factory is configured.
+    let mock_factory = Arc::new(MockAgentTransportFactory::new(|_| {
+        MockAcpTransport::new("mock-chat")
+    }));
+    let (_chat_dir, chat_handle, chat_origin, chat_cookie, chat_csrf, _chat_wt) =
+        setup_daemon(Some(mock_factory), false).await;
+    let chat_addr = chat_handle.addr();
+    let chat_body = serde_json::to_string(&StartAgentRunRequest {
+        prompt: "Summarize this patch series".to_owned(),
+        provider: AgentProviderChoice::Codex,
+        contexts: vec![
+            AgentContextAttachment::CurrentDiff,
+            AgentContextAttachment::RepoSymbolIndex,
+        ],
+        revision: Some("v3".to_owned()),
+    })
+    .expect("chat body");
+    let chat_resp = send_http(
+        chat_addr,
+        "POST",
+        "/api/v1/items/item-1/agent/runs",
+        &[
+            ("Origin", &chat_origin),
+            ("Cookie", &chat_cookie),
+            ("X-Coranto-Csrf", &chat_csrf),
+        ],
+        Some(&chat_body),
+    )
+    .await;
+    assert_eq!(
+        chat_resp.status, 202,
+        "expected 202 without prepared worktree: {}",
+        chat_resp.body
+    );
+    let started_run: AgentRunDto = serde_json::from_str(&chat_resp.body).expect("decode run dto");
+    assert_eq!(started_run.item_id, "item-1");
+    assert_eq!(started_run.revision, "v3");
+    let ephemeral_wt = started_run
+        .worktree_path
+        .as_deref()
+        .expect("ephemeral workspace path");
+    assert!(
+        ephemeral_wt.contains(".coranto-agent-"),
+        "expected ephemeral workspace under wt root, got `{ephemeral_wt}`"
+    );
+    chat_handle.shutdown().await.expect("shutdown chat daemon");
+    assert!(
+        !std::path::Path::new(ephemeral_wt).exists(),
+        "ephemeral agent workspace must be cleaned up after run shutdown"
+    );
+
+    // 2. Without a transport factory, CSRF is still enforced (403) and missing transport fails closed (503).
     let (_dir, handle, origin, cookie, csrf, _wt) = setup_daemon(None, false).await;
     let addr = handle.addr();
 
@@ -660,7 +713,7 @@ async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls
     .await;
     assert_eq!(no_csrf.status, 403);
 
-    let no_wt = send_http(
+    let no_transport = send_http(
         addr,
         "POST",
         "/api/v1/items/item-1/agent/runs",
@@ -672,7 +725,7 @@ async fn agent_runs_require_ready_worktree_validate_revision_and_translate_falls
         Some(&start_body),
     )
     .await;
-    assert_eq!(no_wt.status, 409);
+    assert_eq!(no_transport.status, 503);
 
     // Bogus revision returns 404 revision_not_found.
     let bogus_body = serde_json::to_string(&StartAgentRunRequest {
@@ -975,6 +1028,7 @@ async fn stdio_http_bridge_forwards_emit_review_comment_to_loopback_mcp_rpc() {
             item_id: "item-1".to_owned(),
             revision: "v3".to_owned(),
             worktree_path: Some(wt_dir),
+            read_only: false,
             provider: AgentProviderChoice::Codex,
             contexts: vec![AgentContextAttachment::CurrentDiff],
             context_contents: Vec::new(),
