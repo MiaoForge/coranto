@@ -196,3 +196,30 @@ pub async fn list_ensemble_runs(
     };
     rows.into_iter().map(ensemble_run_from_row).collect()
 }
+
+/// Reconciles `ensemble_runs` left in `running` status by an unclean daemon
+/// exit, transitioning them to `failed` while preserving any non-empty
+/// `error_message` or recording `"interrupted by daemon restart"`.
+pub async fn reconcile_interrupted_ensemble_runs(
+    pool: &SqlitePool,
+    now_unix_secs: i64,
+) -> Result<u64, DbError> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let reason = "interrupted by daemon restart";
+    let updated = sqlx::query(
+        r#"
+        UPDATE ensemble_runs
+        SET status = 'failed',
+            error_message = COALESCE(NULLIF(TRIM(error_message), ''), ?2),
+            completed_at = COALESCE(completed_at, ?1)
+        WHERE status = 'running'
+        "#,
+    )
+    .bind(now_unix_secs)
+    .bind(reason)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(updated)
+}

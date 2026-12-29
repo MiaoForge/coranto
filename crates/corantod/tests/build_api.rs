@@ -1203,3 +1203,152 @@ async fn mid_build_worktree_edit_preserves_pre_digest_and_invalidates_tested_by(
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn startup_reconciles_interrupted_running_builds_preserving_logs_and_allowing_new_runs() {
+    use coranto_db::build::{insert_verification_run_step_tx, insert_verification_run_tx};
+    use coranto_db::{VerificationRunRecord, VerificationRunStepRecord};
+
+    let dir = new_var_tmp_dir();
+    let (repo, sha) = init_pr_repo(dir.path());
+    let wt_root = dir.path().join("wt");
+    let db_path = dir.path().join("coranto.db");
+
+    let handle1 = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path.clone()),
+        worktree_root: Some(wt_root.clone()),
+        static_dir: dir.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server 1");
+
+    let mut tx = handle1.db().begin().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-rec".to_owned(),
+            slug: "org/rec".to_owned(),
+            display_name: "Rec".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            local_git_path: Some(repo.display().to_string()),
+            pinned_slot: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-rec".to_owned(),
+            repo_id: "repo-rec".to_owned(),
+            protocol: ProtocolKind::GithubPr,
+            external_id: "pr:1".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Recovery test".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: None,
+            latest_revision: sha.clone(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 100,
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("item");
+    insert_verification_run_tx(
+        &mut tx,
+        &VerificationRunRecord {
+            id: "run-stuck".to_owned(),
+            item_id: "item-rec".to_owned(),
+            repo_id: "repo-rec".to_owned(),
+            recipe_id: None,
+            recipe_name: "test-build".to_owned(),
+            worktree_id: None,
+            worktree_path: wt_root.join("org-rec/item-rec").display().to_string(),
+            revision: sha.clone(),
+            git_head_sha: sha.clone(),
+            worktree_tree_digest: "digest-pre".to_owned(),
+            post_tree_digest: None,
+            worktree_mutated_during_run: false,
+            status: VerificationRunStatus::Running,
+            source: coranto_core::VerificationSource::DaemonRecipeRunner,
+            started_at: 100,
+            completed_at: None,
+            summary_text: "Running 1 step(s)...".to_owned(),
+            failure_attribution: None,
+        },
+    )
+    .await
+    .expect("stuck run");
+    insert_verification_run_step_tx(
+        &mut tx,
+        &VerificationRunStepRecord {
+            id: "step-stuck".to_owned(),
+            run_id: "run-stuck".to_owned(),
+            step_index: 0,
+            step_id: "s0".to_owned(),
+            name: "build".to_owned(),
+            program: "make".to_owned(),
+            args_json: "[]".to_owned(),
+            status: VerificationStepStatus::Running,
+            exit_code: None,
+            duration_ms: 0,
+            stdout_log: "partial stdout preserved\n".to_owned(),
+            stderr_log: "partial stderr preserved\n".to_owned(),
+            started_at: Some(101),
+            completed_at: None,
+        },
+    )
+    .await
+    .expect("stuck step");
+    tx.commit().await.expect("commit");
+    handle1.shutdown().await.expect("shutdown 1");
+
+    // Restart daemon: stuck running build and step must reconcile cleanly.
+    let handle2 = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path),
+        worktree_root: Some(wt_root),
+        static_dir: dir.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server 2");
+
+    let run = handle2
+        .db()
+        .get_verification_run("run-stuck")
+        .await
+        .expect("get run")
+        .expect("present");
+    assert_eq!(run.status, VerificationRunStatus::Error);
+    assert!(run.completed_at.is_some());
+    assert_eq!(
+        run.failure_attribution.as_deref(),
+        Some("interrupted by daemon restart")
+    );
+    assert!(run.summary_text.contains("interrupted by daemon restart"));
+    assert!(run.worktree_mutated_during_run);
+
+    let steps = handle2
+        .db()
+        .list_verification_run_steps("run-stuck")
+        .await
+        .expect("steps");
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, VerificationStepStatus::Error);
+    assert!(steps[0].completed_at.is_some());
+    assert_eq!(steps[0].stdout_log, "partial stdout preserved\n");
+    assert_eq!(steps[0].stderr_log, "partial stderr preserved\n");
+
+    // Fresh active build registry allows starting a new build for the item.
+    assert!(!handle2.worktrees().leases().is_busy("wt-rec", dir.path()));
+
+    handle2.shutdown().await.expect("shutdown 2");
+}

@@ -11,7 +11,7 @@ use coranto_core::{
     ExportSubscriptionDto, ExportTriageOverrideDto, ExportViewedFileDto, FileLineRef,
     InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView, ItemDetailResponse,
     ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse, ProtocolKind,
-    RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto,
+    RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus,
     TriageAction, TriageActionRequest, TriageMutationResponse, TriageState, UpdateItemRoleRequest,
     UpdateRepositoryRequest, UpdateSubscriptionRequest, WsServerEvent, REDACTED_VALUE,
 };
@@ -20,8 +20,8 @@ use coranto_db::inbox::{
     delete_repository_tx, delete_subscription_tx, get_inbox_item_summary_tx, get_subscription_tx,
     insert_repository_tx, insert_subscription_tx, list_all_drafts_tx, list_all_subscriptions_tx,
     list_all_viewed_files_tx, list_repositories_tx, list_role_overrides_tx,
-    list_triage_overrides_tx, repo_has_local_user_state_tx, update_repository_tx,
-    update_subscription_tx, InboxItemRow, InboxQueryParams,
+    list_triage_overrides_tx, list_worktree_refs_for_repo_tx, repo_has_local_user_state_tx,
+    update_repository_tx, update_subscription_tx, InboxItemRow, InboxQueryParams,
 };
 use coranto_db::store::{
     append_audit_log_tx, get_repository_tx, update_item_role_tx, update_item_triage_tx,
@@ -1189,6 +1189,29 @@ pub async fn delete_repo_handler(
             format!("refusing to delete repository `{repo_id}` while a build is running"),
         ));
     }
+    if state.sync.status_for(&repo_id) == SyncStatus::Running {
+        return Err(HttpError::conflict(
+            "repo_sync_in_progress",
+            format!("refusing to delete repository `{repo_id}` while a sync is running"),
+        ));
+    }
+    let worktree_refs = list_worktree_refs_for_repo_tx(&mut tx, &repo_id)
+        .await
+        .map_err(map_db_error)?;
+    for (wt_id, wt_path) in &worktree_refs {
+        if state
+            .worktrees
+            .leases()
+            .is_busy(wt_id, std::path::Path::new(wt_path))
+        {
+            return Err(HttpError::conflict(
+                "repo_has_active_worktree_lease",
+                format!(
+                    "refusing to delete repository `{repo_id}` while worktree `{wt_id}` has an active lease"
+                ),
+            ));
+        }
+    }
     if repo_has_local_user_state_tx(&mut tx, &repo_id)
         .await
         .map_err(map_db_error)?
@@ -1196,7 +1219,7 @@ pub async fn delete_repo_handler(
         return Err(HttpError::conflict(
             "repo_has_local_state",
             format!(
-                "refusing to delete repository `{repo_id}` because it has drafts, viewed states, triage overrides, build recipes, verification runs, ensemble runs, or persisted GitHub review submissions"
+                "refusing to delete repository `{repo_id}` because it has drafts, viewed states, triage overrides, role overrides, worktrees, build recipes, verification runs, ensemble runs, or persisted GitHub review submissions"
             ),
         ));
     }

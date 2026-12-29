@@ -984,3 +984,82 @@ async fn default_server_populates_all_four_canonical_acp_ensemble_providers() {
     let _ = ws.close(None).await;
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn startup_reconciles_interrupted_running_ensemble_runs() {
+    use coranto_db::ensemble::insert_ensemble_run_tx;
+    use coranto_db::EnsembleRunRecord;
+
+    let (dir, handle1) = start_daemon(Vec::new()).await;
+    let db_path = dir.path().join("coranto.db");
+
+    let mut tx = handle1.db().begin().await.expect("begin");
+    insert_ensemble_run_tx(
+        &mut tx,
+        &EnsembleRunRecord {
+            id: "ens-stuck-empty".to_owned(),
+            item_id: "item-1".to_owned(),
+            revision: "v2".to_owned(),
+            status: EnsembleRunStatus::Running,
+            providers_json: r#"["codex"]"#.to_owned(),
+            result_json: None,
+            error_message: None,
+            created_at: 100,
+            completed_at: None,
+        },
+    )
+    .await
+    .expect("insert empty");
+    insert_ensemble_run_tx(
+        &mut tx,
+        &EnsembleRunRecord {
+            id: "ens-stuck-msg".to_owned(),
+            item_id: "item-1".to_owned(),
+            revision: "v2".to_owned(),
+            status: EnsembleRunStatus::Running,
+            providers_json: r#"["codex"]"#.to_owned(),
+            result_json: None,
+            error_message: Some("existing failure detail".to_owned()),
+            created_at: 101,
+            completed_at: None,
+        },
+    )
+    .await
+    .expect("insert msg");
+    tx.commit().await.expect("commit");
+    handle1.shutdown().await.expect("shutdown 1");
+
+    let handle2 = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(db_path),
+        static_dir: dir.path().join("no-dist"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server 2");
+
+    let r1 = handle2
+        .db()
+        .get_ensemble_run("ens-stuck-empty")
+        .await
+        .expect("get r1")
+        .expect("r1");
+    assert_eq!(r1.status, EnsembleRunStatus::Failed);
+    assert!(r1.completed_at.is_some());
+    assert_eq!(
+        r1.error_message.as_deref(),
+        Some("interrupted by daemon restart")
+    );
+
+    let r2 = handle2
+        .db()
+        .get_ensemble_run("ens-stuck-msg")
+        .await
+        .expect("get r2")
+        .expect("r2");
+    assert_eq!(r2.status, EnsembleRunStatus::Failed);
+    assert!(r2.completed_at.is_some());
+    assert_eq!(r2.error_message.as_deref(), Some("existing failure detail"));
+
+    handle2.shutdown().await.expect("shutdown 2");
+}

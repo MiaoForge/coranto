@@ -200,9 +200,9 @@ pub async fn update_repository_tx(
 }
 
 /// Returns `true` if `repo_id` carries local user state (`drafts`,
-/// `file_viewed_states`, `build_recipes`, `verification_runs`, `ensemble_runs`,
-/// persisted GitHub review submissions, outbound mailing list delivery records,
-/// non-default triage overrides, or human role overrides).
+/// `file_viewed_states`, `worktrees`, `build_recipes`, `verification_runs`,
+/// `ensemble_runs`, persisted GitHub review submissions, outbound mailing list
+/// delivery records, non-default triage overrides, or active human role overrides).
 pub async fn repo_has_local_user_state_tx(
     tx: &mut Transaction<'_, Sqlite>,
     repo_id: &str,
@@ -215,18 +215,17 @@ pub async fn repo_has_local_user_state_tx(
           AND (
             i.triage_state != 'inbox'
             OR i.snooze_until IS NOT NULL
+            OR i.synced_role IS NULL
+            OR i.role != i.synced_role
             OR EXISTS (SELECT 1 FROM drafts d WHERE d.item_id = i.id)
             OR EXISTS (SELECT 1 FROM file_viewed_states v WHERE v.item_id = i.id)
             OR EXISTS (SELECT 1 FROM github_review_submissions g WHERE g.item_id = i.id)
             OR EXISTS (SELECT 1 FROM ensemble_runs e WHERE e.item_id = i.id)
             OR EXISTS (SELECT 1 FROM outbound_mail_deliveries o WHERE o.item_id = i.id)
-            OR EXISTS (
-              SELECT 1 FROM audit_log a
-              WHERE a.item_id = i.id
-                AND a.actor = 'human'
-                AND a.event_type = 'role_changed'
-            )
+            OR EXISTS (SELECT 1 FROM worktrees w WHERE w.item_id = i.id)
           )
+        UNION ALL
+        SELECT 1 FROM worktrees w WHERE w.repo_id = ?1
         UNION ALL
         SELECT 1 FROM build_recipes br WHERE br.repo_id = ?1
         UNION ALL
@@ -238,6 +237,30 @@ pub async fn repo_has_local_user_state_tx(
     .fetch_optional(&mut **tx)
     .await?;
     Ok(exists.is_some())
+}
+
+/// Lists `(worktree_id, path)` pairs belonging to `repo_id` (directly or via an
+/// item in `repo_id`) so callers can check active worktree leases before deletion.
+pub async fn list_worktree_refs_for_repo_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    repo_id: &str,
+) -> Result<Vec<(String, String)>, DbError> {
+    let rows = sqlx::query(
+        r#"
+        SELECT DISTINCT w.id, w.path
+        FROM worktrees w
+        LEFT JOIN items i ON i.id = w.item_id
+        WHERE w.repo_id = ?1 OR i.repo_id = ?1
+        "#,
+    )
+    .bind(repo_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push((row.try_get("id")?, row.try_get("path")?));
+    }
+    Ok(out)
 }
 
 pub async fn delete_repository_tx(
@@ -535,7 +558,9 @@ pub async fn list_triage_overrides(pool: &SqlitePool) -> Result<Vec<ItemRecord>,
     Ok(out)
 }
 
-/// Lists items whose `role` was manually changed by a human (`audit_log` marker).
+/// Lists items whose current `role` differs from their upstream-inferred
+/// `synced_role` (or whose `synced_role` is `NULL` from a pre-0011 human role
+/// change that has not yet been re-synced).
 pub async fn list_role_overrides_tx(
     tx: &mut Transaction<'_, Sqlite>,
 ) -> Result<Vec<ItemRecord>, DbError> {
@@ -545,12 +570,7 @@ pub async fn list_role_overrides_tx(
                i.author_email, i.latest_revision, i.status, i.triage_state, i.snooze_until,
                i.created_at, i.updated_at
         FROM items i
-        WHERE EXISTS (
-          SELECT 1 FROM audit_log a
-          WHERE a.item_id = i.id
-            AND a.actor = 'human'
-            AND a.event_type = 'role_changed'
-        )
+        WHERE i.synced_role IS NULL OR i.role != i.synced_role
         ORDER BY i.id ASC
         "#,
     )
@@ -629,7 +649,7 @@ pub async fn query_inbox(
                SELECT \
                  item_id, \
                  bm25(search_index_fts, 0.0, 0.0, 0.0, 0.0, 3.0, 1.5, 1.0) AS score, \
-                 snippet(search_index_fts, 6, '[', ']', '...', 24) AS snippet \
+                 snippet(search_index_fts, -1, '[', ']', '...', 24) AS snippet \
                FROM search_index_fts \
                WHERE search_index_fts MATCH ",
         );

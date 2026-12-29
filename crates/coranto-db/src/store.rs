@@ -206,6 +206,7 @@ pub async fn upsert_synced_item_tx(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         ON CONFLICT(repo_id, external_id) DO UPDATE SET
           protocol = excluded.protocol,
+          synced_role = excluded.role,
           title = excluded.title,
           author_name = excluded.author_name,
           author_email = excluded.author_email,
@@ -1596,6 +1597,7 @@ pub async fn upsert_synced_pr_item_tx(
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         ON CONFLICT(repo_id, external_id) DO UPDATE SET
           protocol = excluded.protocol,
+          synced_role = excluded.role,
           title = excluded.title,
           author_name = excluded.author_name,
           author_email = excluded.author_email,

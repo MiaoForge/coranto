@@ -155,6 +155,88 @@ pub struct AppState {
     pub ensemble_tasks: EnsembleTaskTracker,
 }
 
+/// Exclusive non-blocking advisory lock held for the lifetime of a running
+/// `corantod` instance so a duplicate startup targeting the same database fails
+/// before reconciling or mutating active runs.
+struct DaemonDbLock {
+    _file: std::fs::File,
+}
+
+impl DaemonDbLock {
+    fn acquire(db_path: &std::path::Path) -> Result<Option<Self>, DaemonError> {
+        if db_path.as_os_str() == ":memory:" {
+            return Ok(None);
+        }
+        let mut lock_os = db_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let lock_path = PathBuf::from(lock_os);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)?;
+
+            // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(DaemonError::InvalidConfig(format!(
+                        "database `{}` is already owned by another running corantod instance",
+                        db_path.display()
+                    )));
+                }
+                return Err(DaemonError::Io(err));
+            }
+            Ok(Some(Self { _file: file }))
+        }
+
+        #[cfg(not(unix))]
+        {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .share_mode(0)
+                    .open(&lock_path)
+                    .map_err(|err| {
+                        if err.kind() == std::io::ErrorKind::PermissionDenied
+                            || err.raw_os_error() == Some(32)
+                        {
+                            DaemonError::InvalidConfig(format!(
+                                "database `{}` is already owned by another running corantod instance",
+                                db_path.display()
+                            ))
+                        } else {
+                            DaemonError::Io(err)
+                        }
+                    })?;
+                Ok(Some(Self { _file: file }))
+            }
+            #[cfg(not(windows))]
+            {
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)?;
+                Ok(Some(Self { _file: file }))
+            }
+        }
+    }
+}
+
 /// Handle to a running `corantod` HTTP/WS server instance.
 pub struct DaemonHandle {
     addr: SocketAddr,
@@ -172,6 +254,7 @@ pub struct DaemonHandle {
     agent_coordinator: Arc<AgentSessionCoordinator>,
     ensemble_tasks: EnsembleTaskTracker,
     server_task: JoinHandle<Result<(), std::io::Error>>,
+    _db_lock: Option<DaemonDbLock>,
 }
 
 impl DaemonHandle {
@@ -249,6 +332,7 @@ impl DaemonHandle {
         self.ensemble_tasks.shutdown().await;
         // Close database pool only after HTTP/WS handlers and background tasks have drained.
         self.db.close().await;
+        drop(self._db_lock);
         server_res
     }
 }
@@ -280,29 +364,61 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         None => generate_random_hex_token()?,
     };
 
+    // Bind the TCP listener before opening or mutating SQLite so a duplicate
+    // daemon targeting an occupied address fails immediately without touching
+    // the running daemon's database state.
+    let listener = TcpListener::bind(config.bind_addr)
+        .await
+        .map_err(|source| DaemonError::Bind {
+            addr: config.bind_addr,
+            source,
+        })?;
+    let local_addr = listener.local_addr().map_err(DaemonError::LocalAddr)?;
+
     let db = if is_default_db {
         Database::open_private(&db_path).await?
     } else {
         Database::open(&db_path).await?
     };
 
-    let listener = match TcpListener::bind(config.bind_addr).await {
-        Ok(listener) => listener,
-        Err(source) => {
-            db.close().await;
-            return Err(DaemonError::Bind {
-                addr: config.bind_addr,
-                source,
-            });
-        }
-    };
-    let local_addr = match listener.local_addr() {
-        Ok(addr) => addr,
+    // Acquire exclusive daemon ownership of this database before reconciling
+    // interrupted runs so a second instance bound to another port can never
+    // mark an active daemon's live builds or Ensemble reviews as interrupted.
+    let db_lock = match DaemonDbLock::acquire(&db_path) {
+        Ok(lock) => lock,
         Err(err) => {
             db.close().await;
-            return Err(DaemonError::LocalAddr(err));
+            return Err(err);
         }
     };
+
+    let startup_now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+    match coranto_db::build::reconcile_interrupted_verification_runs(db.pool(), startup_now).await {
+        Ok(n) if n > 0 => {
+            tracing::warn!(
+                reconciled = n,
+                "reconciled interrupted build runs on startup"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            db.close().await;
+            return Err(err.into());
+        }
+    }
+    match coranto_db::ensemble::reconcile_interrupted_ensemble_runs(db.pool(), startup_now).await {
+        Ok(n) if n > 0 => {
+            tracing::warn!(
+                reconciled = n,
+                "reconciled interrupted ensemble runs on startup"
+            );
+        }
+        Ok(_) => {}
+        Err(err) => {
+            db.close().await;
+            return Err(err.into());
+        }
+    }
 
     let shutdown = CancellationToken::new();
     let cli_runner = CliRunner::with_shutdown_token(shutdown.child_token());
@@ -432,6 +548,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         agent_coordinator,
         ensemble_tasks,
         server_task,
+        _db_lock: db_lock,
     })
 }
 
@@ -903,5 +1020,113 @@ mod tests {
         }
 
         handle.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn duplicate_startup_cannot_reconcile_active_daemons_running_jobs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("coranto.db");
+
+        let handle1 = start_server(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_path: Some(db_path.clone()),
+            ..DaemonConfig::default()
+        })
+        .await
+        .expect("start primary daemon");
+
+        // Seed an active running build and an active running ensemble run on the live daemon.
+        let mut tx = handle1.db().begin_immediate().await.expect("begin tx");
+        sqlx::query(
+            "INSERT INTO repositories (id, slug, display_name, protocol, created_at, updated_at) \
+             VALUES ('repo-lock', 'o/r', 'o/r', 'github_pr', 100, 100)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("insert repo");
+        sqlx::query(
+            "INSERT INTO items (id, repo_id, protocol, external_id, title, author_name, status, role, triage_state, latest_revision, created_at, updated_at) \
+             VALUES ('item-lock', 'repo-lock', 'github_pr', 'pr#1', 'Lock test', 'Alice', 'open', 'to_review', 'inbox', 'rev1', 100, 100)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("insert item");
+        sqlx::query(
+            "INSERT INTO verification_runs \
+             (id, item_id, repo_id, recipe_name, worktree_path, revision, git_head_sha, worktree_tree_digest, status, source, started_at) \
+             VALUES ('run-live', 'item-lock', 'repo-lock', 'check', '/tmp/wt', 'rev1', 'abc123', 'digest1', 'running', 'daemon_recipe_runner', 100)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("insert build run");
+        sqlx::query(
+            "INSERT INTO ensemble_runs (id, item_id, revision, status, providers_json, created_at) \
+             VALUES ('ens-live', 'item-lock', 'rev1', 'running', '[\"codex\"]', 100)",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("insert ensemble run");
+        tx.commit().await.expect("commit seed");
+
+        // Duplicate startup on the same occupied address fails at bind before touching DB.
+        let same_addr_err = start_server(DaemonConfig {
+            bind_addr: handle1.addr(),
+            db_path: Some(db_path.clone()),
+            ..DaemonConfig::default()
+        })
+        .await
+        .err()
+        .expect("same-address duplicate startup must fail");
+        assert!(matches!(same_addr_err, DaemonError::Bind { .. }));
+
+        // Duplicate startup on a different port targeting the same DB fails on exclusive lock.
+        let diff_addr_err = start_server(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_path: Some(db_path.clone()),
+            ..DaemonConfig::default()
+        })
+        .await
+        .err()
+        .expect("same-db duplicate startup must fail");
+        assert!(matches!(diff_addr_err, DaemonError::InvalidConfig(_)));
+
+        // Both active runs remain `running` untouched.
+        let build_status: String =
+            sqlx::query_scalar("SELECT status FROM verification_runs WHERE id = 'run-live'")
+                .fetch_one(handle1.db().pool())
+                .await
+                .expect("query build status");
+        let ens_status: String =
+            sqlx::query_scalar("SELECT status FROM ensemble_runs WHERE id = 'ens-live'")
+                .fetch_one(handle1.db().pool())
+                .await
+                .expect("query ensemble status");
+        assert_eq!(build_status, "running");
+        assert_eq!(ens_status, "running");
+
+        // After shutting down the primary daemon, a restarted daemon acquires ownership and reconciles both.
+        handle1.shutdown().await.expect("shutdown primary");
+        let handle2 = start_server(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_path: Some(db_path),
+            ..DaemonConfig::default()
+        })
+        .await
+        .expect("start restarted daemon");
+
+        let build_after: String =
+            sqlx::query_scalar("SELECT status FROM verification_runs WHERE id = 'run-live'")
+                .fetch_one(handle2.db().pool())
+                .await
+                .expect("query build after restart");
+        let ens_after: String =
+            sqlx::query_scalar("SELECT status FROM ensemble_runs WHERE id = 'ens-live'")
+                .fetch_one(handle2.db().pool())
+                .await
+                .expect("query ensemble after restart");
+        assert_eq!(build_after, "error");
+        assert_eq!(ens_after, "failed");
+
+        handle2.shutdown().await.expect("shutdown restarted");
     }
 }
