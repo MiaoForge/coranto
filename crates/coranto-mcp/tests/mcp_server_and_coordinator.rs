@@ -626,6 +626,7 @@ async fn translation_helper_wraps_72col_strips_wrapped_trailers_and_times_out_cl
     let fallback_res = translate_draft(
         None,
         "item-1",
+        wt_root.path(),
         None,
         &TranslateDraftRequest {
             target: TranslateTargetKind::MailingList72Col,

@@ -108,7 +108,7 @@ fn now_i64() -> i64 {
     i64::try_from(unix_secs_now()).unwrap_or(i64::MAX)
 }
 
-fn map_db_error(err: DbError) -> HttpError {
+pub(crate) fn map_db_error(err: DbError) -> HttpError {
     if err.is_unique_violation() {
         return HttpError::conflict("conflict", err.to_string());
     }
@@ -196,7 +196,7 @@ fn validate_display_name(raw: &str) -> Result<String, HttpError> {
 
 /// Validates `local_git_path` strictly as a local filesystem path, rejecting URL
 /// schemes (`://`), scp-style credential prefixes, and embedded NUL bytes.
-fn validate_local_git_path(raw: Option<String>) -> Result<Option<String>, HttpError> {
+pub(crate) fn validate_local_git_path(raw: Option<String>) -> Result<Option<String>, HttpError> {
     let Some(path) = raw else {
         return Ok(None);
     };
@@ -354,7 +354,7 @@ fn has_sensitive_url_query(raw: &str) -> bool {
 
 /// Defensively redacts credential userinfo and sensitive query parameter values
 /// inside URLs when exporting legacy DB rows.
-fn redact_sensitive_url_parts(raw: &str) -> String {
+pub(crate) fn redact_sensitive_url_parts(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(pos) = rest.find("://") {
