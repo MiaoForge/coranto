@@ -245,6 +245,14 @@ async fn worktree_routes_enforce_auth_csrf_origin_and_safe_lifecycle() {
             ci_summary: None,
             body_markdown: "pr body".to_owned(),
             updated_at: 100,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await
@@ -660,6 +668,14 @@ async fn worktree_api_rejects_depth1_and_mismatched_sibling_paths_and_handles_un
                 ci_summary: None,
                 body_markdown: "body".to_owned(),
                 updated_at: 100,
+                is_draft: false,
+                mergeable: None,
+                review_decision: None,
+                additions: 0,
+                deletions: 0,
+                labels_json: "[]".to_owned(),
+                approval_count: 0,
+                review_requested_for_me: false,
             },
         )
         .await

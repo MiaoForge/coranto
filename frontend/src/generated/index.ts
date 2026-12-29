@@ -123,6 +123,7 @@ export type { PreSendCheckResponse } from "./PreSendCheckResponse";
 export type { PreSendIssueDto } from "./PreSendIssueDto";
 export type { PreSendIssueSeverity } from "./PreSendIssueSeverity";
 export type { PreSendValidationOptionsDto } from "./PreSendValidationOptionsDto";
+export type { PrChecksState } from "./PrChecksState";
 export type { PrepareWorktreeRequest } from "./PrepareWorktreeRequest";
 export type { ProtocolKind } from "./ProtocolKind";
 export type { ProviderAuthState } from "./ProviderAuthState";

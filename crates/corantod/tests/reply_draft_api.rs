@@ -268,6 +268,14 @@ async fn seed_fixtures(daemon: &DaemonHandle) {
             ci_summary: Some("SUCCESS".to_owned()),
             body_markdown: "Initial PR body".to_owned(),
             updated_at: 200,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await

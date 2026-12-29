@@ -88,6 +88,14 @@ async fn setup_db(dir: &Path) -> Database {
             ci_summary: Some("passed (3/3)".to_owned()),
             body_markdown: "PR body".to_owned(),
             updated_at: 100,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await
@@ -447,6 +455,14 @@ exit 99
             ci_summary: None,
             body_markdown: "updated".to_owned(),
             updated_at: 1002,
+            is_draft: false,
+            mergeable: None,
+            review_decision: None,
+            additions: 0,
+            deletions: 0,
+            labels_json: "[]".to_owned(),
+            approval_count: 0,
+            review_requested_for_me: false,
         },
     )
     .await

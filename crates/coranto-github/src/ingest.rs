@@ -1,6 +1,6 @@
 use coranto_core::{ItemRole, ProtocolKind, TriageState};
 use coranto_db::store::{
-    get_repository_tx, mark_subscription_synced_tx, prune_stale_pr_checks_tx,
+    get_pr_record_tx, get_repository_tx, mark_subscription_synced_tx, prune_stale_pr_checks_tx,
     prune_stale_pr_comments_tx, replace_pr_commits_tx, upsert_pr_diff_tx, upsert_pr_record_tx,
     upsert_synced_item_tx, upsert_synced_pr_check_tx, upsert_synced_pr_comment_tx,
 };
@@ -56,6 +56,19 @@ impl GithubIngestor {
         req: &GithubIngestRequest,
         pr: &FetchedPullRequest,
         initial_role: ItemRole,
+    ) -> Result<GithubIngestSummary, GithubError> {
+        Self::ingest_pull_request_with_options(db, req, pr, initial_role, None).await
+    }
+
+    /// Atomically persists a fully fetched PR with explicit optional override
+    /// for `review_requested_for_me`. When `review_requested_for_me` is `None`,
+    /// an existing stored flag on `pr_records` is preserved.
+    pub async fn ingest_pull_request_with_options(
+        db: &Database,
+        req: &GithubIngestRequest,
+        pr: &FetchedPullRequest,
+        initial_role: ItemRole,
+        review_requested_for_me: Option<bool>,
     ) -> Result<GithubIngestSummary, GithubError> {
         let external_id = format!("pr:{}", pr.number);
         let new_item_id = format!(
@@ -118,6 +131,15 @@ impl GithubIngestor {
         )
         .await?;
 
+        let existing_review_requested = if review_requested_for_me.is_none() {
+            get_pr_record_tx(&mut tx, &item_id)
+                .await?
+                .is_some_and(|rec| rec.review_requested_for_me)
+        } else {
+            false
+        };
+        let labels_json = serde_json::to_string(&pr.labels)?;
+
         upsert_pr_record_tx(
             &mut tx,
             &PrRecord {
@@ -132,6 +154,15 @@ impl GithubIngestor {
                 ci_summary: Some(pr.ci_summary.clone()),
                 body_markdown: pr.body.clone(),
                 updated_at: pr.updated_at,
+                is_draft: pr.is_draft,
+                mergeable: pr.mergeable.clone(),
+                review_decision: pr.review_decision.clone(),
+                additions: i64::try_from(pr.additions).unwrap_or(i64::MAX),
+                deletions: i64::try_from(pr.deletions).unwrap_or(i64::MAX),
+                labels_json,
+                approval_count: i64::try_from(pr.approval_count).unwrap_or(i64::MAX),
+                review_requested_for_me: review_requested_for_me
+                    .unwrap_or(existing_review_requested),
             },
         )
         .await?;

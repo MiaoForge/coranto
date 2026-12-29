@@ -5,6 +5,13 @@ import type {
   InboxView,
   ProtocolKind,
 } from "../generated";
+import {
+  DEFAULT_QUEUE_FILTERS,
+  type QueueFilterState,
+  type QueueSortField,
+  type SavedInboxView,
+  buildQueueSections,
+} from "../utils/inboxFilter";
 
 export type WorkspaceTab = "thread" | "diff" | "reply" | "build";
 export type QueueTriageFilter = "active" | "snoozed" | "muted" | "archived";
@@ -148,12 +155,108 @@ export function orderQueueItems(
   items: ReadonlyArray<InboxItemSummaryDto>,
   triageFilter: QueueTriageFilter,
 ): InboxItemSummaryDto[] {
-  if (triageFilter !== "active") {
-    return [...items];
+  return buildQueueSections(items, triageFilter).flatMap((section) => section.items);
+}
+
+const SAVED_VIEWS_STORAGE_KEY = "coranto.savedInboxViews.v1";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function loadCustomSavedViews(): SavedInboxView[] {
+  try {
+    if (typeof window === "undefined") {
+      return [];
+    }
+    const raw = window.localStorage.getItem(SAVED_VIEWS_STORAGE_KEY);
+    if (!raw) {
+      return [];
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return [];
+    }
+    const valid: SavedInboxView[] = [];
+    for (const entry of parsed) {
+      if (!isRecord(entry)) {
+        continue;
+      }
+      if (
+        typeof entry.id !== "string" ||
+        typeof entry.name !== "string" ||
+        typeof entry.searchQuery !== "string"
+      ) {
+        continue;
+      }
+      const sortField: QueueSortField =
+        entry.sortField === "created" ||
+        entry.sortField === "diff_size" ||
+        entry.sortField === "title"
+          ? entry.sortField
+          : "updated";
+      const view: InboxView =
+        entry.view === "to_review" || entry.view === "authored" ? entry.view : "all";
+      const triage: QueueTriageFilter =
+        entry.triage === "snoozed" ||
+        entry.triage === "muted" ||
+        entry.triage === "archived"
+          ? entry.triage
+          : "active";
+      const rawFilters = isRecord(entry.filters) ? entry.filters : {};
+      const filters: QueueFilterState = {
+        draft:
+          rawFilters.draft === "draft" || rawFilters.draft === "ready"
+            ? rawFilters.draft
+            : "any",
+        conflict:
+          rawFilters.conflict === "conflict" || rawFilters.conflict === "clean"
+            ? rawFilters.conflict
+            : "any",
+        checks:
+          rawFilters.checks === "passing" ||
+          rawFilters.checks === "failing" ||
+          rawFilters.checks === "running"
+            ? rawFilters.checks
+            : "any",
+        review:
+          rawFilters.review === "review_required" ||
+          rawFilters.review === "changes_requested" ||
+          rawFilters.review === "approved"
+            ? rawFilters.review
+            : "any",
+        label: typeof rawFilters.label === "string" ? rawFilters.label : "",
+      };
+      valid.push({
+        id: entry.id,
+        name: entry.name,
+        builtIn: false,
+        searchQuery: entry.searchQuery,
+        sortField,
+        filters,
+        view,
+        triage,
+        repoId: typeof entry.repoId === "string" ? entry.repoId : null,
+      });
+    }
+    return valid;
+  } catch {
+    return [];
   }
-  const actionItems = items.filter((item) => item.role !== "watching");
-  const watchingItems = items.filter((item) => item.role === "watching");
-  return [...actionItems, ...watchingItems];
+}
+
+function persistCustomSavedViews(views: ReadonlyArray<SavedInboxView>): void {
+  try {
+    if (typeof window === "undefined") {
+      return;
+    }
+    window.localStorage.setItem(
+      SAVED_VIEWS_STORAGE_KEY,
+      JSON.stringify(views.filter((v) => !v.builtIn)),
+    );
+  } catch {
+    // Ignore storage quota or private-mode errors cleanly.
+  }
 }
 
 export const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; keyHint: string }> = [
@@ -205,6 +308,10 @@ export interface UiState {
   settingsSection: SettingsSection;
   publishPlaceholderOpen: boolean;
   searchQuery: string;
+  queueSort: QueueSortField;
+  queueFilters: QueueFilterState;
+  savedViews: SavedInboxView[];
+  activeSavedViewId: string | null;
   toasts: ToastItem[];
   wsConnected: boolean;
   authenticated: boolean;
@@ -219,6 +326,7 @@ export interface UiState {
   setShowArchived: (show: boolean) => void;
   toggleShowArchived: () => void;
   toggleRepoFilter: (repoId: string) => void;
+  setSelectedRepoId: (repoId: string | null) => void;
   clearRepoFilter: () => void;
   setSelectedItemId: (itemId: string | null) => void;
   setActivePatchIndex: (index: number) => void;
@@ -251,6 +359,12 @@ export interface UiState {
   openSettings: (section?: SettingsSection) => void;
   setPublishPlaceholderOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
+  setQueueSort: (sort: QueueSortField) => void;
+  setQueueFilters: (patch: Partial<QueueFilterState>) => void;
+  clearQueueFilters: () => void;
+  saveCustomView: (name: string) => SavedInboxView | null;
+  deleteCustomView: (viewId: string) => void;
+  applySavedView: (view: SavedInboxView) => void;
   pushToast: (input: PushToastInput) => string;
   notifyInfo: (message: string, title?: string) => string;
   notifySuccess: (message: string, title?: string) => string;
@@ -300,6 +414,10 @@ export const useUiStore = create<UiState>((set) => ({
   settingsSection: "repositories",
   publishPlaceholderOpen: false,
   searchQuery: "",
+  queueSort: "updated",
+  queueFilters: { ...DEFAULT_QUEUE_FILTERS },
+  savedViews: loadCustomSavedViews(),
+  activeSavedViewId: "builtin-all-active",
   toasts: [],
   wsConnected: false,
   authenticated: false,
@@ -337,8 +455,12 @@ export const useUiStore = create<UiState>((set) => ({
   toggleRepoFilter: (repoId) =>
     set((state) => ({
       selectedRepoId: state.selectedRepoId === repoId ? null : repoId,
+      activeSavedViewId: null,
     })),
-  clearRepoFilter: () => set({ selectedRepoId: null }),
+  setSelectedRepoId: (repoId) =>
+    set({ selectedRepoId: repoId, activeSavedViewId: null }),
+  clearRepoFilter: () =>
+    set({ selectedRepoId: null, activeSavedViewId: null }),
   setSelectedItemId: (itemId) =>
     set((state) =>
       state.selectedItemId === itemId
@@ -481,7 +603,67 @@ export const useUiStore = create<UiState>((set) => ({
       settingsSection: section ?? state.settingsSection,
     })),
   setPublishPlaceholderOpen: (open) => set({ publishPlaceholderOpen: open }),
-  setSearchQuery: (query) => set({ searchQuery: query }),
+  setSearchQuery: (query) =>
+    set({ searchQuery: query, activeSavedViewId: null }),
+  setQueueSort: (queueSort) =>
+    set({ queueSort, activeSavedViewId: null }),
+  setQueueFilters: (patch) =>
+    set((state) => ({
+      queueFilters: { ...state.queueFilters, ...patch },
+      activeSavedViewId: null,
+    })),
+  clearQueueFilters: () =>
+    set({
+      queueFilters: { ...DEFAULT_QUEUE_FILTERS },
+      activeSavedViewId: null,
+    }),
+  saveCustomView: (rawName) => {
+    const name = rawName.trim();
+    if (!name) {
+      return null;
+    }
+    let created: SavedInboxView | null = null;
+    set((state) => {
+      const nextView: SavedInboxView = {
+        id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        name,
+        builtIn: false,
+        searchQuery: state.searchQuery,
+        sortField: state.queueSort,
+        filters: { ...state.queueFilters },
+        view: state.selectedView,
+        triage: state.triageFilter,
+        repoId: state.selectedRepoId,
+      };
+      created = nextView;
+      const savedViews = [...state.savedViews, nextView];
+      persistCustomSavedViews(savedViews);
+      return { savedViews, activeSavedViewId: nextView.id };
+    });
+    return created;
+  },
+  deleteCustomView: (viewId) =>
+    set((state) => {
+      const savedViews = state.savedViews.filter((v) => v.id !== viewId);
+      persistCustomSavedViews(savedViews);
+      return {
+        savedViews,
+        activeSavedViewId:
+          state.activeSavedViewId === viewId ? null : state.activeSavedViewId,
+      };
+    }),
+  applySavedView: (view) =>
+    set({
+      selectedView: view.view,
+      triageFilter: view.triage,
+      showArchived: view.triage === "archived",
+      selectedRepoId: view.repoId,
+      searchQuery: view.searchQuery,
+      queueSort: view.sortField,
+      queueFilters: { ...view.filters },
+      activeSavedViewId: view.id,
+      settingsOpen: false,
+    }),
   pushToast: (input) => {
     const item = createToastItem(input);
     set((state) => ({ toasts: enqueueToast(state.toasts, item) }));

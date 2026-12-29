@@ -42,6 +42,12 @@ import {
   composeMailingListBody,
   splitPersistedMlSections,
 } from "./utils/replyComposer";
+import {
+  countActiveFilters,
+  filterAndSortInboxItems,
+  hasActiveQualifiers,
+  parseSearchQualifiers,
+} from "./utils/inboxFilter";
 
 function appendDraftNote(existing: string, note: string): string {
   const trimmedNote = note.trim();
@@ -64,6 +70,8 @@ export function App() {
   const selectedRepoId = useUiStore((s) => s.selectedRepoId);
   const selectedItemId = useUiStore((s) => s.selectedItemId);
   const searchQuery = useUiStore((s) => s.searchQuery);
+  const queueSort = useUiStore((s) => s.queueSort);
+  const queueFilters = useUiStore((s) => s.queueFilters);
   const authenticated = useUiStore((s) => s.authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
@@ -305,6 +313,12 @@ export function App() {
     enabled: authenticated,
   });
 
+  const parsedSearch = useMemo(
+    () => parseSearchQualifiers(searchQuery),
+    [searchQuery],
+  );
+  const serverSearchText = parsedSearch.textQuery;
+
   const inboxQuery = useInfiniteQuery({
     queryKey: [
       ...queryKeys.inbox,
@@ -312,7 +326,7 @@ export function App() {
         view: selectedView,
         repoId: selectedRepoId,
         triage: triageFilter,
-        q: searchQuery.trim(),
+        q: serverSearchText,
       },
     ],
     initialPageParam: 0,
@@ -321,7 +335,7 @@ export function App() {
         view: selectedView,
         repoId: selectedRepoId,
         triage: triageFilter,
-        q: searchQuery,
+        q: serverSearchText,
         limit: INBOX_PAGE_SIZE,
         offset: pageParam,
       }),
@@ -345,12 +359,21 @@ export function App() {
     return combined;
   }, [inboxQuery.data?.pages]);
 
+  const filteredItems = useMemo(
+    () =>
+      filterAndSortInboxItems(rawItems, searchQuery, queueFilters, queueSort),
+    [rawItems, searchQuery, queueFilters, queueSort],
+  );
   const orderedItems = useMemo(
-    () => orderQueueItems(rawItems, triageFilter),
-    [rawItems, triageFilter],
+    () => orderQueueItems(filteredItems, triageFilter),
+    [filteredItems, triageFilter],
   );
   const itemIds = useMemo(() => orderedItems.map((i) => i.id), [orderedItems]);
-  const totalCount = inboxQuery.data?.pages[0]?.total ?? 0;
+  const hasClientFilter =
+    hasActiveQualifiers(parsedSearch) || countActiveFilters(queueFilters) > 0;
+  const totalCount = hasClientFilter
+    ? orderedItems.length
+    : (inboxQuery.data?.pages[0]?.total ?? 0);
 
   const tiles = useMemo(
     () => pinnedQuery.data?.tiles ?? [],
@@ -1148,11 +1171,13 @@ export function App() {
         <>
           <QueueDrawer
             tiles={tiles}
+            repos={repos}
             items={orderedItems}
             total={totalCount}
             hasMore={Boolean(inboxQuery.hasNextPage)}
             isLoading={authenticated && inboxQuery.isLoading}
             isLoadingMore={inboxQuery.isFetchingNextPage}
+            isSyncing={isSyncing}
             errorMessage={
               inboxQuery.error instanceof Error ? inboxQuery.error.message : null
             }
@@ -1160,6 +1185,7 @@ export function App() {
               void inboxQuery.fetchNextPage();
             }}
             onTriage={handleTriage}
+            onRefresh={handleRefresh}
           />
 
           <MainCanvas

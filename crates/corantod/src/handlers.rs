@@ -119,6 +119,9 @@ pub(crate) fn map_db_error(err: DbError) -> HttpError {
 }
 
 fn row_to_inbox_dto(row: InboxItemRow) -> InboxItemSummaryDto {
+    let labels = row
+        .labels_json
+        .map(|raw| serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default());
     InboxItemSummaryDto {
         id: row.id,
         repo_id: row.repo_id,
@@ -138,6 +141,18 @@ fn row_to_inbox_dto(row: InboxItemRow) -> InboxItemSummaryDto {
         message_or_comment_count: row.message_or_comment_count,
         search_snippet: row.search_snippet,
         search_score: row.search_score,
+        pr_number: row.pr_number,
+        is_draft: row.is_draft,
+        has_conflicts: row.has_conflicts,
+        review_decision: row.review_decision,
+        labels,
+        additions: row.additions,
+        deletions: row.deletions,
+        checks_state: row.checks_state,
+        checks_passed: row.checks_passed,
+        checks_total: row.checks_total,
+        approval_count: row.approval_count,
+        review_requested_for_me: row.review_requested_for_me,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }

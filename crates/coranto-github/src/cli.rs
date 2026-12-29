@@ -8,9 +8,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{classify_graphql_error, GithubError, SnapshotMismatchDetails};
 use crate::models::{
-    parse_rfc3339_unix_secs, summarize_checks, FetchedCheck, FetchedIssueComment, FetchedPrCommit,
-    FetchedPullRequest, FetchedReview, FetchedReviewComment, FetchedReviewThread, GithubRepoSlug,
-    PullRequestSummary,
+    compute_approval_count, parse_rfc3339_unix_secs, summarize_checks, FetchedCheck,
+    FetchedIssueComment, FetchedPrCommit, FetchedPullRequest, FetchedReview, FetchedReviewComment,
+    FetchedReviewThread, GithubRepoSlug, PullRequestSummary,
 };
 
 const DEFAULT_CLI_TIMEOUT: Duration = Duration::from_secs(60);
@@ -31,6 +31,24 @@ const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: Strin
       headRefName
       headRefOid
       mergeable
+      reviewDecision
+      additions
+      deletions
+      labels(first: 100) {
+        nodes {
+          name
+        }
+      }
+      reviewRequests(first: 100) {
+        nodes {
+          requestedReviewer {
+            __typename
+            ... on User { login }
+            ... on Bot { login }
+            ... on Team { name slug }
+          }
+        }
+      }
       createdAt
       updatedAt
       author { login ... on User { name } }
@@ -361,22 +379,48 @@ impl GhClient {
         }
 
         let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
-        let raw_items: Vec<RawPrListItem> = serde_json::from_slice(&output.stdout)?;
-        let mut out = Vec::with_capacity(raw_items.len());
-        for item in raw_items {
-            out.push(PullRequestSummary {
-                number: item.number,
-                title: item.title,
-                state: item.state,
-                is_draft: item.is_draft,
-                author_login: item
-                    .author
-                    .and_then(|a| a.login)
-                    .unwrap_or_else(|| "ghost".to_owned()),
-                updated_at: parse_rfc3339_unix_secs(&item.updated_at)?,
-            });
-        }
-        Ok(out)
+        parse_pr_list_output(&output.stdout)
+    }
+
+    /// Lists open pull requests authored by `@me` using read-only `gh pr list --author @me`.
+    pub async fn list_authored_open_pull_requests(
+        &self,
+        repo: &GithubRepoSlug,
+        limit: u32,
+        cancel: CancellationToken,
+    ) -> Result<Vec<PullRequestSummary>, GithubError> {
+        let clamped = limit.clamp(1, 1000);
+        let spec = CliSpec::new(&self.config.bin)
+            .args([
+                "pr",
+                "list",
+                "-R",
+                &repo.full_name(),
+                "--state",
+                "open",
+                "--author",
+                "@me",
+                "--limit",
+                &clamped.to_string(),
+                "--json",
+                "number,title,state,isDraft,author,updatedAt",
+            ])
+            .timeout(self.config.timeout)
+            .kill_grace(self.config.kill_grace);
+        let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
+        parse_pr_list_output(&output.stdout)
+    }
+
+    /// Lists open pull requests where review is requested from `@me` using
+    /// read-only `gh pr list --search=review-requested:@me`.
+    pub async fn list_review_requested_open_pull_requests(
+        &self,
+        repo: &GithubRepoSlug,
+        limit: u32,
+        cancel: CancellationToken,
+    ) -> Result<Vec<PullRequestSummary>, GithubError> {
+        self.list_pull_requests_with_search(repo, Some("review-requested:@me"), limit, cancel)
+            .await
     }
 
     /// Fetches a complete pull request snapshot (metadata, commits, review threads,
@@ -634,6 +678,13 @@ impl GhClient {
         }
 
         let ci_summary = summarize_checks(&checks);
+        let approval_count = compute_approval_count(&reviews);
+        let labels = parse_labels(pr.labels);
+        let review_requests = parse_review_requests(pr.review_requests);
+        let review_decision = pr
+            .review_decision
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
         let (author_login, author_name) = match pr.author {
             Some(a) => (a.login.unwrap_or_else(|| "ghost".to_owned()), a.name),
             None => ("ghost".to_owned(), None),
@@ -653,6 +704,12 @@ impl GhClient {
             head_ref: pr.head_ref_name,
             head_sha: pr.head_ref_oid,
             mergeable: pr.mergeable,
+            review_decision,
+            additions: pr.additions,
+            deletions: pr.deletions,
+            labels,
+            review_requests,
+            approval_count,
             created_at: parse_rfc3339_unix_secs(&pr.created_at)?,
             updated_at: parse_rfc3339_unix_secs(&pr.updated_at)?,
             commits,
@@ -781,6 +838,59 @@ impl GhClient {
         }
         Ok(())
     }
+}
+
+fn parse_pr_list_output(bytes: &[u8]) -> Result<Vec<PullRequestSummary>, GithubError> {
+    let raw_items: Vec<RawPrListItem> = serde_json::from_slice(bytes)?;
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        out.push(PullRequestSummary {
+            number: item.number,
+            title: item.title,
+            state: item.state,
+            is_draft: item.is_draft,
+            author_login: item
+                .author
+                .and_then(|a| a.login)
+                .unwrap_or_else(|| "ghost".to_owned()),
+            updated_at: parse_rfc3339_unix_secs(&item.updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_labels(conn: RawOptionalNodes<RawLabel>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for node in conn.nodes.into_iter().flatten() {
+        let name = node.name.trim();
+        if !name.is_empty() && seen.insert(name.to_owned()) {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
+fn parse_review_requests(conn: RawOptionalNodes<RawReviewRequest>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for node in conn.nodes.into_iter().flatten() {
+        let Some(reviewer) = node.requested_reviewer else {
+            continue;
+        };
+        let ident = reviewer
+            .login
+            .or(reviewer.slug)
+            .or(reviewer.name)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(id) = ident {
+            if seen.insert(id.to_ascii_lowercase()) {
+                out.push(id);
+            }
+        }
+    }
+    out
 }
 
 fn query_specifies_state(query: &str) -> bool {
@@ -1047,6 +1157,36 @@ struct RawPrListItem {
 }
 
 #[derive(Debug, Deserialize)]
+struct RawOptionalNodes<T> {
+    #[serde(default)]
+    nodes: Vec<Option<T>>,
+}
+
+impl<T> Default for RawOptionalNodes<T> {
+    fn default() -> Self {
+        Self { nodes: Vec::new() }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawLabel {
+    name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReviewRequest {
+    requested_reviewer: Option<RawRequestedReviewer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRequestedReviewer {
+    login: Option<String>,
+    slug: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawPullRequest {
     number: u64,
@@ -1061,6 +1201,16 @@ struct RawPullRequest {
     head_ref_name: String,
     head_ref_oid: String,
     mergeable: Option<String>,
+    #[serde(default)]
+    review_decision: Option<String>,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(default)]
+    labels: RawOptionalNodes<RawLabel>,
+    #[serde(default)]
+    review_requests: RawOptionalNodes<RawReviewRequest>,
     created_at: String,
     updated_at: String,
     author: Option<RawAuthor>,

@@ -80,6 +80,14 @@ pub struct PrRecord {
     pub ci_summary: Option<String>,
     pub body_markdown: String,
     pub updated_at: i64,
+    pub is_draft: bool,
+    pub mergeable: Option<String>,
+    pub review_decision: Option<String>,
+    pub additions: i64,
+    pub deletions: i64,
+    pub labels_json: String,
+    pub approval_count: i64,
+    pub review_requested_for_me: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
