@@ -11,7 +11,7 @@ import type {
 } from "../generated";
 import { useMarginStore } from "../store/marginStore";
 import { useUiStore } from "../store/uiStore";
-import { marginScopeKey } from "../utils/marginLayout";
+import { agentCommentToMarginSuggestion, marginScopeKey } from "../utils/marginLayout";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -71,10 +71,12 @@ function renderAgentBar() {
 
 describe("AgentBar", () => {
   beforeEach(() => {
+    sessionStorage.clear();
     apiClient.setCsrfToken("csrf-test");
     useMarginStore.getState().resetAll();
     useUiStore.setState({
       authenticated: true,
+      agentSelections: {},
       agentLiveProgress: {},
       toasts: [],
     });
@@ -82,6 +84,159 @@ describe("AgentBar", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("links submitted findings to the original GitHub comment without offering restore", async () => {
+    const url = "https://github.com/org/repo/pull/7#discussion_r5088858412";
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[{...SAMPLE_COMMENT,
+        status:"submitted", submitted_url:url, submitted_body:"**Final version**\n\n```sh\nrun-test\n```"}], build_notes:[], active_runs:[]})
+      : jsonResponse({providers:[]}));
+    renderAgentBar();
+    await userEvent.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
+    expect(await screen.findByRole("link", {name:"在 GitHub 查看原评论"})).toHaveAttribute("href", url);
+    expect(screen.getByText(/codex · 已发布/)).toBeVisible();
+    expect(screen.getByLabelText("AI 原始建议")).toHaveTextContent(SAMPLE_COMMENT.suggested_comment);
+    const published = screen.getByLabelText("最终发布的评论");
+    expect(published.querySelector("strong")).toHaveTextContent("Final version");
+    expect(published.querySelector("pre code")).toHaveTextContent("run-test");
+    expect(published).not.toHaveTextContent(SAMPLE_COMMENT.suggested_comment);
+    await userEvent.click(screen.getByText("查看 AI 分析依据"));
+    expect(screen.getByText(SAMPLE_COMMENT.body)).toBeVisible();
+    expect(screen.queryByRole("button", {name:"退回"})).toBeNull();
+    expect(screen.queryByRole("button", {name:"采纳到草稿"})).toBeNull();
+  });
+
+  it.each([SAMPLE_COMMENT.suggested_comment, `${SAMPLE_COMMENT.title}\n${SAMPLE_COMMENT.suggested_comment}`])(
+    "shows unchanged comments once for current and legacy drafts (%s)", async (submitted_body) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[{...SAMPLE_COMMENT,
+        status:"submitted", submitted_body}], build_notes:[], active_runs:[]})
+      : jsonResponse({providers:[]}));
+    renderAgentBar();
+    await userEvent.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
+    expect(await screen.findByText("与 AI 原稿一致")).toBeVisible();
+    expect(screen.queryByLabelText("AI 原始建议")).toBeNull();
+    expect(screen.getByLabelText("最终发布的评论")).toHaveTextContent(SAMPLE_COMMENT.suggested_comment);
+  });
+
+  it("compares same-line drafts across sessions before sending another decision", async () => {
+    const user = userEvent.setup();
+    const old = agentCommentToMarginSuggestion({ ...SAMPLE_COMMENT, suggestion_id: "old", suggested_comment: "Earlier finding" });
+    const draft = useMarginStore.getState().adoptSuggestion(old);
+    const decide = vi.spyOn(apiClient, "updateAgentSuggestionDecision");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[SAMPLE_COMMENT], build_notes:[], active_runs:[]})
+      : jsonResponse({providers:[]}));
+    renderAgentBar();
+    await user.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
+    await user.click(await screen.findByRole("button", {name: "对比已有草稿"}));
+    expect(screen.getByText(/Earlier finding/)).toBeVisible();
+    expect(screen.getByText("作为不同问题另存")).toBeVisible();
+    await user.click(screen.getByRole("button", {name:"保留原稿"}));
+    expect(decide).not.toHaveBeenCalled();
+    expect(useMarginStore.getState().draftsByScope[marginScopeKey("item-1", "v3")]).toEqual([draft]);
+  });
+
+  it("does not show startup after a native session resumes", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({ item_id: "item-1", revision: "v3", comments: [], build_notes: [],
+        active_runs: [{run_id: "r", session_id: "s", item_id: "item-1", revision: "v3",
+          provider: "codex", contexts: [], prompt: "follow up", session_mode: "session/resume",
+          status: "running", stage: "initializing", progress_message: "Starting", started_at: 100}] })
+      : jsonResponse({providers:[]}));
+    renderAgentBar();
+    expect(await screen.findByText("正在分析…")).toBeVisible();
+    expect(screen.queryByText("正在启动隔离会话…")).toBeNull();
+  });
+
+  it.each(["failed", "completed"] as const)("shows the %s run even without structured suggestions", async (status) => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (input.toString().includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "item-1", revision: "v3", comments: [], build_notes: [],
+          active_runs: [{
+            run_id: "run-1", session_id: "s1", item_id: "item-1", revision: "v3",
+            provider: "codex", contexts: ["worktree_logs"], prompt: "Check edge cases",
+            review_steps: ["工作树已就绪", "验证失败 · 0/1"], session_mode: "session/resume", activity: ["git · completed"], status, stage: status, progress_message: "Done", started_at: 100, completed_at: 110,
+            ...(status === "failed" ? { error: "Adapter disconnected" } : { response: "## Review\nNo findings" }),
+          }],
+        });
+      }
+      return jsonResponse({providers: []});
+    });
+    renderAgentBar();
+    await user.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
+    expect(screen.queryByText(/暂无 AI 评审建议/)).toBeNull();
+    expect(screen.queryByRole("button", {name:"停止"})).toBeNull();
+    if (status === "failed") {
+      expect(screen.getByRole("alert")).toHaveTextContent("Adapter disconnected");
+      await user.click(screen.getByRole("button", {name: "恢复指令以重试"}));
+      expect(screen.getByRole("textbox")).toHaveValue("Check edge cases");
+      await user.click(screen.getByRole("button", {name: "附加上下文"}));
+      expect(screen.getByRole("button", {name: /✓ Worktree logs/})).toBeVisible();
+    } else {
+      expect(screen.getByRole("heading", {name:"Review"})).toBeVisible();
+      expect(screen.getByText("No findings")).toBeVisible();
+      expect(screen.getByText(/发布状态以建议卡片为准/)).toBeVisible();
+      expect(screen.getByLabelText("独立评审进度")).toHaveTextContent("验证失败 · 0/1");
+      expect(screen.getByText("原生会话已恢复")).toHaveAttribute("title", "session/resume");
+      await user.click(screen.getByText(/运行过程/));
+      expect(screen.getByText("git · 完成")).toBeVisible();
+      await user.click(screen.getByRole("button", {name:"追问"}));
+      await user.type(screen.getByRole("textbox"), "/new{Enter}");
+      expect(screen.queryByText("No findings")).toBeNull();
+      await user.type(screen.getByRole("textbox"), "/resume{Enter}");
+      await user.click(screen.getByText("Check edge cases"));
+      expect(screen.getByText("No findings")).toBeVisible();
+    }
+  });
+
+  it("remembers the chosen conversation and attachments across a remount", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input =>
+      input.toString().includes("/agent/suggestions") ? jsonResponse({
+        item_id: "item-1", revision: "v3", comments: [], build_notes: [],
+        active_runs: ["one", "two"].map((id, index) => ({
+          run_id: id, session_id: id, item_id: "item-1", revision: "v3",
+          provider: "codex", contexts: index ? ["current_diff"] : ["worktree_logs"],
+          prompt: id, response: "answer " + id, status: "completed",
+          stage: "completed", progress_message: "done", started_at: index,
+        })),
+      }) : jsonResponse({providers: []}));
+    const view = renderAgentBar();
+    await user.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
+    await user.click(screen.getByRole("button", {name:"历史会话"}));
+    await user.click(screen.getByText("one"));
+    view.unmount();
+    renderAgentBar();
+    await user.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
+    expect(screen.getByText("answer one")).toBeVisible();
+    expect(screen.queryByText("answer two")).toBeNull();
+    await user.click(screen.getByRole("button", {name:"附加上下文"}));
+    expect(screen.getByRole("button", {name:/✓ Worktree logs/})).toBeVisible();
+  });
+
+  it("distinguishes equal-length branches by their latest question", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input =>
+      input.toString().includes("/agent/suggestions") ? jsonResponse({
+        item_id: "item-1", revision: "v3", comments: [], build_notes: [],
+        active_runs: ["root", "first branch", "second branch"].map((prompt, index) => ({
+          run_id: prompt, session_id: prompt, item_id: "item-1", revision: "v3",
+          parent_run_id: index ? "root" : undefined, provider: "codex", contexts: [],
+          prompt, response: "reply " + index, status: "completed", stage: "completed",
+          progress_message: "done", started_at: index,
+        })),
+      }) : jsonResponse({providers: []}));
+    renderAgentBar();
+    await user.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
+    await user.click(screen.getByRole("button", {name:"历史会话"}));
+    expect(screen.getByRole("button", {name:/second branch/})).toHaveAttribute("aria-current","true");
+    await user.click(screen.getByRole("button", {name:/first branch/}));
+    expect(screen.getByText("reply 1")).toBeVisible();
+    expect(screen.queryByText("reply 2")).toBeNull();
   });
 
   it("mounts context chips, switches provider, starts run, and stops cleanly", async () => {
@@ -230,8 +385,17 @@ describe("AgentBar", () => {
     await user.click(await screen.findByRole("button", { name: "展开 Agent 建议" }));
     expect(await screen.findByText("Switch to irqsave lock")).toBeInTheDocument();
     expect(
-      screen.getByText(/agent_mcp_note · 未获 Tested-by 资格/),
+      screen.getByText(/Agent 观察 · 未获 Tested-by 资格/),
     ).toBeInTheDocument();
+
+    expect(screen.getByText("make ARCH=riscv")).not.toBeVisible();
+    await user.click(screen.getByText(/查看命令 · codex/));
+    expect(screen.getByText("make ARCH=riscv")).toBeVisible();
+    await user.click(screen.getByRole("button", {name: "定位到 arch/riscv/mm/tlbflush.c:42"}));
+    expect(useUiStore.getState().pendingCodeJump?.anchor).toMatchObject({
+      suggestionId: SAMPLE_COMMENT.suggestion_id, startLine: 42, endLine: 44, side: "new",
+    });
+    await user.click(screen.getByRole("button", {name: "展开 Agent 建议"}));
 
     await user.click(screen.getByRole("button", { name: "采纳到草稿" }));
     await waitFor(() => {
@@ -250,6 +414,8 @@ describe("AgentBar", () => {
       endLine: 44,
       origin: "ai",
       sourceSuggestionId: SAMPLE_COMMENT.suggestion_id,
+      body: SAMPLE_COMMENT.suggested_comment,
+      sourceTitle: SAMPLE_COMMENT.title,
     });
 
     expect(await screen.findByRole("button", { name: "退回" })).toBeInTheDocument();

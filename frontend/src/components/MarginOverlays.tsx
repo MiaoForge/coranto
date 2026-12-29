@@ -1,3 +1,7 @@
+import { AdoptSuggestionButton } from "./AdoptSuggestionButton";
+import { ReviewEditor } from "./ReviewEditor";
+import { SuggestionText } from "./SuggestionText";
+import { ReviewText } from "./ReviewText";
 import { useState } from "react";
 import { Edit3, Plus, Reply, RotateCcw, Sparkles, Trash2 } from "lucide-react";
 import type { ProtocolKind } from "../generated";
@@ -23,6 +27,7 @@ function formatShortTime(unixSecs: number): string {
 }
 
 export interface InlineCommentComposerProps {
+  protocol: ProtocolKind;
   filePath: string;
   side: "old" | "new";
   startLine: number;
@@ -36,6 +41,7 @@ export interface InlineCommentComposerProps {
 }
 
 export function InlineCommentComposer({
+  protocol,
   filePath,
   side,
   startLine,
@@ -85,14 +91,20 @@ export function InlineCommentComposer({
         </div>
       </div>
 
-      <textarea
-        aria-label="人工行间评论输入"
-        value={initialBody}
-        onChange={(e) => onBodyChange(e.target.value)}
-        placeholder="输入针对该代码行的评论草稿（将持久化保存在本地）…"
-        rows={3}
-        className="w-full rounded-[7px] bg-white border border-black/[0.12] focus:border-[#0071E3] px-2.5 py-1.5 text-[12px] text-[#1D1D1F] leading-[1.5] outline-none resize-y"
-      />
+      {protocol === "github_pr" ? (
+        <ReviewEditor autoFocus label="人工行间评论输入" value={initialBody}
+          onChange={onBodyChange} placeholder="针对这段代码发表评论，支持 Markdown…" />
+      ) : (
+        <textarea
+          autoFocus
+          aria-label="人工行间评论输入"
+          value={initialBody}
+          onChange={(e) => onBodyChange(e.target.value)}
+          placeholder="输入针对该代码行的评论草稿（将持久化保存在本地）…"
+          rows={3}
+          className="w-full rounded-[7px] bg-white border border-black/[0.12] focus:border-[#0071E3] px-2.5 py-1.5 text-[12px] text-[#1D1D1F] leading-[1.5] outline-none resize-y"
+        />
+      )}
 
       <div className="flex items-center justify-end gap-2">
         <button
@@ -116,6 +128,7 @@ export function InlineCommentComposer({
 }
 
 export interface InlineDraftCardProps {
+  protocol: ProtocolKind;
   draft: MarginCommentDraft;
   editingBody: string | undefined;
   onStartEdit: (draft: MarginCommentDraft) => void;
@@ -127,6 +140,7 @@ export interface InlineDraftCardProps {
 }
 
 export function InlineDraftCard({
+  protocol,
   draft,
   editingBody,
   onStartEdit,
@@ -150,7 +164,7 @@ export function InlineDraftCard({
     if (!trimmed) {
       return;
     }
-    onUpdateBody(draft, trimmed);
+    onUpdateBody(draft, protocol === "github_pr" ? editBody : trimmed);
   };
 
   return (
@@ -183,7 +197,7 @@ export function InlineDraftCard({
             {rangeLabel}
           </span>
           <span className="text-[#A1A1AA] shrink-0">
-            {draft.side === "old" ? "old" : "new"}
+            {draft.side === "old" ? "旧侧" : "新侧"}
           </span>
         </div>
 
@@ -226,13 +240,18 @@ export function InlineDraftCard({
 
       {editing ? (
         <div className="space-y-2 pt-1">
-          <textarea
-            aria-label="编辑行间草稿"
-            value={editBody}
-            onChange={(e) => onEditBodyChange(draft.id, e.target.value)}
-            rows={3}
-            className="w-full rounded-[6px] bg-white border border-black/[0.12] focus:border-[#0071E3] px-2.5 py-1.5 text-[12px] text-[#1D1D1F] outline-none resize-y"
-          />
+          {protocol === "github_pr" ? (
+            <ReviewEditor autoFocus label="编辑行间草稿" value={editBody}
+              onChange={(body) => onEditBodyChange(draft.id, body)} placeholder="针对这段代码发表评论，支持 Markdown…" />
+          ) : (
+            <textarea
+              aria-label="编辑行间草稿"
+              value={editBody}
+              onChange={(e) => onEditBodyChange(draft.id, e.target.value)}
+              rows={3}
+              className="w-full rounded-[6px] bg-white border border-black/[0.12] focus:border-[#0071E3] px-2.5 py-1.5 text-[12px] text-[#1D1D1F] outline-none resize-y"
+            />
+          )}
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
@@ -251,8 +270,12 @@ export function InlineDraftCard({
             </button>
           </div>
         </div>
+      ) : protocol === "github_pr" ? (
+        <div className="text-ui leading-[1.65] [overflow-wrap:anywhere]">
+          <ReviewText text={draft.body} />
+        </div>
       ) : (
-        <p className="text-[12px] text-[#1D1D1F] whitespace-pre-wrap leading-[1.55]">
+        <p className="text-ui-sm text-[#1D1D1F] whitespace-pre-wrap leading-[1.55]">
           {draft.body}
         </p>
       )}
@@ -261,6 +284,7 @@ export function InlineDraftCard({
 }
 
 export interface MarginCardProps {
+  targetSuggestionId?: string;
   card: MarginCardModel;
   protocol: ProtocolKind;
   itemId: string;
@@ -276,6 +300,7 @@ export interface MarginCardProps {
 }
 
 export function MarginCard({
+  targetSuggestionId,
   card,
   protocol,
   itemId,
@@ -315,10 +340,10 @@ export function MarginCard({
       }}
     >
       <div className="px-3 py-1.5 border-b border-black/[0.05] flex items-center justify-between gap-2 bg-[#FAFAFC]/90">
-        <span className="font-mono-code text-[10.5px] text-[#6E6E73] truncate">
+        <span title={rangeLabel} className="font-mono-code text-ui-meta text-[#606067] truncate">
           {rangeLabel}
         </span>
-        <span className="text-[10px] text-[#86868B] shrink-0">
+        <span className="text-[11px] text-[#606067] shrink-0">
           {card.threadNodes.length > 0 && card.suggestions.length > 0
             ? "讨论 + AI"
             : card.suggestions.length > 0
@@ -352,13 +377,13 @@ export function MarginCard({
                     : ""
                 } ${isParentHighlighted ? "is-parent-highlight" : ""}`}
               >
-                <div className="flex items-center justify-between gap-1.5 text-[11px]">
+                <div className="flex items-center justify-between gap-1.5 text-ui-meta">
                   <span className="font-semibold text-[#1D1D1F] truncate">
                     {authorText}
                   </span>
                   <div className="flex items-center gap-2 shrink-0">
                     {msg.sent_at > 0 && (
-                      <span className="text-[10px] text-[#86868B]">
+                      <span className="text-[11px] text-[#606067]">
                         {formatShortTime(msg.sent_at)}
                       </span>
                     )}
@@ -408,9 +433,9 @@ export function MarginCard({
                   </button>
                 )}
 
-                <p className="mt-0.5 text-[11.5px] text-[#424245] leading-[1.48] whitespace-pre-wrap break-words">
-                  {msg.body}
-                </p>
+                <div className="mt-0.5 text-ui-sm text-[#424245] leading-[1.48] whitespace-pre-wrap [overflow-wrap:anywhere]">
+                  {protocol === "github_pr" ? <ReviewText text={msg.body} /> : msg.body}
+                </div>
               </div>
             );
           })}
@@ -423,37 +448,28 @@ export function MarginCard({
           <div
             key={sug.id}
             data-ai-suggestion-id={sug.id}
-            className={`px-3 py-2.5 ${
+            aria-current={sug.id === targetSuggestionId ? "true" : undefined}
+            className={`px-3 py-2.5 aria-current:ring-2 aria-current:ring-inset aria-current:ring-blue-400 aria-current:bg-blue-50 ${
               card.threadNodes.length > 0
                 ? "border-t border-black/[0.06] bg-[#F8FAFF]/75"
                 : ""
             }`}
           >
-            <div
-              className={`flex items-center gap-1.5 text-[10.5px] font-medium mb-1 ${
-                sugHigh ? "text-[#C26A00]" : "text-[#0071E3]"
-              }`}
-            >
+            <div className="flex items-center gap-1.5 text-ui-meta font-medium mb-1.5 text-[#55555F]">
+              {sugHigh && <span className="rounded bg-red-50 px-1.5 text-red-800">高优先级</span>}
               <Sparkles className="w-3 h-3 shrink-0" />
               <span className="truncate">{sug.sourceLabel}</span>
             </div>
-            <div className="text-[12px] font-semibold text-[#1D1D1F] leading-[1.4]">
-              {sug.title}
+            <div className="text-ui font-semibold text-[#1D1D1F] leading-[1.45] mb-2 [overflow-wrap:anywhere]">
+              <ReviewText text={sug.title} />
             </div>
-            <div className="font-mono-code text-[10.5px] text-[#86868B] mt-0.5 truncate">
-              {sug.evidence}
-            </div>
-            <p className="text-[11.5px] text-[#424245] mt-1 leading-[1.48]">
-              {sug.detail}
-            </p>
+            <SuggestionText impact={sug.impact} evidence={sug.evidence} draft={sug.draftText ?? sug.detail} />
             <div className="mt-2 flex items-center justify-between gap-2">
-              <button
-                type="button"
+              <AdoptSuggestionButton
+                suggestion={sug}
                 className="px-2.5 py-1 rounded-[6px] text-[11px] font-medium bg-[#1D1D1F] text-white hover:bg-[#0071E3] transition-colors cursor-pointer"
-                onClick={() => onAdoptSuggestion(sug)}
-              >
-                采纳到草稿
-              </button>
+                onAdopt={() => onAdoptSuggestion(sug)}
+              />
               <button
                 type="button"
                 className="px-2 py-1 rounded-[6px] text-[11px] text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"

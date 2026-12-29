@@ -40,7 +40,10 @@ export interface AiSuggestionFixture {
   sourceLabel: string;
   title: string;
   evidence: string;
+  impact?: string;
   detail: string;
+  /** Author-facing prose, separate from the internal finding title. */
+  draftText?: string;
 }
 
 export interface MarginCommentDraft {
@@ -283,7 +286,9 @@ export function agentCommentToMarginSuggestion(
     sourceLabel: comment.provider,
     title: comment.title,
     evidence: comment.evidence_snippet,
+    impact: comment.body,
     detail: comment.suggested_comment || comment.body,
+    draftText: comment.suggested_comment || comment.body,
   };
 }
 

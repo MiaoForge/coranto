@@ -1,3 +1,5 @@
+import { useDiscussionWindow } from "./useDiscussionWindow";
+import { useEffect, useRef } from "react";
 import {
   FolderGit2,
   GitPullRequest,
@@ -29,7 +31,7 @@ import {
   type ReplyTarget,
   useUiStore,
 } from "../store/uiStore";
-import { AgentBar } from "./AgentBar";
+import { AgentBar, type AgentBarHandle } from "./AgentBar";
 import { BrandLogo, BrandMark } from "./BrandMark";
 import { BuildTab } from "./BuildTab";
 import { DiffTab } from "./DiffTab";
@@ -188,6 +190,7 @@ export function MainCanvas({
   onAttachBuildToReply,
   isAttachingBuildToReply = false,
 }: MainCanvasProps) {
+  const agentEditor = useRef<AgentBarHandle>(null);
   const activeTab = useUiStore((s) => s.activeTab);
   const pendingCodeJump = useUiStore((s) => s.pendingCodeJump);
   const pendingBuildStepJump = useUiStore((s) => s.pendingBuildStepJump);
@@ -222,6 +225,23 @@ export function MainCanvas({
     activeJump && diff && diff.revision !== activeJump.anchor.revision,
   );
   const showDiffLoading = isDiffLoading || isDiffRevisionStale;
+
+  const { floating, scrollArea, handle, position } = useDiscussionWindow(selectedItem?.id, {
+    discussionWindow: false,
+    reserveScrollSpace: activeTab !== "diff",
+  });
+  const hasDiscussionWindow = Boolean(selectedItem);
+  useEffect(() => {
+    if (!hasDiscussionWindow) return;
+    // Capture the completed click before a reply button opens its new target.
+    // Pointer-down would also dismiss on a drag, selection or touch scroll.
+    function onOutsideClick(event: MouseEvent) {
+      if (!floating.current || event.composedPath().includes(floating.current)) return;
+      agentEditor.current?.collapse();
+    }
+    document.addEventListener("click", onOutsideClick, true);
+    return () => document.removeEventListener("click", onOutsideClick, true);
+  }, [floating, hasDiscussionWindow]);
 
   return (
     <main className="canvas-sheet relative flex-1 flex flex-col h-full min-w-0 overflow-hidden">
@@ -289,12 +309,16 @@ export function MainCanvas({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto">
+      <div ref={scrollArea} className="min-h-0 flex-1 overflow-y-auto">
         <div
           className={
             selectedItem && activeTab === "diff"
-              ? "w-full px-5 lg:px-6 pt-5 pb-28"
-              : "w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-28"
+              ? "w-full h-full flex flex-col px-3 lg:px-4 py-3"
+              : `w-full mx-auto px-4 lg:px-6 pt-4 pb-5 ${
+                  activeTab === "build" ? "max-w-[1600px]" :
+                  activeTab === "reply" && selectedItem?.protocol === "github_pr"
+                    ? "max-w-[1360px]" : "max-w-[1200px]"
+                }`
           }
         >
           {!selectedItem && activeTab === "build" ? (
@@ -658,14 +682,30 @@ export function MainCanvas({
         </div>
       </div>
 
-      {selectedItem && (
-        <AgentBar
-          key={`${selectedItem.id}:${activeRevision ?? selectedItem.latest_revision}`}
-          itemId={selectedItem.id}
-          revision={activeRevision ?? selectedItem.latest_revision}
-          protocol={selectedItem.protocol}
-        />
-      )}
+      <div
+        ref={floating}
+        role={selectedItem ? "region" : undefined}
+        aria-label={selectedItem ? "Agent 悬浮窗" : undefined}
+        style={selectedItem && position ? {
+          left: `clamp(12px, ${position.x}px, 100% - min(var(--discussion-width), 100% - 40px) - 12px)`,
+          top: `clamp(64px, ${position.y}px, 100% - var(--panel-height, 0px) - 12px)`,
+          right: "auto", bottom: "auto",
+        } : undefined}
+        className={selectedItem
+          ? "discussion-window pointer-events-none [&>section]:pointer-events-auto absolute inset-x-5 z-30 mx-auto w-[calc(100%-40px)] flex flex-col-reverse gap-2"
+          : "contents"}
+      >
+        {selectedItem && (
+          <AgentBar
+            ref={agentEditor}
+            modeSwitch={handle}
+            key={`${selectedItem.id}:${activeRevision ?? selectedItem.latest_revision}`}
+            itemId={selectedItem.id}
+            revision={activeRevision ?? selectedItem.latest_revision}
+            protocol={selectedItem.protocol}
+          />
+        )}
+      </div>
     </main>
   );
 }

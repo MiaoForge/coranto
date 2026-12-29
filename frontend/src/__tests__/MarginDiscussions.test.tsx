@@ -779,6 +779,8 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
   );
 
   beforeEach(() => {
+    sessionStorage.clear();
+    useUiStore.setState({agentSelections: {}});
     storageMap.clear();
     Object.defineProperty(window, "localStorage", {
       configurable: true,
@@ -1206,32 +1208,38 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
         return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
       }
       if (url.includes("/agent/suggestions") && method === "GET") {
+        const current = {
+          suggestion_id: "sug-real-1",
+          session_id: "sess-1",
+          item_id: "pr-margin-1",
+          revision: PR_DIFF.revision,
+          file_path: "src/tlb.rs",
+          line_start: 11,
+          line_end: 11,
+          side: "new",
+          severity: "high",
+          category: "correctness",
+          title: "建议核验边界与空值处理路径",
+          body: "请确认 **空区间** 的边界行为。",
+          suggested_comment: "建议在 `start == end` 时提前返回并补充断言。",
+          provider: "codex",
+          evidence_snippet: "src/tlb.rs:11 if start == end",
+          status: suggestionStatus,
+          created_at: 100,
+        };
         return jsonResponse({
           item_id: "pr-margin-1",
           revision: PR_DIFF.revision,
           comments: [
-            {
-              suggestion_id: "sug-real-1",
-              session_id: "sess-1",
-              item_id: "pr-margin-1",
-              revision: PR_DIFF.revision,
-              file_path: "src/tlb.rs",
-              line_start: 11,
-              line_end: 11,
-              side: "new",
-              severity: "high",
-              category: "correctness",
-              title: "建议核验边界与空值处理路径",
-              body: "请确认 start == end 边界行为。",
-              suggested_comment: "建议在 start == end 时提前返回并补充断言。",
-              provider: "codex",
-              evidence_snippet: "src/tlb.rs:11 if start == end",
-              status: suggestionStatus,
-              created_at: 100,
-            },
+            current,
+            { ...current, session_id: "old", suggestion_id: "older", title: "Older review", status: "open" },
           ],
           build_notes: [],
-          active_runs: [],
+          active_runs: ["old", "sess-1"].map((id, index) => ({
+            run_id: "turn-" + id, session_id: id, item_id: "pr-margin-1", revision: PR_DIFF.revision,
+            provider: "codex", contexts: [], prompt: "review " + id, response: "done",
+            status: "completed", stage: "completed", progress_message: "done", started_at: index,
+          })),
         });
       }
       if (url === "/api/v1/agent/suggestions/sug-real-1/decision" && method === "POST") {
@@ -1254,7 +1262,14 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
         });
       }
       if (url === "/api/v1/items/pr-margin-1/discussion") {
-        return jsonResponse(PR_DISCUSSION);
+        return jsonResponse({
+          ...PR_DISCUSSION,
+          messages: PR_DISCUSSION.messages.map((message) =>
+            message.id === "pr-c2"
+              ? { ...message, body: "See [docs](https://example.org/doc) and `code`. [local](file:///tmp/doc)" }
+              : message,
+          ),
+        });
       }
       if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
         return jsonResponse(PR_DIFF);
@@ -1268,11 +1283,36 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     renderApp();
     const rail = await screen.findByLabelText("行间讨论与 AI 建议");
     expect(await within(rail).findByText("建议核验边界与空值处理路径")).toBeInTheDocument();
+    expect(within(rail).getByText("空区间").tagName).toBe("STRONG");
+    expect(within(rail).getByText("src/tlb.rs:11 if start == end").tagName).toBe("CODE");
+    expect(within(rail).queryByText("Older review")).toBeNull();
+    const panel = within(screen.getByRole("region", { name: "Agent 悬浮窗" }));
+    await user.click(panel.getByRole("button", { name: "展开 Agent 建议" }));
+    await user.click(panel.getByRole("button", { name: "历史会话" }));
+    await user.click(panel.getByText("review old"));
+    expect(within(rail).getByText("Older review")).toBeVisible();
+    expect(within(rail).queryByText("建议核验边界与空值处理路径")).toBeNull();
+    await user.click(panel.getByRole("button", { name: "定位到 src/tlb.rs:11" }));
+    expect(await screen.findByLabelText("代码定位高亮")).toBeVisible();
+    await user.click(panel.getByRole("button", { name: "展开 Agent 建议" }));
+    await user.click(panel.getByRole("button", { name: "新会话" }));
+    expect(screen.queryByLabelText("代码定位高亮")).toBeNull();
+    expect(rail.querySelector("[data-ai-suggestion-id]")).toBeNull();
+    await user.click(panel.getByRole("button", { name: "历史会话" }));
+    await user.click(panel.getByText("review sess-1"));
+    await user.click(panel.getByRole("button", { name: "收起 Agent 面板" }));
+    const preview = within(rail).getByLabelText("拟发布评论");
+    expect(within(preview).getByText("start == end").tagName).toBe("CODE");
+    expect(preview).not.toHaveTextContent("空区间");
     const cards = rail.querySelectorAll("[data-margin-card]");
     expect(cards).toHaveLength(1);
     expect(within(rail).getByText("讨论 + AI")).toBeInTheDocument();
     expect(within(rail).getByText("Good guard, should we also log when start == end?")).toBeInTheDocument();
     expect(screen.queryByText(/Fixture/i)).not.toBeInTheDocument();
+
+    expect(within(rail).getByRole("link", { name: "docs" })).toHaveAttribute("href", "https://example.org/doc");
+    expect(within(rail).getByText("code").tagName).toBe("CODE");
+    expect(within(rail).queryByRole("link", { name: "local" })).toBeNull();
 
     // Non-crossing SVG Bézier connector rendered.
     await waitFor(() => {
@@ -1299,6 +1339,8 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     expect(within(rail).queryByText("建议核验边界与空值处理路径")).not.toBeInTheDocument();
     expect(within(rail).getByText("Good guard, should we also log when start == end?")).toBeInTheDocument();
 
+    expect(adoptedDraft).not.toHaveTextContent("空区间");
+    expect(adoptedDraft).toHaveTextContent("提前返回并补充断言");
     // Return adopted AI draft back to margin losslessly.
     await user.click(within(adoptedDraft).getByRole("button", { name: "退回右栏" }));
     expect(await within(rail).findByText("建议核验边界与空值处理路径")).toBeInTheDocument();
