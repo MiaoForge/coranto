@@ -56,6 +56,9 @@ pub struct PrepareMailWorktreeRequest {
     pub base_ref: Option<String>,
     pub revision_label: String,
     pub previous_applied_revision: Option<String>,
+    /// Original pre-patch `base_commit` recorded when the worktree was prepared,
+    /// preserved across idempotent reuse (`recreate: false`).
+    pub previous_base_commit: Option<String>,
     pub patches: MailPatchSource,
     pub recreate: bool,
 }
@@ -280,14 +283,21 @@ impl WorktreeManager {
             && req.previous_applied_revision.as_deref() == Some(req.revision_label.as_str())
             && target_path.exists()
         {
-            if let Some(current_head) = self
+            if let Some(_current_head) = self
                 .inspect_detached_head(&target_path, cancel.clone())
                 .await
             {
+                let preserved_base = req
+                    .previous_base_commit
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or(base_commit);
                 let disk_bytes = compute_dir_disk_bytes(&target_path)?;
                 return Ok(PreparedWorktree {
                     path: target_path,
-                    base_commit: current_head,
+                    base_commit: preserved_base,
                     applied_revision: req.revision_label,
                     disk_bytes,
                     reused: true,

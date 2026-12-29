@@ -1,3 +1,4 @@
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -5,7 +6,8 @@ use axum::extract::{FromRequestParts, Query, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use coranto_core::{PtyClientFrame, PtyServerFrame};
-use coranto_pty::{PtyError, PtyEvent, DEFAULT_COLS, DEFAULT_ROWS};
+use coranto_pty::{validate_cwd, PtyError, PtyEvent, DEFAULT_COLS, DEFAULT_ROWS};
+use coranto_worktree::{verify_leaf_worktree_path, ActiveWorktreeLeases};
 use serde::Deserialize;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -71,7 +73,33 @@ pub async fn pty_ws_handler(State(state): State<AppState>, mut parts: Parts) -> 
     let shutdown = state.shutdown.clone();
     let expires_at = session.expires_at;
     let pty_manager = state.pty_manager.clone();
-    ws.on_upgrade(move |socket| handle_pty_socket(socket, shutdown, expires_at, pty_manager, query))
+    let wt_root = state.worktrees.root().to_path_buf();
+    let wt_leases = state.worktrees.leases().clone();
+    ws.on_upgrade(move |socket| {
+        handle_pty_socket(
+            socket,
+            shutdown,
+            expires_at,
+            pty_manager,
+            wt_root,
+            wt_leases,
+            query,
+        )
+    })
+}
+
+fn resolve_managed_leaf_worktree(wt_root: &Path, cwd: &Path) -> Option<PathBuf> {
+    let canon_root = std::fs::canonicalize(wt_root).ok()?;
+    let rel = cwd.strip_prefix(&canon_root).ok()?;
+    let mut components = rel.components();
+    let Component::Normal(repo_seg) = components.next()? else {
+        return None;
+    };
+    let Component::Normal(item_seg) = components.next()? else {
+        return None;
+    };
+    let candidate = canon_root.join(repo_seg).join(item_seg);
+    verify_leaf_worktree_path(&canon_root, &candidate).ok()
 }
 
 async fn handle_pty_socket(
@@ -79,6 +107,8 @@ async fn handle_pty_socket(
     shutdown: CancellationToken,
     expires_at: Instant,
     pty_manager: coranto_pty::PtyManager,
+    wt_root: PathBuf,
+    wt_leases: ActiveWorktreeLeases,
     query: PtyWsQuery,
 ) {
     let expiry = tokio::time::sleep_until(expires_at);
@@ -87,17 +117,53 @@ async fn handle_pty_socket(
     let cols = query.cols.unwrap_or(DEFAULT_COLS);
     let rows = query.rows.unwrap_or(DEFAULT_ROWS);
 
+    let resolved_cwd = match validate_cwd(pty_manager.root(), query.cwd.as_deref()) {
+        Ok(path) => path,
+        Err(err) => {
+            let (code, close_code, reason) = map_pty_error(&err);
+            let frame = PtyServerFrame::Error {
+                code: code.to_owned(),
+                message: err.to_string(),
+            };
+            let _ = send_frame_interruptible(&mut socket, &frame, &shutdown, &mut expiry).await;
+            close_with_timeout(socket, close_code, reason).await;
+            return;
+        }
+    };
+
+    // Hold a shared worktree lease for the entire lifetime of any PTY session
+    // rooted at a managed leaf worktree (or a subdirectory inside it) so
+    // DELETE, recreate, and exclusive mutating workflows fail with 409 Conflict.
+    let worktree_lease = match resolve_managed_leaf_worktree(&wt_root, &resolved_cwd) {
+        Some(leaf_path) => match wt_leases.acquire_path(&leaf_path) {
+            Ok(lease) => Some(lease),
+            Err(err) => {
+                let frame = PtyServerFrame::Error {
+                    code: "worktree_busy".to_owned(),
+                    message: err.to_string(),
+                };
+                let _ = send_frame_interruptible(&mut socket, &frame, &shutdown, &mut expiry).await;
+                close_with_timeout(socket, CLOSE_NORMAL, "worktree busy").await;
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let spawn_cwd = resolved_cwd.to_str().or(query.cwd.as_deref());
     let spawn_res = tokio::select! {
         biased;
         _ = shutdown.cancelled() => {
+            drop(worktree_lease);
             close_with_timeout(socket, CLOSE_GOING_AWAY, "daemon shutting down").await;
             return;
         }
         _ = &mut expiry => {
+            drop(worktree_lease);
             close_with_timeout(socket, CLOSE_POLICY_VIOLATION, "session expired").await;
             return;
         }
-        res = pty_manager.spawn(query.cwd.as_deref(), cols, rows) => res,
+        res = pty_manager.spawn(spawn_cwd, cols, rows) => res,
     };
 
     let (session, mut event_rx) = match spawn_res {
@@ -340,8 +406,10 @@ async fn handle_pty_socket(
         }
     }
 
-    // Always terminate and reap the PTY process group on every exit path.
+    // Always terminate and reap the PTY process group on every exit path,
+    // releasing the worktree lease before sending the WebSocket close frame.
     let _ = session.close().await;
+    drop(worktree_lease);
 
     if let Some((code, reason)) = close_info {
         close_with_timeout(socket, code, reason).await;

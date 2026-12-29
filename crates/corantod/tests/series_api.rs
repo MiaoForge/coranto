@@ -420,3 +420,80 @@ async fn series_api_full_flow_auth_lease_and_audit() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn series_endpoints_reject_non_ready_worktrees() {
+    let tmp = TempDir::new().expect("tempdir");
+    let b4_log = tmp.path().join("b4.log");
+    let b4_bin = write_mock_b4(tmp.path(), &b4_log);
+    let (handle, cookie, csrf) = start_test_daemon(&tmp, b4_bin).await;
+    let base_url = format!("http://{}", handle.addr());
+    let (item_id, wt_id, wt_path, base_oid) = seed_mail_item_with_worktree(&handle).await;
+
+    for bad_status in [
+        WorktreeStatus::Preparing,
+        WorktreeStatus::Error,
+        WorktreeStatus::Removing,
+    ] {
+        let mut tx = handle.db().begin().await.expect("begin");
+        coranto_db::worktree::upsert_worktree_tx(
+            &mut tx,
+            &WorktreeRecord {
+                id: wt_id.clone(),
+                item_id: item_id.clone(),
+                repo_id: "repo-ml".to_owned(),
+                path: wt_path.display().to_string(),
+                base_commit: base_oid.clone(),
+                applied_revision: "v1".to_owned(),
+                status: bad_status,
+                disk_bytes: 0,
+                last_used_at: 200,
+                created_at: 100,
+                updated_at: 200,
+            },
+        )
+        .await
+        .expect("update status");
+        tx.commit().await.expect("commit");
+
+        for (endpoint, body) in [
+            (
+                format!("/api/v1/items/{item_id}/series/reorder"),
+                json!({ "ordered_oids": ["deadbeef"] }).to_string(),
+            ),
+            (
+                format!("/api/v1/items/{item_id}/series/maintainers"),
+                "{}".to_owned(),
+            ),
+            (
+                format!("/api/v1/items/{item_id}/series/checkpatch"),
+                "{}".to_owned(),
+            ),
+            (
+                format!("/api/v1/items/{item_id}/series/preflight"),
+                "{}".to_owned(),
+            ),
+        ] {
+            let (status, _, resp_body) = raw_request(
+                &base_url,
+                Method::POST,
+                &endpoint,
+                Some(&cookie),
+                Some(&csrf),
+                Some(body),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "endpoint={endpoint}, status={bad_status}, body={resp_body}"
+            );
+            assert!(
+                resp_body.contains("worktree_not_ready"),
+                "endpoint={endpoint}, status={bad_status}, body={resp_body}"
+            );
+        }
+    }
+
+    handle.shutdown().await.expect("shutdown");
+}

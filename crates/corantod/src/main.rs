@@ -100,7 +100,7 @@ struct CliArgs {
     )]
     mail_addresses: Vec<String>,
 
-    /// Root directory confining interactive human PTY sessions (defaults to `~/.coranto/wt`).
+    /// Root directory confining interactive human PTY sessions (defaults to `--worktree-root` / `~/.coranto/wt`).
     #[arg(long, env = "CORANTO_WT_ROOT")]
     wt_root: Option<PathBuf>,
 

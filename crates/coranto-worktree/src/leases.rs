@@ -112,6 +112,18 @@ impl ActiveWorktreeLeases {
         self.lease_count(worktree_id, path) > 0
     }
 
+    /// Atomically reserves exclusive access for `(worktree_id, path)`.
+    ///
+    /// Alias for [`Self::try_begin_removal`] used by mutating workflows such as
+    /// `author/iterate`, `b4 trailers -u`, `b4 send`, and series reorder.
+    pub fn try_acquire_exclusive(
+        &self,
+        worktree_id: &str,
+        path: &Path,
+    ) -> Result<ExclusiveWorktreeGuard, WorktreeError> {
+        self.try_begin_removal(worktree_id, path)
+    }
+
     /// Atomically reserves exclusive removal/prepare access for `(worktree_id, path)`.
     ///
     /// Refuses with [`WorktreeError::WorktreeBusy`] when any active lease matches
@@ -198,10 +210,42 @@ pub struct RemovalGuard {
     path: PathBuf,
 }
 
+/// Alias for [`RemovalGuard`] emphasizing exclusive access for mutating worktree workflows.
+pub type ExclusiveWorktreeGuard = RemovalGuard;
+
 impl RemovalGuard {
     /// Returns `true` when this guard covers the given `(worktree_id, path)`.
     pub fn matches(&self, worktree_id: &str, path: &Path) -> bool {
         self.worktree_id == worktree_id && self.path == normalize_lease_path(path)
+    }
+
+    /// Atomically rebinds the locked `worktree_id` to `new_id` while continuously
+    /// holding the exclusive lock on `self.path`.
+    ///
+    /// Fails with [`WorktreeError::WorktreeBusy`] when `new_id` has active leases
+    /// or [`WorktreeError::WorktreeRemoving`] when another exclusive guard holds `new_id`.
+    pub fn try_rebind_id(&mut self, new_id: &str) -> Result<(), WorktreeError> {
+        if self.worktree_id == new_id {
+            return Ok(());
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let active_leases = guard.by_id.get(new_id).copied().unwrap_or(0);
+        if active_leases > 0 {
+            return Err(WorktreeError::WorktreeBusy {
+                worktree_id: new_id.to_owned(),
+                path: self.path.clone(),
+                active_leases,
+            });
+        }
+        if guard.removing_ids.contains(new_id) {
+            return Err(WorktreeError::WorktreeRemoving {
+                worktree_id: new_id.to_owned(),
+            });
+        }
+        guard.removing_ids.remove(&self.worktree_id);
+        guard.removing_ids.insert(new_id.to_owned());
+        self.worktree_id = new_id.to_owned();
+        Ok(())
     }
 }
 

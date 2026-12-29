@@ -25,6 +25,7 @@ use coranto_db::{
     BuildRecipeRecord, DbError, NewAuditLogEntry, VerificationRunRecord, VerificationRunStepRecord,
 };
 use coranto_guardrail::redact_json_secrets;
+use coranto_worktree::verify_leaf_worktree_path;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -201,19 +202,21 @@ async fn hydrate_run_dto(
         if let Some(cached) = digest_cache.get(&run.worktree_path) {
             cached.clone()
         } else {
-            let computed = if Path::new(&run.worktree_path).is_dir() {
-                compute_worktree_fingerprint(
+            let computed = match verify_leaf_worktree_path(
+                state.worktrees.root(),
+                Path::new(&run.worktree_path),
+            ) {
+                Ok(verified) if verified.is_dir() => compute_worktree_fingerprint(
                     &state.cli_runner,
                     &state.git_bin,
-                    Path::new(&run.worktree_path),
+                    &verified,
                     state.cli_timeout,
                     state.shutdown.child_token(),
                 )
                 .await
                 .ok()
-                .map(|fp| fp.tree_digest)
-            } else {
-                None
+                .map(|fp| fp.tree_digest),
+                _ => None,
             };
             digest_cache.insert(run.worktree_path.clone(), computed.clone());
             computed
@@ -592,7 +595,7 @@ pub async fn start_build_handler(
                 format!("item `{}` has no prepared worktree yet", item.id),
             )
         })?;
-    if worktree.status != WorktreeStatus::Ready || !Path::new(&worktree.path).is_dir() {
+    if worktree.status != WorktreeStatus::Ready {
         return Err(HttpError::conflict(
             "worktree_not_prepared",
             format!(
@@ -601,8 +604,17 @@ pub async fn start_build_handler(
             ),
         ));
     }
-
-    let wt_path = PathBuf::from(&worktree.path);
+    let wt_path = verify_leaf_worktree_path(state.worktrees.root(), Path::new(&worktree.path))
+        .map_err(|err| HttpError::bad_request("worktree_path_escape", err.to_string()))?;
+    if !wt_path.is_dir() {
+        return Err(HttpError::conflict(
+            "worktree_not_prepared",
+            format!(
+                "worktree `{}` is not ready on disk (status={})",
+                worktree.id, worktree.status
+            ),
+        ));
+    }
     let run_id = new_id("run")?;
     let cancel_token = state.shutdown.child_token();
 

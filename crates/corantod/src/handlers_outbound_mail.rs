@@ -11,7 +11,7 @@ use coranto_core::{
 };
 use coranto_db::{OutboundMailDeliveryMessageRecord, OutboundMailDeliveryRecord};
 use coranto_outbound_mail::{OutboundMailError, SendOutboundMailInput};
-use coranto_worktree::{verify_leaf_worktree_path, WorktreeError, WorktreeLease};
+use coranto_worktree::{verify_leaf_worktree_path, ExclusiveWorktreeGuard, WorktreeError};
 
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
@@ -223,16 +223,24 @@ pub async fn send_outbound_mail_handler(
     }
 
     // Daemon resolves any prepared `b4 prep` worktree from SQLite, verifies it
-    // is a non-symlinked depth-2 leaf inside `state.worktrees.root()`, and holds
-    // an active `WorktreeLease` across delivery so cleanup cannot race `b4 send`.
-    let (b4_worktree_dir, _worktree_lease): (Option<PathBuf>, Option<WorktreeLease>) = if req
-        .transport
-        == OutboundMailTransport::B4Send
-    {
-        match state.db.get_worktree_by_item(item_id).await {
-            Ok(Some(wt)) if wt.status == WorktreeStatus::Ready => {
-                let verified =
-                    match verify_leaf_worktree_path(state.worktrees.root(), Path::new(&wt.path)) {
+    // is Ready and a non-symlinked depth-2 leaf inside `state.worktrees.root()`,
+    // and holds an exclusive worktree guard across delivery so cleanup, PTYs,
+    // builds, or concurrent mutations cannot race `b4 send`.
+    let (b4_worktree_dir, _worktree_guard): (Option<PathBuf>, Option<ExclusiveWorktreeGuard>) =
+        if req.transport == OutboundMailTransport::B4Send {
+            match state.db.get_worktree_by_item(item_id).await {
+                Ok(Some(wt)) => {
+                    if wt.status != WorktreeStatus::Ready {
+                        return HttpError::conflict(
+                            "worktree_not_ready",
+                            format!("worktree `{}` is not ready (status={})", wt.id, wt.status),
+                        )
+                        .into_response();
+                    }
+                    let verified = match verify_leaf_worktree_path(
+                        state.worktrees.root(),
+                        Path::new(&wt.path),
+                    ) {
                         Ok(path) => path,
                         Err(err) => {
                             return HttpError::bad_request(
@@ -242,32 +250,33 @@ pub async fn send_outbound_mail_handler(
                             .into_response();
                         }
                     };
-                let lease = match state.worktrees.leases().acquire(&wt.id, &verified) {
-                    Ok(lease) => lease,
-                    Err(
-                        WorktreeError::WorktreeBusy { .. } | WorktreeError::WorktreeRemoving { .. },
-                    ) => {
-                        return HttpError::conflict(
-                            "worktree_busy",
-                            format!("worktree `{}` is currently busy or being removed", wt.id),
-                        )
-                        .into_response();
-                    }
-                    Err(err) => {
-                        return HttpError::internal("worktree_error", err.to_string())
+                    let guard = match state.worktrees.try_begin_exclusive(&wt.id, &verified) {
+                        Ok(guard) => guard,
+                        Err(
+                            WorktreeError::WorktreeBusy { .. }
+                            | WorktreeError::WorktreeRemoving { .. },
+                        ) => {
+                            return HttpError::conflict(
+                                "worktree_busy",
+                                format!("worktree `{}` is currently busy or being removed", wt.id),
+                            )
                             .into_response();
-                    }
-                };
-                (Some(verified), Some(lease))
+                        }
+                        Err(err) => {
+                            return HttpError::internal("worktree_error", err.to_string())
+                                .into_response();
+                        }
+                    };
+                    (Some(verified), Some(guard))
+                }
+                Ok(None) => (None, None),
+                Err(err) => {
+                    return HttpError::internal("db_error", err.to_string()).into_response();
+                }
             }
-            Ok(_) => (None, None),
-            Err(err) => {
-                return HttpError::internal("db_error", err.to_string()).into_response();
-            }
-        }
-    } else {
-        (None, None)
-    };
+        } else {
+            (None, None)
+        };
 
     let verified_build_evidence = match resolve_verified_build_evidence(&state, &req.payload).await
     {

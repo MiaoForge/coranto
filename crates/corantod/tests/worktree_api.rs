@@ -1663,3 +1663,395 @@ async fn delete_repo_rejects_prepared_worktree_active_lease_and_running_sync() {
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shutdown_cancels_in_flight_worktree_prepare_and_delete() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for operation in ["prepare", "delete"] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready_flag = dir.path().join("git-started");
+        let mock_git = dir.path().join("mock-git");
+        let repo_dir = dir.path().join("repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+        if operation == "delete" {
+            let init = Command::new("git")
+                .args(["init", "-b", "main"])
+                .current_dir(&repo_dir)
+                .output()
+                .expect("git init repo");
+            assert!(init.status.success(), "git init failed");
+        }
+
+        let wt_root = dir.path().join("wt");
+        let real_git = "/usr/bin/git";
+        // For "prepare", block inside rev-parse; for "delete", block inside worktree remove.
+        let trigger_arg = if operation == "prepare" {
+            "rev-parse"
+        } else {
+            "remove"
+        };
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"{trigger_arg}\" ]; then\n    echo started > '{}'\n    exec sleep 30\n  fi\ndone\nexec {real_git} \"$@\"\n",
+            ready_flag.display()
+        );
+        fs::write(&mock_git, script).expect("write mock git");
+        fs::set_permissions(&mock_git, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let handle = start_server(DaemonConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("addr"),
+            db_path: Some(dir.path().join("coranto.db")),
+            worktree_root: Some(wt_root.clone()),
+            git_bin: mock_git,
+            cli_timeout: std::time::Duration::from_secs(30),
+            ..DaemonConfig::default()
+        })
+        .await
+        .expect("start server");
+
+        let mut tx = handle.db().begin().await.expect("begin");
+        upsert_repository_tx(
+            &mut tx,
+            &RepositoryRecord {
+                id: "repo-c".to_owned(),
+                slug: "org/cancel".to_owned(),
+                display_name: "Cancel".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                local_git_path: Some(repo_dir.display().to_string()),
+                pinned_slot: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+        )
+        .await
+        .expect("repo");
+        upsert_item_tx(
+            &mut tx,
+            &ItemRecord {
+                id: "item-c".to_owned(),
+                repo_id: "repo-c".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                external_id: "pr:1".to_owned(),
+                role: ItemRole::ToReview,
+                title: "Cancel test".to_owned(),
+                author_name: "Dev".to_owned(),
+                author_email: None,
+                latest_revision: "abcdef1".to_owned(),
+                status: "open".to_owned(),
+                triage_state: TriageState::Inbox,
+                snooze_until: None,
+                created_at: 1,
+                updated_at: 1,
+            },
+        )
+        .await
+        .expect("item");
+
+        if operation == "delete" {
+            let planned = handle
+                .worktrees()
+                .planned_path("org/cancel", "item-c")
+                .expect("planned path");
+            fs::create_dir_all(&planned).expect("mkdir planned");
+            upsert_worktree_tx(
+                &mut tx,
+                &WorktreeRecord {
+                    id: "wt-c".to_owned(),
+                    item_id: "item-c".to_owned(),
+                    repo_id: "repo-c".to_owned(),
+                    path: planned.display().to_string(),
+                    base_commit: "abcdef1".to_owned(),
+                    applied_revision: "abcdef1".to_owned(),
+                    status: WorktreeStatus::Ready,
+                    disk_bytes: 0,
+                    last_used_at: 1,
+                    created_at: 1,
+                    updated_at: 1,
+                },
+            )
+            .await
+            .expect("wt");
+        }
+        tx.commit().await.expect("commit");
+
+        let addr = handle.addr();
+        let (origin, cookie, csrf) = login(&handle).await;
+        let op_task = tokio::spawn(async move {
+            if operation == "prepare" {
+                send_http(
+                    addr,
+                    "POST",
+                    "/api/v1/items/item-c/worktree",
+                    &[
+                        ("Cookie", &cookie),
+                        ("Origin", &origin),
+                        ("X-Coranto-Csrf", &csrf),
+                    ],
+                    Some("{}"),
+                )
+                .await
+            } else {
+                send_http(
+                    addr,
+                    "DELETE",
+                    "/api/v1/worktrees/wt-c",
+                    &[
+                        ("Cookie", &cookie),
+                        ("Origin", &origin),
+                        ("X-Coranto-Csrf", &csrf),
+                    ],
+                    None,
+                )
+                .await
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !ready_flag.exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{operation}: mock git did not start"));
+
+        // Daemon shutdown must cancel the in-flight operation promptly (well under 30s).
+        let start = std::time::Instant::now();
+        handle.shutdown().await.expect("shutdown");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{operation}: shutdown took too long ({elapsed:?}); command was not cancelled"
+        );
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), op_task).await;
+    }
+}
+
+#[tokio::test]
+async fn prepare_worktree_reuse_preserves_ml_base_commit_and_reconciles_existing_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "Dev"],
+        vec!["config", "user.email", "dev@example.org"],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git init");
+        assert!(out.status.success());
+    }
+    fs::write(repo_dir.join("base.txt"), "base\n").expect("write base");
+    for args in [vec!["add", "."], vec!["commit", "-m", "initial"]] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("git commit");
+        assert!(out.status.success());
+    }
+    let base_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .expect("rev-parse")
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(dir.path().join("coranto.db")),
+        worktree_root: Some(dir.path().join("wt")),
+        cli_timeout: std::time::Duration::from_secs(15),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    let mut tx = handle.db().begin().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-ml".to_owned(),
+            slug: "org/ml".to_owned(),
+            display_name: "ML".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: Some(repo_dir.display().to_string()),
+            pinned_slot: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+    )
+    .await
+    .expect("repo");
+    upsert_item_tx(
+        &mut tx,
+        &ItemRecord {
+            id: "item-ml".to_owned(),
+            repo_id: "repo-ml".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            external_id: "ml:1".to_owned(),
+            role: ItemRole::ToReview,
+            title: "Series".to_owned(),
+            author_name: "Ada".to_owned(),
+            author_email: Some("ada@example.org".to_owned()),
+            latest_revision: "v1".to_owned(),
+            status: "open".to_owned(),
+            triage_state: TriageState::Inbox,
+            snooze_until: None,
+            created_at: 1,
+            updated_at: 1,
+        },
+    )
+    .await
+    .expect("item");
+    upsert_mail_message_tx(
+        &mut tx,
+        &MailMessageRecord {
+            id: "msg-1".to_owned(),
+            item_id: "item-ml".to_owned(),
+            message_id: "<p1@example.org>".to_owned(),
+            in_reply_to: None,
+            references_json: "[]".to_owned(),
+            series_version: Some(1),
+            patch_index: Some(1),
+            patch_total: Some(1),
+            from_name: "Ada".to_owned(),
+            from_addr: "ada@example.org".to_owned(),
+            to_json: "[]".to_owned(),
+            cc_json: "[]".to_owned(),
+            subject: "[PATCH v1 1/1] add feature".to_owned(),
+            body_text: concat!(
+                "Add feature file.\n",
+                "---\n",
+                "diff --git a/feat.txt b/feat.txt\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/feat.txt\n",
+                "@@ -0,0 +1 @@\n",
+                "+feature\n",
+            )
+            .to_owned(),
+            raw_headers_json: r#"{"has_diff_hunk":true}"#.to_owned(),
+            sent_at: 10,
+            created_at: 10,
+        },
+    )
+    .await
+    .expect("mail");
+    tx.commit().await.expect("commit");
+
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+
+    // 1. Initial prepare records original pre-patch base_commit.
+    let first = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-ml/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let wt1: WorktreeDto = serde_json::from_str(&first.body).expect("wt1");
+    assert_eq!(wt1.base_commit, base_sha);
+
+    // 2. Second prepare (reuse) preserves the original pre-patch base_commit (not patched HEAD).
+    let second = send_http(
+        addr,
+        "POST",
+        "/api/v1/items/item-ml/worktree",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    let wt2: WorktreeDto = serde_json::from_str(&second.body).expect("wt2");
+    assert_eq!(wt2.id, wt1.id);
+    assert_eq!(
+        wt2.base_commit, base_sha,
+        "reused worktree must preserve pre-patch base_commit"
+    );
+
+    // 3. Concurrent prepare requests racing on initial creation both succeed or return 409 cleanly
+    //    without leaving duplicate or stale worktree IDs.
+    let del = send_http(
+        addr,
+        "DELETE",
+        &format!("/api/v1/worktrees/{}", wt1.id),
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del.status, 204, "{}", del.body);
+
+    let (o1, c1, t1) = (origin.clone(), cookie.clone(), csrf.clone());
+    let (o2, c2, t2) = (origin.clone(), cookie.clone(), csrf.clone());
+    let h1 = [
+        ("Cookie", c1.as_str()),
+        ("Origin", o1.as_str()),
+        ("X-Coranto-Csrf", t1.as_str()),
+    ];
+    let h2 = [
+        ("Cookie", c2.as_str()),
+        ("Origin", o2.as_str()),
+        ("X-Coranto-Csrf", t2.as_str()),
+    ];
+    let (r1, r2) = tokio::join!(
+        send_http(
+            addr,
+            "POST",
+            "/api/v1/items/item-ml/worktree",
+            &h1,
+            Some("{}")
+        ),
+        send_http(
+            addr,
+            "POST",
+            "/api/v1/items/item-ml/worktree",
+            &h2,
+            Some("{}")
+        ),
+    );
+    assert!(
+        (r1.status == 200 && (r2.status == 200 || r2.status == 409))
+            || (r2.status == 200 && r1.status == 409),
+        "unexpected concurrent statuses: r1={} ({}), r2={} ({})",
+        r1.status,
+        r1.body,
+        r2.status,
+        r2.body
+    );
+    let list_resp = send_http(
+        addr,
+        "GET",
+        "/api/v1/worktrees",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    let list: WorktreeListResponse = serde_json::from_str(&list_resp.body).expect("list");
+    assert_eq!(list.worktrees.len(), 1);
+    assert_eq!(list.worktrees[0].base_commit, base_sha);
+
+    handle.shutdown().await.expect("shutdown");
+}

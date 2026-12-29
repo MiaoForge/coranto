@@ -128,7 +128,7 @@ pub struct DaemonConfig {
     /// Optional email addresses treated as the local user so synced mail series default to `Authored`.
     pub mail_addresses: Vec<String>,
     /// Optional root directory confining interactive human PTY sessions.
-    /// Defaults to `~/.coranto/wt` when `None`.
+    /// Defaults to the resolved `worktree_root` (`~/.coranto/wt` by default) when `None`.
     pub pty_root: Option<PathBuf>,
     /// Optional shell executable override for interactive human PTY sessions.
     pub pty_shell: Option<PathBuf>,

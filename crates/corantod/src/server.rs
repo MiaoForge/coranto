@@ -34,7 +34,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::broadcast::EventBus;
-use crate::config::{default_pty_root, DaemonConfig, EnsembleProviderRegistry};
+use crate::config::{DaemonConfig, EnsembleProviderRegistry};
 use crate::error::{DaemonError, HttpError};
 use crate::handlers::{
     create_repo_handler, create_subscription_handler, delete_repo_handler,
@@ -422,7 +422,18 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
     let shutdown = CancellationToken::new();
     let cli_runner = CliRunner::with_shutdown_token(shutdown.child_token());
-    let pty_root = config.pty_root.unwrap_or_else(default_pty_root);
+    let worktree_root = match config.worktree_root {
+        Some(path) => path,
+        None => default_worktree_root()?,
+    };
+    let worktrees = WorktreeManager::new(
+        WorktreeConfig::new(worktree_root, config.git_bin.clone(), config.cli_timeout),
+        cli_runner.clone(),
+        ActiveWorktreeLeases::new(),
+    );
+    let pty_root = config
+        .pty_root
+        .unwrap_or_else(|| worktrees.root().to_path_buf());
     let mut pty_config = PtyConfig::new(pty_root);
     pty_config.shell = config.pty_shell;
     pty_config.max_sessions = config.pty_max_sessions;
@@ -453,16 +464,6 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             b4_bin: config.b4_bin.clone(),
             timeout: config.cli_timeout,
         },
-    );
-
-    let worktree_root = match config.worktree_root {
-        Some(path) => path,
-        None => default_worktree_root()?,
-    };
-    let worktrees = WorktreeManager::new(
-        WorktreeConfig::new(worktree_root, config.git_bin.clone(), config.cli_timeout),
-        cli_runner.clone(),
-        ActiveWorktreeLeases::new(),
     );
 
     let builds = build_registry();

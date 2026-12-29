@@ -1268,3 +1268,129 @@ async fn outbound_mail_send_allows_tested_by_only_with_matching_passing_build() 
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b4_send_rejects_non_ready_and_shared_leased_worktrees() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mock_git = write_mock_script(dir.path(), "mock-git", "exit 0");
+    let mock_b4 = write_mock_script(dir.path(), "mock-b4", "exit 0");
+    let (daemon_dir, handle) = start_daemon(mock_git, mock_b4).await;
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(addr, "test-outbound-mail-secret").await;
+
+    let wt_path = daemon_dir
+        .path()
+        .join("wt")
+        .join("linux-riscv")
+        .join("item-ml-1");
+    fs::create_dir_all(&wt_path).expect("mkdir wt");
+
+    let series = OutboundPayloadDto::MailingListSeries {
+        item_id: "item-ml-1".to_owned(),
+        cover_letter: Some(
+            "Subject: [PATCH v1 0/1] riscv: fix trap\n\nShort cover letter.\n".to_owned(),
+        ),
+        patches: vec![MailingListPatchDto {
+            index: 1,
+            subject: "[PATCH v1 1/1] riscv: fix trap".to_owned(),
+            body: "Fix.\n".to_owned(),
+        }],
+        to: vec!["maint@example.org".to_owned()],
+        cc: Vec::new(),
+        trailers: Vec::new(),
+        target_revision: Some("v1".to_owned()),
+        total_patches: None,
+        in_reply_to: None,
+        references: Vec::new(),
+    };
+    let tok = dry_run_and_approve(addr, &origin, &cookie, &csrf, &series).await;
+    let send_body = serde_json::to_string(&SendOutboundMailRequest {
+        approval_token: tok.approval_token,
+        transport: OutboundMailTransport::B4Send,
+        payload: series,
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("json");
+
+    // 1. Non-Ready worktree returns 409 worktree_not_ready.
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_worktree_tx(
+        &mut tx,
+        &WorktreeRecord {
+            id: "wt-b4-1".to_owned(),
+            item_id: "item-ml-1".to_owned(),
+            repo_id: "repo-ml".to_owned(),
+            path: wt_path.display().to_string(),
+            base_commit: "deadbeef".to_owned(),
+            applied_revision: "v1".to_owned(),
+            status: WorktreeStatus::Preparing,
+            disk_bytes: 0,
+            last_used_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        },
+    )
+    .await
+    .expect("upsert wt preparing");
+    tx.commit().await.expect("commit");
+
+    let not_ready = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/send",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&send_body),
+    )
+    .await;
+    assert_eq!(not_ready.status, 409, "{}", not_ready.body);
+    assert!(not_ready.body.contains("worktree_not_ready"));
+
+    // 2. Ready worktree with an active shared lease returns 409 worktree_busy (exclusive guard required).
+    let mut tx = handle.db().begin().await.expect("begin tx");
+    upsert_worktree_tx(
+        &mut tx,
+        &WorktreeRecord {
+            id: "wt-b4-1".to_owned(),
+            item_id: "item-ml-1".to_owned(),
+            repo_id: "repo-ml".to_owned(),
+            path: wt_path.display().to_string(),
+            base_commit: "deadbeef".to_owned(),
+            applied_revision: "v1".to_owned(),
+            status: WorktreeStatus::Ready,
+            disk_bytes: 0,
+            last_used_at: 1001,
+            created_at: 1000,
+            updated_at: 1001,
+        },
+    )
+    .await
+    .expect("upsert wt ready");
+    tx.commit().await.expect("commit");
+
+    let _shared_lease = handle
+        .worktrees()
+        .leases()
+        .acquire("wt-b4-1", &wt_path)
+        .expect("acquire shared lease");
+    let busy = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/send",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&send_body),
+    )
+    .await;
+    assert_eq!(busy.status, 409, "{}", busy.body);
+    assert!(busy.body.contains("worktree_busy"));
+
+    handle.shutdown().await.expect("shutdown");
+}

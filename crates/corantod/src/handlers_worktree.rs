@@ -16,7 +16,6 @@ use coranto_worktree::{
     PrepareMailWorktreeRequest, PreparePrWorktreeRequest, RemoveWorktreeRequest, WorktreeError,
 };
 use serde::Deserialize;
-use tokio_util::sync::CancellationToken;
 
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
@@ -478,7 +477,7 @@ pub async fn prepare_worktree_handler(
         .map_err(map_db_err)?
         .into_iter()
         .find(|row| normalize_lease_path(Path::new(&row.path)) == norm_planned);
-    let worktree_id = match &initial_existing {
+    let mut worktree_id = match &initial_existing {
         Some(row) => row.id.clone(),
         None => {
             let suffix = generate_random_hex_token()
@@ -486,7 +485,7 @@ pub async fn prepare_worktree_handler(
             format!("wt-{}", &suffix[..16])
         }
     };
-    let guard = state
+    let mut guard = state
         .worktrees
         .try_begin_exclusive(&worktree_id, &planned_path)
         .map_err(map_worktree_err)?;
@@ -499,8 +498,16 @@ pub async fn prepare_worktree_handler(
         .map_err(map_db_err)?
         .into_iter()
         .find(|row| normalize_lease_path(Path::new(&row.path)) == norm_planned);
+    if let Some(row) = &existing {
+        if row.id != worktree_id {
+            // Reconcile the locked worktree_id atomically while continuously
+            // holding the exclusive lock on `planned_path`.
+            guard.try_rebind_id(&row.id).map_err(map_worktree_err)?;
+            worktree_id = row.id.clone();
+        }
+    }
 
-    let cancel = CancellationToken::new();
+    let cancel = state.shutdown.child_token();
     let prepared = match item.protocol {
         ProtocolKind::GithubPr => {
             let pr_record = state.db.get_pr_record(&item.id).await.map_err(map_db_err)?;
@@ -573,6 +580,7 @@ pub async fn prepare_worktree_handler(
                         previous_applied_revision: existing
                             .as_ref()
                             .map(|row| row.applied_revision.clone()),
+                        previous_base_commit: existing.as_ref().map(|row| row.base_commit.clone()),
                         patches: MailPatchSource::Messages(patches),
                         recreate: req.recreate.unwrap_or(false),
                     },
@@ -696,7 +704,7 @@ pub async fn delete_worktree_handler(
                 repo_path,
                 worktree_path: verified_target,
             },
-            CancellationToken::new(),
+            state.shutdown.child_token(),
         )
         .await
         .map_err(map_worktree_err)?;

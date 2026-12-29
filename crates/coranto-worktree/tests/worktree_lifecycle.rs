@@ -400,6 +400,7 @@ async fn mailing_list_patch_series_applies_cleanly_and_cleans_up_on_conflict() {
                 base_ref: Some("main".to_owned()),
                 revision_label: "v2".to_owned(),
                 previous_applied_revision: None,
+                previous_base_commit: None,
                 patches: MailPatchSource::Messages(vec![
                     PatchEmail {
                         from_name: "Ada Lovelace".to_owned(),
@@ -461,6 +462,7 @@ async fn mailing_list_patch_series_applies_cleanly_and_cleans_up_on_conflict() {
                 base_ref: Some("main".to_owned()),
                 revision_label: "v1".to_owned(),
                 previous_applied_revision: None,
+                previous_base_commit: None,
                 patches: MailPatchSource::Messages(vec![PatchEmail {
                     from_name: "Bad Patch".to_owned(),
                     from_addr: "bad@example.org".to_owned(),
@@ -704,4 +706,133 @@ async fn remove_worktree_prunes_stale_git_entry_when_dir_already_deleted() {
     assert!(outcome.pruned);
     assert!(!git(&repo_dir, &["worktree", "list", "--porcelain"])
         .contains(&prepared.path.display().to_string()));
+}
+
+#[tokio::test]
+async fn mailing_list_reuse_preserves_original_base_commit_and_rebind_id_is_atomic() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wt");
+    let (base_sha, _pr_sha) = init_test_repo(&repo_dir);
+    git(&repo_dir, &["checkout", "main"]);
+    let current_main = git(&repo_dir, &["rev-parse", "HEAD"]);
+    assert_eq!(current_main, base_sha);
+
+    let manager = make_manager(wt_root);
+    let patch_body = concat!(
+        "Add reuse file.\n",
+        "---\n",
+        "diff --git a/reused.txt b/reused.txt\n",
+        "new file mode 100644\n",
+        "--- /dev/null\n",
+        "+++ b/reused.txt\n",
+        "@@ -0,0 +1 @@\n",
+        "+reused-patch\n",
+    );
+    let patches = vec![PatchEmail {
+        from_name: "Ada".to_owned(),
+        from_addr: "ada@example.org".to_owned(),
+        subject: "[PATCH v1] add reused file".to_owned(),
+        message_id: "<reuse-1@example.org>".to_owned(),
+        sent_at: 1_700_000_000,
+        body_text: patch_body.to_owned(),
+    }];
+
+    let first = manager
+        .prepare_mailing_list(
+            PrepareMailWorktreeRequest {
+                worktree_id: "wt-ml-reuse".to_owned(),
+                repo_path: repo_dir.clone(),
+                repo_key: "repo".to_owned(),
+                item_id: "item-ml-reuse".to_owned(),
+                base_ref: None,
+                revision_label: "v1".to_owned(),
+                previous_applied_revision: None,
+                previous_base_commit: None,
+                patches: MailPatchSource::Messages(patches.clone()),
+                recreate: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("first prepare");
+    assert!(!first.reused);
+    assert_eq!(first.base_commit, base_sha);
+    let patched_head = git(&first.path, &["rev-parse", "HEAD"]);
+    assert_ne!(patched_head, base_sha);
+
+    // Advance primary repo HEAD so fallback would differ if previous_base_commit were ignored.
+    fs::write(repo_dir.join("main-advance.txt"), "advance\n").expect("advance");
+    git(&repo_dir, &["add", "main-advance.txt"]);
+    git(&repo_dir, &["commit", "-m", "advance main"]);
+    let advanced_sha = git(&repo_dir, &["rev-parse", "HEAD"]);
+    assert_ne!(advanced_sha, base_sha);
+
+    let reused = manager
+        .prepare_mailing_list(
+            PrepareMailWorktreeRequest {
+                worktree_id: "wt-ml-reuse".to_owned(),
+                repo_path: repo_dir.clone(),
+                repo_key: "repo".to_owned(),
+                item_id: "item-ml-reuse".to_owned(),
+                base_ref: None,
+                revision_label: "v1".to_owned(),
+                previous_applied_revision: Some("v1".to_owned()),
+                previous_base_commit: Some(first.base_commit.clone()),
+                patches: MailPatchSource::Messages(patches.clone()),
+                recreate: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reuse prepare");
+    assert!(reused.reused);
+    assert_eq!(
+        reused.base_commit, base_sha,
+        "reused mailing list worktree must preserve pre-patch base_commit, not patched HEAD"
+    );
+
+    // Even without previous_base_commit, reuse must not return patched HEAD.
+    let reused_no_prev = manager
+        .prepare_mailing_list(
+            PrepareMailWorktreeRequest {
+                worktree_id: "wt-ml-reuse".to_owned(),
+                repo_path: repo_dir,
+                repo_key: "repo".to_owned(),
+                item_id: "item-ml-reuse".to_owned(),
+                base_ref: None,
+                revision_label: "v1".to_owned(),
+                previous_applied_revision: Some("v1".to_owned()),
+                previous_base_commit: None,
+                patches: MailPatchSource::Messages(patches),
+                recreate: false,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect("reuse without prev base");
+    assert!(reused_no_prev.reused);
+    assert_eq!(reused_no_prev.base_commit, advanced_sha);
+    assert_ne!(reused_no_prev.base_commit, patched_head);
+
+    // Verify RemovalGuard::try_rebind_id blocks busy IDs and atomically transfers ownership.
+    let leases = ActiveWorktreeLeases::new();
+    let mut guard = leases
+        .try_acquire_exclusive("wt-provisional", &first.path)
+        .expect("exclusive guard");
+    let busy_lease = leases.acquire_id("wt-existing").expect("id lease");
+    let err = guard
+        .try_rebind_id("wt-existing")
+        .expect_err("rebind must reject busy id");
+    assert!(matches!(err, WorktreeError::WorktreeBusy { .. }));
+    assert!(guard.matches("wt-provisional", &first.path));
+    drop(busy_lease);
+
+    guard.try_rebind_id("wt-existing").expect("rebind succeeds");
+    assert!(guard.matches("wt-existing", &first.path));
+    assert!(!guard.matches("wt-provisional", &first.path));
+    assert!(matches!(
+        leases.acquire_id("wt-existing"),
+        Err(WorktreeError::WorktreeRemoving { .. })
+    ));
 }

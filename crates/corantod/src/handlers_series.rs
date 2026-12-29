@@ -9,7 +9,7 @@ use coranto_core::{
     SaveCoverLetterResponse, SeriesChangelogEntryDto, SeriesCheckpatchRequest,
     SeriesCheckpatchResponse, SeriesMaintainersRequest, SeriesMaintainersResponse,
     SeriesPreflightRequest, SeriesPreflightResponse, SeriesPrepResponse, SeriesReorderRequest,
-    SeriesReorderResponse,
+    SeriesReorderResponse, WorktreeStatus,
 };
 use coranto_db::store::append_audit_log_tx;
 use coranto_db::{DbError, DraftKind, DraftRecord, ItemRecord, NewAuditLogEntry, WorktreeRecord};
@@ -192,6 +192,12 @@ async fn resolve_verified_worktree(
                 format!("no prepared worktree found for item `{item_id}`"),
             )
         })?;
+    if wt.status != WorktreeStatus::Ready {
+        return Err(HttpError::conflict(
+            "worktree_not_ready",
+            format!("worktree `{}` is not ready (status={})", wt.id, wt.status),
+        ));
+    }
 
     let wt_path = PathBuf::from(&wt.path);
     verify_leaf_worktree_path(state.worktrees.root(), &wt_path)
@@ -250,6 +256,20 @@ pub async fn get_series_prep_handler(
             tools,
         }));
     };
+
+    if wt.status != WorktreeStatus::Ready {
+        let tools = probe_tools(&state.cli_runner, &cfg, None).await;
+        return Ok(Json(SeriesPrepResponse {
+            item_id: item.id,
+            worktree_available: false,
+            worktree_path: None,
+            worktree_reason: Some(format!("worktree is not ready (status={})", wt.status)),
+            base_commit: Some(wt.base_commit),
+            commits: Vec::new(),
+            cover_letter,
+            tools,
+        }));
+    }
 
     let wt_path = PathBuf::from(&wt.path);
     let canon = match verify_leaf_worktree_path(state.worktrees.root(), &wt_path)
@@ -406,6 +426,15 @@ pub async fn reorder_series_handler(
                 format!("worktree for item `{}` was removed", item.id),
             )
         })?;
+    if rechecked.status != WorktreeStatus::Ready {
+        return Err(HttpError::conflict(
+            "worktree_not_ready",
+            format!(
+                "worktree `{}` is not ready (status={})",
+                rechecked.id, rechecked.status
+            ),
+        ));
+    }
     if rechecked.id != wt.id || rechecked.path != wt.path {
         return Err(HttpError::conflict(
             "worktree_changed",

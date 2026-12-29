@@ -169,7 +169,12 @@ pub async fn collect_b4_trailers(
     series_commit_count: Option<u32>,
     cancel: CancellationToken,
 ) -> Result<B4TrailersCollection, AuthorError> {
-    let isolation = WorktreeIsolation::new(worktree_root, worktree_path)?;
+    let isolation = WorktreeIsolation::new(worktree_root, worktree_path).map_err(|err| {
+        AuthorError::InvalidWorktree {
+            path: worktree_path.to_path_buf(),
+            reason: err.to_string(),
+        }
+    })?;
     let canon_wt = isolation.worktree_path().to_path_buf();
 
     let validated_since = match since_commit.map(str::trim).filter(|s| !s.is_empty()) {
@@ -177,8 +182,9 @@ pub async fn collect_b4_trailers(
         None => None,
     };
 
-    // Hold a worktree lease across dirty check, `b4 trailers -u`, and commit trailer inspection.
-    let _lease = leases.acquire(worktree_id, &canon_wt)?;
+    // Hold an exclusive worktree guard across dirty check, `b4 trailers -u`,
+    // and commit trailer inspection so builds, PTYs, or concurrent mutations cannot race.
+    let _guard = leases.try_acquire_exclusive(worktree_id, &canon_wt)?;
 
     // Reject dirty worktrees before `b4 trailers -u` can rewrite history.
     let status_spec = build_sanitized_cli_spec(&config.git_bin, &canon_wt, config.timeout)
