@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,19 +7,57 @@ use crate::session::generate_random_hex_token;
 
 const DEFAULT_SECRET_FILENAME: &str = "bootstrap-secret";
 
-/// Resolves the default private path used to store an auto-generated bootstrap
-/// secret: `$XDG_RUNTIME_DIR/coranto/bootstrap-secret` or `~/.coranto/run/bootstrap-secret`.
-pub fn default_bootstrap_secret_path() -> Result<PathBuf, DaemonError> {
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let path = PathBuf::from(runtime_dir);
-        if path.is_absolute() {
-            return Ok(path.join("coranto").join(DEFAULT_SECRET_FILENAME));
+fn is_absolute_env_dir(raw: &OsStr) -> bool {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return true;
+    }
+    let text = raw.to_string_lossy();
+    let bytes = text.as_bytes();
+    // Recognize Windows drive-rooted paths (`C:\...`, `C:/...`) and UNC paths
+    // even when unit-tested on Unix hosts.
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || text.starts_with(r"\\")
+}
+
+/// Pure resolver for the default bootstrap secret file path across Unix and
+/// Windows environment variables (`XDG_RUNTIME_DIR` -> `HOME` -> `LOCALAPPDATA`
+/// -> `USERPROFILE`).
+pub fn resolve_bootstrap_secret_path_from(
+    xdg_runtime_dir: Option<&OsStr>,
+    home_dir: Option<&OsStr>,
+    local_appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(runtime_dir) = xdg_runtime_dir.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(runtime_dir) {
+            return Ok(PathBuf::from(runtime_dir)
+                .join("coranto")
+                .join(DEFAULT_SECRET_FILENAME));
         }
     }
-    if let Some(home_dir) = std::env::var_os("HOME") {
-        let path = PathBuf::from(home_dir);
-        if path.is_absolute() {
-            return Ok(path
+    if let Some(home) = home_dir.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(home) {
+            return Ok(PathBuf::from(home)
+                .join(".coranto")
+                .join("run")
+                .join(DEFAULT_SECRET_FILENAME));
+        }
+    }
+    if let Some(local) = local_appdata.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(local) {
+            return Ok(PathBuf::from(local)
+                .join("Coranto")
+                .join("run")
+                .join(DEFAULT_SECRET_FILENAME));
+        }
+    }
+    if let Some(profile) = userprofile.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(profile) {
+            return Ok(PathBuf::from(profile)
                 .join(".coranto")
                 .join("run")
                 .join(DEFAULT_SECRET_FILENAME));
@@ -28,6 +67,29 @@ pub fn default_bootstrap_secret_path() -> Result<PathBuf, DaemonError> {
         "cannot determine private runtime directory; set --bootstrap-secret-file or --bootstrap-secret"
             .to_owned(),
     ))
+}
+
+/// Resolves the default private path used to store an auto-generated bootstrap
+/// secret: `$XDG_RUNTIME_DIR/coranto/bootstrap-secret`,
+/// `~/.coranto/run/bootstrap-secret`, `%LOCALAPPDATA%\Coranto\run\bootstrap-secret`,
+/// or `%USERPROFILE%\.coranto\run\bootstrap-secret`.
+pub fn default_bootstrap_secret_path() -> Result<PathBuf, DaemonError> {
+    resolve_bootstrap_secret_path_from(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+/// Removes a runtime file (such as an auto-generated bootstrap secret or ready
+/// file) during shutdown, ignoring `NotFound`.
+pub fn remove_private_file(path: &Path) -> Result<(), DaemonError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(DaemonError::Io(err)),
+    }
 }
 
 /// Ensures `dir` exists as a real (non-symlink) directory with mode `0700` on Unix.

@@ -4,10 +4,10 @@
   "version": "0.1.0",
   "identifier": "dev.coranto.desktop",
   "build": {
-    "beforeDevCommand": "pnpm --dir ../frontend build && pnpm --dir ../frontend dev",
+    "beforeDevCommand": "pnpm --dir ../frontend dev",
     "devUrl": "http://127.0.0.1:5173",
     "beforeBuildCommand": "pnpm --dir ../frontend build",
-    "frontendDist": "../frontend/dist"
+    "frontendDist": "shell-dist"
   },
   "app": {
     "windows": [
@@ -28,6 +28,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": [
+      "binaries/corantod",
+      "binaries/coranto-mcp-stdio"
+    ],
     "resources": {
       "../frontend/dist": "dist"
     },

@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/corantod",
+      "binaries/coranto-mcp-stdio",
+      "binaries/coranto-landlock-exec"
+    ]
+  }
+}

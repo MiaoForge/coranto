@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -57,6 +57,7 @@ pub struct DaemonLaunchConfig {
     pub bind_addr: SocketAddr,
     pub static_dir: PathBuf,
     pub bootstrap_secret_file: PathBuf,
+    pub ready_file: Option<PathBuf>,
     pub db_path: Option<PathBuf>,
     pub trusted_origins: Vec<String>,
     pub merged_path: Option<String>,
@@ -72,6 +73,7 @@ impl DaemonLaunchConfig {
             bind_addr: DEFAULT_DESKTOP_BIND_ADDR,
             static_dir,
             bootstrap_secret_file,
+            ready_file: None,
             db_path: None,
             trusted_origins: DEFAULT_TRUSTED_ORIGINS
                 .iter()
@@ -85,23 +87,58 @@ impl DaemonLaunchConfig {
     }
 }
 
-/// Resolves the default private bootstrap secret file path for desktop launches:
-/// `$XDG_RUNTIME_DIR/coranto/desktop/bootstrap-secret` or
-/// `$HOME/.coranto/run/desktop/bootstrap-secret`.
-pub fn default_bootstrap_secret_file() -> Result<PathBuf, ShellError> {
-    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-        let base = PathBuf::from(runtime_dir);
-        if base.is_absolute() {
-            return Ok(base
+fn is_absolute_env_dir(raw: &OsStr) -> bool {
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return true;
+    }
+    let text = raw.to_string_lossy();
+    let bytes = text.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || text.starts_with(r"\\")
+}
+
+/// Pure resolver for the desktop bootstrap secret file path across Unix and
+/// Windows environment variables (`XDG_RUNTIME_DIR` -> `HOME` -> `LOCALAPPDATA`
+/// -> `USERPROFILE`).
+pub fn resolve_desktop_bootstrap_secret_file_from(
+    xdg_runtime_dir: Option<&OsStr>,
+    home_dir: Option<&OsStr>,
+    local_appdata: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> Result<PathBuf, ShellError> {
+    if let Some(runtime_dir) = xdg_runtime_dir.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(runtime_dir) {
+            return Ok(PathBuf::from(runtime_dir)
                 .join("coranto")
                 .join("desktop")
                 .join("bootstrap-secret"));
         }
     }
-    if let Some(home_dir) = std::env::var_os("HOME") {
-        let base = PathBuf::from(home_dir);
-        if base.is_absolute() {
-            return Ok(base
+    if let Some(home) = home_dir.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(home) {
+            return Ok(PathBuf::from(home)
+                .join(".coranto")
+                .join("run")
+                .join("desktop")
+                .join("bootstrap-secret"));
+        }
+    }
+    if let Some(local) = local_appdata.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(local) {
+            return Ok(PathBuf::from(local)
+                .join("Coranto")
+                .join("run")
+                .join("desktop")
+                .join("bootstrap-secret"));
+        }
+    }
+    if let Some(profile) = userprofile.filter(|s| !s.is_empty()) {
+        if is_absolute_env_dir(profile) {
+            return Ok(PathBuf::from(profile)
                 .join(".coranto")
                 .join("run")
                 .join("desktop")
@@ -109,9 +146,19 @@ pub fn default_bootstrap_secret_file() -> Result<PathBuf, ShellError> {
         }
     }
     Err(ShellError::InvalidConfig(
-        "cannot determine private runtime directory for bootstrap secret; set XDG_RUNTIME_DIR or HOME"
+        "cannot determine private runtime directory for bootstrap secret; set XDG_RUNTIME_DIR, HOME, LOCALAPPDATA, or USERPROFILE"
             .to_owned(),
     ))
+}
+
+/// Resolves the default private bootstrap secret file path for desktop launches.
+pub fn default_bootstrap_secret_file() -> Result<PathBuf, ShellError> {
+    resolve_desktop_bootstrap_secret_file_from(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
 }
 
 /// Ensures `dir` exists as a real (non-symlink) directory with mode `0700` on Unix.
@@ -175,6 +222,30 @@ pub fn resolve_corantod_bin(exe_dir: Option<&Path>, path_env: Option<&str>) -> P
         if sibling.is_file() {
             return sibling;
         }
+        // Also accept Tauri sidecar target-triple naming (`corantod-<triple>[.exe]`)
+        // when unambiguous inside the same directory.
+        if let Ok(entries) = fs::read_dir(dir) {
+            let matches: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    if !p.is_file() {
+                        return false;
+                    }
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                        return false;
+                    };
+                    if cfg!(windows) {
+                        name.starts_with("corantod-") && name.ends_with(".exe")
+                    } else {
+                        name.starts_with("corantod-")
+                    }
+                })
+                .collect();
+            if matches.len() == 1 {
+                return matches[0].clone();
+            }
+        }
     }
 
     if let Some(path) = path_env {
@@ -210,6 +281,11 @@ pub fn build_daemon_args(config: &DaemonLaunchConfig) -> Result<Vec<OsString>, S
         OsString::from("--static-dir"),
         config.static_dir.as_os_str().to_owned(),
     ];
+
+    if let Some(ready_file) = &config.ready_file {
+        args.push(OsString::from("--ready-file"));
+        args.push(ready_file.as_os_str().to_owned());
+    }
 
     if let Some(db_path) = &config.db_path {
         args.push(OsString::from("--db-path"));
@@ -337,6 +413,20 @@ pub fn ensure_rust_log_for_discovery(current: Option<&str>) -> String {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct ReadyFilePayload {
+    listen_addr: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
+/// Parses structured JSON written by `corantod --ready-file`.
+pub fn parse_ready_file_contents(raw: &str) -> Option<SocketAddr> {
+    let payload: ReadyFilePayload = serde_json::from_str(raw.trim()).ok()?;
+    payload.listen_addr.trim().parse::<SocketAddr>().ok()
+}
+
 /// Parses `listen_addr=<ip>:<port>` from a `corantod` tracing stdout line,
 /// tolerating optional ANSI escape sequences.
 pub fn parse_listen_addr_from_line(line: &str) -> Option<SocketAddr> {
@@ -459,6 +549,7 @@ pub struct DaemonProcess {
     #[cfg(unix)]
     pgid: Option<i32>,
     addr: SocketAddr,
+    ready_file: Option<PathBuf>,
     shutdown_grace: Duration,
     _stdout_reader: Option<JoinHandle<()>>,
     _stderr_reader: Option<JoinHandle<()>>,
@@ -470,7 +561,7 @@ impl DaemonProcess {
     /// process group, discovers its bound loopback port if `:0` was configured,
     /// and waits for `/api/v1/health` readiness.
     pub fn spawn(config: &DaemonLaunchConfig) -> Result<Self, ShellError> {
-        let args = build_daemon_args(config)?;
+        let mut args = build_daemon_args(config)?;
 
         let parent = config
             .bootstrap_secret_file
@@ -484,6 +575,20 @@ impl DaemonProcess {
             })?;
         ensure_private_dir(parent)?;
 
+        let ready_file = config
+            .ready_file
+            .clone()
+            .unwrap_or_else(|| parent.join("ready.json"));
+        if let Some(ready_parent) = ready_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            ensure_private_dir(ready_parent)?;
+        }
+        // Remove any stale ready file before spawning so we never read a previous run.
+        let _ = fs::remove_file(&ready_file);
+        if config.ready_file.is_none() {
+            args.push(OsString::from("--ready-file"));
+            args.push(ready_file.as_os_str().to_owned());
+        }
+
         let mut cmd = Command::new(&config.corantod_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
@@ -492,13 +597,6 @@ impl DaemonProcess {
 
         if let Some(path) = &config.merged_path {
             cmd.env("PATH", path);
-        }
-        if config.bind_addr.port() == 0 {
-            let current_log = std::env::var("RUST_LOG").ok();
-            cmd.env(
-                "RUST_LOG",
-                ensure_rust_log_for_discovery(current_log.as_deref()),
-            );
         }
 
         #[cfg(unix)]
@@ -554,6 +652,7 @@ impl DaemonProcess {
             #[cfg(unix)]
             pgid,
             addr: config.bind_addr,
+            ready_file: Some(ready_file.clone()),
             shutdown_grace: config.shutdown_grace,
             _stdout_reader: stdout_reader,
             _stderr_reader: stderr_reader,
@@ -564,6 +663,7 @@ impl DaemonProcess {
         let resolved_addr = if config.bind_addr.port() == 0 {
             match wait_for_listen_addr(
                 &mut proc,
+                &ready_file,
                 &addr_rx,
                 deadline,
                 config.readiness_timeout,
@@ -638,6 +738,7 @@ impl DaemonProcess {
             return;
         }
         self.stopped = true;
+        let ready_file = self.ready_file.take();
 
         #[cfg(unix)]
         {
@@ -658,6 +759,9 @@ impl DaemonProcess {
                         }
                     }
                     if leader_reaped && !process_group_alive(pgid) {
+                        if let Some(ready_path) = ready_file {
+                            let _ = fs::remove_file(ready_path);
+                        }
                         return;
                     }
                     std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
@@ -676,6 +780,9 @@ impl DaemonProcess {
                 while process_group_alive(pgid) && Instant::now() < kill_deadline {
                     std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
                 }
+                if let Some(ready_path) = ready_file {
+                    let _ = fs::remove_file(ready_path);
+                }
                 return;
             }
         }
@@ -683,6 +790,9 @@ impl DaemonProcess {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(ready_path) = ready_file {
+            let _ = fs::remove_file(ready_path);
         }
     }
 }
@@ -693,14 +803,23 @@ impl Drop for DaemonProcess {
     }
 }
 
+fn read_ready_file_addr(path: &Path) -> Option<SocketAddr> {
+    let raw = fs::read_to_string(path).ok()?;
+    parse_ready_file_contents(&raw)
+}
+
 fn wait_for_listen_addr(
     proc: &mut DaemonProcess,
+    ready_file: &Path,
     addr_rx: &mpsc::Receiver<SocketAddr>,
     deadline: Instant,
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<SocketAddr, ShellError> {
     loop {
+        if let Some(addr) = read_ready_file_addr(ready_file) {
+            return Ok(addr);
+        }
         if let Ok(addr) = addr_rx.try_recv() {
             return Ok(addr);
         }
@@ -716,9 +835,12 @@ fn wait_for_listen_addr(
             Ok(addr) => return Ok(addr),
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                // Stdout closed before reporting listen_addr; poll boundedly
-                // for leader exit so a live daemon with closed stdout never hangs us.
+                // Stdout closed before reporting listen_addr; keep polling
+                // ready_file and leader exit until deadline.
                 loop {
+                    if let Some(addr) = read_ready_file_addr(ready_file) {
+                        return Ok(addr);
+                    }
                     if let Some(code) = proc.check_exited_code() {
                         return Err(ShellError::DaemonExitedEarly { status: Some(code) });
                     }

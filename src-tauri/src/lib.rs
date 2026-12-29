@@ -84,8 +84,99 @@ pub fn parse_bind_env(
     Ok(Some(addr))
 }
 
+/// Default Vite dev server URL configured in `tauri.conf.json`.
+pub const DEFAULT_DEV_SERVER_URL: &str = "http://127.0.0.1:5173";
+
+/// Default loopback daemon address matching `frontend/vite.config.ts`'s default
+/// `/api` proxy target (`CORANTO_API_TARGET ?? "http://127.0.0.1:3737"`).
+pub const DEFAULT_DEV_DAEMON_BIND_ADDR: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 3737);
+
+/// Resolves the daemon bind address for desktop launches:
+/// 1. Explicit `CORANTO_BIND` override (always wins).
+/// 2. When Vite dev HMR is active (`dev_mode_active == true`), aligns with a
+///    loopback `CORANTO_API_TARGET` (supporting `127.0.0.1`, `[::1]`, and
+///    `localhost`) or defaults to [`DEFAULT_DEV_DAEMON_BIND_ADDR`] so Vite's
+///    `/api` proxy reaches the spawned daemon without extra env vars.
+/// 3. Otherwise keeps [`daemon::DEFAULT_DESKTOP_BIND_ADDR`] (`127.0.0.1:0`).
+pub fn resolve_desktop_bind_addr(
+    bind_env: Option<&std::ffi::OsStr>,
+    api_target_env: Option<&std::ffi::OsStr>,
+    dev_mode_active: bool,
+) -> Result<std::net::SocketAddr, ShellError> {
+    if let Some(addr) = parse_bind_env(bind_env)? {
+        return Ok(addr);
+    }
+    if dev_mode_active {
+        if let Some(raw_target) = api_target_env.filter(|s| !s.is_empty()) {
+            let text = raw_target.to_string_lossy();
+            let authority = text
+                .trim()
+                .split_once("://")
+                .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+                .unwrap_or(text.trim());
+            if let Ok(addr) = authority.parse::<std::net::SocketAddr>() {
+                if addr.ip().is_loopback() {
+                    return Ok(addr);
+                }
+            } else if let Some((host, port_str)) = authority.rsplit_once(':') {
+                if host.eq_ignore_ascii_case("localhost") {
+                    if let Ok(port) = port_str.parse::<u16>() {
+                        if port > 0 {
+                            return Ok(std::net::SocketAddr::new(
+                                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                                port,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(DEFAULT_DEV_DAEMON_BIND_ADDR);
+    }
+    Ok(daemon::DEFAULT_DESKTOP_BIND_ADDR)
+}
+
+/// Selects the initial WebView navigation target:
+/// - In release builds (`is_debug == false`), always navigates to `daemon_url`.
+/// - In debug builds (`is_debug == true`), preserves Vite HMR when either an
+///   explicit `CORANTO_DEV_URL` override is set (valid loopback HTTP origin) or
+///   `dev_server_reachable` is true.
+pub fn select_webview_target_url(
+    daemon_url: &str,
+    is_debug: bool,
+    dev_url_override: Option<&str>,
+    default_dev_url: &str,
+    dev_server_reachable: bool,
+) -> String {
+    if !is_debug {
+        return daemon_url.to_owned();
+    }
+    if let Some(raw) = dev_url_override.map(str::trim).filter(|s| !s.is_empty()) {
+        if daemon::is_valid_trusted_origin(raw.trim_end_matches('/')) {
+            return raw.to_owned();
+        }
+    }
+    if dev_server_reachable {
+        return default_dev_url.to_owned();
+    }
+    daemon_url.to_owned()
+}
+
+fn is_tcp_reachable(url: &str) -> bool {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or(url);
+    let Ok(addr) = authority.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).is_ok()
+}
+
 fn prepare_daemon_config(
     resource_dir: Option<&std::path::Path>,
+    dev_origin: Option<&str>,
 ) -> Result<DaemonLaunchConfig, ShellError> {
     let inherited_path = std::env::var("PATH").ok();
     let login_path = discover_login_shell_path(None, DEFAULT_SHELL_PROBE_TIMEOUT);
@@ -116,9 +207,18 @@ fn prepare_daemon_config(
     let mut config = DaemonLaunchConfig::new(corantod_bin, static_dir, bootstrap_secret_file);
     config.merged_path = Some(merged_path);
 
-    if let Some(addr) = parse_bind_env(std::env::var_os("CORANTO_BIND").as_deref())? {
-        config.bind_addr = addr;
+    if let Some(origin) = dev_origin {
+        let trimmed = origin.trim_end_matches('/');
+        if daemon::is_valid_trusted_origin(trimmed) {
+            config.trusted_origins.push(trimmed.to_owned());
+        }
     }
+
+    config.bind_addr = resolve_desktop_bind_addr(
+        std::env::var_os("CORANTO_BIND").as_deref(),
+        std::env::var_os("CORANTO_API_TARGET").as_deref(),
+        dev_origin.is_some(),
+    )?;
     if let Some(db_path) = std::env::var_os("CORANTO_DB_PATH") {
         if !db_path.is_empty() {
             config.db_path = Some(PathBuf::from(db_path));
@@ -132,18 +232,41 @@ fn prepare_daemon_config(
 ///
 /// Zero business logic, CLI orchestration, SQLite state, or protocol handling
 /// lives in this crate: the shell only resolves login-shell `PATH`, launches
-/// `corantod` on loopback, navigates the webview to it, and tears down the
-/// daemon process group cleanly on exit.
+/// `corantod` on loopback, navigates the webview to it (or preserves Vite HMR in
+/// debug builds), and tears down the daemon process group cleanly on exit.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = tauri::Builder::default()
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
-            let config = prepare_daemon_config(resource_dir.as_deref())?;
+            let is_debug = cfg!(debug_assertions);
+            let dev_override = std::env::var("CORANTO_DEV_URL").ok();
+            let dev_reachable = is_debug && is_tcp_reachable(DEFAULT_DEV_SERVER_URL);
+            let dev_origin = if is_debug {
+                if let Some(raw) = dev_override.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(raw.to_owned())
+                } else if dev_reachable {
+                    Some(DEFAULT_DEV_SERVER_URL.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let config = prepare_daemon_config(resource_dir.as_deref(), dev_origin.as_deref())?;
             let daemon = DaemonProcess::spawn(&config)?;
-            let target_url = daemon
-                .url()
+            let daemon_url = daemon.url();
+            let selected = select_webview_target_url(
+                &daemon_url,
+                is_debug,
+                dev_override.as_deref(),
+                DEFAULT_DEV_SERVER_URL,
+                dev_reachable,
+            );
+            let target_url = selected
                 .parse()
-                .map_err(|err| ShellError::InvalidConfig(format!("invalid daemon URL: {err}")))?;
+                .map_err(|err| ShellError::InvalidConfig(format!("invalid target URL: {err}")))?;
 
             eprintln!(
                 "[coranto-desktop] corantod ready at {} (bootstrap secret written to private 0600 file; value never logged)",
@@ -151,7 +274,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             if let Some(window) = app.get_webview_window("main") {
-                window.navigate(target_url)?;
+                if is_debug && selected.trim_end_matches('/') == DEFAULT_DEV_SERVER_URL {
+                    eprintln!("[coranto-desktop] dev mode active; preserving Vite HMR at {selected}");
+                } else {
+                    window.navigate(target_url)?;
+                }
             } else {
                 tauri::WebviewWindowBuilder::new(app, "main", WebviewUrl::External(target_url))
                     .title("Coranto")
