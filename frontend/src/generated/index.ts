@@ -88,6 +88,8 @@ export type { FileLineRef } from "./FileLineRef";
 export type { FrontendLogEventRequest } from "./FrontendLogEventRequest";
 export type { FrontendLogEventResponse } from "./FrontendLogEventResponse";
 export type { GetReplyDraftResponse } from "./GetReplyDraftResponse";
+export type { GithubAuthAccountDto } from "./GithubAuthAccountDto";
+export type { GithubAuthStatusResponse } from "./GithubAuthStatusResponse";
 export type { GithubDiffSide } from "./GithubDiffSide";
 export type { GithubHeadFreshnessDto } from "./GithubHeadFreshnessDto";
 export type { GithubInlineCommentDto } from "./GithubInlineCommentDto";
@@ -179,6 +181,7 @@ export type { SubmitGithubPrReviewRequest } from "./SubmitGithubPrReviewRequest"
 export type { SubmitGithubPrReviewResponse } from "./SubmitGithubPrReviewResponse";
 export type { SubscriptionDto } from "./SubscriptionDto";
 export type { SubscriptionKind } from "./SubscriptionKind";
+export type { SwitchGithubAccountRequest } from "./SwitchGithubAccountRequest";
 export type { SyncRunResultDto } from "./SyncRunResultDto";
 export type { SyncStatus } from "./SyncStatus";
 export type { TrailerProvenance } from "./TrailerProvenance";

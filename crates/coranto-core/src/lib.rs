@@ -85,8 +85,10 @@ pub use mcp::{
     UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse, AGENT_BUILD_NOTE_SOURCE,
 };
 pub use onboarding::{
-    DiscoveredMailingListDto, DiscoveredMailingListsResponse, GithubRepoSearchItemDto,
-    GithubRepoSearchResponse, InspectLocalRepoRequest, InspectLocalRepoResponse, LocalGitRemoteDto,
+    DiscoveredMailingListDto, DiscoveredMailingListsResponse, GithubAuthAccountDto,
+    GithubAuthStatusResponse, GithubRepoSearchItemDto, GithubRepoSearchResponse,
+    InspectLocalRepoRequest, InspectLocalRepoResponse, LocalGitRemoteDto,
+    SwitchGithubAccountRequest,
 };
 pub use outbound::{
     has_header_control_chars, is_valid_commit_sha_40, split_optional_cover_subject,

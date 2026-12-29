@@ -83,11 +83,34 @@ export function App() {
   const authenticated = useUiStore((s) => s.authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
+  const preferences = useUiStore((s) => s.preferences);
   const publishPlaceholderOpen = useUiStore((s) => s.publishPlaceholderOpen);
 
   const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
   const setPublishPlaceholderOpen = useUiStore((s) => s.setPublishPlaceholderOpen);
   const setAuthenticated = useUiStore((s) => s.setAuthenticated);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const uiFontMap: Record<typeof preferences.uiFontFamily, string> = {
+      system:
+        '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Inter", system-ui, sans-serif',
+      inter: '"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif',
+      "noto-sans":
+        '"Noto Sans SC", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif',
+    };
+    const codeFontMap: Record<typeof preferences.codeFontFamily, string> = {
+      "sf-mono": '"SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace',
+      "jetbrains-mono": '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace',
+      "fira-code": '"Fira Code", "SF Mono", ui-monospace, Menlo, Consolas, monospace',
+      "system-mono": 'ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+    };
+    root.style.setProperty("--font-sans", uiFontMap[preferences.uiFontFamily]);
+    root.style.setProperty("--font-mono", codeFontMap[preferences.codeFontFamily]);
+    root.style.setProperty("--ui-font-size", `${preferences.uiFontSize}px`);
+    root.style.setProperty("--code-font-size", `${preferences.codeFontSize}px`);
+    root.style.fontSize = `${preferences.uiFontSize}px`;
+  }, [preferences]);
   const setAuthPromptOpen = useUiStore((s) => s.setAuthPromptOpen);
   const setWsConnected = useUiStore((s) => s.setWsConnected);
   const setActiveTab = useUiStore((s) => s.setActiveTab);

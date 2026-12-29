@@ -26,6 +26,7 @@ import type {
   FrontendLogEventRequest,
   FrontendLogEventResponse,
   GetReplyDraftResponse,
+  GithubAuthStatusResponse,
   GithubRepoSearchResponse,
   GithubReviewSubmissionDto,
   EnsembleClusterDecisionRequest,
@@ -78,6 +79,7 @@ import type {
   SubmitGithubPrReviewRequest,
   SubmitGithubPrReviewResponse,
   SubscriptionDto,
+  SwitchGithubAccountRequest,
   SyncRunResultDto,
   TranslateDraftRequest,
   TranslateDraftResponse,
@@ -112,6 +114,7 @@ import {
   decodeDraftDryRunResponse,
   decodeFrontendLogEventResponse,
   decodeGetReplyDraftResponse,
+  decodeGithubAuthStatusResponse,
   decodeGithubRepoSearchResponse,
   decodeGithubReviewSubmissionList,
   decodeEnsembleClusterDecisionResponse,
@@ -1035,6 +1038,25 @@ export class CorantoApiClient {
       "POST",
       `/ensemble/runs/${encodeURIComponent(runId)}/clusters/${encodeURIComponent(clusterId)}/decision`,
       decodeEnsembleClusterDecisionResponse,
+      payload,
+    );
+  }
+
+  getGithubAuthStatus(): Promise<GithubAuthStatusResponse> {
+    return this.requestJson(
+      "GET",
+      "/auth/github",
+      decodeGithubAuthStatusResponse,
+    );
+  }
+
+  switchGithubAccount(
+    payload: SwitchGithubAccountRequest,
+  ): Promise<GithubAuthStatusResponse> {
+    return this.requestJson(
+      "POST",
+      "/auth/github/switch",
+      decodeGithubAuthStatusResponse,
       payload,
     );
   }

@@ -19,12 +19,99 @@ export type DiscussionViewMode = "tree" | "chronological";
 export type DiffViewMode = "unified" | "split" | "range-diff";
 export type ToastSeverity = "info" | "success" | "warning" | "error";
 export type SettingsSection =
+  | "general"
+  | "accounts"
   | "repositories"
   | "subscriptions"
   | "data"
   | "system"
   | "logs"
   | "shortcuts";
+
+export type UiFontFamilyPreset = "system" | "inter" | "noto-sans";
+export type CodeFontFamilyPreset =
+  | "sf-mono"
+  | "jetbrains-mono"
+  | "fira-code"
+  | "system-mono";
+
+export interface UserPreferences {
+  uiFontFamily: UiFontFamilyPreset;
+  uiFontSize: 12 | 13 | 14 | 15;
+  codeFontFamily: CodeFontFamilyPreset;
+  codeFontSize: 11 | 12 | 13 | 14;
+  defaultDiffView: "unified" | "split";
+  compactQueueRows: boolean;
+}
+
+export const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  uiFontFamily: "system",
+  uiFontSize: 13,
+  codeFontFamily: "sf-mono",
+  codeFontSize: 12,
+  defaultDiffView: "unified",
+  compactQueueRows: false,
+};
+
+const PREFERENCES_STORAGE_KEY = "coranto.preferences.v1";
+
+function loadUserPreferences(): UserPreferences {
+  try {
+    if (typeof window === "undefined") {
+      return { ...DEFAULT_USER_PREFERENCES };
+    }
+    const raw = window.localStorage.getItem(PREFERENCES_STORAGE_KEY);
+    if (!raw) {
+      return { ...DEFAULT_USER_PREFERENCES };
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) {
+      return { ...DEFAULT_USER_PREFERENCES };
+    }
+    const rec = parsed as Record<string, unknown>;
+    return {
+      uiFontFamily:
+        rec.uiFontFamily === "inter" || rec.uiFontFamily === "noto-sans"
+          ? rec.uiFontFamily
+          : "system",
+      uiFontSize:
+        rec.uiFontSize === 12 ||
+        rec.uiFontSize === 13 ||
+        rec.uiFontSize === 14 ||
+        rec.uiFontSize === 15
+          ? rec.uiFontSize
+          : 13,
+      codeFontFamily:
+        rec.codeFontFamily === "jetbrains-mono" ||
+        rec.codeFontFamily === "fira-code" ||
+        rec.codeFontFamily === "system-mono"
+          ? rec.codeFontFamily
+          : "sf-mono",
+      codeFontSize:
+        rec.codeFontSize === 11 ||
+        rec.codeFontSize === 12 ||
+        rec.codeFontSize === 13 ||
+        rec.codeFontSize === 14
+          ? rec.codeFontSize
+          : 12,
+      defaultDiffView: rec.defaultDiffView === "split" ? "split" : "unified",
+      compactQueueRows: rec.compactQueueRows === true,
+    };
+  } catch {
+    return { ...DEFAULT_USER_PREFERENCES };
+  }
+}
+
+function persistUserPreferences(prefs: UserPreferences): void {
+  try {
+    if (typeof window === "undefined") {
+      return;
+    }
+    window.localStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage errors cleanly.
+  }
+}
 
 export interface ToastItem {
   id: string;
@@ -307,6 +394,7 @@ export interface UiState {
   shortcutsOpen: boolean;
   settingsOpen: boolean;
   settingsSection: SettingsSection;
+  preferences: UserPreferences;
   publishPlaceholderOpen: boolean;
   searchQuery: string;
   queueSort: QueueSortField;
@@ -358,6 +446,8 @@ export interface UiState {
   setSettingsOpen: (open: boolean) => void;
   setSettingsSection: (section: SettingsSection) => void;
   openSettings: (section?: SettingsSection) => void;
+  updatePreferences: (patch: Partial<UserPreferences>) => void;
+  resetPreferences: () => void;
   setPublishPlaceholderOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
   setQueueSort: (sort: QueueSortField) => void;
@@ -413,6 +503,7 @@ export const useUiStore = create<UiState>((set) => ({
   shortcutsOpen: false,
   settingsOpen: false,
   settingsSection: "repositories",
+  preferences: loadUserPreferences(),
   publishPlaceholderOpen: false,
   searchQuery: "",
   queueSort: "updated",
@@ -603,6 +694,24 @@ export const useUiStore = create<UiState>((set) => ({
       settingsOpen: true,
       settingsSection: section ?? state.settingsSection,
     })),
+  updatePreferences: (patch) =>
+    set((state) => {
+      const next: UserPreferences = { ...state.preferences, ...patch };
+      persistUserPreferences(next);
+      return {
+        preferences: next,
+        ...(patch.defaultDiffView ? { diffViewMode: patch.defaultDiffView } : {}),
+      };
+    }),
+  resetPreferences: () =>
+    set(() => {
+      const next = { ...DEFAULT_USER_PREFERENCES };
+      persistUserPreferences(next);
+      return {
+        preferences: next,
+        diffViewMode: next.defaultDiffView,
+      };
+    }),
   setPublishPlaceholderOpen: (open) => set({ publishPlaceholderOpen: open }),
   setSearchQuery: (query) =>
     set({ searchQuery: query, activeSavedViewId: null }),
