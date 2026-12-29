@@ -16,9 +16,12 @@ import type {
   ItemDetailResponse,
   ItemDiffResponse,
   ItemDiscussionResponse,
+  ReplyDraftDto,
+  SaveReplyDraftRequest,
   VerificationRunDto,
   WorktreeListResponse,
 } from "../generated";
+import { resetDraftQueueForTests } from "../utils/draftQueue";
 import { useUiStore } from "../store/uiStore";
 
 const ITEM: InboxItemSummaryDto = {
@@ -204,8 +207,24 @@ function makeJsonResponse(data: unknown, status = 200): Response {
   });
 }
 
-function installFetchMock(runsRef: { current: VerificationRunDto[] }) {
-  return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+function installFetchMock(
+  runsRef: { current: VerificationRunDto[] },
+  options?: {
+    item?: InboxItemSummaryDto;
+    detail?: ItemDetailResponse;
+    discussion?: ItemDiscussionResponse;
+    diff?: ItemDiffResponse;
+    initialDraft?: ReplyDraftDto | null;
+  },
+) {
+  const activeItem = options?.item ?? ITEM;
+  const activeDetail = options?.detail ?? DETAIL;
+  const activeDiscussion = options?.discussion ?? DISCUSSION;
+  const activeDiff = options?.diff ?? DIFF;
+  let storedDraft: ReplyDraftDto | null = options?.initialDraft ?? null;
+  const savedDraftPayloads: SaveReplyDraftRequest[] = [];
+
+  const spy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const raw =
       typeof input === "string"
         ? input
@@ -214,6 +233,7 @@ function installFetchMock(runsRef: { current: VerificationRunDto[] }) {
           : input.url;
     const url = new URL(raw, "http://127.0.0.1:4173");
     const path = url.pathname;
+    const method = init?.method ?? "GET";
 
     if (path === "/api/v1/auth/session") {
       return makeJsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
@@ -229,26 +249,41 @@ function installFetchMock(runsRef: { current: VerificationRunDto[] }) {
     }
     if (path === "/api/v1/inbox") {
       return makeJsonResponse({
-        items: [ITEM],
+        items: [activeItem],
         total: 1,
         limit: 50,
         offset: 0,
         has_more: false,
       });
     }
-    if (path === "/api/v1/items/pr-1") {
-      return makeJsonResponse(DETAIL);
+    if (path === `/api/v1/items/${activeItem.id}` && method === "GET") {
+      return makeJsonResponse(activeDetail);
     }
-    if (path === "/api/v1/items/pr-1/discussion") {
-      return makeJsonResponse(DISCUSSION);
+    if (path === `/api/v1/items/${activeItem.id}/discussion`) {
+      return makeJsonResponse(activeDiscussion);
     }
-    if (path === "/api/v1/items/pr-1/diff") {
-      return makeJsonResponse(DIFF);
+    if (path === `/api/v1/items/${activeItem.id}/diff`) {
+      return makeJsonResponse(activeDiff);
     }
-    if (path === "/api/v1/repos/repo-llvm/recipes") {
+    if (path === `/api/v1/items/${activeItem.id}/draft` && method === "GET") {
+      return makeJsonResponse({ draft: storedDraft });
+    }
+    if (path === `/api/v1/items/${activeItem.id}/draft` && method === "PUT") {
+      const payload = JSON.parse(String(init?.body ?? "{}")) as SaveReplyDraftRequest;
+      savedDraftPayloads.push(payload);
+      storedDraft = {
+        id: `draft-${activeItem.id}`,
+        item_id: activeItem.id,
+        protocol: activeItem.protocol,
+        ...payload,
+        updated_at: 300,
+      };
+      return makeJsonResponse({ draft: storedDraft, audit_id: savedDraftPayloads.length });
+    }
+    if (path === `/api/v1/repos/${activeItem.repo_id}/recipes`) {
       return makeJsonResponse(RECIPES);
     }
-    if (path === "/api/v1/items/pr-1/builds") {
+    if (path === `/api/v1/items/${activeItem.id}/builds`) {
       return makeJsonResponse({ runs: runsRef.current });
     }
     if (path === "/api/v1/worktrees") {
@@ -256,6 +291,8 @@ function installFetchMock(runsRef: { current: VerificationRunDto[] }) {
     }
     return makeJsonResponse({ code: "not_found", message: path }, 404);
   });
+
+  return { spy, savedDraftPayloads };
 }
 
 class SilentWebSocket {
@@ -268,6 +305,7 @@ class SilentWebSocket {
 
 describe("Dual Build UI (Issue #17)", () => {
   beforeEach(() => {
+    resetDraftQueueForTests();
     apiClient.setCsrfToken("csrf-1");
     useUiStore.setState({
       selectedView: "all",
@@ -278,7 +316,8 @@ describe("Dual Build UI (Issue #17)", () => {
       activePatchIndex: 0,
       activeTab: "thread",
       pendingBuildStepJump: null,
-      replyDraftAttachments: {},
+      authorIterationsByItem: {},
+      authorChangelogsByItem: {},
       authenticated: true,
       authPromptOpen: false,
       toasts: [],
@@ -349,11 +388,38 @@ describe("Dual Build UI (Issue #17)", () => {
     );
   });
 
-  it("attaches failure attribution or verified summary to Reply draft without auto-sending", async () => {
+  it("persists failure attribution into GitHub PR PUT /draft preserving existing fields without ephemeral box", async () => {
     const runsRef = { current: [MIXED_FAIL_RUN] };
-    const fetchSpy = installFetchMock(runsRef);
+    const existingPrDraft: ReplyDraftDto = {
+      id: "draft-pr-1",
+      item_id: "pr-1",
+      protocol: "github_pr",
+      target_revision: "abc1234",
+      to: [],
+      cc: [],
+      review_decision: "request_changes",
+      body_text: "Existing PR summary",
+      inline_comments: [
+        {
+          id: "c-1",
+          file_path: "clang/lib/Sema.cpp",
+          diff_side: "RIGHT",
+          start_line: 12,
+          body: "Check lifetime",
+          origin: "manual",
+        },
+      ],
+      dismissed_inline_ids: ["old-1"],
+      trim_context: false,
+      trailers: [],
+      updated_at: 190,
+    };
+    const { spy: fetchSpy, savedDraftPayloads } = installFetchMock(runsRef, {
+      initialDraft: existingPrDraft,
+    });
     useUiStore.setState({ activeTab: "build" });
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     const user = userEvent.setup();
 
     render(
@@ -368,15 +434,166 @@ describe("Dual Build UI (Issue #17)", () => {
     await user.click(attachBtn);
 
     await waitFor(() => {
+      expect(savedDraftPayloads).toHaveLength(1);
       expect(useUiStore.getState().activeTab).toBe("reply");
     });
-    const attachments = await screen.findByTestId("reply-draft-attachments");
-    expect(attachments).toHaveTextContent("expected-warning line offset shifted by 2");
-    expect(attachments).toHaveTextContent("未自动发送");
+
+    const savedPayload = savedDraftPayloads[0]!;
+    expect(savedPayload.review_decision).toBe("request_changes");
+    expect(savedPayload.body_text).toContain("Existing PR summary");
+    expect(savedPayload.body_text).toContain("expected-warning line offset shifted by 2");
+    expect(savedPayload.inline_comments).toEqual(existingPrDraft.inline_comments);
+    expect(savedPayload.dismissed_inline_ids).toEqual(["old-1"]);
+    expect(savedPayload.trim_context).toBe(false);
+    expect(savedPayload.quote_block).toBeUndefined();
+    expect(savedPayload.manual_body).toBeUndefined();
+    expect(savedPayload.closing_note).toBeUndefined();
+    expect(savedPayload.subject).toBeUndefined();
+
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.itemDraft("pr-1"),
+    });
+    expect(screen.queryByTestId("reply-draft-attachments")).not.toBeInTheDocument();
 
     // Verify no outbound send mutation was invoked.
     const postCalls = fetchSpy.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(postCalls).toHaveLength(0);
+  });
+
+  it("persists verified summary into Mailing List PUT /draft preserving headers and trailers", async () => {
+    const mlItem: InboxItemSummaryDto = {
+      ...ITEM,
+      id: "ml-1",
+      protocol: "mailing_list",
+      external_id: "series:1",
+      title: "[PATCH v2] riscv: fix tlb",
+      author_email: "ada@example.org",
+    };
+    const mlDetail: ItemDetailResponse = {
+      ...DETAIL,
+      item: mlItem,
+    };
+    const mlDiscussion: ItemDiscussionResponse = {
+      item_id: "ml-1",
+      protocol: "mailing_list",
+      messages: [],
+    };
+    const mlDiff: ItemDiffResponse = {
+      ...DIFF,
+      item_id: "ml-1",
+      protocol: "mailing_list",
+    };
+    const existingMlDraft: ReplyDraftDto = {
+      id: "draft-ml-1",
+      item_id: "ml-1",
+      protocol: "mailing_list",
+      target_revision: "abc1234",
+      target_message_id: "root@example.org",
+      reply_to_addr: "ada@example.org",
+      subject: "Re: [PATCH v2] riscv: fix tlb",
+      to: ["ada@example.org"],
+      cc: ["linux-riscv@lists.infradead.org"],
+      body_text: "> line\n\nLooks good overall.",
+      quote_block: "> line",
+      manual_body: "Looks good overall.",
+      closing_note: "Thanks!",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: true,
+      trailers: [{ key: "Reviewed-by", value: "Bob <bob@example.org>" }],
+      updated_at: 190,
+    };
+    const mlPassedRun: VerificationRunDto = {
+      ...PASSED_INVALIDATED_RUN,
+      item_id: "ml-1",
+    };
+    const runsRef = { current: [mlPassedRun] };
+    const { savedDraftPayloads } = installFetchMock(runsRef, {
+      item: mlItem,
+      detail: mlDetail,
+      discussion: mlDiscussion,
+      diff: mlDiff,
+      initialDraft: existingMlDraft,
+    });
+    useUiStore.setState({ selectedItemId: "ml-1", activeTab: "build" });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: "附加验证结论到回信草稿" }),
+    );
+
+    await waitFor(() => {
+      expect(savedDraftPayloads).toHaveLength(1);
+    });
+    const saved = savedDraftPayloads[0]!;
+    expect(saved.subject).toBe("Re: [PATCH v2] riscv: fix tlb");
+    expect(saved.target_message_id).toBe("root@example.org");
+    expect(saved.reply_to_addr).toBe("ada@example.org");
+    expect(saved.to).toEqual(["ada@example.org"]);
+    expect(saved.cc).toEqual(["linux-riscv@lists.infradead.org"]);
+    expect(saved.quote_block).toBe("> line");
+    expect(saved.closing_note).toBe("Thanks!");
+    expect(saved.trailers).toEqual(existingMlDraft.trailers);
+    expect(saved.manual_body).toContain("Looks good overall.");
+    expect(saved.manual_body).toContain("2/2 steps passed");
+    expect(saved.body_text).toContain("2/2 steps passed");
+    expect(saved.review_decision).toBeUndefined();
+    expect(saved.inline_comments).toEqual([]);
+    expect(saved.dismissed_inline_ids).toEqual([]);
+  });
+
+  it("disables draft attachment on non-terminal running and cancelled builds", async () => {
+    const runningRun: VerificationRunDto = {
+      ...MIXED_FAIL_RUN,
+      id: "run-running",
+      status: "running",
+      completed_at: undefined,
+      failure_attribution: undefined,
+    };
+    const cancelledRun: VerificationRunDto = {
+      ...MIXED_FAIL_RUN,
+      id: "run-cancelled",
+      status: "cancelled",
+      failure_attribution: undefined,
+    };
+    const runsRef = { current: [runningRun, cancelledRun] };
+    installFetchMock(runsRef);
+    useUiStore.setState({ activeTab: "build" });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+
+    render(
+      <QueryClientProvider client={qc}>
+        <App />
+      </QueryClientProvider>,
+    );
+
+    const runningBtn = await screen.findByRole("button", {
+      name: "构建完成后可附加到回信草稿",
+    });
+    expect(runningBtn).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "附加失败归因到回信草稿" }),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByLabelText("选择历史运行记录"),
+      "run-cancelled",
+    );
+    const cancelledBtn = await screen.findByRole("button", {
+      name: "已取消，不可附加到回信草稿",
+    });
+    expect(cancelledBtn).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "附加失败归因到回信草稿" }),
+    ).not.toBeInTheDocument();
   });
 
   it("shows invalidated Tested-by indicator and applies live WS BuildStepLog updates", async () => {

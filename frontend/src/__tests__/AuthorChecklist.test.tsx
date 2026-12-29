@@ -1,13 +1,24 @@
-import { render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "../api/client";
+import { queryKeys } from "../api/ws";
 import { DiscussionTab } from "../components/DiscussionTab";
 import type {
   AuthorIterationResultDto,
   B4TrailersUpdateResponse,
   ItemDetailResponse,
+  SaveCoverLetterRequest,
+  SeriesPrepResponse,
 } from "../generated";
+import { useUiStore } from "../store/uiStore";
+
+function createTestClient() {
+  return new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -137,6 +148,11 @@ const TRAILERS_RESPONSE: B4TrailersUpdateResponse = {
 describe("Author Checklist iteration controls (M3.2)", () => {
   beforeEach(() => {
     apiClient.setCsrfToken("csrf-test");
+    useUiStore.setState({
+      authorIterationsByItem: {},
+      authorChangelogsByItem: {},
+      toasts: [],
+    });
   });
 
   afterEach(() => {
@@ -164,18 +180,22 @@ describe("Author Checklist iteration controls (M3.2)", () => {
         return jsonResponse({ code: "not_found", message: url }, 404);
       });
 
+    const qc = createTestClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     render(
-      <DiscussionTab
-        protocol="mailing_list"
-        itemId="ml-1"
-        latestRevision="v3"
-        detail={AUTHORED_DETAIL}
-        discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
-        isLoading={false}
-        errorMessage={null}
-        onJumpToCode={vi.fn()}
-        onReplyToFloor={vi.fn()}
-      />,
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="mailing_list"
+          itemId="ml-1"
+          latestRevision="v3"
+          detail={AUTHORED_DETAIL}
+          discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
     );
 
     const checklist = screen.getByLabelText("作者迭代清单");
@@ -218,6 +238,219 @@ describe("Author Checklist iteration controls (M3.2)", () => {
     expect(trailersBox).toHaveTextContent("本地验证");
     expect(trailersBox).toHaveTextContent("人工填写 0");
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+    for (const expectedKey of [
+      queryKeys.itemDetail("ml-1"),
+      queryKeys.itemDraft("ml-1"),
+      queryKeys.itemDiff("ml-1"),
+      queryKeys.itemDiscussion("ml-1"),
+      queryKeys.worktrees,
+      queryKeys.seriesPrep("ml-1"),
+    ]) {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: expectedKey });
+    }
+    const detailCalls = invalidateSpy.mock.calls.filter(
+      ([arg]) =>
+        JSON.stringify(arg?.queryKey) === JSON.stringify(queryKeys.itemDetail("ml-1")),
+    );
+    expect(detailCalls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("persists edited changelog across remounts and saves into ML cover letter and PR reply draft", async () => {
+    const user = userEvent.setup();
+    const savedCoverPayloads: SaveCoverLetterRequest[] = [];
+    const savedDraftPayloads: unknown[] = [];
+
+    const mockSeriesPrep: SeriesPrepResponse = {
+      item_id: "ml-1",
+      worktree_available: true,
+      commits: [],
+      cover_letter: {
+        subject: "riscv: fix probe return code",
+        version: 3,
+        body_72col: "Existing cover body.",
+        changelog: [{ version: "v3", notes: "Old v3 notes" }],
+        to: ["maintainer@example.org"],
+        cc: ["list@example.org"],
+        trailers: [{ key: "Reviewed-by", value: "Bob <bob@example.org>" }],
+        base_ref: "origin/master",
+      },
+      tools: {
+        b4: { available: true },
+        get_maintainer: { available: true },
+        checkpatch: { available: true },
+      },
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/items/ml-1/author/iterate") {
+        return jsonResponse(ITERATION_RESPONSE);
+      }
+      if (url === "/api/v1/items/ml-1/series/prep") {
+        return jsonResponse(mockSeriesPrep);
+      }
+      if (url === "/api/v1/items/ml-1/series/cover-letter" && method === "PUT") {
+        savedCoverPayloads.push(JSON.parse(String(init?.body ?? "{}")) as SaveCoverLetterRequest);
+        return jsonResponse({
+          cover_letter: mockSeriesPrep.cover_letter,
+          audit_id: 10,
+          line_warnings: [],
+        });
+      }
+      if (url === "/api/v1/items/pr-1/author/iterate") {
+        return jsonResponse({
+          ...ITERATION_RESPONSE,
+          item_id: "pr-1",
+          protocol: "github_pr",
+        });
+      }
+      if (url === "/api/v1/items/pr-1/draft" && method === "GET") {
+        return jsonResponse({
+          draft: {
+            id: "draft-pr-1",
+            item_id: "pr-1",
+            protocol: "github_pr",
+            target_revision: "v4",
+            to: [],
+            cc: [],
+            review_decision: "comment",
+            body_text: "initial",
+            inline_comments: [],
+            dismissed_inline_ids: [],
+            trim_context: false,
+            trailers: [],
+            updated_at: 100,
+          },
+        });
+      }
+      if (url === "/api/v1/items/pr-1/draft" && method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        savedDraftPayloads.push(body);
+        return jsonResponse({
+          draft: {
+            id: "draft-pr-1",
+            item_id: "pr-1",
+            protocol: "github_pr",
+            ...body,
+            updated_at: 101,
+          },
+          audit_id: 11,
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const qc = createTestClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const firstRender = render(
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="mailing_list"
+          itemId="ml-1"
+          latestRevision="v3"
+          detail={AUTHORED_DETAIL}
+          discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Let Agent fix per feedback & bump version",
+      }),
+    );
+    const mlTextarea = await screen.findByLabelText<HTMLTextAreaElement>("生成的 Changelog");
+    await user.clear(mlTextarea);
+    await user.type(mlTextarea, "Updated v4 changelog note");
+
+    // Simulate switching tabs by unmounting and remounting DiscussionTab.
+    firstRender.unmount();
+    render(
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="mailing_list"
+          itemId="ml-1"
+          latestRevision="v3"
+          detail={AUTHORED_DETAIL}
+          discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const restoredTextarea = screen.getByLabelText<HTMLTextAreaElement>("生成的 Changelog");
+    expect(restoredTextarea.value).toBe("Updated v4 changelog note");
+
+    await user.click(
+      screen.getByRole("button", { name: "保存 Changelog 到 Cover Letter" }),
+    );
+    await waitFor(() => {
+      expect(savedCoverPayloads).toHaveLength(1);
+    });
+    expect(savedCoverPayloads[0]!.version).toBe(4);
+    expect(savedCoverPayloads[0]!.changelog).toEqual([
+      { version: "v3", notes: "Old v3 notes" },
+      { version: "v4", notes: "Updated v4 changelog note" },
+    ]);
+    expect(savedCoverPayloads[0]!.to).toEqual(["maintainer@example.org"]);
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.seriesPrep("ml-1"),
+    });
+
+    // Now test GitHub PR path saves edited changelog into PUT /draft.
+    const prDetail: ItemDetailResponse = {
+      ...AUTHORED_DETAIL,
+      item: { ...AUTHORED_DETAIL.item, id: "pr-1", protocol: "github_pr" },
+      author_checklist: {
+        ...AUTHORED_DETAIL.author_checklist!,
+        item_id: "pr-1",
+        protocol: "github_pr",
+      },
+    };
+    render(
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="github_pr"
+          itemId="pr-1"
+          latestRevision="v3"
+          detail={prDetail}
+          discussion={{ item_id: "pr-1", protocol: "github_pr", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const iterateButtons = screen.getAllByRole("button", {
+      name: "Let Agent fix per feedback & bump version",
+    });
+    await user.click(iterateButtons[1]!);
+    const savePrBtn = await screen.findByRole("button", {
+      name: "保存 Changelog 到回信草稿",
+    });
+    await user.click(savePrBtn);
+    await waitFor(() => {
+      expect(savedDraftPayloads).toHaveLength(1);
+    });
+    expect(savedDraftPayloads[0]).toEqual(
+      expect.objectContaining({
+        review_decision: "comment",
+        trim_context: false,
+      }),
+    );
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.itemDraft("pr-1"),
+    });
   });
 
   it("ignores stale responses when switching items and preserves checkboxes across refetch", async () => {
@@ -235,18 +468,21 @@ describe("Author Checklist iteration controls (M3.2)", () => {
       return jsonResponse({ code: "not_found", message: url }, 404);
     });
 
+    const qc = createTestClient();
     const { rerender } = render(
-      <DiscussionTab
-        protocol="mailing_list"
-        itemId="ml-1"
-        latestRevision="v3"
-        detail={AUTHORED_DETAIL}
-        discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
-        isLoading={false}
-        errorMessage={null}
-        onJumpToCode={vi.fn()}
-        onReplyToFloor={vi.fn()}
-      />,
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="mailing_list"
+          itemId="ml-1"
+          latestRevision="v3"
+          detail={AUTHORED_DETAIL}
+          discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
     );
 
     const ciCheckbox = screen.getByRole("checkbox", {
@@ -257,23 +493,25 @@ describe("Author Checklist iteration controls (M3.2)", () => {
 
     // Background refetch producing a new array/object reference with same IDs keeps unchecked state!
     rerender(
-      <DiscussionTab
-        protocol="mailing_list"
-        itemId="ml-1"
-        latestRevision="v3"
-        detail={{
-          ...AUTHORED_DETAIL,
-          author_checklist: {
-            ...AUTHORED_DETAIL.author_checklist!,
-            entries: [...AUTHORED_DETAIL.author_checklist!.entries],
-          },
-        }}
-        discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
-        isLoading={false}
-        errorMessage={null}
-        onJumpToCode={vi.fn()}
-        onReplyToFloor={vi.fn()}
-      />,
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="mailing_list"
+          itemId="ml-1"
+          latestRevision="v3"
+          detail={{
+            ...AUTHORED_DETAIL,
+            author_checklist: {
+              ...AUTHORED_DETAIL.author_checklist!,
+              entries: [...AUTHORED_DETAIL.author_checklist!.entries],
+            },
+          }}
+          discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
     );
     expect(
       screen.getByRole("checkbox", { name: "选择意见：ci/kunit" }),
@@ -295,17 +533,19 @@ describe("Author Checklist iteration controls (M3.2)", () => {
       },
     };
     rerender(
-      <DiscussionTab
-        protocol="mailing_list"
-        itemId="ml-2"
-        latestRevision="v3"
-        detail={detailB}
-        discussion={{ item_id: "ml-2", protocol: "mailing_list", messages: [] }}
-        isLoading={false}
-        errorMessage={null}
-        onJumpToCode={vi.fn()}
-        onReplyToFloor={vi.fn()}
-      />,
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="mailing_list"
+          itemId="ml-2"
+          latestRevision="v3"
+          detail={detailB}
+          discussion={{ item_id: "ml-2", protocol: "mailing_list", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
     );
 
     // ml-2 must NOT show ml-1's loading state.
@@ -332,18 +572,21 @@ describe("Author Checklist iteration controls (M3.2)", () => {
       ),
     );
 
+    const qc = createTestClient();
     render(
-      <DiscussionTab
-        protocol="mailing_list"
-        itemId="ml-1"
-        latestRevision="v3"
-        detail={AUTHORED_DETAIL}
-        discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
-        isLoading={false}
-        errorMessage={null}
-        onJumpToCode={vi.fn()}
-        onReplyToFloor={vi.fn()}
-      />,
+      <QueryClientProvider client={qc}>
+        <DiscussionTab
+          protocol="mailing_list"
+          itemId="ml-1"
+          latestRevision="v3"
+          detail={AUTHORED_DETAIL}
+          discussion={{ item_id: "ml-1", protocol: "mailing_list", messages: [] }}
+          isLoading={false}
+          errorMessage={null}
+          onJumpToCode={vi.fn()}
+          onReplyToFloor={vi.fn()}
+        />
+      </QueryClientProvider>,
     );
 
     await user.click(

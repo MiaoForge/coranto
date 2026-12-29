@@ -1,5 +1,10 @@
 import { create } from "zustand";
-import type { InboxItemSummaryDto, InboxView, ProtocolKind } from "../generated";
+import type {
+  AuthorIterationResultDto,
+  InboxItemSummaryDto,
+  InboxView,
+  ProtocolKind,
+} from "../generated";
 
 export type WorkspaceTab = "thread" | "diff" | "reply" | "build";
 export type QueueTriageFilter = "active" | "snoozed" | "muted" | "archived";
@@ -190,7 +195,8 @@ export interface UiState {
   pendingCodeJump: PendingCodeJump | null;
   codeJumpNotice: string | null;
   pendingBuildStepJump: PendingBuildStepJump | null;
-  replyDraftAttachments: Record<string, string[]>;
+  authorIterationsByItem: Record<string, AuthorIterationResultDto>;
+  authorChangelogsByItem: Record<string, string>;
   replyTarget: ReplyTarget | null;
   drawerCollapsed: boolean;
   commandPaletteOpen: boolean;
@@ -229,8 +235,11 @@ export interface UiState {
   setCodeJumpNotice: (notice: string | null) => void;
   jumpToBuildStep: (runId: string, stepIndex: number) => void;
   clearPendingBuildStepJump: () => void;
-  appendReplyDraftAttachment: (itemId: string, text: string) => void;
-  clearReplyDraftAttachments: (itemId: string) => void;
+  setAuthorIterationResult: (
+    itemId: string,
+    result: AuthorIterationResultDto,
+  ) => void;
+  setAuthorChangelogDraft: (itemId: string, changelog: string) => void;
   setReplyTarget: (target: ReplyTarget | null) => void;
   clearReplyTarget: () => void;
   setDrawerCollapsed: (collapsed: boolean) => void;
@@ -281,7 +290,8 @@ export const useUiStore = create<UiState>((set) => ({
   pendingCodeJump: null,
   codeJumpNotice: null,
   pendingBuildStepJump: null,
-  replyDraftAttachments: {},
+  authorIterationsByItem: {},
+  authorChangelogsByItem: {},
   replyTarget: null,
   drawerCollapsed: false,
   commandPaletteOpen: false,
@@ -433,25 +443,24 @@ export const useUiStore = create<UiState>((set) => ({
     });
   },
   clearPendingBuildStepJump: () => set({ pendingBuildStepJump: null }),
-  appendReplyDraftAttachment: (itemId, text) =>
-    set((state) => {
-      const existing = state.replyDraftAttachments[itemId] ?? [];
-      if (existing.includes(text)) {
-        return state;
-      }
-      return {
-        replyDraftAttachments: {
-          ...state.replyDraftAttachments,
-          [itemId]: [...existing, text],
-        },
-      };
-    }),
-  clearReplyDraftAttachments: (itemId) =>
-    set((state) => {
-      const next = { ...state.replyDraftAttachments };
-      delete next[itemId];
-      return { replyDraftAttachments: next };
-    }),
+  setAuthorIterationResult: (itemId, result) =>
+    set((state) => ({
+      authorIterationsByItem: {
+        ...state.authorIterationsByItem,
+        [itemId]: result,
+      },
+      authorChangelogsByItem: {
+        ...state.authorChangelogsByItem,
+        [itemId]: result.changelog_text,
+      },
+    })),
+  setAuthorChangelogDraft: (itemId, changelog) =>
+    set((state) => ({
+      authorChangelogsByItem: {
+        ...state.authorChangelogsByItem,
+        [itemId]: changelog,
+      },
+    })),
   setReplyTarget: (target) =>
     set({
       replyTarget: target
