@@ -26,7 +26,7 @@ fi
 
 mkdir -p "${BIN_DIR}"
 
-cargo build "${PROFILE_FLAG[@]}" \
+cargo build --locked "${PROFILE_FLAG[@]}" \
   --manifest-path "${REPO_ROOT}/Cargo.toml" \
   --target "${TARGET_TRIPLE}" \
   -p corantod --bin corantod \
@@ -38,7 +38,7 @@ cp "${REPO_ROOT}/target/${TARGET_TRIPLE}/${PROFILE}/coranto-mcp-stdio${EXT}" \
    "${BIN_DIR}/coranto-mcp-stdio-${TARGET_TRIPLE}${EXT}"
 
 if [[ "${TARGET_TRIPLE}" == *"linux"* ]]; then
-  cargo build "${PROFILE_FLAG[@]}" \
+  cargo build --locked "${PROFILE_FLAG[@]}" \
     --manifest-path "${REPO_ROOT}/Cargo.toml" \
     --target "${TARGET_TRIPLE}" \
     -p coranto-sandbox --bin coranto-landlock-exec

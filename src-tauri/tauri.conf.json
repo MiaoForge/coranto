@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "dev.coranto.desktop",
   "build": {
-    "beforeDevCommand": "pnpm --dir ../frontend dev",
+    "beforeDevCommand": "pnpm --dir frontend dev",
     "devUrl": "http://127.0.0.1:5173",
-    "beforeBuildCommand": "pnpm --dir ../frontend build",
+    "beforeBuildCommand": "pnpm --dir frontend build",
     "frontendDist": "shell-dist"
   },
   "app": {
@@ -27,6 +27,8 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "MiaoForge",
+    "homepage": "https://github.com/MiaoForge/coranto",
     "targets": "all",
     "externalBin": [
       "binaries/corantod",

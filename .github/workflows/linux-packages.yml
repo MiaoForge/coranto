@@ -1,0 +1,62 @@
+name: Linux packages
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Linux x86_64 installers and server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check versions and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            args=(--tag "$GITHUB_REF_NAME")
+          fi
+          version=$(python3 .github/scripts/linux_release.py "${args[@]}")
+          test -s "docs/release/releasenote-$version.md"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: frontend/package.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux packaging prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev pkg-config patchelf libarchive-tools \
+            libfuse2t64 file rpm xdg-utils
+      - name: Build the desktop shell, web UI and Linux helpers
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          src-tauri/scripts/prepare-sidecars.sh
+          cd src-tauri
+          npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --ci --bundles deb,rpm,appimage -- --locked
+      - name: Inspect installed files and smoke-test the standalone server
+        run: |
+          python3 .github/scripts/linux_release.py --stage target/release-assets
+          .github/scripts/check_linux_packages.sh target/release-assets
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: target/release-assets/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

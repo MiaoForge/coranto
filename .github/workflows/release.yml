@@ -1,0 +1,44 @@
+name: Prepare release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    uses: ./.github/workflows/linux-packages.yml
+
+  draft:
+    name: Attach checked Linux packages to a draft
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64
+          path: assets
+      - name: Check tagged revision and stage release for human review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+          (cd assets && sha256sum --check --strict SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "Coranto $GITHUB_REF_NAME" \
+            --notes-file "docs/release/releasenote-$GITHUB_REF_NAME.md" assets/*

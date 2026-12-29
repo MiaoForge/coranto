@@ -54,6 +54,12 @@ class ClassifyChangesTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(detect.classify_changes([path]), expected(run_hygiene=True))
 
+    def test_packages_on_release_changes(self):
+        for path in [".github/workflows/linux-packages.yml", ".github/workflows/release.yml",
+                     ".github/scripts/linux_release.py", ".github/scripts/check_linux_packages.sh",
+                     "src-tauri/scripts/prepare-sidecars.sh", "src-tauri/tauri.linux.conf.json"]:
+            self.assertTrue(detect.classify_changes([path])["run_packages"], path)
+
     def test_non_core_crate_runs_only_rust(self):
         self.assertEqual(
             detect.classify_changes(["crates/coranto-guardrail/src/lib.rs"]),
@@ -94,7 +100,7 @@ class ClassifyChangesTest(unittest.TestCase):
                 "src-tauri/tauri.conf.json",
                 "AGENTS.md",
             ]),
-            expected(run_rust=True, run_frontend=True, run_tauri=True, run_hygiene=True),
+            expected(run_rust=True, run_frontend=True, run_tauri=True, run_hygiene=True, run_packages=True),
         )
 
     def test_windows_separators_and_leading_dots_are_normalized(self):
@@ -193,7 +199,8 @@ class DetectChangesEventTest(unittest.TestCase):
                 "run_hygiene=false\n"
                 "run_rust=false\n"
                 "run_frontend=false\n"
-                "run_tauri=true\n",
+                "run_tauri=true\n"
+                "run_packages=false\n",
             )
 
 
