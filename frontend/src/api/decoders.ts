@@ -2215,6 +2215,7 @@ function decodeDraftInlineComment(
       obj.user_edited === undefined || obj.user_edited === null
         ? undefined
         : reqBoolean(obj, "user_edited", label),
+    code_context: optString(obj, "code_context", label),
   };
 }
 
@@ -2584,6 +2585,12 @@ function decodeOutboundPayload(
       cc: reqStringArray(obj.cc, `${label}.cc`),
       trailers: reqArray(obj.trailers, `${label}.trailers`, decodeMailTrailer),
       target_revision: optString(obj, "target_revision", label),
+      total_patches: optNumber(obj, "total_patches", label),
+      in_reply_to: optString(obj, "in_reply_to", label),
+      references:
+        obj.references === undefined || obj.references === null
+          ? undefined
+          : reqStringArray(obj.references, `${label}.references`),
     };
   }
   if (kind === "github_pr_review") {

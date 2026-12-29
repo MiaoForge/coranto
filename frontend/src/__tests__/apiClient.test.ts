@@ -1,6 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CorantoApiClient, CorantoApiError } from "../api/client";
+import { decodeDraftDryRunResponse, decodeSeriesPreflightResponse } from "../api/decoders";
 import {
   buildPtyWebSocketUrl,
   buildWebSocketUrl,
@@ -460,5 +461,76 @@ describe("WebSocket helpers", () => {
       closing_note: "",
       dismissed_inline_ids: [],
     });
+  });
+
+  it("preserves total_patches, in_reply_to, and references when decoding mailing_list_series payloads", () => {
+    const preflight = decodeSeriesPreflightResponse({
+      ok: true,
+      payload_sha256: "a".repeat(64),
+      dry_run_audit_id: 99,
+      errors: [],
+      warnings: [],
+      payload: {
+        kind: "mailing_list_series",
+        item_id: "series-1",
+        cover_letter: "Cover text",
+        patches: [
+          {
+            index: 1,
+            subject: "[PATCH v2 1/3] foo",
+            body: "diff --git a/foo b/foo",
+          },
+        ],
+        to: ["maintainer@example.org"],
+        cc: ["list@example.org"],
+        trailers: [{ key: "Reviewed-by", value: "Alice <alice@example.org>" }],
+        target_revision: "v2",
+        total_patches: 3,
+        in_reply_to: "<v1-cover@example.org>",
+        references: ["<v1-cover@example.org>", "<v1-patch1@example.org>"],
+      },
+    });
+    expect(preflight.payload.kind).toBe("mailing_list_series");
+    if (preflight.payload.kind === "mailing_list_series") {
+      expect(preflight.payload.total_patches).toBe(3);
+      expect(preflight.payload.in_reply_to).toBe("<v1-cover@example.org>");
+      expect(preflight.payload.references).toEqual([
+        "<v1-cover@example.org>",
+        "<v1-patch1@example.org>",
+      ]);
+    }
+
+    const dryRun = decodeDraftDryRunResponse({
+      ok: true,
+      protocol: "mailing_list",
+      action_kind: "mailing_list_reply",
+      payload_sha256: "b".repeat(64),
+      dry_run_audit_id: 100,
+      preview_text: "Subject: Re: foo",
+      payload: {
+        kind: "mailing_list_reply",
+        item_id: "ml-1",
+        subject: "Re: foo",
+        in_reply_to: "msg-1@example.org",
+        references: ["msg-0@example.org", "msg-1@example.org"],
+        to: ["author@example.org"],
+        cc: ["list@example.org"],
+        body_72col: "Looks good.",
+        trailers: [],
+        target_revision: "v2",
+      },
+      errors: [],
+      warnings: [],
+      read_only_notice: "Dry-run preview only.",
+    });
+    expect(dryRun.payload.kind).toBe("mailing_list_reply");
+    if (dryRun.payload.kind === "mailing_list_reply") {
+      expect(dryRun.payload.in_reply_to).toBe("msg-1@example.org");
+      expect(dryRun.payload.references).toEqual([
+        "msg-0@example.org",
+        "msg-1@example.org",
+      ]);
+      expect(dryRun.payload.target_revision).toBe("v2");
+    }
   });
 });

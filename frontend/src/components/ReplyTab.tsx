@@ -53,10 +53,12 @@ import {
   composeMailingListBody,
   ensureReSubject,
   findDefaultMlRootMessage,
+  migratePrInlineComments,
   splitPersistedMlSections,
   splitRecipientList,
   syncPrInlineComments,
   wrap72,
+  type PrCommentLocationNotice,
 } from "../utils/replyComposer";
 
 const EMPTY_MARGIN_DRAFTS: MarginCommentDraft[] = [];
@@ -95,6 +97,18 @@ function formatLineLabel(c: DraftInlineCommentDto): string {
       ? `${c.file_path}:${c.start_line}-${c.end_line}`
       : `${c.file_path}:${c.start_line}`;
   return `${range} (${c.diff_side})`;
+}
+
+function formatDryRunNotice(result: DraftDryRunResponse): string {
+  const target = result.protocol === "github_pr" ? "GitHub 评论" : "邮件";
+  const auditNote = `校验快照（audit_log #${result.dry_run_audit_id}）已写入 SQLite`;
+  if (!result.ok) {
+    return `只读演练（Dry-Run）：发现 ${result.errors.length} 项错误、${result.warnings.length} 项警告；${auditNote}，不会向外部发送任何${target}。`;
+  }
+  if (result.warnings.length > 0) {
+    return `只读演练（Dry-Run）：通过校验但有 ${result.warnings.length} 项警告；${auditNote}，不会向外部发送任何${target}。`;
+  }
+  return `只读演练（Dry-Run）：${auditNote}，不会向外部发送任何${target}。`;
 }
 
 function findMessageById(
@@ -185,6 +199,12 @@ export function ReplyTab({
   const [editedInlineIds, setEditedInlineIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [uncertainLocations, setUncertainLocations] = useState<
+    Record<string, PrCommentLocationNotice>
+  >({});
+  const [relocatedLocations, setRelocatedLocations] = useState<
+    Record<string, PrCommentLocationNotice>
+  >({});
 
   const [hydrated, setHydrated] = useState(false);
   const [queueSettled, setQueueSettled] = useState(() => {
@@ -214,6 +234,19 @@ export function ReplyTab({
       q.hasPending || q.inFlightCount > 0 || q.hasUncommittedEdit || q.deleteInFlight;
   }
   const isStaleDraft = hydrated && draftRevision !== activeRevision;
+  const uncertainCount = Object.keys(uncertainLocations).length;
+  const hasUncertainPrLocations = !isML && uncertainCount > 0;
+
+  const oldDiffQuery = useQuery({
+    queryKey: queryKeys.itemDiff(item.id, draftRevision),
+    queryFn: () => apiClient.getItemDiff(item.id, draftRevision),
+    enabled:
+      isStaleDraft &&
+      !isML &&
+      draftRevision.length > 0 &&
+      draftRevision !== activeRevision,
+    retry: false,
+  });
 
   // If a previous mount left a pending or in-flight write for this item, wait
   // for the serialized queue to settle before deciding how to hydrate so a
@@ -824,6 +857,23 @@ export function ReplyTab({
         }),
       );
     } else {
+      const oldMarginDrafts =
+        useMarginStore.getState().draftsByScope[
+          marginScopeKey(item.id, draftRevision)
+        ] ?? [];
+      const migration = migratePrInlineComments({
+        comments: prInlineComments,
+        newDiff: diff,
+        oldDiff:
+          oldDiffQuery.data?.revision === draftRevision
+            ? oldDiffQuery.data
+            : null,
+        oldRevision: draftRevision,
+        localMarginDrafts: oldMarginDrafts,
+      });
+      setPrInlineComments(migration.comments);
+      setUncertainLocations(migration.uncertainById);
+      setRelocatedLocations(migration.relocatedById);
       // Reset Approve / Request changes back to Comment when migrating to a new HEAD.
       setReviewDecision("comment");
     }
@@ -862,6 +912,8 @@ export function ReplyTab({
         removedInlineIdsRef.current = new Set();
         setRemovedInlineIds(new Set());
         setEditedInlineIds(new Set());
+        setUncertainLocations({});
+        setRelocatedLocations({});
         setIncludeReviewedBy(false);
         setIncludeAckedBy(false);
         setReviewDecision("comment");
@@ -879,7 +931,7 @@ export function ReplyTab({
   };
 
   const handleRunDryRun = () => {
-    if (isStaleDraft || draftQuery.isError) {
+    if (isStaleDraft || draftQuery.isError || hasUncertainPrLocations) {
       return;
     }
     cancelPendingDraftSave(item.id);
@@ -938,6 +990,73 @@ export function ReplyTab({
     removedInlineIdsRef.current = nextRemoved;
     setPrInlineComments((prev) => prev.filter((c) => c.id !== targetId));
     setRemovedInlineIds(nextRemoved);
+    setUncertainLocations((prev) => {
+      if (!(targetId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setRelocatedLocations((prev) => {
+      if (!(targetId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+  };
+
+  const handleConfirmPrInlineLocation = (targetId: string) => {
+    setUncertainLocations((prev) => {
+      if (!(targetId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+  };
+
+  const handleUpdatePrInlineLine = (targetId: string, startLine: number) => {
+    if (!Number.isInteger(startLine) || startLine < 1) {
+      return;
+    }
+    setPrInlineComments((prev) =>
+      prev.map((c) => {
+        if (c.id !== targetId) {
+          return c;
+        }
+        const nextEnd =
+          c.end_line !== undefined && c.end_line >= startLine
+            ? c.end_line
+            : undefined;
+        return {
+          ...c,
+          start_line: startLine,
+          end_line: nextEnd,
+          user_edited: true,
+        };
+      }),
+    );
+    setEditedInlineIds((prev) => new Set(prev).add(targetId));
+    setUncertainLocations((prev) => {
+      if (!(targetId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
+    setRelocatedLocations((prev) => {
+      if (!(targetId in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[targetId];
+      return next;
+    });
   };
 
   // Strict freshness check: any edit to payload immediately hides stale Dry-Run badge.
@@ -1291,6 +1410,17 @@ export function ReplyTab({
             <div className="text-[12px] font-medium text-[#6E6E73]">
               附带行内 Review Threads（{prInlineComments.length} 条）
             </div>
+            {hasUncertainPrLocations && (
+              <div
+                role="alert"
+                className="rounded-[8px] border border-[#FF9500]/40 bg-[#FFF8EB] px-3.5 py-2.5 flex items-start gap-2 text-[12px] text-[#8A4B00]"
+              >
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  有 {uncertainCount} 条行内评论在新版本 HEAD 中位置不确定或代码已变化；已保留评论正文，请核对行号、点击「确认位置无误」或删除后再执行 Dry-Run 校验。
+                </span>
+              </div>
+            )}
             {prInlineComments.length === 0 ? (
               <div className="rounded-[8px] border border-dashed border-black/[0.12] px-4 py-4 text-[12px] text-[#86868B]">
                 暂无行内评论。在「改动」标签中点击 `+` 或采纳 AI 建议后会自动同步到这里。
@@ -1299,17 +1429,40 @@ export function ReplyTab({
               <ul className="space-y-2">
                 {prInlineComments.map((c, idx) => {
                   const cid = c.id ?? `idx-${idx}`;
+                  const uncertain = uncertainLocations[cid];
+                  const relocated = relocatedLocations[cid];
                   return (
                     <li
                       key={cid}
                       data-pr-inline-comment-id={cid}
-                      className="rounded-[8px] border border-black/[0.07] bg-[#FAFAFB] px-3.5 py-2.5 space-y-1.5"
+                      data-location-status={
+                        uncertain
+                          ? "uncertain"
+                          : relocated
+                            ? "remapped"
+                            : undefined
+                      }
+                      className={`rounded-[8px] border px-3.5 py-2.5 space-y-1.5 ${
+                        uncertain
+                          ? "border-[#FF9500]/45 bg-[#FFFDF7]"
+                          : "border-black/[0.07] bg-[#FAFAFB]"
+                      }`}
                     >
-                      <div className="flex items-center justify-between gap-2 text-[11px]">
-                        <div className="flex items-center gap-2 min-w-0">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
                           <span className="font-mono-code text-[#0058B3] font-medium truncate">
                             {formatLineLabel(c)}
                           </span>
+                          {uncertain && (
+                            <span className="px-1.5 py-0.5 rounded-[4px] bg-[#FF9500]/15 text-[#8A4B00] font-medium shrink-0">
+                              位置待确认
+                            </span>
+                          )}
+                          {!uncertain && relocated && (
+                            <span className="px-1.5 py-0.5 rounded-[4px] bg-[#0071E3]/10 text-[#0058B3] font-medium shrink-0">
+                              已重映射
+                            </span>
+                          )}
                           {c.thread_id && (
                             <span className="font-mono-code text-[#86868B] shrink-0">
                               {c.thread_id}
@@ -1321,15 +1474,53 @@ export function ReplyTab({
                             </span>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          aria-label={`移除行内评论 ${formatLineLabel(c)}`}
-                          className="text-[#CF222E] hover:underline cursor-pointer shrink-0"
-                          onClick={() => handleDeletePrInlineComment(cid)}
-                        >
-                          删除
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {uncertain && (
+                            <button
+                              type="button"
+                              aria-label={`确认位置无误 ${formatLineLabel(c)}`}
+                              className="text-[#0071E3] hover:underline cursor-pointer"
+                              onClick={() => handleConfirmPrInlineLocation(cid)}
+                            >
+                              确认位置无误
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            aria-label={`移除行内评论 ${formatLineLabel(c)}`}
+                            className="text-[#CF222E] hover:underline cursor-pointer"
+                            onClick={() => handleDeletePrInlineComment(cid)}
+                          >
+                            删除
+                          </button>
+                        </div>
                       </div>
+                      {uncertain && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8A4B00] bg-[#FFF8EB] rounded-[6px] px-2.5 py-1.5">
+                          <span>{uncertain.message}</span>
+                          <label className="inline-flex items-center gap-1 shrink-0">
+                            <span>新行号</span>
+                            <input
+                              type="number"
+                              min={1}
+                              aria-label={`调整行号 ${formatLineLabel(c)}`}
+                              defaultValue={c.start_line}
+                              onBlur={(e) => {
+                                const parsed = Number.parseInt(e.target.value, 10);
+                                if (Number.isInteger(parsed) && parsed >= 1 && parsed !== c.start_line) {
+                                  handleUpdatePrInlineLine(cid, parsed);
+                                }
+                              }}
+                              className="w-16 rounded-[4px] border border-[#FF9500]/40 bg-white px-1.5 py-0.5 font-mono-code text-[11px] text-[#1D1D1F] outline-none focus:border-[#0071E3]"
+                            />
+                          </label>
+                        </div>
+                      )}
+                      {!uncertain && relocated && (
+                        <div className="text-[11px] text-[#0058B3] bg-[#0071E3]/[0.06] rounded-[6px] px-2.5 py-1">
+                          {relocated.message}
+                        </div>
+                      )}
                       <textarea
                         aria-label={`行内评论 ${formatLineLabel(c)}`}
                         rows={2}
@@ -1371,7 +1562,7 @@ export function ReplyTab({
 
             <button
               type="button"
-              disabled={isStaleDraft}
+              disabled={isStaleDraft || hasUncertainPrLocations}
               className="px-4 py-2 rounded-[8px] bg-[#1D1D1F] hover:bg-[#0071E3] text-white text-[12.5px] font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               onClick={handleRunDryRun}
             >
@@ -1420,7 +1611,7 @@ export function ReplyTab({
           </div>
 
           <p className="text-[11.5px] text-[#6E6E73]">
-            {visibleDryRun.read_only_notice}
+            {formatDryRunNotice(visibleDryRun)}
           </p>
 
           {visibleDryRun.errors.length > 0 && (

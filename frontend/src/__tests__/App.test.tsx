@@ -778,6 +778,126 @@ describe("Coranto frontend shell (M1.5a)", () => {
     expect(createSessionBodies).toEqual([{ bootstrap_secret: null }]);
   });
 
+  it("finds and opens loaded inbox items past the first 20 in command palette", async () => {
+    const user = userEvent.setup();
+    const manyItems: InboxItemSummaryDto[] = Array.from(
+      { length: 25 },
+      (_, idx) => ({
+        id: `item-bulk-${idx + 1}`,
+        repo_id: "repo-linux",
+        repo_slug: "linux-riscv",
+        repo_display_name: "Linux",
+        protocol: "mailing_list",
+        external_id: `series:${idx + 1}`,
+        role: "to_review",
+        title:
+          idx === 22
+            ? "riscv: unique needle patch twenty-three"
+            : `riscv: bulk series ${idx + 1}`,
+        author_name: "Ada",
+        latest_revision: "v1",
+        status: "open",
+        triage_state: "inbox",
+        message_or_comment_count: 1,
+        created_at: 100,
+        updated_at: 2000 - idx,
+      }),
+    );
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-cp", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned") {
+        return jsonResponse({ tiles: SAMPLE_TILES });
+      }
+      if (url === "/api/v1/repos") {
+        return jsonResponse(SAMPLE_REPOS);
+      }
+      if (url.startsWith("/api/v1/subscriptions")) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({
+          items: manyItems,
+          total: manyItems.length,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        });
+      }
+      if (url.endsWith("/draft")) {
+        return jsonResponse({ draft: null });
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "item-bulk-1",
+          revision: "v1",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url.includes("/diff")) {
+        return jsonResponse({
+          item_id: "item-bulk-1",
+          protocol: "mailing_list",
+          revision: "v1",
+          available_revisions: ["v1"],
+          files: [],
+          total_additions: 0,
+          total_deletions: 0,
+          viewed_count: 0,
+        });
+      }
+      if (url.endsWith("/discussion")) {
+        return jsonResponse({
+          item_id: "item-bulk-1",
+          protocol: "mailing_list",
+          messages: [],
+        });
+      }
+      if (url.startsWith("/api/v1/items/")) {
+        const id = url.split("/").pop() ?? "item-bulk-1";
+        const item = manyItems.find((i) => i.id === id) ?? manyItems[0]!;
+        return jsonResponse({
+          item,
+          mail_message_count: 1,
+          pr_comment_count: 0,
+          pr_check_count: 0,
+          navigation_targets: [],
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    renderApp();
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: manyItems[0]!.title }),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const dialog = await screen.findByRole("dialog", { name: "命令面板" });
+    const input = within(dialog).getByPlaceholderText("输入命令、视图或补丁标题…");
+    await user.type(input, "unique needle patch twenty-three");
+
+    const targetOption = await within(dialog).findByText(
+      "riscv: unique needle patch twenty-three",
+    );
+    await user.click(targetOption);
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", {
+          name: "riscv: unique needle patch twenty-three",
+        }),
+      ).toBeInTheDocument();
+    });
+  });
+
   it("syncs all configured repositories in All Inbox even when empty, and only selected repo when filtered (#172)", async () => {
     const user = userEvent.setup();
     const { syncCalls } = installFetchMock({ emptyInbox: true });

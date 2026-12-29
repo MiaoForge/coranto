@@ -114,8 +114,9 @@ pub fn strip_forbidden_trailers(text: &str) -> (String, bool) {
 }
 
 /// Wraps plain-text Mailing List prose to at most 72 columns per line while
-/// preserving blank lines, inline `>` quote prefixes, and long single tokens
-/// (such as URLs or Message-IDs).
+/// preserving blank lines, inline `>` quotes (even when longer than 72 cols),
+/// `[...]` trim markers, standalone URLs, trailer-like lines, leading
+/// indentation, and repeated internal spaces on lines that fit within 72 cols.
 pub fn wrap_72_columns(text: &str) -> String {
     let normalized = text.replace("\r\n", "\n");
     let mut out_lines: Vec<String> = Vec::new();
@@ -127,17 +128,25 @@ pub fn wrap_72_columns(text: &str) -> String {
             continue;
         }
 
-        // Preserve leading `>` quote markers verbatim without re-wrapping quoted lines
-        // that already carry email citation prefixes.
-        let (prefix, content) = split_quote_prefix(trimmed_end);
-        if !prefix.is_empty() && content.trim().is_empty() {
-            out_lines.push(prefix.trim_end().to_owned());
+        let trimmed = trimmed_end.trim();
+        // Match frontend `wrap72`: keep quoted lines (`>`), lines that already
+        // fit within 72 columns (preserving repeated internal spaces), `[...]`
+        // trim markers, standalone URLs, and trailer-like lines verbatim.
+        if trimmed.starts_with('>')
+            || trimmed_end.chars().count() <= MAILING_LIST_WRAP_COLS
+            || trimmed == "[...]"
+            || is_standalone_url(trimmed)
+            || is_trailer_like_line(trimmed)
+        {
+            out_lines.push(trimmed_end.to_owned());
             continue;
         }
 
-        let max_content = MAILING_LIST_WRAP_COLS.saturating_sub(prefix.chars().count());
-        let max_content = max_content.max(16);
-        let words: Vec<&str> = content.split_whitespace().collect();
+        let leading_ws = &trimmed_end[..trimmed_end.len() - trimmed_end.trim_start().len()];
+        let max_content = MAILING_LIST_WRAP_COLS
+            .saturating_sub(leading_ws.chars().count())
+            .max(16);
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
         if words.is_empty() {
             out_lines.push(String::new());
             continue;
@@ -151,13 +160,13 @@ pub fn wrap_72_columns(text: &str) -> String {
                 current.push(' ');
                 current.push_str(word);
             } else {
-                out_lines.push(format!("{prefix}{current}"));
+                out_lines.push(format!("{leading_ws}{current}"));
                 current.clear();
                 current.push_str(word);
             }
         }
         if !current.is_empty() {
-            out_lines.push(format!("{prefix}{current}"));
+            out_lines.push(format!("{leading_ws}{current}"));
         }
     }
 
@@ -186,18 +195,26 @@ pub fn sanitize_and_wrap_72_columns(text: &str) -> (String, bool) {
     (cleaned, stripped_any)
 }
 
-fn split_quote_prefix(line: &str) -> (&str, &str) {
-    let mut idx = 0;
-    let bytes = line.as_bytes();
-    while idx < bytes.len() {
-        if bytes[idx] == b'>' {
-            idx += 1;
-            if idx < bytes.len() && bytes[idx] == b' ' {
-                idx += 1;
-            }
-        } else {
-            break;
-        }
+fn is_standalone_url(trimmed: &str) -> bool {
+    let has_scheme = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    has_scheme && !trimmed.chars().any(char::is_whitespace)
+}
+
+fn is_trailer_like_line(trimmed: &str) -> bool {
+    let Some((key, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let mut key_chars = key.chars();
+    let Some(first) = key_chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() || !key_chars.all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return false;
     }
-    (&line[..idx], &line[idx..])
+    rest.chars().next().is_some_and(char::is_whitespace) && !rest.trim().is_empty()
 }

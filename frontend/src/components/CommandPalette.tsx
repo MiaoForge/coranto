@@ -1,7 +1,10 @@
+import { useEffect, useMemo, useState } from "react";
 import { Command } from "cmdk";
 import type { InboxItemSummaryDto, RepositoryDto } from "../generated";
 import { WORKSPACE_TABS, useUiStore } from "../store/uiStore";
 import { BrandMark } from "./BrandMark";
+
+const MAX_DISPLAYED_ITEMS = 20;
 
 interface CommandPaletteProps {
   items: ReadonlyArray<InboxItemSummaryDto>;
@@ -25,6 +28,32 @@ export function CommandPalette({
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const openSettings = useUiStore((s) => s.openSettings);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
+  const [search, setSearch] = useState("");
+
+  useEffect(() => {
+    if (!open) {
+      setSearch("");
+    }
+  }, [open]);
+
+  // Filter across ALL loaded inbox items BEFORE slicing so items past the
+  // first 20 remain searchable while keeping the rendered list bounded.
+  const displayedItems = useMemo(() => {
+    const terms = search
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length > 0);
+    if (terms.length === 0) {
+      return items.slice(0, MAX_DISPLAYED_ITEMS);
+    }
+    const matched = items.filter((item) => {
+      const haystack =
+        `${item.title} ${item.repo_display_name} ${item.external_id}`.toLowerCase();
+      return terms.every((term) => haystack.includes(term));
+    });
+    return matched.slice(0, MAX_DISPLAYED_ITEMS);
+  }, [items, search]);
 
   if (!open) {
     return null;
@@ -54,6 +83,8 @@ export function CommandPalette({
           <div className="hairline-b px-4 py-3">
             <Command.Input
               autoFocus
+              value={search}
+              onValueChange={setSearch}
               placeholder="输入命令、视图或补丁标题…"
               className="w-full bg-transparent text-[14px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none"
             />
@@ -153,9 +184,9 @@ export function CommandPalette({
               </Command.Group>
             )}
 
-            {items.length > 0 && (
+            {displayedItems.length > 0 && (
               <Command.Group heading="跳转条目">
-                {items.slice(0, 20).map((item) => (
+                {displayedItems.map((item) => (
                   <Command.Item
                     key={item.id}
                     value={`${item.title} ${item.repo_display_name} ${item.external_id}`}
