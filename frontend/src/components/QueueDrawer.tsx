@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpDown,
   Bookmark,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Filter,
   GitPullRequest,
@@ -543,28 +545,31 @@ export function QueueDrawer({
           </span>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           {repos.length > 0 && (
-            <select
-              aria-label="仓库范围"
-              value={selectedRepoId ?? ""}
-              onChange={(e) => {
-                const value = e.target.value;
-                if (!value) {
-                  clearRepoFilter();
-                } else {
-                  setSelectedRepoId(value);
-                }
-              }}
-              className="h-[24px] max-w-[116px] px-1.5 rounded-[6px] bg-white/60 border border-black/[0.06] text-[11px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]/45"
-            >
-              <option value="">全部仓库</option>
-              {repos.map((repo) => (
-                <option key={repo.id} value={repo.id}>
-                  {repo.display_name}
-                </option>
-              ))}
-            </select>
+            <div className="relative inline-flex items-center">
+              <select
+                aria-label="仓库范围"
+                value={selectedRepoId ?? ""}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (!value) {
+                    clearRepoFilter();
+                  } else {
+                    setSelectedRepoId(value);
+                  }
+                }}
+                className="appearance-none h-[28px] max-w-[128px] pl-2.5 pr-6 rounded-[8px] bg-white/65 hover:bg-white/90 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.04)] text-[11.5px] font-medium text-[#1D1D1F] outline-none transition-all cursor-pointer truncate focus:bg-white focus:border-[#0071E3]/45 focus:ring-2 focus:ring-[#0071E3]/12"
+              >
+                <option value="">全部仓库</option>
+                {repos.map((repo) => (
+                  <option key={repo.id} value={repo.id}>
+                    {repo.display_name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="w-3 h-3 text-[#6E6E73] absolute right-2 pointer-events-none" />
+            </div>
           )}
           <button
             type="button"
@@ -572,7 +577,7 @@ export function QueueDrawer({
             title="刷新队列"
             disabled={isSyncing}
             onClick={onRefresh}
-            className="w-[24px] h-[24px] rounded-[6px] flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-white/70 transition-colors cursor-pointer disabled:opacity-50"
+            className="w-[28px] h-[28px] rounded-[8px] bg-white/55 hover:bg-white/90 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] transition-all cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`} />
           </button>
@@ -630,7 +635,7 @@ export function QueueDrawer({
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="检索补丁 / PR / label: / is:draft…"
             aria-label="检索收件箱"
-            className="w-full h-[30px] pl-8 pr-7 rounded-[8px] bg-white/60 border border-black/[0.06] text-[12px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:bg-white focus:border-[#0071E3]/45 transition-colors"
+            className="w-full h-[30px] pl-8 pr-7 rounded-[8px] bg-white/65 hover:bg-white/85 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-[12px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:bg-white focus:border-[#0071E3]/45 focus:ring-2 focus:ring-[#0071E3]/12 transition-all"
           />
           {searchQuery.length > 0 && (
             <button
@@ -644,7 +649,7 @@ export function QueueDrawer({
           )}
         </div>
 
-        <div className="flex items-center gap-1 relative">
+        <div className="flex items-center gap-1.5 relative">
           <button
             type="button"
             aria-label="视图"
@@ -653,10 +658,10 @@ export function QueueDrawer({
               setViewsOpen((prev) => !prev);
               setFiltersOpen(false);
             }}
-            className={`h-[26px] px-2 rounded-[6px] border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+            className={`h-[28px] px-2.5 rounded-[8px] border text-[11.5px] font-medium flex items-center gap-1.5 transition-all cursor-pointer ${
               viewsOpen
-                ? "bg-white border-[#0071E3]/45 text-[#0058B3]"
-                : "bg-white/60 border-black/[0.06] text-[#424245] hover:bg-white"
+                ? "bg-white border-[#0071E3]/35 text-[#0058B3] shadow-[0_1px_3px_rgba(0,113,227,0.12)]"
+                : "bg-white/65 border-black/[0.06] text-[#424245] shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:bg-white/90 hover:text-[#1D1D1F]"
             }`}
           >
             <Bookmark className="w-3 h-3 shrink-0" />
@@ -671,10 +676,10 @@ export function QueueDrawer({
               setFiltersOpen((prev) => !prev);
               setViewsOpen(false);
             }}
-            className={`h-[26px] px-2 rounded-[6px] border text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer ${
+            className={`h-[28px] px-2.5 rounded-[8px] border text-[11.5px] font-medium flex items-center gap-1.5 transition-all cursor-pointer ${
               filtersOpen || activeFilterCount > 0
-                ? "bg-white border-[#0071E3]/45 text-[#0058B3]"
-                : "bg-white/60 border-black/[0.06] text-[#424245] hover:bg-white"
+                ? "bg-white border-[#0071E3]/35 text-[#0058B3] shadow-[0_1px_3px_rgba(0,113,227,0.12)]"
+                : "bg-white/65 border-black/[0.06] text-[#424245] shadow-[0_1px_2px_rgba(15,23,42,0.03)] hover:bg-white/90 hover:text-[#1D1D1F]"
             }`}
           >
             <Filter className="w-3 h-3 shrink-0" />
@@ -689,18 +694,22 @@ export function QueueDrawer({
             )}
           </button>
 
-          <select
-            aria-label="排序"
-            value={queueSort}
-            onChange={(e) => setQueueSort(e.target.value as QueueSortField)}
-            className="ml-auto h-[26px] px-1.5 rounded-[6px] bg-white/60 border border-black/[0.06] text-[11px] text-[#424245] outline-none focus:bg-white focus:border-[#0071E3]/45"
-          >
-            {SORT_OPTIONS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
+          <div className="relative ml-auto inline-flex items-center">
+            <ArrowUpDown className="w-3 h-3 text-[#6E6E73] absolute left-2 pointer-events-none" />
+            <select
+              aria-label="排序"
+              value={queueSort}
+              onChange={(e) => setQueueSort(e.target.value as QueueSortField)}
+              className="appearance-none h-[28px] pl-6 pr-6 rounded-[8px] bg-white/65 hover:bg-white/90 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-[11.5px] font-medium text-[#424245] hover:text-[#1D1D1F] outline-none transition-all cursor-pointer focus:bg-white focus:border-[#0071E3]/45 focus:ring-2 focus:ring-[#0071E3]/12"
+            >
+              {SORT_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <ChevronDown className="w-3 h-3 text-[#6E6E73] absolute right-2 pointer-events-none" />
+          </div>
 
           {viewsOpen && (
             <div
@@ -795,74 +804,86 @@ export function QueueDrawer({
 
               <label className="flex items-center justify-between gap-2 text-[#424245]">
                 <span>草稿状态</span>
-                <select
-                  aria-label="草稿状态"
-                  value={queueFilters.draft}
-                  onChange={(e) =>
-                    setQueueFilters({ draft: e.target.value as QueueDraftFilter })
-                  }
-                  className="h-[24px] px-1.5 rounded border border-black/[0.08] bg-white text-[#1D1D1F]"
-                >
-                  <option value="any">全部</option>
-                  <option value="draft">草稿</option>
-                  <option value="ready">就绪</option>
-                </select>
+                <div className="relative inline-flex items-center">
+                  <select
+                    aria-label="草稿状态"
+                    value={queueFilters.draft}
+                    onChange={(e) =>
+                      setQueueFilters({ draft: e.target.value as QueueDraftFilter })
+                    }
+                    className="appearance-none w-[128px] h-[26px] pl-2.5 pr-6 rounded-[7px] border border-black/[0.08] bg-[#F5F5F7]/70 hover:bg-white text-[11px] font-medium text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]/45 transition-colors cursor-pointer"
+                  >
+                    <option value="any">全部</option>
+                    <option value="draft">草稿</option>
+                    <option value="ready">就绪</option>
+                  </select>
+                  <ChevronDown className="w-3 h-3 text-[#6E6E73] absolute right-1.5 pointer-events-none" />
+                </div>
               </label>
 
               <label className="flex items-center justify-between gap-2 text-[#424245]">
                 <span>合并冲突</span>
-                <select
-                  aria-label="合并冲突"
-                  value={queueFilters.conflict}
-                  onChange={(e) =>
-                    setQueueFilters({
-                      conflict: e.target.value as QueueConflictFilter,
-                    })
-                  }
-                  className="h-[24px] px-1.5 rounded border border-black/[0.08] bg-white text-[#1D1D1F]"
-                >
-                  <option value="any">全部</option>
-                  <option value="conflict">有冲突</option>
-                  <option value="clean">无冲突</option>
-                </select>
+                <div className="relative inline-flex items-center">
+                  <select
+                    aria-label="合并冲突"
+                    value={queueFilters.conflict}
+                    onChange={(e) =>
+                      setQueueFilters({
+                        conflict: e.target.value as QueueConflictFilter,
+                      })
+                    }
+                    className="appearance-none w-[128px] h-[26px] pl-2.5 pr-6 rounded-[7px] border border-black/[0.08] bg-[#F5F5F7]/70 hover:bg-white text-[11px] font-medium text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]/45 transition-colors cursor-pointer"
+                  >
+                    <option value="any">全部</option>
+                    <option value="conflict">有冲突</option>
+                    <option value="clean">无冲突</option>
+                  </select>
+                  <ChevronDown className="w-3 h-3 text-[#6E6E73] absolute right-1.5 pointer-events-none" />
+                </div>
               </label>
 
               <label className="flex items-center justify-between gap-2 text-[#424245]">
                 <span>CI 检查</span>
-                <select
-                  aria-label="CI 检查"
-                  value={queueFilters.checks}
-                  onChange={(e) =>
-                    setQueueFilters({
-                      checks: e.target.value as QueueChecksFilter,
-                    })
-                  }
-                  className="h-[24px] px-1.5 rounded border border-black/[0.08] bg-white text-[#1D1D1F]"
-                >
-                  <option value="any">全部</option>
-                  <option value="passing">通过</option>
-                  <option value="failing">失败</option>
-                  <option value="running">运行中</option>
-                </select>
+                <div className="relative inline-flex items-center">
+                  <select
+                    aria-label="CI 检查"
+                    value={queueFilters.checks}
+                    onChange={(e) =>
+                      setQueueFilters({
+                        checks: e.target.value as QueueChecksFilter,
+                      })
+                    }
+                    className="appearance-none w-[128px] h-[26px] pl-2.5 pr-6 rounded-[7px] border border-black/[0.08] bg-[#F5F5F7]/70 hover:bg-white text-[11px] font-medium text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]/45 transition-colors cursor-pointer"
+                  >
+                    <option value="any">全部</option>
+                    <option value="passing">通过</option>
+                    <option value="failing">失败</option>
+                    <option value="running">运行中</option>
+                  </select>
+                  <ChevronDown className="w-3 h-3 text-[#6E6E73] absolute right-1.5 pointer-events-none" />
+                </div>
               </label>
 
               <label className="flex items-center justify-between gap-2 text-[#424245]">
                 <span>评审状态</span>
-                <select
-                  aria-label="评审状态"
-                  value={queueFilters.review}
-                  onChange={(e) =>
-                    setQueueFilters({
-                      review: e.target.value as QueueReviewFilter,
-                    })
-                  }
-                  className="h-[24px] px-1.5 rounded border border-black/[0.08] bg-white text-[#1D1D1F]"
-                >
-                  <option value="any">全部</option>
-                  <option value="review_required">待评审</option>
-                  <option value="changes_requested">需要修改</option>
-                  <option value="approved">已批准</option>
-                </select>
+                <div className="relative inline-flex items-center">
+                  <select
+                    aria-label="评审状态"
+                    value={queueFilters.review}
+                    onChange={(e) =>
+                      setQueueFilters({
+                        review: e.target.value as QueueReviewFilter,
+                      })
+                    }
+                    className="appearance-none w-[128px] h-[26px] pl-2.5 pr-6 rounded-[7px] border border-black/[0.08] bg-[#F5F5F7]/70 hover:bg-white text-[11px] font-medium text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]/45 transition-colors cursor-pointer"
+                  >
+                    <option value="any">全部</option>
+                    <option value="review_required">待评审</option>
+                    <option value="changes_requested">需要修改</option>
+                    <option value="approved">已批准</option>
+                  </select>
+                  <ChevronDown className="w-3 h-3 text-[#6E6E73] absolute right-1.5 pointer-events-none" />
+                </div>
               </label>
 
               <label className="flex items-center justify-between gap-2 text-[#424245]">
@@ -873,7 +894,7 @@ export function QueueDrawer({
                   value={queueFilters.label}
                   onChange={(e) => setQueueFilters({ label: e.target.value })}
                   placeholder="例如 bug"
-                  className="w-[128px] h-[24px] px-2 rounded border border-black/[0.08] text-[#1D1D1F] outline-none focus:border-[#0071E3]/45"
+                  className="w-[128px] h-[26px] px-2.5 rounded-[7px] border border-black/[0.08] bg-[#F5F5F7]/70 text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]/45 transition-colors"
                 />
               </label>
             </div>
@@ -881,30 +902,32 @@ export function QueueDrawer({
         </div>
       </div>
 
-      <div
-        role="tablist"
-        aria-label="队列状态筛选"
-        className="px-1 pb-2 flex items-center gap-1 shrink-0"
-      >
-        {TRIAGE_TABS.map((tab) => {
-          const active = triageFilter === tab.id;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              className={`flex-1 py-1 rounded-[6px] text-[11px] font-medium transition-colors cursor-pointer ${
-                active
-                  ? "bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
-                  : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-white/40"
-              }`}
-              onClick={() => setTriageFilter(tab.id)}
-            >
-              {tab.label}
-            </button>
-          );
-        })}
+      <div className="px-1 pb-2 shrink-0">
+        <div
+          role="tablist"
+          aria-label="队列状态筛选"
+          className="p-[2px] rounded-[8px] bg-black/[0.045] flex items-center gap-0.5"
+        >
+          {TRIAGE_TABS.map((tab) => {
+            const active = triageFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`flex-1 py-1 rounded-[6px] text-[11px] font-medium transition-all cursor-pointer ${
+                  active
+                    ? "bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(15,23,42,0.09)]"
+                    : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-white/40"
+                }`}
+                onClick={() => setTriageFilter(tab.id)}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div className="mx-2 mb-2 h-[1px] bg-black/[0.06] shrink-0" />
