@@ -4,11 +4,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coranto_acp::{AcpClient, SessionNewParams, SessionPromptParams, WorktreeIsolation};
+use coranto_build::{
+    compute_worktree_fingerprint, execute_recipe_steps_with_exclusive_guard, BuildExecutionEvent,
+    RunRecipeParams,
+};
 use coranto_cli::{CliError, CliRunner, CliSpec};
 use coranto_core::{
     AcpPermissionDecision, AcpSessionEvent, AuthorFeedbackSelectionDto,
-    AuthorVerificationOutcomeDto, AuthorVersionBumpDto, ProtocolKind, TrailerProvenance,
+    AuthorVerificationOutcomeDto, AuthorVersionBumpDto, BuildRecipeStepDto, ProtocolKind,
+    TrailerProvenance, VerificationRunStatus, VerificationStepStatus,
 };
+use coranto_guardrail::redact_string_secrets;
 use coranto_sandbox::{SandboxConfig, SandboxSpec};
 use coranto_worktree::{ActiveWorktreeLeases, ExclusiveWorktreeGuard};
 use sha2::{Digest, Sha256};
@@ -276,6 +282,11 @@ pub enum VerifyHook {
         args: Vec<String>,
         label: String,
         timeout: Duration,
+    },
+    /// Execute a repository-configured build recipe's steps inside the detached worktree.
+    Recipe {
+        label: String,
+        steps: Vec<BuildRecipeStepDto>,
     },
 }
 
@@ -750,9 +761,13 @@ pub async fn run_author_iteration_with_prepared(
 
     let verification = match run_verify_hook(
         &input.verify_hook,
+        &input.worktree_id,
+        &_exclusive_guard,
         &input.sandbox,
         &input.worktree_root,
         &canon_wt,
+        &input.git_bin,
+        input.cli_timeout,
         runner,
         cancel.clone(),
     )
@@ -1196,79 +1211,191 @@ async fn rollback_worktree_to_pre_head(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_verify_hook(
     hook: &VerifyHook,
+    worktree_id: &str,
+    exclusive_guard: &ExclusiveWorktreeGuard,
     sandbox_config: &SandboxConfig,
     worktree_root: &Path,
     worktree_path: &Path,
+    git_bin: &Path,
+    git_timeout: Duration,
     runner: &CliRunner,
     cancel: CancellationToken,
 ) -> Result<Option<AuthorVerificationOutcomeDto>, AuthorError> {
-    let VerifyHook::Command {
-        program,
-        args,
-        label,
-        timeout,
-    } = hook
-    else {
-        return Ok(None);
-    };
+    match hook {
+        VerifyHook::None => Ok(None),
+        VerifyHook::Command {
+            program,
+            args,
+            label,
+            timeout,
+        } => {
+            let mut inner_spec = build_sanitized_cli_spec(program, worktree_path, *timeout);
+            inner_spec = inner_spec.args(args.iter().map(String::as_str));
 
-    let mut inner_spec = build_sanitized_cli_spec(program, worktree_path, *timeout);
-    inner_spec = inner_spec.args(args.iter().map(String::as_str));
+            let temp_dir = allocate_private_temp_dir("coranto-author-verify-")?;
+            let prepared = SandboxSpec::new(sandbox_config.clone(), worktree_root, worktree_path)
+                .temp_dir(temp_dir.path())
+                .cwd(worktree_path)
+                .wrap_cli_spec(&inner_spec)
+                .map_err(|err| AuthorError::SandboxUnavailable {
+                    reason: err.to_string(),
+                })?;
 
-    let temp_dir = allocate_private_temp_dir("coranto-author-verify-")?;
-    let prepared = SandboxSpec::new(sandbox_config.clone(), worktree_root, worktree_path)
-        .temp_dir(temp_dir.path())
-        .cwd(worktree_path)
-        .wrap_cli_spec(&inner_spec)
-        .map_err(|err| AuthorError::SandboxUnavailable {
-            reason: err.to_string(),
-        })?;
+            // Hold `prepared` and `temp_dir` alive for the full duration of execution.
+            let output = match runner.run_with_cancel(&prepared.cli_spec, cancel).await {
+                Ok(out) => out,
+                Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
+                Err(err) => return Err(AuthorError::Cli(err)),
+            };
+            drop(prepared);
+            drop(temp_dir);
 
-    // Hold `prepared` and `temp_dir` alive for the full duration of execution.
-    let output = match runner.run_with_cancel(&prepared.cli_spec, cancel).await {
-        Ok(out) => out,
-        Err(CliError::Cancelled { .. }) => return Err(AuthorError::Cancelled),
-        Err(err) => return Err(AuthorError::Cli(err)),
-    };
-    drop(prepared);
-    drop(temp_dir);
+            let passed = output.success();
+            let mut hasher = Sha256::new();
+            hasher.update(format!("exit={:?}\n", output.exit_code).as_bytes());
+            hasher.update(b"---stdout---\n");
+            hasher.update(&output.stdout);
+            hasher.update(b"---stderr---\n");
+            hasher.update(&output.stderr);
+            let digest_sha256 = hex::encode(hasher.finalize());
 
-    let passed = output.success();
-    let mut hasher = Sha256::new();
-    hasher.update(format!("exit={:?}\n", output.exit_code).as_bytes());
-    hasher.update(b"---stdout---\n");
-    hasher.update(&output.stdout);
-    hasher.update(b"---stderr---\n");
-    hasher.update(&output.stderr);
-    let digest_sha256 = hex::encode(hasher.finalize());
+            let stderr = output.stderr_lossy();
+            let stdout = output.stdout_lossy();
+            let summary = if passed {
+                format!("{label} passed (exit {})", output.exit_code.unwrap_or(0))
+            } else {
+                let first_err = stderr
+                    .lines()
+                    .chain(stdout.lines())
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("verification failed");
+                format!(
+                    "{label} failed (exit {:?}): {}",
+                    output.exit_code,
+                    redact_string_secrets(first_err.trim())
+                )
+            };
 
-    let stderr = output.stderr_lossy();
-    let stdout = output.stdout_lossy();
-    let summary = if passed {
-        format!("{label} passed (exit {})", output.exit_code.unwrap_or(0))
-    } else {
-        let first_err = stderr
-            .lines()
-            .chain(stdout.lines())
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("verification failed");
-        format!(
-            "{label} failed (exit {:?}): {}",
-            output.exit_code,
-            first_err.trim()
-        )
-    };
+            Ok(Some(AuthorVerificationOutcomeDto {
+                passed,
+                exit_code: output.exit_code,
+                command_label: label.clone(),
+                digest_sha256,
+                summary,
+                provenance: TrailerProvenance::LocalDaemonVerified,
+            }))
+        }
+        VerifyHook::Recipe { label, steps } => {
+            let fp = compute_worktree_fingerprint(
+                runner,
+                git_bin,
+                worktree_path,
+                git_timeout,
+                cancel.child_token(),
+            )
+            .await
+            .map_err(|err| AuthorError::GitFailed(err.to_string()))?;
 
-    Ok(Some(AuthorVerificationOutcomeDto {
-        passed,
-        exit_code: output.exit_code,
-        command_label: label.clone(),
-        digest_sha256,
-        summary,
-        provenance: TrailerProvenance::LocalDaemonVerified,
-    }))
+            let params = RunRecipeParams {
+                run_id: format!("author-verify-{worktree_id}"),
+                worktree_id: worktree_id.to_owned(),
+                wt_root: worktree_root.to_path_buf(),
+                worktree_path: worktree_path.to_path_buf(),
+                sandbox: sandbox_config.clone(),
+                git_bin: git_bin.to_path_buf(),
+                git_timeout,
+                initial_head_sha: fp.head_sha,
+                initial_tree_digest: fp.tree_digest,
+                steps: steps.clone(),
+            };
+
+            let step_results = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(
+                u32,
+                String,
+                VerificationStepStatus,
+                Option<i32>,
+                String,
+                String,
+            )>::new()));
+            let step_results_cb = std::sync::Arc::clone(&step_results);
+            let outcome = execute_recipe_steps_with_exclusive_guard(
+                runner,
+                exclusive_guard,
+                &params,
+                cancel.clone(),
+                move |event| {
+                    if let BuildExecutionEvent::StepFinished {
+                        step_index,
+                        step_id,
+                        status,
+                        exit_code,
+                        stdout,
+                        stderr,
+                        ..
+                    } = event
+                    {
+                        step_results_cb
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((step_index, step_id, status, exit_code, stdout, stderr));
+                    }
+                },
+            )
+            .await
+            .map_err(|err| AuthorError::InvalidConfig(err.to_string()))?;
+
+            if outcome.status == VerificationRunStatus::Cancelled && cancel.is_cancelled() {
+                return Err(AuthorError::Cancelled);
+            }
+
+            let mut recorded = step_results.lock().unwrap_or_else(|p| p.into_inner());
+            recorded.sort_by_key(|(idx, _, _, _, _, _)| *idx);
+
+            let mut hasher = Sha256::new();
+            hasher.update(format!("status={}\n", outcome.status).as_bytes());
+            let mut last_exit_code = None;
+            let mut failing_exit_code = None;
+            for (_idx, step_id, status, exit_code, stdout, stderr) in recorded.iter() {
+                hasher.update(
+                    format!("step={step_id};status={status};exit={exit_code:?}\n").as_bytes(),
+                );
+                hasher.update(b"---stdout---\n");
+                hasher.update(stdout.as_bytes());
+                hasher.update(b"---stderr---\n");
+                hasher.update(stderr.as_bytes());
+                if exit_code.is_some() {
+                    last_exit_code = *exit_code;
+                }
+                if failing_exit_code.is_none()
+                    && matches!(
+                        status,
+                        VerificationStepStatus::Failed | VerificationStepStatus::Error
+                    )
+                {
+                    failing_exit_code = *exit_code;
+                }
+            }
+            let digest_sha256 = hex::encode(hasher.finalize());
+            let passed = outcome.status == VerificationRunStatus::Passed;
+            let summary = redact_string_secrets(&format!("{label}: {}", outcome.summary_text));
+
+            Ok(Some(AuthorVerificationOutcomeDto {
+                passed,
+                exit_code: if passed {
+                    last_exit_code.or(Some(0))
+                } else {
+                    failing_exit_code.or(last_exit_code)
+                },
+                command_label: label.clone(),
+                digest_sha256,
+                summary,
+                provenance: TrailerProvenance::LocalDaemonVerified,
+            }))
+        }
+    }
 }
 
 /// Resolves `HEAD^{commit}`, returning `Ok(None)` ONLY when the repository genuinely

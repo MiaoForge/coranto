@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+coranto-core = { path = "../coranto-core" }
 getrandom.workspace = true
 hex.workspace = true
 portable-pty.workspace = true

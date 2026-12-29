@@ -1,8 +1,8 @@
 use coranto_core::{ItemRole, ProtocolKind, TriageState};
 use coranto_db::store::{
-    get_repository_tx, mark_github_subscription_synced_tx, prune_stale_pr_checks_tx,
+    get_repository_tx, mark_subscription_synced_tx, prune_stale_pr_checks_tx,
     prune_stale_pr_comments_tx, replace_pr_commits_tx, upsert_pr_diff_tx, upsert_pr_record_tx,
-    upsert_synced_pr_check_tx, upsert_synced_pr_comment_tx, upsert_synced_pr_item_tx,
+    upsert_synced_item_tx, upsert_synced_pr_check_tx, upsert_synced_pr_comment_tx,
 };
 use coranto_db::{
     sha256_hex, Database, ItemRecord, PrCheckRecord, PrCommentRecord, PrCommitRecord, PrDiffRecord,
@@ -91,7 +91,7 @@ impl GithubIngestor {
             )));
         }
 
-        let item_id = upsert_synced_pr_item_tx(
+        let item_id = upsert_synced_item_tx(
             &mut tx,
             &ItemRecord {
                 id: new_item_id,
@@ -305,8 +305,7 @@ impl GithubIngestor {
 
         if let Some(sub_id) = req.subscription_id.as_deref() {
             let updated =
-                mark_github_subscription_synced_tx(&mut tx, &req.repo_id, sub_id, req.synced_at)
-                    .await?;
+                mark_subscription_synced_tx(&mut tx, &req.repo_id, sub_id, req.synced_at).await?;
             if updated != 1 {
                 return Err(GithubError::InvalidInput(format!(
                     "subscription `{sub_id}` not found in repository `{}`",

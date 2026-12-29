@@ -330,6 +330,7 @@ echo "Tested-by: Community Lab <lab@linux.org>"
         selected_feedback_ids: vec!["mail:m1".to_owned()],
         extra_instruction: None,
         explicit_confirm: false,
+        recipe_id: None,
     })
     .expect("req json");
 
@@ -513,6 +514,7 @@ async fn author_iterate_blocks_non_authored_without_confirm_and_rejects_git_push
         selected_feedback_ids: Vec::new(),
         extra_instruction: Some("Try fixing".to_owned()),
         explicit_confirm: false,
+        recipe_id: None,
     })
     .expect("json");
     let (status1, body1, _) = send_http(
@@ -534,6 +536,7 @@ async fn author_iterate_blocks_non_authored_without_confirm_and_rejects_git_push
         selected_feedback_ids: Vec::new(),
         extra_instruction: Some("Try fixing".to_owned()),
         explicit_confirm: true,
+        recipe_id: None,
     })
     .expect("json");
     let (status2, body2, _) = send_http(
@@ -651,6 +654,7 @@ async fn author_endpoints_reject_non_ready_busy_dirty_and_out_of_root_before_spa
         selected_feedback_ids: Vec::new(),
         extra_instruction: Some("fix probe".to_owned()),
         explicit_confirm: false,
+        recipe_id: None,
     })
     .expect("json");
     let b4_body = serde_json::to_string(&B4TrailersUpdateRequest::default()).expect("b4 json");
@@ -885,6 +889,7 @@ async fn author_iterate_strips_existing_patch_prefix_from_draft_subject() {
         selected_feedback_ids: Vec::new(),
         extra_instruction: Some("address review".to_owned()),
         explicit_confirm: false,
+        recipe_id: None,
     })
     .expect("json");
     let (status, body, _) = send_http(
@@ -911,6 +916,255 @@ async fn author_iterate_strips_existing_patch_prefix_from_draft_subject() {
         draft.subject.as_deref(),
         Some("[PATCH v4 0/2] riscv: fix probe return code")
     );
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn author_iterate_runs_repository_build_recipes_and_validates_recipe_id() {
+    use coranto_core::{BuildRecipeKind, BuildRecipeStepDto};
+    use coranto_db::build::insert_build_recipe_tx;
+    use coranto_db::BuildRecipeRecord;
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (repo_dir, wt_root, wt_path) = setup_repo_and_worktree(dir.path());
+    let factory = Arc::new(ScriptedAuthorAgentFactory::new(
+        vec![MockPromptStep::TextChunk {
+            text: "Adjusted probe return code.".to_owned(),
+            is_thought: false,
+        }],
+        Some(Arc::new(|wt: &Path| {
+            fs::write(wt.join("driver.c"), "int probe(void) { return -22; }\n")
+                .expect("agent edit");
+        })),
+    ));
+
+    let handle = start_server(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        bootstrap_secret: Some("secret-130".to_owned()),
+        db_path: Some(dir.path().join(".coranto").join("coranto.db")),
+        worktree_root: Some(wt_root),
+        author_verify_hook: VerifyHook::None,
+        author_agent_factory: Some(factory),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+
+    seed_authored_ml_item(&handle, &repo_dir, &wt_path, ItemRole::Authored).await;
+
+    let pass_steps = serde_json::to_string(&vec![BuildRecipeStepDto {
+        id: "step-pass".to_owned(),
+        name: "check driver".to_owned(),
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "grep -q -- -22 driver.c && echo recipe-pass-ok".to_owned(),
+        ],
+        env: BTreeMap::new(),
+        timeout_secs: 15,
+        continue_on_error: false,
+    }])
+    .expect("pass steps json");
+
+    let fail_steps = serde_json::to_string(&vec![BuildRecipeStepDto {
+        id: "step-fail".to_owned(),
+        name: "strict check".to_owned(),
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "echo 'token=ghp_supersecret12345 failed check' >&2; exit 7".to_owned(),
+        ],
+        env: BTreeMap::new(),
+        timeout_secs: 15,
+        continue_on_error: false,
+    }])
+    .expect("fail steps json");
+
+    let mut tx = handle.db().begin_immediate().await.expect("begin");
+    upsert_repository_tx(
+        &mut tx,
+        &RepositoryRecord {
+            id: "repo-other".to_owned(),
+            slug: "other".to_owned(),
+            display_name: "Other".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            local_git_path: None,
+            pinned_slot: None,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        },
+    )
+    .await
+    .expect("other repo");
+    insert_build_recipe_tx(
+        &mut tx,
+        &BuildRecipeRecord {
+            id: "rcp-default-pass".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            name: "01-default-build".to_owned(),
+            kind: BuildRecipeKind::Test,
+            steps_json: pass_steps.clone(),
+            enabled: true,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        },
+    )
+    .await
+    .expect("insert pass recipe");
+    insert_build_recipe_tx(
+        &mut tx,
+        &BuildRecipeRecord {
+            id: "rcp-fail".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            name: "02-strict-fail".to_owned(),
+            kind: BuildRecipeKind::Test,
+            steps_json: fail_steps,
+            enabled: true,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        },
+    )
+    .await
+    .expect("insert fail recipe");
+    insert_build_recipe_tx(
+        &mut tx,
+        &BuildRecipeRecord {
+            id: "rcp-disabled".to_owned(),
+            repo_id: "repo-linux".to_owned(),
+            name: "03-disabled".to_owned(),
+            kind: BuildRecipeKind::Test,
+            steps_json: pass_steps.clone(),
+            enabled: false,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        },
+    )
+    .await
+    .expect("insert disabled recipe");
+    insert_build_recipe_tx(
+        &mut tx,
+        &BuildRecipeRecord {
+            id: "rcp-other-repo".to_owned(),
+            repo_id: "repo-other".to_owned(),
+            name: "other-build".to_owned(),
+            kind: BuildRecipeKind::Build,
+            steps_json: pass_steps,
+            enabled: true,
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+        },
+    )
+    .await
+    .expect("insert other repo recipe");
+    tx.commit().await.expect("commit recipes");
+
+    let origin = format!("http://127.0.0.1:{}", handle.addr().port());
+    let (cookie, csrf) = authenticate(&handle).await;
+
+    // 1. Default enabled repository build recipe runs automatically when recipe_id is omitted.
+    let default_req = serde_json::to_string(&AuthorIterationRequest {
+        selected_feedback_ids: vec!["mail:m1".to_owned()],
+        extra_instruction: None,
+        explicit_confirm: false,
+        recipe_id: None,
+    })
+    .expect("json");
+    let (status, body, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &default_req,
+    )
+    .await;
+    assert_eq!(status, 200, "default recipe iterate failed: {body}");
+    let res: AuthorIterationResultDto = serde_json::from_str(&body).expect("decode result");
+    let verification = res
+        .verification
+        .expect("default repo recipe must populate verification");
+    assert!(verification.passed, "expected pass: {verification:?}");
+    assert_eq!(verification.command_label, "01-default-build");
+    assert_eq!(verification.exit_code, Some(0));
+    assert_eq!(
+        verification.provenance,
+        TrailerProvenance::LocalDaemonVerified
+    );
+    assert!(verification.summary.contains("1/1 steps passed"));
+
+    // Reset worktree so next iteration starts clean.
+    run_git(&wt_path, &["checkout", "--", "driver.c"]);
+
+    // 2. Explicit failing recipe_id runs that recipe, surfaces passed=false and redacts secrets.
+    let fail_req = serde_json::to_string(&AuthorIterationRequest {
+        selected_feedback_ids: vec!["mail:m1".to_owned()],
+        extra_instruction: None,
+        explicit_confirm: false,
+        recipe_id: Some("rcp-fail".to_owned()),
+    })
+    .expect("json");
+    let (fail_status, fail_body, _) = send_http(
+        handle.addr(),
+        "POST",
+        "/api/v1/items/ml-authored-1/author/iterate",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        &fail_req,
+    )
+    .await;
+    assert_eq!(
+        fail_status, 200,
+        "failing recipe should return outcome: {fail_body}"
+    );
+    let fail_res: AuthorIterationResultDto =
+        serde_json::from_str(&fail_body).expect("decode fail result");
+    let fail_ver = fail_res
+        .verification
+        .expect("explicit recipe must populate verification");
+    assert!(!fail_ver.passed);
+    assert_eq!(fail_ver.command_label, "02-strict-fail");
+    assert_eq!(fail_ver.exit_code, Some(7));
+    assert!(!fail_ver.summary.contains("ghp_supersecret12345"));
+    assert!(fail_ver.summary.contains("[REDACTED]"));
+
+    run_git(&wt_path, &["checkout", "--", "driver.c"]);
+
+    // 3. Missing, wrong-repo, and disabled recipe_ids are rejected cleanly.
+    for (bad_id, expected_status, expected_code) in [
+        ("rcp-missing", 404, "recipe_not_found"),
+        ("rcp-other-repo", 400, "recipe_repo_mismatch"),
+        ("rcp-disabled", 409, "recipe_disabled"),
+    ] {
+        let bad_req = serde_json::to_string(&AuthorIterationRequest {
+            selected_feedback_ids: vec!["mail:m1".to_owned()],
+            extra_instruction: None,
+            explicit_confirm: false,
+            recipe_id: Some(bad_id.to_owned()),
+        })
+        .expect("json");
+        let (st, resp, _) = send_http(
+            handle.addr(),
+            "POST",
+            "/api/v1/items/ml-authored-1/author/iterate",
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            &bad_req,
+        )
+        .await;
+        assert_eq!(st, expected_status, "recipe {bad_id}: {resp}");
+        assert!(resp.contains(expected_code), "recipe {bad_id}: {resp}");
+    }
 
     handle.shutdown().await.expect("shutdown");
 }

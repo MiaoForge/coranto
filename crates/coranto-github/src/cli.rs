@@ -318,17 +318,6 @@ impl GhClient {
         Self { runner, config }
     }
 
-    /// Lists pull requests using read-only `gh pr list`.
-    pub async fn list_pull_requests(
-        &self,
-        repo: &GithubRepoSlug,
-        limit: u32,
-        cancel: CancellationToken,
-    ) -> Result<Vec<PullRequestSummary>, GithubError> {
-        self.list_pull_requests_with_search(repo, None, limit, cancel)
-            .await
-    }
-
     /// Lists pull requests using read-only `gh pr list`, optionally passing `--search <query>`.
     pub async fn list_pull_requests_with_search(
         &self,

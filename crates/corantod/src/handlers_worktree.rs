@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
+use crate::revision::resolve_mail_version;
 use crate::server::AppState;
 use crate::session::{generate_random_hex_token, unix_secs_now};
 
@@ -144,92 +145,18 @@ fn is_applicable_patch_message(msg: &MailMessageRecord) -> bool {
 }
 
 fn select_mail_patch_messages(
+    item_id: &str,
     messages: &[MailMessageRecord],
     latest_revision: &str,
     requested_revision: Option<&str>,
 ) -> Result<(String, Vec<PatchEmail>), HttpError> {
-    let mut versions = BTreeSet::new();
-    for msg in messages {
-        if let Some(v) = msg.series_version {
-            versions.insert(v);
-        }
-    }
+    let (revision, target_ver) =
+        resolve_mail_version(item_id, messages, latest_revision, requested_revision, true)?;
 
-    let (revision, mut patch_msgs): (String, Vec<&MailMessageRecord>) = if versions.is_empty() {
-        // Support single unversioned `[PATCH]` items whose `series_version` is NULL.
-        let latest_trimmed = latest_revision.trim();
-        let fallback_label = if latest_trimmed.is_empty() {
-            "v1"
-        } else {
-            latest_trimmed
-        };
-        let label = match requested_revision {
-            Some("") => {
-                return Err(HttpError::bad_request(
-                    "invalid_revision",
-                    "revision must not be empty",
-                ));
-            }
-            Some(rev) if rev == fallback_label || rev == "v1" || rev == "unversioned" => {
-                fallback_label.to_owned()
-            }
-            Some(rev) => {
-                return Err(HttpError::not_found(
-                    "revision_not_found",
-                    format!("revision `{rev}` not found"),
-                ));
-            }
-            None => fallback_label.to_owned(),
-        };
-        let patches = messages
-            .iter()
-            .filter(|m| m.series_version.is_none() && is_applicable_patch_message(m))
-            .collect();
-        (label, patches)
-    } else {
-        let available: Vec<String> = versions.iter().map(|v| format!("v{v}")).collect();
-        let revision = match requested_revision {
-            Some("") => {
-                return Err(HttpError::bad_request(
-                    "invalid_revision",
-                    "revision must not be empty",
-                ));
-            }
-            Some(rev) => {
-                if !available.iter().any(|v| v == rev) {
-                    return Err(HttpError::not_found(
-                        "revision_not_found",
-                        format!("revision `{rev}` not found"),
-                    ));
-                }
-                rev.to_owned()
-            }
-            None if available.iter().any(|v| v == latest_revision) => latest_revision.to_owned(),
-            None => match available.last() {
-                Some(last) => last.clone(),
-                None => {
-                    return Err(HttpError::bad_request(
-                        "no_patches_to_apply",
-                        "item has no mailing list patch series versions",
-                    ));
-                }
-            },
-        };
-        let target_ver: i64 = revision
-            .strip_prefix('v')
-            .and_then(|d| d.parse().ok())
-            .ok_or_else(|| {
-                HttpError::not_found(
-                    "revision_not_found",
-                    format!("revision `{revision}` not found"),
-                )
-            })?;
-        let patches = messages
-            .iter()
-            .filter(|m| m.series_version == Some(target_ver) && is_applicable_patch_message(m))
-            .collect();
-        (revision, patches)
-    };
+    let mut patch_msgs: Vec<&MailMessageRecord> = messages
+        .iter()
+        .filter(|m| m.series_version == target_ver && is_applicable_patch_message(m))
+        .collect();
 
     patch_msgs.sort_by(|a, b| {
         a.patch_index
@@ -253,15 +180,7 @@ fn select_mail_patch_messages(
         .filter(|m| {
             let meta: StoredMailPatchFlags =
                 serde_json::from_str(&m.raw_headers_json).unwrap_or_default();
-            let same_rev = if versions.is_empty() {
-                m.series_version.is_none()
-            } else {
-                revision
-                    .strip_prefix('v')
-                    .and_then(|d| d.parse::<i64>().ok())
-                    .is_some_and(|v| m.series_version == Some(v))
-            };
-            same_rev && !meta.is_reply
+            m.series_version == target_ver && !meta.is_reply
         })
         .filter_map(|m| m.patch_total)
         .collect();
@@ -562,6 +481,7 @@ pub async fn prepare_worktree_handler(
                 .await
                 .map_err(map_db_err)?;
             let (revision, patches) = select_mail_patch_messages(
+                &item.id,
                 &messages,
                 &item.latest_revision,
                 req.revision.as_deref(),

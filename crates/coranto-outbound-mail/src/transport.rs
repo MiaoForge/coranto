@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use coranto_cli::CliSpec;
-use coranto_core::OutboundMailTransport;
 
 use crate::error::OutboundMailError;
 use crate::format::PreparedMessage;
@@ -74,22 +73,6 @@ fn validate_git_identity(identity: &str) -> Result<(), OutboundMailError> {
         });
     }
     Ok(())
-}
-
-/// Builds a strict, config-isolated, flag-injection-safe [`CliSpec`] for
-/// delivering a single RFC 2822 `.eml` file via `git send-email`.
-pub fn build_transport_spec(
-    config: &OutboundMailConfig,
-    transport: OutboundMailTransport,
-    msg: &PreparedMessage,
-    file_path: &Path,
-) -> Result<CliSpec, OutboundMailError> {
-    if transport != OutboundMailTransport::GitSendEmail {
-        return Err(OutboundMailError::UnsupportedTransportForRawEml(
-            "use build_b4_send_spec with a prepared b4 prep worktree".to_owned(),
-        ));
-    }
-    build_git_send_email_spec(config, msg, file_path, None)
 }
 
 /// Builds a strict, identity-isolated [`CliSpec`] for `git send-email`.

@@ -6,7 +6,15 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
+
+pub(crate) use coranto_cli::configure_process_group;
+#[cfg(unix)]
+pub(crate) use coranto_cli::process_group_alive;
+#[cfg(unix)]
+use coranto_cli::send_signal_to_group;
+use coranto_cli::terminate_group_and_reap;
+pub use coranto_core::SCRUBBED_ENV_KEYS;
+use coranto_core::{is_sensitive_env_key, is_sensitive_env_key_str};
 
 /// Default grace period between `SIGTERM` and `SIGKILL` during ACP process-group teardown.
 pub const DEFAULT_KILL_GRACE: Duration = Duration::from_millis(250);
@@ -14,57 +22,10 @@ pub const DEFAULT_KILL_GRACE: Duration = Duration::from_millis(250);
 /// Default maximum bytes retained in the bounded stderr capture buffer.
 pub const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
 
-const GROUP_POLL_INTERVAL: Duration = Duration::from_millis(10);
-const POST_SIGKILL_POLL_LIMIT: Duration = Duration::from_millis(200);
-
-/// Environment variables unconditionally stripped from spawned agent and probe processes.
-pub const SCRUBBED_ENV_KEYS: &[&str] = &[
-    "GH_TOKEN",
-    "GH_ENTERPRISE_TOKEN",
-    "GITHUB_TOKEN",
-    "SSH_AUTH_SOCK",
-    "SSH_ASKPASS",
-    "GPG_AGENT_INFO",
-    "GIT_ASKPASS",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "SMTP_HOST",
-    "SMTP_PORT",
-    "SMTP_USER",
-    "SMTP_USERNAME",
-    "SMTP_PASS",
-    "SMTP_PASSWORD",
-    "SMTP_FROM",
-    "GIT_SEND_EMAIL_PASSWORD",
-    "GIT_SMTP_PASS",
-    "GIT_SMTP_USER",
-    "GIT_SMTP_SERVER",
-    "GIT_SMTP_SERVER_PORT",
-    "GIT_SMTP_SERVER_USER",
-    "GIT_SMTP_ENCRYPTION",
-    "GIT_SMTP_SSL_CERT_PATH",
-    "CORANTO_SESSION_SECRET",
-    "CORANTO_BOOTSTRAP_SECRET",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-];
-
 /// Returns `true` if `key` names a credential or SMTP secret that must be stripped
 /// from agent and discovery subprocess environments.
 pub fn is_scrubbed_env_key(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    SCRUBBED_ENV_KEYS.iter().any(|k| *k == upper)
-        || upper.starts_with("SMTP_")
-        || upper.starts_with("GIT_SMTP_")
-        || upper.starts_with("MSMTP_")
-        || upper.starts_with("SENDEMAIL_")
-        || upper.starts_with("GIT_CONFIG_KEY_")
-        || upper.starts_with("GIT_CONFIG_VALUE_")
-        || upper.ends_with("ASKPASS")
-        || (upper.starts_with("CORANTO_")
-            && (upper.ends_with("_TOKEN") || upper.ends_with("_SECRET")))
+    is_sensitive_env_key_str(key)
 }
 
 /// Strips GitHub tokens, SSH/GPG agent sockets, SMTP settings, and Coranto secrets
@@ -108,18 +69,6 @@ pub fn scrub_cli_spec_env(mut spec: coranto_cli::CliSpec) -> coranto_cli::CliSpe
         }
     }
     spec
-}
-
-/// Places a spawned command in its own OS process group (`pgid == pid`) on Unix.
-pub(crate) fn configure_process_group(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = cmd;
-    }
 }
 
 /// Bounded ring-like stderr collector that retains the tail up to `max_bytes`
@@ -320,93 +269,7 @@ impl Drop for AcpProcessGuard {
     }
 }
 
-#[cfg(unix)]
-fn send_signal_to_group(pgid: i32, signal: i32) {
-    if pgid <= 0 {
-        return;
-    }
-    // SAFETY: `pgid > 0`, so `-pgid` targets only the isolated child process group.
-    unsafe {
-        let _ = libc::kill(-pgid, signal);
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn process_group_alive(pgid: i32) -> bool {
-    if pgid <= 0 {
-        return false;
-    }
-    // SAFETY: signal 0 checks process-group existence without delivering a signal.
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(unix)]
-async fn terminate_group_and_reap(
-    mut child: Option<Child>,
-    pgid: Option<i32>,
-    kill_grace: Duration,
-) {
-    if let Some(pgid) = pgid {
-        send_signal_to_group(pgid, libc::SIGTERM);
-    } else if let Some(c) = child.as_mut() {
-        let _ = c.start_kill();
-    }
-
-    let deadline = Instant::now() + kill_grace;
-    let mut leader_reaped = match child.as_mut() {
-        Some(c) => tokio::time::timeout_at(deadline, c.wait()).await.is_ok(),
-        None => true,
-    };
-
-    if leader_reaped {
-        if let Some(pgid) = pgid {
-            while process_group_alive(pgid) && Instant::now() < deadline {
-                tokio::time::sleep(GROUP_POLL_INTERVAL).await;
-            }
-        }
-    }
-
-    let need_sigkill = !leader_reaped || pgid.is_some_and(process_group_alive);
-    if need_sigkill {
-        if let Some(pgid) = pgid {
-            send_signal_to_group(pgid, libc::SIGKILL);
-        } else if let Some(c) = child.as_mut() {
-            let _ = c.start_kill();
-        }
-        if !leader_reaped {
-            if let Some(c) = child.as_mut() {
-                let _ = c.wait().await;
-                leader_reaped = true;
-            }
-        }
-        if let Some(pgid) = pgid {
-            let kill_deadline = Instant::now() + POST_SIGKILL_POLL_LIMIT;
-            while process_group_alive(pgid) && Instant::now() < kill_deadline {
-                tokio::time::sleep(GROUP_POLL_INTERVAL).await;
-            }
-        }
-    }
-
-    if !leader_reaped {
-        if let Some(c) = child.as_mut() {
-            let _ = c.wait().await;
-        }
-    }
-}
-
-#[cfg(not(unix))]
-async fn terminate_group_and_reap(child: Option<Child>, _pgid: Option<i32>, _kill_grace: Duration) {
-    if let Some(mut c) = child {
-        let _ = c.kill().await;
-        let _ = c.wait().await;
-    }
-}
-
 /// Checks whether a given env key name is removed explicitly by our scrubber.
 pub fn is_explicitly_scrubbed(key: &OsStr) -> bool {
-    key.to_str().is_some_and(is_scrubbed_env_key)
+    is_sensitive_env_key(key)
 }

@@ -203,24 +203,6 @@ pub async fn list_repositories_tx(
     rows.into_iter().map(repo_from_row).collect()
 }
 
-pub async fn get_repository_by_slug(
-    pool: &SqlitePool,
-    slug: &str,
-) -> Result<Option<RepositoryRecord>, DbError> {
-    let row = sqlx::query(
-        r#"
-        SELECT id, slug, display_name, protocol, local_git_path, pinned_slot, created_at, updated_at
-        FROM repositories
-        WHERE LOWER(slug) = LOWER(?1)
-        "#,
-    )
-    .bind(slug)
-    .fetch_optional(pool)
-    .await?;
-
-    row.map(repo_from_row).transpose()
-}
-
 /// Pure `INSERT` for creating a new repository configuration (never overwrites).
 pub async fn insert_repository_tx(
     tx: &mut Transaction<'_, Sqlite>,
@@ -538,13 +520,6 @@ pub async fn list_all_drafts_tx(
     Ok(out)
 }
 
-pub async fn list_all_drafts(pool: &SqlitePool) -> Result<Vec<DraftRecord>, DbError> {
-    let mut tx = pool.begin().await?;
-    let out = list_all_drafts_tx(&mut tx).await?;
-    tx.commit().await?;
-    Ok(out)
-}
-
 pub async fn list_all_viewed_files_tx(
     tx: &mut Transaction<'_, Sqlite>,
 ) -> Result<Vec<FileViewedStateRecord>, DbError> {
@@ -569,15 +544,6 @@ pub async fn list_all_viewed_files_tx(
             updated_at: row.try_get("updated_at")?,
         });
     }
-    Ok(out)
-}
-
-pub async fn list_all_viewed_files(
-    pool: &SqlitePool,
-) -> Result<Vec<FileViewedStateRecord>, DbError> {
-    let mut tx = pool.begin().await?;
-    let out = list_all_viewed_files_tx(&mut tx).await?;
-    tx.commit().await?;
     Ok(out)
 }
 
@@ -619,13 +585,6 @@ pub async fn list_triage_overrides_tx(
             updated_at: row.try_get("updated_at")?,
         });
     }
-    Ok(out)
-}
-
-pub async fn list_triage_overrides(pool: &SqlitePool) -> Result<Vec<ItemRecord>, DbError> {
-    let mut tx = pool.begin().await?;
-    let out = list_triage_overrides_tx(&mut tx).await?;
-    tx.commit().await?;
     Ok(out)
 }
 

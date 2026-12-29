@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use coranto_approval::{
-    canonical_payload_sha256, execute_with_approval, pre_send_dry_run, validate_outbound_payload,
-    ApprovalError, ApprovalTokenStore, FakeOutboundSender, IssueTokenInput, VerifiedBuildEvidence,
+    canonical_payload_sha256, pre_send_dry_run, validate_outbound_payload, ApprovalError,
+    ApprovalTokenStore, ConsumedApproval, IssueTokenInput, VerifiedBuildEvidence,
 };
 use coranto_core::{
     AuditEventKind, GithubDiffSide, GithubInlineCommentDto, GithubReviewDecision, ItemRole,
@@ -664,11 +664,73 @@ async fn sixteen_concurrent_tasks_racing_same_token_allow_exactly_one() {
     db.close().await;
 }
 
+#[derive(Debug, Clone)]
+struct TestSendReceipt {
+    receipt_id: String,
+    token_id: String,
+    payload_sha256: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TestFakeOutboundSender {
+    records: Arc<Mutex<Vec<(String, OutboundPayloadDto, ConsumedApproval)>>>,
+}
+
+impl TestFakeOutboundSender {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn records(&self) -> Vec<(String, OutboundPayloadDto, ConsumedApproval)> {
+        self.records
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn test_execute_with_approval(
+    store: &ApprovalTokenStore,
+    raw_token: &str,
+    payload: &OutboundPayloadDto,
+    options: PreSendValidationOptionsDto,
+    verified_build_evidence: Option<&VerifiedBuildEvidence>,
+    now_unix_secs: i64,
+    actor: &str,
+    sender: &TestFakeOutboundSender,
+) -> Result<TestSendReceipt, ApprovalError> {
+    let report = validate_outbound_payload(payload, options, verified_build_evidence);
+    if !report.ok {
+        return Err(ApprovalError::ValidationFailed(report));
+    }
+
+    let consumed = store
+        .consume_token_and_audit(
+            raw_token,
+            payload,
+            now_unix_secs,
+            actor,
+            serde_json::json!({ "sender": "test_outbound_gate" }),
+        )
+        .await?;
+
+    let mut guard = sender.records.lock().unwrap_or_else(|p| p.into_inner());
+    let receipt_id = format!("fake-msg-{}", guard.len() + 1);
+    guard.push((receipt_id.clone(), payload.clone(), consumed.clone()));
+
+    Ok(TestSendReceipt {
+        receipt_id,
+        token_id: consumed.token_id,
+        payload_sha256: consumed.payload_sha256,
+    })
+}
+
 #[tokio::test]
 async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
     let (_dir, db) = setup_db().await;
     let store = ApprovalTokenStore::new(db.clone());
-    let sender = FakeOutboundSender::new();
+    let sender = TestFakeOutboundSender::new();
     let payload = sample_gh_review();
 
     // Missing / invalid token errors.
@@ -745,7 +807,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
         *decision = GithubReviewDecision::Approve;
     }
     assert!(matches!(
-        execute_with_approval(
+        test_execute_with_approval(
             &store,
             &issued.raw_token,
             &tampered,
@@ -761,7 +823,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
     assert!(sender.records().is_empty());
 
     // Original untampered payload still succeeds once because mismatch did not consume token.
-    let sent = execute_with_approval(
+    let sent = test_execute_with_approval(
         &store,
         &issued.raw_token,
         &payload,
@@ -780,7 +842,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
 
     // Replay is rejected and does not invoke sender again.
     assert!(matches!(
-        execute_with_approval(
+        test_execute_with_approval(
             &store,
             &issued.raw_token,
             &payload,
@@ -795,7 +857,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
     ));
     assert_eq!(sender.records().len(), 1);
 
-    // execute_with_approval blocks Tested-by without daemon-verified evidence
+    // test_execute_with_approval blocks Tested-by without daemon-verified evidence
     // without consuming the token or invoking the sender.
     let mut tested_payload = sample_ml_reply();
     if let OutboundPayloadDto::MailingListReply { trailers, .. } = &mut tested_payload {
@@ -819,7 +881,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
         allow_human_signed_off_by: false,
         allow_human_tested_by: true,
     };
-    let rejected = execute_with_approval(
+    let rejected = test_execute_with_approval(
         &store,
         &tested_token.raw_token,
         &tested_payload,
@@ -838,7 +900,7 @@ async fn expiry_mismatch_replay_and_fake_sender_pipeline() {
         revision: "v2".to_owned(),
         record_id: "build-verified-1".to_owned(),
     };
-    let accepted = execute_with_approval(
+    let accepted = test_execute_with_approval(
         &store,
         &tested_token.raw_token,
         &tested_payload,

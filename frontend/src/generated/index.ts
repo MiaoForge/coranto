@@ -79,8 +79,6 @@ export type { ExportRoleOverrideDto } from "./ExportRoleOverrideDto";
 export type { ExportSubscriptionDto } from "./ExportSubscriptionDto";
 export type { ExportTriageOverrideDto } from "./ExportTriageOverrideDto";
 export type { ExportViewedFileDto } from "./ExportViewedFileDto";
-export type { FakeSendRequest } from "./FakeSendRequest";
-export type { FakeSendResponse } from "./FakeSendResponse";
 export type { FileLineRef } from "./FileLineRef";
 export type { GetReplyDraftResponse } from "./GetReplyDraftResponse";
 export type { GithubDiffSide } from "./GithubDiffSide";

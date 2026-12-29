@@ -10,7 +10,11 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-mod process_group;
+pub mod process_group;
+
+pub use process_group::{configure_process_group, terminate_group_and_reap};
+#[cfg(unix)]
+pub use process_group::{process_group_alive, send_signal_to_group};
 
 use process_group::{ActiveTracker, ProcessGuard};
 

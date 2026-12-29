@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -10,13 +10,12 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use coranto_core::{
     AgentBuildNoteDto, AgentReviewCommentDto, AgentRunDto, AgentSuggestionDecision,
-    AgentSuggestionStatus, AgentSuggestionsResponse, AuditEventKind, ProtocolKind,
-    StartAgentRunRequest, TranslateDraftRequest, TranslateDraftResponse,
-    UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse, WorktreeStatus, WsServerEvent,
-    AGENT_BUILD_NOTE_SOURCE,
+    AgentSuggestionStatus, AgentSuggestionsResponse, AuditEventKind, StartAgentRunRequest,
+    TranslateDraftRequest, TranslateDraftResponse, UpdateAgentSuggestionRequest,
+    UpdateAgentSuggestionResponse, WorktreeStatus, WsServerEvent, AGENT_BUILD_NOTE_SOURCE,
 };
 use coranto_db::store::append_audit_log_tx;
-use coranto_db::{Database, ItemRecord, NewAuditLogEntry};
+use coranto_db::{Database, NewAuditLogEntry};
 use coranto_guardrail::redact_json_secrets;
 use coranto_mcp::{
     translate_draft, AgentRunObserver, McpError, McpEventSink, StartAgentSessionInput,
@@ -29,11 +28,10 @@ use sqlx::Row;
 use crate::broadcast::EventBus;
 use crate::error::HttpError;
 use crate::handlers::{require_mutation_auth, require_session};
+use crate::revision::resolve_item_revision;
 use crate::security::extract_single_header;
 use crate::server::AppState;
 use crate::session::{generate_random_hex_token, unix_secs_now};
-
-const MAX_REVISION_LEN: usize = 128;
 
 fn now_i64() -> i64 {
     i64::try_from(unix_secs_now()).unwrap_or(i64::MAX)
@@ -221,109 +219,6 @@ struct HumanSuggestionDecisionAudit {
     note: Option<String>,
 }
 
-fn validate_revision_syntax(raw: &str) -> Result<(), HttpError> {
-    if raw.is_empty()
-        || raw.trim().is_empty()
-        || raw.trim() != raw
-        || raw.len() > MAX_REVISION_LEN
-        || raw.chars().any(char::is_control)
-    {
-        return Err(HttpError::bad_request(
-            "invalid_revision",
-            "revision must be a non-empty string up to 128 bytes without leading/trailing whitespace or control characters",
-        ));
-    }
-    Ok(())
-}
-
-async fn resolve_and_validate_revision(
-    state: &AppState,
-    item: &ItemRecord,
-    requested_revision: Option<&str>,
-) -> Result<String, HttpError> {
-    if let Some(raw) = requested_revision {
-        validate_revision_syntax(raw)?;
-    }
-
-    let available: Vec<String> = match item.protocol {
-        ProtocolKind::MailingList => {
-            let messages = state
-                .db
-                .list_mail_messages(&item.id)
-                .await
-                .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
-            let mut versions = BTreeSet::new();
-            for msg in &messages {
-                if let Some(v) = msg.series_version {
-                    versions.insert(v);
-                }
-            }
-            if versions.is_empty() {
-                if !item.latest_revision.trim().is_empty() {
-                    vec![item.latest_revision.clone()]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                versions.into_iter().map(|v| format!("v{v}")).collect()
-            }
-        }
-        ProtocolKind::GithubPr => {
-            let mut set = BTreeSet::new();
-            let metas = state
-                .db
-                .list_pr_diff_metas(&item.id)
-                .await
-                .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
-            for meta in metas {
-                if !meta.head_sha.trim().is_empty() {
-                    set.insert(meta.head_sha);
-                }
-            }
-            if let Some(pr) = state
-                .db
-                .get_pr_record(&item.id)
-                .await
-                .map_err(|err| HttpError::internal("db_error", err.to_string()))?
-            {
-                if !pr.head_sha.trim().is_empty() {
-                    set.insert(pr.head_sha);
-                }
-            }
-            if set.is_empty() && !item.latest_revision.trim().is_empty() {
-                set.insert(item.latest_revision.clone());
-            }
-            set.into_iter().collect()
-        }
-    };
-
-    match requested_revision {
-        Some(rev) => {
-            if !available.iter().any(|candidate| candidate == rev) {
-                return Err(HttpError::not_found(
-                    "revision_not_found",
-                    format!("revision `{rev}` not found for item `{}`", item.id),
-                ));
-            }
-            Ok(rev.to_owned())
-        }
-        None => {
-            if available.iter().any(|c| c == &item.latest_revision) {
-                Ok(item.latest_revision.clone())
-            } else if let Some(last) = available.last() {
-                Ok(last.clone())
-            } else if !item.latest_revision.trim().is_empty() {
-                Ok(item.latest_revision.clone())
-            } else {
-                Err(HttpError::not_found(
-                    "revision_not_found",
-                    format!("no revision found for item `{}`", item.id),
-                ))
-            }
-        }
-    }
-}
-
 async fn acquire_verified_worktree_lease(
     state: &AppState,
     item_id: &str,
@@ -427,7 +322,8 @@ pub async fn start_agent_run_handler(
             HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
         })?;
 
-    let revision = resolve_and_validate_revision(&state, &item, req.revision.as_deref()).await?;
+    let revision =
+        resolve_item_revision(&state.db, &item, req.revision.as_deref(), false, false).await?;
 
     let Some((worktree_path, lease)) =
         acquire_verified_worktree_lease(&state, &item.id, Some(&revision), true).await?
@@ -501,7 +397,8 @@ pub async fn list_agent_suggestions_handler(
             HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
         })?;
 
-    let revision = resolve_and_validate_revision(&state, &item, query.revision.as_deref()).await?;
+    let revision =
+        resolve_item_revision(&state.db, &item, query.revision.as_deref(), false, false).await?;
 
     let rows = sqlx::query(
         r#"

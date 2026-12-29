@@ -23,29 +23,8 @@ pub struct WorktreeFingerprint {
 /// prefixes such as `SMTP_*`, `GIT_SEND_EMAIL_*`, `CORANTO_BOOTSTRAP_SECRET*`,
 /// `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, and `*_API_KEY`).
 pub fn strip_credentials(mut spec: CliSpec) -> CliSpec {
-    for static_key in [
-        "GH_TOKEN",
-        "GITHUB_TOKEN",
-        "GITHUB_PAT",
-        "GL_TOKEN",
-        "GITLAB_TOKEN",
-        "SSH_AUTH_SOCK",
-        "SSH_ASKPASS",
-        "GPG_AGENT_INFO",
-        "GIT_ASKPASS",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "SMTP_USER",
-        "SMTP_PASSWORD",
-        "SMTP_PASS",
-        "SMTP_HOST",
-        "SMTP_PORT",
-        "SMTP_FROM",
-        "GIT_SEND_EMAIL_SMTP_USER",
-        "GIT_SEND_EMAIL_SMTP_PASS",
-        "CORANTO_BOOTSTRAP_SECRET",
-    ] {
-        spec = spec.env_remove(static_key);
+    for static_key in coranto_core::SCRUBBED_ENV_KEYS {
+        spec = spec.env_remove(*static_key);
     }
 
     for (key, _) in std::env::vars_os() {

@@ -4,7 +4,8 @@
  * Request body for `POST /api/v1/items/:item_id/author/iterate`.
  *
  * Binary paths and verification shell commands are intentionally NOT accepted
- * over HTTP; they are supplied solely via daemon Rust configuration.
+ * over HTTP; they are supplied solely via daemon Rust configuration or
+ * pre-configured repository build recipes referenced by `recipe_id`.
  * `explicit_confirm` is required when the item's role is not `authored`.
  */
-export type AuthorIterationRequest = { selected_feedback_ids: Array<string>, extra_instruction?: string, explicit_confirm: boolean, };
+export type AuthorIterationRequest = { selected_feedback_ids: Array<string>, extra_instruction?: string, explicit_confirm: boolean, recipe_id?: string, };

@@ -355,24 +355,11 @@ pub const REDACTED_VALUE: &str = "[REDACTED]";
 /// Returns `true` when an environment variable name holds credentials or secrets
 /// that must be stripped from child build processes.
 pub fn is_credential_env_key(key: &str) -> bool {
+    if crate::env::is_sensitive_env_key_str(key) {
+        return true;
+    }
     let upper = key.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "GH_TOKEN"
-            | "GITHUB_TOKEN"
-            | "GITHUB_PAT"
-            | "GL_TOKEN"
-            | "GITLAB_TOKEN"
-            | "SSH_AUTH_SOCK"
-            | "SSH_ASKPASS"
-            | "GPG_AGENT_INFO"
-            | "GIT_ASKPASS"
-            | "AWS_SECRET_ACCESS_KEY"
-            | "AWS_SESSION_TOKEN"
-    ) || upper.starts_with("SMTP_")
-        || upper.starts_with("GIT_SEND_EMAIL_")
-        || upper.starts_with("CORANTO_BOOTSTRAP_SECRET")
-        || upper.contains("TOKEN")
+    upper.contains("TOKEN")
         || upper.contains("SECRET")
         || upper.contains("PASSWORD")
         || upper.contains("PASSWD")

@@ -54,35 +54,10 @@ pub fn sanitize_segment(raw: &str) -> String {
 /// Strictly validates a git ref or commit expression to block option injection
 /// and traversal syntax.
 pub fn validate_git_ref(raw: &str) -> Result<String, WorktreeError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 200 {
-        return Err(WorktreeError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "must be non-empty and at most 200 bytes".to_owned(),
-        });
-    }
-    if trimmed.starts_with('-') || trimmed.starts_with('.') {
-        return Err(WorktreeError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "must not start with '-' or '.'".to_owned(),
-        });
-    }
-    if trimmed.contains("..") || trimmed.contains(':') || trimmed.contains('\0') {
-        return Err(WorktreeError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "contains forbidden sequence ('..', ':', or NUL)".to_owned(),
-        });
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-' | b'~' | b'^'))
-    {
-        return Err(WorktreeError::InvalidGitRef {
-            git_ref: raw.to_owned(),
-            reason: "contains illegal characters".to_owned(),
-        });
-    }
-    Ok(trimmed.to_owned())
+    coranto_core::validate_git_ref(raw).map_err(|reason| WorktreeError::InvalidGitRef {
+        git_ref: raw.to_owned(),
+        reason,
+    })
 }
 
 /// Computes `<wt_root>/<sanitized_repo>/<sanitized_item_id>` and verifies no

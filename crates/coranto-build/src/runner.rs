@@ -4,12 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use coranto_cli::{CliError, CliRunner, CliSpec, CliStream, LogCallback};
+pub use coranto_core::Utf8StreamDecoder as StreamingUtf8Decoder;
 use coranto_core::{
     is_credential_env_key, BuildLogStream, BuildRecipeStepDto, VerificationRunStatus,
     VerificationStepStatus,
 };
 use coranto_sandbox::{SandboxConfig, SandboxSpec};
-use coranto_worktree::{normalize_lease_path, ActiveWorktreeLeases};
+use coranto_worktree::{normalize_lease_path, ActiveWorktreeLeases, ExclusiveWorktreeGuard};
 use tokio_util::sync::CancellationToken;
 
 use crate::digest::{compute_worktree_fingerprint, strip_credentials};
@@ -176,71 +177,6 @@ pub fn validate_recipe_steps(steps: &[BuildRecipeStepDto]) -> Result<(), BuildEr
     Ok(())
 }
 
-/// Incremental UTF-8 decoder buffering incomplete trailing multi-byte sequences
-/// across chunk boundaries so characters split across `read()` calls decode cleanly.
-#[derive(Debug, Default)]
-pub struct StreamingUtf8Decoder {
-    pending: Vec<u8>,
-}
-
-impl StreamingUtf8Decoder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, input: &[u8]) -> String {
-        if input.is_empty() {
-            return String::new();
-        }
-        let mut combined;
-        let slice: &[u8] = if self.pending.is_empty() {
-            input
-        } else {
-            combined = Vec::with_capacity(self.pending.len() + input.len());
-            combined.extend_from_slice(&self.pending);
-            combined.extend_from_slice(input);
-            self.pending.clear();
-            &combined
-        };
-
-        let mut out = String::new();
-        let mut remaining = slice;
-        loop {
-            match std::str::from_utf8(remaining) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if let Ok(valid) = std::str::from_utf8(&remaining[..valid_up_to]) {
-                        out.push_str(valid);
-                    }
-                    match err.error_len() {
-                        Some(invalid_len) => {
-                            out.push('\u{FFFD}');
-                            remaining = &remaining[valid_up_to + invalid_len..];
-                        }
-                        None => {
-                            self.pending.extend_from_slice(&remaining[valid_up_to..]);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    pub fn finish(&mut self) -> String {
-        if self.pending.is_empty() {
-            return String::new();
-        }
-        let leftover = std::mem::take(&mut self.pending);
-        String::from_utf8_lossy(&leftover).into_owned()
-    }
-}
-
 struct LiveStreamForwarder {
     decoder: StreamingUtf8Decoder,
     bytes_sent: usize,
@@ -262,23 +198,7 @@ impl LiveStreamForwarder {
         }
         if self.bytes_sent.saturating_add(bytes.len()) > MAX_CAPTURED_LOG_BYTES {
             let remaining = MAX_CAPTURED_LOG_BYTES.saturating_sub(self.bytes_sent);
-            let mut text = if remaining > 0 {
-                let mut combined =
-                    Vec::with_capacity(self.decoder.pending.len().saturating_add(remaining));
-                combined.extend_from_slice(&self.decoder.pending);
-                combined.extend_from_slice(&bytes[..remaining]);
-                self.decoder.pending.clear();
-                let cut = utf8_safe_prefix_len(&combined);
-                if cut > 0 {
-                    self.decoder.push(&combined[..cut])
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-            // Drop any trailing incomplete sequence at truncation instead of emitting U+FFFD.
-            self.decoder.pending.clear();
+            let mut text = self.decoder.push_truncated(bytes, remaining);
             text.push_str(LIVE_TRUNCATION_NOTICE);
             self.bytes_sent = MAX_CAPTURED_LOG_BYTES;
             self.truncated_emitted = true;
@@ -413,7 +333,40 @@ where
     // Acquire an active lease for the entire run so concurrent worktree deletion
     // fails with `409 Conflict` while a build is executing.
     let _lease = leases.acquire(&params.worktree_id, &params.worktree_path)?;
+    execute_recipe_steps_inner(runner, params, cancel, on_event).await
+}
 
+/// Variant of [`execute_recipe_steps`] for callers (such as author iteration)
+/// that already hold an exclusive [`ExclusiveWorktreeGuard`] covering
+/// `(params.worktree_id, params.worktree_path)`.
+pub async fn execute_recipe_steps_with_exclusive_guard<F>(
+    runner: &CliRunner,
+    guard: &ExclusiveWorktreeGuard,
+    params: &RunRecipeParams,
+    cancel: CancellationToken,
+    on_event: F,
+) -> Result<BuildExecutionOutcome, BuildError>
+where
+    F: Fn(BuildExecutionEvent) + Send + Sync + 'static,
+{
+    if !guard.matches(&params.worktree_id, &params.worktree_path) {
+        return Err(BuildError::InvalidRecipe(
+            "exclusive worktree guard does not match recipe target worktree".to_owned(),
+        ));
+    }
+    validate_recipe_steps(&params.steps)?;
+    execute_recipe_steps_inner(runner, params, cancel, on_event).await
+}
+
+async fn execute_recipe_steps_inner<F>(
+    runner: &CliRunner,
+    params: &RunRecipeParams,
+    cancel: CancellationToken,
+    on_event: F,
+) -> Result<BuildExecutionOutcome, BuildError>
+where
+    F: Fn(BuildExecutionEvent) + Send + Sync + 'static,
+{
     // Probe sandbox availability once per recipe on a blocking worker thread
     // (using the cached probe result) so multi-step builds never stall Tokio
     // workers or spawn redundant `bwrap`/Landlock probe subprocesses.
@@ -798,32 +751,6 @@ fn build_step_spec(worktree_path: &Path, step: &BuildRecipeStepDto) -> CliSpec {
         spec = spec.env(key, value);
     }
     spec
-}
-
-/// Returns the longest prefix length of `bytes` that does not end inside an
-/// incomplete trailing multi-byte UTF-8 sequence.
-fn utf8_safe_prefix_len(bytes: &[u8]) -> usize {
-    let len = bytes.len();
-    let mut idx = len;
-    let mut steps = 0;
-    while idx > 0 && steps < 4 && (bytes[idx - 1] & 0b1000_0000) != 0 {
-        idx -= 1;
-        steps += 1;
-        let b = bytes[idx];
-        if (b & 0b1100_0000) == 0b1100_0000 {
-            let width = match b {
-                0xC2..=0xDF => 2,
-                0xE0..=0xEF => 3,
-                0xF0..=0xF4 => 4,
-                _ => 1,
-            };
-            if idx + width > len {
-                return idx;
-            }
-            return len;
-        }
-    }
-    len
 }
 
 #[cfg(test)]

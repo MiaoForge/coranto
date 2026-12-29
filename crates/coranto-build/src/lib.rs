@@ -11,7 +11,8 @@ pub use digest::{
 };
 pub use error::BuildError;
 pub use runner::{
-    execute_recipe_steps, validate_recipe_name, validate_recipe_steps, ActiveBuildRegistry,
-    BuildExecutionEvent, BuildExecutionOutcome, RunRecipeParams, StreamingUtf8Decoder,
-    MAX_CAPTURED_LOG_BYTES, MAX_RECIPE_STEPS, MAX_STEP_TIMEOUT_SECS,
+    execute_recipe_steps, execute_recipe_steps_with_exclusive_guard, validate_recipe_name,
+    validate_recipe_steps, ActiveBuildRegistry, BuildExecutionEvent, BuildExecutionOutcome,
+    RunRecipeParams, StreamingUtf8Decoder, MAX_CAPTURED_LOG_BYTES, MAX_RECIPE_STEPS,
+    MAX_STEP_TIMEOUT_SECS,
 };

@@ -120,7 +120,8 @@ pub struct AuthorVersionBumpDto {
 /// Request body for `POST /api/v1/items/:item_id/author/iterate`.
 ///
 /// Binary paths and verification shell commands are intentionally NOT accepted
-/// over HTTP; they are supplied solely via daemon Rust configuration.
+/// over HTTP; they are supplied solely via daemon Rust configuration or
+/// pre-configured repository build recipes referenced by `recipe_id`.
 /// `explicit_confirm` is required when the item's role is not `authored`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AuthorIterationRequest {
@@ -131,6 +132,9 @@ pub struct AuthorIterationRequest {
     pub extra_instruction: Option<String>,
     #[serde(default)]
     pub explicit_confirm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recipe_id: Option<String>,
 }
 
 /// Response body for `POST /api/v1/items/:item_id/author/iterate`.

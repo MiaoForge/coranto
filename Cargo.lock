@@ -324,6 +324,7 @@ name = "coranto-author"
 version = "0.1.0"
 dependencies = [
  "coranto-acp",
+ "coranto-build",
  "coranto-cli",
  "coranto-core",
  "coranto-guardrail",
@@ -516,6 +517,7 @@ dependencies = [
 name = "coranto-pty"
 version = "0.1.0"
 dependencies = [
+ "coranto-core",
  "getrandom 0.3.4",
  "hex",
  "libc",
@@ -560,6 +562,7 @@ name = "coranto-worktree"
 version = "0.1.0"
 dependencies = [
  "coranto-cli",
+ "coranto-core",
  "hex",
  "sha2",
  "tempfile",

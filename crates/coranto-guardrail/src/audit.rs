@@ -429,7 +429,7 @@ fn is_sensitive_key(key: &str) -> bool {
         || lower.ends_with("_csrf")
 }
 
-fn redact_string_secrets(input: &str) -> String {
+pub fn redact_string_secrets(input: &str) -> String {
     let mut out = redact_pem_blocks(input);
     out = redact_inline_header_secrets(&out);
     for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-"] {
