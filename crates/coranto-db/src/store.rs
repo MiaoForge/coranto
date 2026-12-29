@@ -1035,6 +1035,18 @@ where
     }
 }
 
+pub async fn set_review_context_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+    external_id: &str,
+    review_id: Option<&str>,
+    diff_hunk: Option<&str>,
+) -> Result<(), DbError> {
+    sqlx::query("UPDATE pr_comments SET review_id = ?, diff_hunk = ? WHERE item_id = ? AND external_comment_id = ?")
+        .bind(review_id).bind(diff_hunk).bind(item_id).bind(external_id).execute(&mut **tx).await?;
+    Ok(())
+}
+
 pub async fn upsert_pr_comment_tx(
     tx: &mut Transaction<'_, Sqlite>,
     comment: &PrCommentRecord,

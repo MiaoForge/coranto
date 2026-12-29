@@ -238,6 +238,14 @@ impl GithubIngestor {
                 },
             )
             .await?;
+            coranto_db::store::set_review_context_tx(
+                &mut tx,
+                &item_id,
+                &review.id,
+                Some(&review.id),
+                None,
+            )
+            .await?;
             keep_comment_ids.push(review.id.clone());
             comments_upserted += 1;
         }
@@ -267,6 +275,14 @@ impl GithubIngestor {
                         created_at: comment.created_at,
                         updated_at: comment.updated_at,
                     },
+                )
+                .await?;
+                coranto_db::store::set_review_context_tx(
+                    &mut tx,
+                    &item_id,
+                    &comment.id,
+                    comment.review_id.as_deref(),
+                    comment.diff_hunk.as_deref(),
                 )
                 .await?;
                 keep_comment_ids.push(comment.id.clone());

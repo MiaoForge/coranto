@@ -6,4 +6,4 @@ import type { NavigationTargetDto } from "./NavigationTargetDto";
 /**
  * Unified item detail returned by `GET /api/v1/items/:item_id`.
  */
-export type ItemDetailResponse = { item: InboxItemSummaryDto, pr_body_markdown?: string, base_ref?: string, base_sha?: string, head_ref?: string, head_sha?: string, mergeable_state?: string, mail_message_count: number, pr_comment_count: number, pr_check_count: number, author_checklist?: AuthorFeedbackChecklistDto, navigation_targets: Array<NavigationTargetDto>, };
+export type ItemDetailResponse = { item: InboxItemSummaryDto, pr_body_markdown?: string, pr_author_login?: string, base_ref?: string, base_sha?: string, head_ref?: string, head_sha?: string, mergeable_state?: string, mail_message_count: number, pr_comment_count: number, pr_check_count: number, author_checklist?: AuthorFeedbackChecklistDto, navigation_targets: Array<NavigationTargetDto>, };

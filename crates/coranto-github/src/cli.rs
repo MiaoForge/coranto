@@ -100,6 +100,9 @@ const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: Strin
               updatedAt
               author { login }
               replyTo { id }
+              url
+              pullRequestReview { id url }
+              diffHunk
             }
           }
         }
@@ -213,6 +216,9 @@ const PR_THREADS_PAGE_QUERY: &str = r#"query CorantoPrThreads($owner: String!, $
               updatedAt
               author { login }
               replyTo { id }
+              url
+              pullRequestReview { id url }
+              diffHunk
             }
           }
         }
@@ -242,6 +248,9 @@ const PR_THREAD_COMMENTS_PAGE_QUERY: &str = r#"query CorantoPrThreadComments($th
           updatedAt
           author { login }
           replyTo { id }
+              url
+              pullRequestReview { id url }
+              diffHunk
         }
       }
     }
@@ -977,6 +986,10 @@ fn parse_review_comments(
     for c in nodes.into_iter().flatten() {
         out.push(FetchedReviewComment {
             id: c.id,
+            comment_url: c.url,
+            review_url: c.pull_request_review.as_ref().and_then(|r| r.url.clone()),
+            review_id: c.pull_request_review.map(|r| r.id),
+            diff_hunk: c.diff_hunk,
             reply_to_id: c.reply_to.map(|r| r.id),
             author_login: c
                 .author
@@ -1279,12 +1292,14 @@ struct RawReviewThread {
 
 #[derive(Debug, Deserialize)]
 struct RawReplyRef {
+    url: Option<String>,
     id: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawReviewComment {
+    url: Option<String>,
     id: String,
     #[serde(default)]
     body: String,
@@ -1292,6 +1307,8 @@ struct RawReviewComment {
     updated_at: String,
     author: Option<RawAuthor>,
     reply_to: Option<RawReplyRef>,
+    pull_request_review: Option<RawReplyRef>,
+    diff_hunk: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -62,7 +62,18 @@ pub async fn get_item_discussion_handler(
             let pr_comments = list_pr_comments_tx(&mut tx, &item.id)
                 .await
                 .map_err(map_db_error)?;
-            build_github_discussion(&item, pr_rec.as_ref(), &pr_comments)
+            let mut messages = build_github_discussion(&item, pr_rec.as_ref(), &pr_comments);
+            let mut context = sqlx::query_as::<_,(String,Option<String>,Option<String>)>(
+                "SELECT external_comment_id, review_id, diff_hunk FROM pr_comments WHERE item_id = ? AND (review_id IS NOT NULL OR diff_hunk IS NOT NULL)")
+                .bind(&item.id).fetch_all(&mut *tx).await.map_err(|e|HttpError::internal("db_error",e.to_string()))?
+                .into_iter().map(|(id,review,hunk)|(id,(review,hunk))).collect::<HashMap<_,_>>();
+            for msg in &mut messages {
+                if let Some((review, hunk)) = context.remove(&msg.id) {
+                    msg.review_id = review;
+                    msg.diff_hunk = hunk;
+                }
+            }
+            messages
         }
     };
     tx.commit()
@@ -144,6 +155,8 @@ fn build_mail_discussion(records: &[MailMessageRecord]) -> Vec<DiscussionMessage
                 meta.file_line_refs.clone()
             };
             out.push(DiscussionMessageDto {
+                review_id: None,
+                diff_hunk: None,
                 id: rec.message_id.clone(),
                 message_id: Some(rec.message_id.clone()),
                 parent_id,
@@ -189,6 +202,8 @@ fn build_github_discussion(
 
     if let Some(pr) = pr_rec {
         out.push(DiscussionMessageDto {
+            review_id: None,
+            diff_hunk: None,
             id: format!("pr-body:{}", item.id),
             message_id: None,
             parent_id: None,
@@ -413,6 +428,8 @@ fn comment_to_dto(
     is_reply: bool,
 ) -> DiscussionMessageDto {
     DiscussionMessageDto {
+        review_id: None,
+        diff_hunk: None,
         id: c.external_comment_id.clone(),
         message_id: None,
         parent_id,

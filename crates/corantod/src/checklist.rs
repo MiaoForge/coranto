@@ -68,7 +68,18 @@ pub async fn build_author_checklist(
 
             let comments = db.list_pr_comments(&item.id).await?;
             for comment in comments {
-                if comment.is_resolved {
+                // The connector updates this one status post in place. Its actual
+                // findings arrive as separate comments and remain actionable.
+                let is_status = comment.file_path.is_none()
+                    && matches!(
+                        comment.author_login.as_str(),
+                        "chatgpt-codex-connector" | "chatgpt-codex-connector[bot]"
+                    )
+                    && comment
+                        .body_markdown
+                        .trim_start()
+                        .starts_with("<!-- codex-pull-request-review-summary -->");
+                if comment.is_resolved || is_status {
                     continue;
                 }
                 if pr_author_login

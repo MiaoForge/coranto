@@ -742,6 +742,7 @@ pub async fn get_item_detail_handler(
 
     Ok(Json(ItemDetailResponse {
         item: row_to_inbox_dto(item),
+        pr_author_login: pr_rec.as_ref().map(|p| p.author_login.clone()),
         pr_body_markdown: pr_rec.as_ref().map(|p| p.body_markdown.clone()),
         base_ref: pr_rec.as_ref().map(|p| p.base_ref.clone()),
         base_sha: pr_rec.as_ref().map(|p| p.base_sha.clone()),

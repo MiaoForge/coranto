@@ -5,4 +5,4 @@ import type { FileLineRef } from "./FileLineRef";
  * Single flattened floor inside an item's discussion tree (supports both
  * Mailing List threads and GitHub PR root body / issue comments / review threads).
  */
-export type DiscussionMessageDto = { id: string, message_id?: string, parent_id?: string, depth: number, author_name: string, author_address?: string, author_login?: string, subject?: string, body: string, sent_at: number, revision?: string, patch_index?: number, is_reply: boolean, thread_id?: string, file_path?: string, diff_side?: string, start_line?: number, end_line?: number, is_resolved: boolean, is_outdated: boolean, file_refs: Array<FileLineRef>, };
+export type DiscussionMessageDto = { review_id?: string, diff_hunk?: string, id: string, message_id?: string, parent_id?: string, depth: number, author_name: string, author_address?: string, author_login?: string, subject?: string, body: string, sent_at: number, revision?: string, patch_index?: number, is_reply: boolean, thread_id?: string, file_path?: string, diff_side?: string, start_line?: number, end_line?: number, is_resolved: boolean, is_outdated: boolean, file_refs: Array<FileLineRef>, };

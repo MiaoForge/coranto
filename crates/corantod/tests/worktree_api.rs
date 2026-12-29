@@ -1464,7 +1464,9 @@ async fn delete_repo_rejects_prepared_worktree_active_lease_and_running_sync() {
     fs::write(
         &mock_gh,
         format!(
-            "#!/bin/sh\necho ready > \"{ready}\"\ncat \"{release}\" > /dev/null\necho '[]'\n",
+            // One release covers the whole sync, including both discovery queries
+            // and any explicit subscriptions that follow the first CLI call.
+            "#!/bin/sh\nif [ ! -f \"{ready}\" ]; then\n  echo ready > \"{ready}\"\n  cat \"{release}\" > /dev/null\nfi\necho '[]'\n",
             ready = ready_flag.display(),
             release = release_fifo.display()
         ),
