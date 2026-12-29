@@ -146,6 +146,29 @@ async fn forward_migration_0001_0005_to_0008_preserves_data_and_enforces_constra
         .await
         .expect("check state"));
 
+    // Seed approval tokens required by the 0010 FK constraint on approval_token_id.
+    for tok_id in [
+        "atok-1",
+        "atok-2",
+        "atok-retry",
+        "atok-indet",
+        "atok-indet-2",
+    ] {
+        sqlx::query(
+            r#"
+            INSERT INTO approval_tokens (
+              id, token_hash, item_id, protocol, action_kind, payload_sha256,
+              created_at, expires_at, consumed_at, created_by_session_id, dry_run_audit_id
+            ) VALUES (?1, ?2, 'item-gh-1', 'github_pr', 'github_pr_review', 'sha', 100, 900, 100, 'sess-1', NULL)
+            "#,
+        )
+        .bind(tok_id)
+        .bind(format!("hash-{tok_id}"))
+        .execute(&mut *tx)
+        .await
+        .expect("seed approval token");
+    }
+
     let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let first = sample_submission(
         "ghr-1",

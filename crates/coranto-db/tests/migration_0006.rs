@@ -1,6 +1,6 @@
 use coranto_core::{
     AuditEventKind, BuildRecipeKind, ItemRole, ProtocolKind, TriageState, VerificationRunStatus,
-    VerificationSource, VerificationStepStatus, WorktreeStatus,
+    VerificationSource, VerificationStepStatus,
 };
 use coranto_db::build::{
     delete_build_recipe_tx, finalize_verification_run_tx, insert_build_recipe_tx,
@@ -9,10 +9,10 @@ use coranto_db::build::{
     VerificationStepUpdate,
 };
 use coranto_db::store::{append_audit_log_tx, upsert_item_tx, upsert_repository_tx};
-use coranto_db::worktree::{delete_worktree_tx, upsert_worktree_tx};
+use coranto_db::worktree::delete_worktree_tx;
 use coranto_db::{
     BuildRecipeRecord, Database, ItemRecord, NewAuditLogEntry, RepositoryRecord,
-    VerificationRunRecord, VerificationRunStepRecord, WorktreeRecord,
+    VerificationRunRecord, VerificationRunStepRecord,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::Executor;
@@ -121,22 +121,16 @@ async fn forward_migration_0001_to_0006_preserves_state_and_enforces_build_const
     )
     .await
     .expect("seed item");
-    upsert_worktree_tx(
-        &mut tx,
-        &WorktreeRecord {
-            id: "wt-1".to_owned(),
-            item_id: "item-1".to_owned(),
-            repo_id: "repo-1".to_owned(),
-            path: "/tmp/wt/linux/item-1".to_owned(),
-            base_commit: "deadbeef".to_owned(),
-            applied_revision: "v1".to_owned(),
-            status: WorktreeStatus::Ready,
-            disk_bytes: 1234,
-            last_used_at: 100,
-            created_at: 100,
-            updated_at: 100,
-        },
+    // Seed legacy 0004 worktree row (pre-0010 schema has no `origin_item_id`).
+    sqlx::query(
+        r#"
+        INSERT INTO worktrees (
+          id, item_id, repo_id, path, base_commit, applied_revision,
+          status, disk_bytes, last_used_at, created_at, updated_at
+        ) VALUES ('wt-1', 'item-1', 'repo-1', '/tmp/wt/linux/item-1', 'deadbeef', 'v1', 'ready', 1234, 100, 100, 100)
+        "#,
     )
+    .execute(&mut *tx)
     .await
     .expect("seed worktree");
     append_audit_log_tx(

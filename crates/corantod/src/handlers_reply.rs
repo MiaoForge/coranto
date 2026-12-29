@@ -576,8 +576,9 @@ pub async fn put_reply_draft_handler(
 
 /// `DELETE /api/v1/items/:item_id/draft`
 ///
-/// Clears persisted drafts for `item_id` and records a `human_draft_edit` entry
-/// in `audit_log` when a draft row was deleted.
+/// Clears only the currently displayed/latest persisted draft for `item_id`
+/// (leaving any older merged drafts intact) and records a `human_draft_edit`
+/// entry in `audit_log` when a draft row was deleted.
 pub async fn delete_reply_draft_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -585,19 +586,21 @@ pub async fn delete_reply_draft_handler(
 ) -> Result<Json<DeleteReplyDraftResponse>, HttpError> {
     require_mutation_auth(&state, &headers)?;
     let item = require_item(&state, &item_id).await?;
-    let audit_payload_json = serde_json::to_string(&serde_json::json!({
-        "action": "delete_reply_draft",
-        "item_id": item.id,
-        "protocol": item.protocol,
-    }))
-    .map_err(|err| HttpError::internal("encode_error", err.to_string()))?;
-    let (deleted_count, audit_id) = state
+    let (deleted_draft_id, audit_id) = state
         .db
-        .delete_drafts_for_item_with_audit(&item.id, "human", now_i64(), &audit_payload_json)
+        .delete_latest_draft_for_item_with_audit(&item.id, "human", now_i64(), |draft_id| {
+            serde_json::json!({
+                "action": "delete_reply_draft",
+                "draft_id": draft_id,
+                "item_id": item.id,
+                "protocol": item.protocol,
+            })
+            .to_string()
+        })
         .await
         .map_err(|err| HttpError::internal("db_error", err.to_string()))?;
     Ok(Json(DeleteReplyDraftResponse {
-        deleted: deleted_count > 0,
+        deleted: deleted_draft_id.is_some(),
         audit_id,
     }))
 }

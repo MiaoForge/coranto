@@ -248,7 +248,7 @@ async fn forward_migration_0001_to_0004_preserves_m1_data_and_enforces_worktree_
     let updated = upsert_worktree_tx(
         &mut tx2,
         &WorktreeRecord {
-            id: "wt-new-id-ignored".to_owned(),
+            id: "wt-1".to_owned(),
             item_id: "item-ml".to_owned(),
             repo_id: "repo-ml".to_owned(),
             path: "/tmp/coranto-wt/linux/item-ml".to_owned(),
@@ -269,20 +269,20 @@ async fn forward_migration_0001_to_0004_preserves_m1_data_and_enforces_worktree_
     assert_eq!(updated.disk_bytes, 8192);
     tx2.commit().await.expect("commit tx2");
 
-    // Raw duplicate item_id violates UNIQUE constraint.
-    let dup_item = sqlx::query(
+    // Raw duplicate path violates UNIQUE constraint (UNIQUE(item_id) was dropped in 0010).
+    let dup_path = sqlx::query(
         r#"
         INSERT INTO worktrees (
-          id, item_id, repo_id, path, base_commit, applied_revision,
+          id, item_id, origin_item_id, repo_id, path, base_commit, applied_revision,
           status, disk_bytes, last_used_at, created_at, updated_at
-        ) VALUES ('wt-dup', 'item-ml', 'repo-ml', '/tmp/other', '', '', 'ready', 0, 1, 1, 1)
+        ) VALUES ('wt-dup', 'item-ml', 'item-ml', 'repo-ml', '/tmp/coranto-wt/linux/item-ml', '', '', 'ready', 0, 1, 1, 1)
         "#,
     )
     .execute(db.pool())
     .await
     .map_err(coranto_db::DbError::from);
-    assert!(dup_item
-        .expect_err("duplicate item_id must fail")
+    assert!(dup_path
+        .expect_err("duplicate path must fail")
         .is_unique_violation());
 
     // Invalid status violates CHECK constraint.

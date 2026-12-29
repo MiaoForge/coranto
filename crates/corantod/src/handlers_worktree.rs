@@ -468,11 +468,16 @@ pub async fn prepare_worktree_handler(
 
     // Determine worktree ID for lease check, then acquire the exclusive guard
     // BEFORE reading mutable state, touching git/filesystem, or writing SQLite.
+    // Match strictly by `planned_path` so preparing a worktree for a merged
+    // primary item never hijacks (and orphans) a reparented secondary worktree.
+    let norm_planned = normalize_lease_path(&planned_path);
     let initial_existing = state
         .db
-        .get_worktree_by_item(&item.id)
+        .list_worktrees_by_item(&item.id)
         .await
-        .map_err(map_db_err)?;
+        .map_err(map_db_err)?
+        .into_iter()
+        .find(|row| normalize_lease_path(Path::new(&row.path)) == norm_planned);
     let worktree_id = match &initial_existing {
         Some(row) => row.id.clone(),
         None => {
@@ -489,9 +494,11 @@ pub async fn prepare_worktree_handler(
     // Re-read existing row under the held exclusive guard to avoid stale metadata.
     let existing = state
         .db
-        .get_worktree_by_item(&item.id)
+        .list_worktrees_by_item(&item.id)
         .await
-        .map_err(map_db_err)?;
+        .map_err(map_db_err)?
+        .into_iter()
+        .find(|row| normalize_lease_path(Path::new(&row.path)) == norm_planned);
 
     let cancel = CancellationToken::new();
     let prepared = match item.protocol {
@@ -635,10 +642,16 @@ pub async fn delete_worktree_handler(
         .get_repository(&existing.repo_id)
         .await
         .map_err(map_db_err)?;
+    let origin_item_id = state
+        .db
+        .get_worktree_origin_item_id(&existing.id)
+        .await
+        .map_err(map_db_err)?
+        .unwrap_or_else(|| existing.item_id.clone());
     if let Some(repo_row) = &repo {
         let planned = state
             .worktrees
-            .planned_path(&repo_row.slug, &existing.item_id)
+            .planned_path(&repo_row.slug, &origin_item_id)
             .map_err(map_worktree_err)?;
         if normalize_lease_path(&verified_target) != normalize_lease_path(&planned) {
             return Err(HttpError::bad_request(

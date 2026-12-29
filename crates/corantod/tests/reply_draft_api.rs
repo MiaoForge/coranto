@@ -999,3 +999,150 @@ async fn mailing_list_multiversion_root_selection_and_revision_validation() {
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn delete_reply_draft_removes_only_latest_and_preserves_older_merged_draft() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("coranto.sqlite");
+    let daemon = start_daemon(&db_path).await;
+    seed_fixtures(&daemon).await;
+    let addr = daemon.addr();
+    let (cookie, csrf, origin) = authenticate(addr, "reply-test-secret").await;
+
+    // Seed two drafts on `item-ml` as left behind after merging two mailing-list items.
+    let mut tx = daemon.db().begin_immediate().await.expect("begin tx");
+    coranto_db::store::upsert_draft_tx(
+        &mut tx,
+        &coranto_db::DraftRecord {
+            id: "draft-older".to_owned(),
+            item_id: "item-ml".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            target_revision: Some("v2".to_owned()),
+            target_message_id: Some("patch-1@example.org".to_owned()),
+            reply_to_addr: Some("ada@example.org".to_owned()),
+            subject: Some("Re: [PATCH v2 1/1] riscv: guard empty tlb range".to_owned()),
+            to_json: "[\"ada@example.org\"]".to_owned(),
+            cc_json: "[]".to_owned(),
+            review_decision: None,
+            body_text: "Older merged draft body".to_owned(),
+            inline_comments_json: "[]".to_owned(),
+            trim_context: false,
+            trailers_json: "[]".to_owned(),
+            updated_at: 100,
+        },
+    )
+    .await
+    .expect("seed older draft");
+    coranto_db::store::upsert_draft_tx(
+        &mut tx,
+        &coranto_db::DraftRecord {
+            id: "draft-newer".to_owned(),
+            item_id: "item-ml".to_owned(),
+            protocol: ProtocolKind::MailingList,
+            target_revision: Some("v2".to_owned()),
+            target_message_id: Some("review-bob@example.org".to_owned()),
+            reply_to_addr: Some("bob@example.org".to_owned()),
+            subject: Some("Re: [PATCH v2 1/1] riscv: guard empty tlb range".to_owned()),
+            to_json: "[\"bob@example.org\"]".to_owned(),
+            cc_json: "[]".to_owned(),
+            review_decision: None,
+            body_text: "Newer visible draft body".to_owned(),
+            inline_comments_json: "[]".to_owned(),
+            trim_context: false,
+            trailers_json: "[]".to_owned(),
+            updated_at: 200,
+        },
+    )
+    .await
+    .expect("seed newer draft");
+    tx.commit().await.expect("commit drafts");
+
+    // GET shows the newer draft.
+    let get1_raw = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/item-ml/draft",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(get1_raw.status, 200);
+    let get1: GetReplyDraftResponse = serde_json::from_str(&get1_raw.body).expect("parse get1");
+    assert_eq!(get1.draft.expect("newer").id, "draft-newer");
+
+    // First DELETE removes ONLY `draft-newer`.
+    let del1_raw = send_http(
+        addr,
+        "DELETE",
+        "/api/v1/items/item-ml/draft",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del1_raw.status, 200);
+    let del1: DeleteReplyDraftResponse = serde_json::from_str(&del1_raw.body).expect("parse del1");
+    assert!(del1.deleted);
+    assert!(del1.audit_id.is_some());
+
+    // Audit log identifies the exact deleted draft id.
+    let audits = daemon.db().list_audit_logs().await.expect("audits");
+    let del1_audit = audits
+        .iter()
+        .find(|a| Some(a.id) == del1.audit_id)
+        .expect("audit row");
+    assert_eq!(
+        del1_audit.event_type,
+        AuditEventKind::HumanDraftEdit.as_str()
+    );
+    assert!(del1_audit.payload_json.contains("\"draft-newer\""));
+
+    // Subsequent GET surfaces the older merged draft intact.
+    let get2_raw = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/item-ml/draft",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(get2_raw.status, 200);
+    let get2: GetReplyDraftResponse = serde_json::from_str(&get2_raw.body).expect("parse get2");
+    let older = get2.draft.expect("older merged draft must remain");
+    assert_eq!(older.id, "draft-older");
+    assert_eq!(older.body_text, "Older merged draft body");
+
+    // Second DELETE removes `draft-older`.
+    let del2_raw = send_http(
+        addr,
+        "DELETE",
+        "/api/v1/items/item-ml/draft",
+        &[
+            ("Cookie", &cookie),
+            ("Origin", &origin),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(del2_raw.status, 200);
+    let del2: DeleteReplyDraftResponse = serde_json::from_str(&del2_raw.body).expect("parse del2");
+    assert!(del2.deleted);
+
+    let get3_raw = send_http(
+        addr,
+        "GET",
+        "/api/v1/items/item-ml/draft",
+        &[("Cookie", &cookie), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(get3_raw.status, 200);
+    let get3: GetReplyDraftResponse = serde_json::from_str(&get3_raw.body).expect("parse get3");
+    assert!(get3.draft.is_none());
+
+    daemon.shutdown().await.expect("shutdown");
+}
