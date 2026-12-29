@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { within, act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -2827,5 +2827,554 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
     expect(last.body_text).toContain("Initial note.");
     expect(last.body_text).toContain("Cheers.");
     expect(last.body_text).not.toContain("-- ");
+  });
+});
+
+describe("Wave F3 outbound approval, send, submit & history", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    resetDraftQueueForTests();
+    useMarginStore.setState({ draftsByScope: {}, deletedDraftIdsByScope: {} });
+    useUiStore.setState({
+      authenticated: true,
+      selectedItemId: null,
+      activeTab: "reply",
+      replyTarget: null,
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("sends a mailing list reply via Gate 3 confirmation, shows per-message outcome, and invalidates confirmation on draft edit", async () => {
+    const user = userEvent.setup();
+    const sha = "d".repeat(64);
+    const savedDraft: ReplyDraftDto = {
+      id: "reply-draft:ml-reply-1",
+      item_id: "ml-reply-1",
+      protocol: "mailing_list",
+      target_revision: "v2",
+      target_message_id: "msg-root@example.org",
+      reply_to_addr: "alice@example.org",
+      subject: "Re: [PATCH v2] riscv: cleanup",
+      to: ["alice@example.org"],
+      cc: ["linux-riscv@lists.infradead.org"],
+      body_text: "Looks good.",
+      quote_block: "> old",
+      manual_body: "Looks good.",
+      closing_note: "",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: true,
+      trailers: [],
+      updated_at: 200,
+    };
+
+    let deliveryHistory: unknown[] = [
+      {
+        id: "dlv-past-1",
+        item_id: "ml-reply-1",
+        action_kind: "mailing_list_reply",
+        transport: "git_send_email",
+        payload_sha256: "9".repeat(64),
+        approval_token_id: "atok-old",
+        status: "sent",
+        total_messages: 1,
+        sent_count: 1,
+        failed_count: 0,
+        created_at: 1700000000,
+        updated_at: 1700000005,
+        messages: [
+          {
+            id: "msg-past-1",
+            delivery_id: "dlv-past-1",
+            sequence_index: 0,
+            label: "[reply]",
+            message_id: "<past-1@coranto.invalid>",
+            subject: "Re: [PATCH v1] riscv: cleanup",
+            recipients: ["alice@example.org"],
+            status: "sent",
+          },
+        ],
+      },
+    ];
+
+    const approveSpy = vi.fn().mockReturnValue({
+      token_id: "atok-new",
+      approval_token: "fresh-ml-token",
+      protocol: "mailing_list",
+      action_kind: "mailing_list_reply",
+      payload_sha256: sha,
+      created_at: 1700000100,
+      expires_at: 1700000400,
+      dry_run_audit_id: 55,
+    });
+    const sendSpy = vi.fn();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-f3", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/info") {
+        return jsonResponse({
+          name: "corantod",
+          version: "0.1.0",
+          api_version: "v1",
+          bind_addr: "127.0.0.1:8080",
+          static_assets_available: true,
+        });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/ml-reply-1/discussion") {
+        return jsonResponse(ML_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/ml-reply-1/diff")) {
+        return jsonResponse(ML_DIFF);
+      }
+      if (url === "/api/v1/items/ml-reply-1/builds") {
+        return jsonResponse({ runs: [] });
+      }
+      if (url === "/api/v1/items/ml-reply-1/outbound/mail/deliveries") {
+        return jsonResponse(deliveryHistory);
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "GET") {
+        return jsonResponse({ draft: savedDraft });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "PUT") {
+        const body = decodeSaveRequestBody(init?.body);
+        return jsonResponse({ draft: { ...savedDraft, ...body, updated_at: 300 }, audit_id: 2 });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft/dry-run" && method === "POST") {
+        return jsonResponse({
+          ok: true,
+          protocol: "mailing_list",
+          action_kind: "mailing_list_reply",
+          payload_sha256: sha,
+          dry_run_audit_id: 55,
+          preview_text: "Subject: Re: [PATCH v2] riscv: cleanup\n\nLooks good.",
+          payload: {
+            kind: "mailing_list_reply",
+            item_id: "ml-reply-1",
+            subject: "Re: [PATCH v2] riscv: cleanup",
+            in_reply_to: "msg-root@example.org",
+            references: ["msg-root@example.org"],
+            to: ["alice@example.org"],
+            cc: ["linux-riscv@lists.infradead.org"],
+            body_72col: "Looks good.",
+            trailers: [],
+            target_revision: "v2",
+          },
+          errors: [],
+          warnings: [],
+          read_only_notice: "Dry-run only",
+        });
+      }
+      if (url === "/api/v1/outbound/approve" && method === "POST") {
+        return jsonResponse(approveSpy(init?.body), 201);
+      }
+      if (url === "/api/v1/outbound/mail/send" && method === "POST") {
+        sendSpy(init?.body);
+        const sentDelivery = {
+          id: "dlv-new-1",
+          item_id: "ml-reply-1",
+          action_kind: "mailing_list_reply",
+          transport: "git_send_email",
+          payload_sha256: sha,
+          approval_token_id: "atok-new",
+          status: "sent",
+          total_messages: 1,
+          sent_count: 1,
+          failed_count: 0,
+          created_at: 1700000101,
+          updated_at: 1700000102,
+          messages: [
+            {
+              id: "msg-new-1",
+              delivery_id: "dlv-new-1",
+              sequence_index: 0,
+              label: "[reply]",
+              message_id: "<new-1@coranto.invalid>",
+              subject: "Re: [PATCH v2] riscv: cleanup",
+              recipients: ["alice@example.org"],
+              status: "sent",
+            },
+          ],
+        };
+        deliveryHistory = [sentDelivery, ...deliveryHistory];
+        return jsonResponse({
+          delivery: sentDelivery,
+          approval_audit_id: 56,
+          outcome_audit_id: 57,
+        });
+      }
+      if (url === "/api/v1/items/ml-reply-1") {
+        return jsonResponse(ML_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    useUiStore.setState({ selectedItemId: "ml-reply-1", activeTab: "reply" });
+    renderApp();
+
+    // Past delivery persisted on daemon is shown immediately on mount.
+    expect(await screen.findByText("dlv-past-1")).toBeInTheDocument();
+
+    // Open confirm modal via preflight -> send button.
+    await user.click(screen.getByRole("button", { name: "预检并发送回信" }));
+    expect(
+      await screen.findByRole("dialog", { name: "确认发送 Mailing List 回信" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(sha);
+
+    // Confirm and send.
+    await user.click(screen.getByRole("button", { name: "确认并发送回信" }));
+
+    await waitFor(() => {
+      expect(approveSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(await screen.findByText(/投递状态：sent/)).toBeInTheDocument();
+    const historySection = screen.getByRole("region", { name: /历史发信记录/ });
+    expect(await within(historySection).findByText("dlv-new-1")).toBeInTheDocument();
+    expect(screen.getAllByText(/<new-1@coranto\.invalid>/).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("invalidates an open confirmation modal as soon as the draft is edited", async () => {
+    const user = userEvent.setup();
+    const sha = "e".repeat(64);
+    const savedDraft: ReplyDraftDto = {
+      id: "reply-draft:ml-reply-1",
+      item_id: "ml-reply-1",
+      protocol: "mailing_list",
+      target_revision: "v2",
+      target_message_id: "msg-root@example.org",
+      reply_to_addr: "alice@example.org",
+      subject: "Re: [PATCH v2] riscv: cleanup",
+      to: ["alice@example.org"],
+      cc: [],
+      body_text: "Initial",
+      quote_block: "",
+      manual_body: "Initial",
+      closing_note: "",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: true,
+      trailers: [],
+      updated_at: 200,
+    };
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-inv", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/info") {
+        return jsonResponse({
+          name: "corantod",
+          version: "0.1.0",
+          api_version: "v1",
+          bind_addr: "127.0.0.1:8080",
+          static_assets_available: true,
+        });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [ML_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === "/api/v1/items/ml-reply-1/discussion") {
+        return jsonResponse(ML_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/ml-reply-1/diff")) {
+        return jsonResponse(ML_DIFF);
+      }
+      if (url === "/api/v1/items/ml-reply-1/builds") {
+        return jsonResponse({ runs: [] });
+      }
+      if (url === "/api/v1/items/ml-reply-1/outbound/mail/deliveries") {
+        return jsonResponse([]);
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "GET") {
+        return jsonResponse({ draft: savedDraft });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft" && method === "PUT") {
+        const body = decodeSaveRequestBody(init?.body);
+        return jsonResponse({ draft: { ...savedDraft, ...body, updated_at: 300 }, audit_id: 2 });
+      }
+      if (url === "/api/v1/items/ml-reply-1/draft/dry-run" && method === "POST") {
+        return jsonResponse({
+          ok: true,
+          protocol: "mailing_list",
+          action_kind: "mailing_list_reply",
+          payload_sha256: sha,
+          dry_run_audit_id: 66,
+          preview_text: "Initial",
+          payload: {
+            kind: "mailing_list_reply",
+            item_id: "ml-reply-1",
+            subject: "Re: [PATCH v2] riscv: cleanup",
+            in_reply_to: "msg-root@example.org",
+            references: [],
+            to: ["alice@example.org"],
+            cc: [],
+            body_72col: "Initial",
+            trailers: [],
+            target_revision: "v2",
+          },
+          errors: [],
+          warnings: [],
+          read_only_notice: "Dry-run only",
+        });
+      }
+      if (url === "/api/v1/items/ml-reply-1") {
+        return jsonResponse(ML_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    useUiStore.setState({ selectedItemId: "ml-reply-1", activeTab: "reply" });
+    renderApp();
+
+    const bodyEditor = await screen.findByLabelText("Mailing List 72 列回信正文");
+    await user.click(screen.getByRole("button", { name: "预检并发送回信" }));
+    expect(
+      await screen.findByRole("dialog", { name: "确认发送 Mailing List 回信" }),
+    ).toBeInTheDocument();
+
+    // Editing the underlying draft immediately invalidates and closes the modal.
+    act(() => {
+      const setter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+      )?.set;
+      setter?.call(bodyEditor, "Edited after preflight");
+      bodyEditor.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "确认发送 Mailing List 回信" }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it("submits batched GitHub PR review, surfaces past submissions, and handles stale HEAD warning", async () => {
+    const user = userEvent.setup();
+    const headSha = "1".repeat(40);
+    const prItem: InboxItemSummaryDto = { ...PR_ITEM, latest_revision: headSha };
+    const prDetail: ItemDetailResponse = {
+      ...PR_DETAIL,
+      item: prItem,
+      head_sha: headSha,
+    };
+    const sha = "f".repeat(64);
+    let submitCount = 0;
+    let submissions: unknown[] = [
+      {
+        id: "ghsub-past-1",
+        item_id: prItem.id,
+        repo_slug: prItem.repo_slug,
+        pr_number: 42,
+        head_sha: "0".repeat(40),
+        decision: "comment",
+        payload_sha256: "8".repeat(64),
+        approval_token_id: "atok-old",
+        status: "submitted",
+        github_review_id: "777",
+        github_html_url: "https://github.com/torvalds/linux/pull/42#pullrequestreview-777",
+        inline_comment_count: 1,
+        created_at: 1700000000,
+        updated_at: 1700000001,
+      },
+    ];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-gh", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [prItem], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url === `/api/v1/items/${prItem.id}/discussion`) {
+        return jsonResponse({ item_id: prItem.id, protocol: "github_pr", messages: [] });
+      }
+      if (url.startsWith(`/api/v1/items/${prItem.id}/diff`)) {
+        return jsonResponse({
+          item_id: prItem.id,
+          protocol: "github_pr",
+          revision: headSha,
+          available_revisions: [headSha],
+          files: [],
+          total_additions: 0,
+          total_deletions: 0,
+          viewed_count: 0,
+        });
+      }
+      if (url === `/api/v1/items/${prItem.id}/outbound/github/submissions`) {
+        return jsonResponse(submissions);
+      }
+      if (url === `/api/v1/items/${prItem.id}/draft` && method === "GET") {
+        return jsonResponse({
+          draft: {
+            id: `reply-draft:${prItem.id}`,
+            item_id: prItem.id,
+            protocol: "github_pr",
+            target_revision: headSha,
+            to: [],
+            cc: [],
+            review_decision: "approve",
+            body_text: "LGTM",
+            inline_comments: [],
+            dismissed_inline_ids: [],
+            trim_context: false,
+            trailers: [],
+            updated_at: 200,
+          },
+        });
+      }
+      if (url === `/api/v1/items/${prItem.id}/draft` && method === "PUT") {
+        const body = decodeSaveRequestBody(init?.body);
+        return jsonResponse({
+          draft: {
+            id: `reply-draft:${prItem.id}`,
+            item_id: prItem.id,
+            protocol: "github_pr",
+            ...body,
+            updated_at: 300,
+          },
+          audit_id: 2,
+        });
+      }
+      if (url === `/api/v1/items/${prItem.id}/draft/dry-run` && method === "POST") {
+        return jsonResponse({
+          ok: true,
+          protocol: "github_pr",
+          action_kind: "github_pr_review",
+          payload_sha256: sha,
+          dry_run_audit_id: 77,
+          preview_text: "LGTM",
+          payload: {
+            kind: "github_pr_review",
+            item_id: prItem.id,
+            repo_slug: prItem.repo_slug,
+            pr_number: 42,
+            head_sha: headSha,
+            decision: "approve",
+            summary: "LGTM",
+            inline_comments: [],
+          },
+          errors: [],
+          warnings: [],
+          read_only_notice: "Dry-run only",
+        });
+      }
+      if (url === "/api/v1/outbound/approve" && method === "POST") {
+        return jsonResponse(
+          {
+            token_id: `atok-gh-${submitCount + 1}`,
+            approval_token: `tok-gh-${submitCount + 1}`,
+            protocol: "github_pr",
+            action_kind: "github_pr_review",
+            payload_sha256: sha,
+            created_at: 1700000100,
+            expires_at: 1700000400,
+            dry_run_audit_id: 77,
+          },
+          201,
+        );
+      }
+      if (url === "/api/v1/outbound/github/review" && method === "POST") {
+        submitCount += 1;
+        if (submitCount === 1) {
+          return jsonResponse(
+            {
+              code: "stale_head_sha",
+              message: "PR head SHA changed from 11111111 to 22222222",
+            },
+            409,
+          );
+        }
+        const created = {
+          id: "ghsub-new-2",
+          item_id: prItem.id,
+          repo_slug: prItem.repo_slug,
+          pr_number: 42,
+          head_sha: headSha,
+          decision: "approve",
+          payload_sha256: sha,
+          approval_token_id: "atok-gh-2",
+          status: "submitted",
+          github_review_id: "888",
+          github_html_url: "https://github.com/torvalds/linux/pull/42#pullrequestreview-888",
+          inline_comment_count: 0,
+          created_at: 1700000200,
+          updated_at: 1700000201,
+        };
+        submissions = [created, ...submissions];
+        return jsonResponse(
+          {
+            submission: created,
+            head_freshness: {
+              payload_head_sha: headSha,
+              db_head_sha: headSha,
+              live_head_sha: headSha,
+              is_fresh: true,
+            },
+            approval_audit_id: 78,
+            result_audit_id: 79,
+          },
+          201,
+        );
+      }
+      if (url === `/api/v1/items/${prItem.id}`) {
+        return jsonResponse(prDetail);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    useUiStore.setState({ selectedItemId: prItem.id, activeTab: "reply" });
+    renderApp();
+
+    // Past GitHub submission rendered on mount.
+    expect(await screen.findByText(/review #777/)).toBeInTheDocument();
+
+    // First attempt returns 409 stale_head_sha.
+    await user.click(screen.getByRole("button", { name: "预检并提交 Review" }));
+    await user.click(
+      await screen.findByRole("button", { name: "确认并提交 GitHub Review" }),
+    );
+    expect(
+      await screen.findByText(/PR HEAD SHA 已变更，已阻止提交至过期提交/),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "重新检查并迁移到最新 HEAD" }),
+    );
+    expect(
+      await screen.findByText(/检测到 PR HEAD SHA 已更新/),
+    ).toBeInTheDocument();
+
+    // Second attempt succeeds and refreshes history.
+    await user.click(screen.getByRole("button", { name: "预检并提交 Review" }));
+    await user.click(
+      await screen.findByRole("button", { name: "确认并提交 GitHub Review" }),
+    );
+    expect(await screen.findByText(/GitHub Review 已处理/)).toBeInTheDocument();
+    expect(await screen.findByText(/review #888/)).toBeInTheDocument();
   });
 });

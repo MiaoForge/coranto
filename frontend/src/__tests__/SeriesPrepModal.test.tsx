@@ -406,4 +406,255 @@ describe("SeriesPrepModal", () => {
       preflightSpy.mock.invocationCallOrder[0] ?? 0,
     );
   });
+
+  it("sends series, displays partial failure per-message outcomes, and resumes unsent patches with a fresh approval token", async () => {
+    const fullSha = "a".repeat(64);
+    const resumeSha = "b".repeat(64);
+    const originalPayload = {
+      kind: "mailing_list_series" as const,
+      item_id: "ml-1",
+      cover_letter: "Subject: [PATCH v2 0/2] sched: improve fairness\n\nCover.",
+      patches: [
+        {
+          index: 1,
+          subject: "[PATCH v2 1/2] alpha: add helper",
+          body: "patch 1",
+        },
+        {
+          index: 2,
+          subject: "[PATCH v2 2/2] beta: add worker",
+          body: "patch 2",
+        },
+      ],
+      to: ["Linus <torvalds@linux-foundation.org>"],
+      cc: ["linux-kernel@vger.kernel.org"],
+      trailers: [],
+      target_revision: "v2",
+    };
+    const unsentPayload = {
+      ...originalPayload,
+      cover_letter: undefined,
+      total_patches: 2,
+      in_reply_to: "<cover-0@coranto.invalid>",
+      references: ["<cover-0@coranto.invalid>"],
+    };
+    const partialDelivery = {
+      id: "dlv-series-partial",
+      item_id: "ml-1",
+      action_kind: "mailing_list_series" as const,
+      transport: "git_send_email" as const,
+      payload_sha256: fullSha,
+      approval_token_id: "atok-1",
+      status: "partial_failure" as const,
+      total_messages: 3,
+      sent_count: 1,
+      failed_count: 1,
+      error_summary: "SMTP 450 temporary failure on [1/2]",
+      created_at: 1700000100,
+      updated_at: 1700000105,
+      messages: [
+        {
+          id: "m-0",
+          delivery_id: "dlv-series-partial",
+          sequence_index: 0,
+          label: "[0/2]",
+          message_id: "<cover-0@coranto.invalid>",
+          subject: "[PATCH v2 0/2] sched: improve fairness",
+          recipients: ["Linus <torvalds@linux-foundation.org>"],
+          status: "sent" as const,
+        },
+        {
+          id: "m-1",
+          delivery_id: "dlv-series-partial",
+          sequence_index: 1,
+          label: "[1/2]",
+          subject: "[PATCH v2 1/2] alpha: add helper",
+          recipients: ["Linus <torvalds@linux-foundation.org>"],
+          status: "failed" as const,
+          error_message: "SMTP 450 temporary failure",
+        },
+        {
+          id: "m-2",
+          delivery_id: "dlv-series-partial",
+          sequence_index: 2,
+          label: "[2/2]",
+          subject: "[PATCH v2 2/2] beta: add worker",
+          recipients: ["Linus <torvalds@linux-foundation.org>"],
+          status: "skipped_after_failure" as const,
+        },
+      ],
+    };
+    const resumedDelivery = {
+      id: "dlv-series-resumed",
+      item_id: "ml-1",
+      action_kind: "mailing_list_series" as const,
+      transport: "git_send_email" as const,
+      payload_sha256: resumeSha,
+      approval_token_id: "atok-2",
+      status: "sent" as const,
+      total_messages: 2,
+      sent_count: 2,
+      failed_count: 0,
+      created_at: 1700000200,
+      updated_at: 1700000205,
+      messages: [
+        {
+          id: "rm-1",
+          delivery_id: "dlv-series-resumed",
+          sequence_index: 0,
+          label: "[1/2]",
+          subject: "[PATCH v2 1/2] alpha: add helper",
+          recipients: ["Linus <torvalds@linux-foundation.org>"],
+          status: "sent" as const,
+        },
+        {
+          id: "rm-2",
+          delivery_id: "dlv-series-resumed",
+          sequence_index: 1,
+          label: "[2/2]",
+          subject: "[PATCH v2 2/2] beta: add worker",
+          recipients: ["Linus <torvalds@linux-foundation.org>"],
+          status: "sent" as const,
+        },
+      ],
+    };
+
+    vi.spyOn(apiClient, "getSeriesPrep").mockResolvedValue(PREP_RESPONSE);
+    vi.spyOn(apiClient, "listItemOutboundMailDeliveries").mockResolvedValue([]);
+    vi.spyOn(apiClient, "runSeriesPreflight").mockResolvedValue({
+      ok: true,
+      payload_sha256: fullSha,
+      dry_run_audit_id: 201,
+      errors: [],
+      warnings: [],
+      payload: originalPayload,
+    });
+    const approveSpy = vi
+      .spyOn(apiClient, "approveOutbound")
+      .mockResolvedValueOnce({
+        token_id: "atok-1",
+        approval_token: "token-initial",
+        protocol: "mailing_list",
+        action_kind: "mailing_list_series",
+        payload_sha256: fullSha,
+        created_at: 1700000100,
+        expires_at: 1700000400,
+        dry_run_audit_id: 201,
+      })
+      .mockResolvedValueOnce({
+        token_id: "atok-2",
+        approval_token: "token-resume-fresh",
+        protocol: "mailing_list",
+        action_kind: "mailing_list_series",
+        payload_sha256: resumeSha,
+        created_at: 1700000200,
+        expires_at: 1700000500,
+        dry_run_audit_id: 202,
+      });
+    const sendSpy = vi
+      .spyOn(apiClient, "sendOutboundMail")
+      .mockResolvedValue({
+        delivery: partialDelivery,
+        approval_audit_id: 202,
+        outcome_audit_id: 203,
+      });
+    const resumePreflightSpy = vi
+      .spyOn(apiClient, "resumeOutboundMailPreflight")
+      .mockResolvedValue({
+        delivery_id: "dlv-series-partial",
+        transport: "git_send_email",
+        original_payload: originalPayload,
+        unsent_payload: unsentPayload,
+        ok: true,
+        payload_sha256: resumeSha,
+        dry_run_audit_id: 202,
+        errors: [],
+        warnings: [],
+      });
+    const resumeSpy = vi
+      .spyOn(apiClient, "resumeOutboundMail")
+      .mockResolvedValue({
+        delivery: resumedDelivery,
+        approval_audit_id: 204,
+        outcome_audit_id: 205,
+      });
+
+    renderModal();
+    await screen.findByDisplayValue("Short summary.");
+    fireEvent.click(screen.getByRole("tab", { name: "预检 Dry-Run" }));
+    fireEvent.click(screen.getByRole("button", { name: "预检并发送系列" }));
+
+    expect(
+      await screen.findByRole("dialog", { name: "确认发送补丁系列" }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(
+      fullSha,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "确认并发送补丁系列" }));
+    await waitFor(() => {
+      expect(sendSpy).toHaveBeenCalledWith({
+        approval_token: "token-initial",
+        transport: "git_send_email",
+        payload: originalPayload,
+        options: {
+          allow_human_signed_off_by: false,
+          allow_human_tested_by: false,
+        },
+      });
+    });
+
+    // Partial failure outcome is displayed with Resume CTA.
+    expect(
+      await screen.findByText(/投递状态：partial_failure/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/SMTP 450 temporary failure on \[1\/2\]/)).toBeInTheDocument();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "继续发送未成功补丁 (Resume)" }),
+    );
+    await waitFor(() => {
+      expect(resumePreflightSpy).toHaveBeenCalledWith("dlv-series-partial", {
+        options: {
+          allow_human_signed_off_by: false,
+          allow_human_tested_by: false,
+        },
+      });
+    });
+    expect(
+      await screen.findByRole("dialog", {
+        name: "确认继续发送未成功补丁 (Resume)",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("outbound-payload-sha256")).toHaveTextContent(
+      resumeSha,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "确认并继续发送未成功补丁" }),
+    );
+    await waitFor(() => {
+      expect(approveSpy).toHaveBeenCalledTimes(2);
+      expect(approveSpy).toHaveBeenLastCalledWith({
+        payload: unsentPayload,
+        expected_payload_sha256: resumeSha,
+        options: {
+          allow_human_signed_off_by: false,
+          allow_human_tested_by: false,
+        },
+        dry_run_audit_id: 202,
+        human_confirmed: true,
+      });
+      expect(resumeSpy).toHaveBeenCalledWith("dlv-series-partial", {
+        approval_token: "token-resume-fresh",
+        transport: "git_send_email",
+        payload: originalPayload,
+        options: {
+          allow_human_signed_off_by: false,
+          allow_human_tested_by: false,
+        },
+      });
+    });
+    expect(await screen.findByText(/投递状态：sent（2\/2 已发送/)).toBeInTheDocument();
+  });
 });

@@ -37,6 +37,10 @@ export const queryKeys = {
       ? (["agent-suggestions", itemId, revision] as const)
       : (["agent-suggestions", itemId] as const),
   seriesPrep: (itemId: string) => ["series-prep", itemId] as const,
+  outboundMailDeliveries: (itemId: string) =>
+    ["outbound-mail-deliveries", itemId] as const,
+  outboundGithubSubmissions: (itemId: string) =>
+    ["outbound-github-submissions", itemId] as const,
   ensembleRuns: (itemId: string, revision?: string | null) =>
     revision
       ? (["ensemble-runs", itemId, revision] as const)
@@ -210,6 +214,12 @@ function invalidateAllDaemonQueries(
     void queryClient.invalidateQueries({
       queryKey: queryKeys.seriesPrep(activeItemId),
     });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.outboundMailDeliveries(activeItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.outboundGithubSubmissions(activeItemId),
+    });
   }
 }
 
@@ -299,6 +309,16 @@ export function invalidateQueriesForWsEvent(
     case "ensemble_run_updated":
       void queryClient.invalidateQueries({
         queryKey: queryKeys.ensembleRuns(event.payload.item_id),
+      });
+      break;
+    case "outbound_mail_updated":
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.outboundMailDeliveries(event.payload.item_id),
+      });
+      break;
+    case "github_review_submitted":
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.outboundGithubSubmissions(event.payload.item_id),
       });
       break;
     case "ready":
