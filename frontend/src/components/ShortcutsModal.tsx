@@ -1,16 +1,6 @@
 import { X } from "lucide-react";
 import { useUiStore } from "../store/uiStore";
-
-const SHORTCUTS: ReadonlyArray<{ keys: string; desc: string }> = [
-  { keys: "j / k", desc: "向下 / 向上切换队列条目" },
-  { keys: "[ / ]", desc: "切换当前条目内的上一条 / 下一条补丁" },
-  { keys: "1 / 2 / 3 / 4", desc: "切换 讨论 · 改动 · 回信 · 构建" },
-  { keys: "r", desc: "直达「回信」视图" },
-  { keys: "b", desc: "收起 / 展开队列抽屉" },
-  { keys: "⌘K / Ctrl+K / /", desc: "打开命令面板" },
-  { keys: "?", desc: "显示或关闭快捷键说明" },
-  { keys: "Esc", desc: "关闭命令面板或弹窗" },
-];
+import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
 
 export function ShortcutsModal() {
   const open = useUiStore((s) => s.shortcutsOpen);
@@ -48,7 +38,7 @@ export function ShortcutsModal() {
         </div>
 
         <ul className="divide-y divide-black/[0.05] px-5 py-2">
-          {SHORTCUTS.map((entry) => (
+          {KEYBOARD_SHORTCUTS.map((entry) => (
             <li
               key={entry.keys}
               className="py-2.5 flex items-center justify-between gap-4 text-[12.5px]"

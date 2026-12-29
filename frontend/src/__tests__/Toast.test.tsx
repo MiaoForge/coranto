@@ -1,13 +1,19 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { SettingsModal } from "../components/SettingsModal";
+import { SettingsPage } from "../components/SettingsPage";
 import { Toast } from "../components/Toast";
 import { MAX_VISIBLE_TOASTS, useUiStore } from "../store/uiStore";
 
 describe("Toast notification system", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    useUiStore.setState({ toasts: [], codeJumpNotice: null, settingsOpen: false });
+    useUiStore.setState({
+      toasts: [],
+      codeJumpNotice: null,
+      settingsOpen: false,
+      settingsSection: "repositories",
+    });
   });
 
   afterEach(() => {
@@ -142,11 +148,14 @@ describe("Toast notification system", () => {
     expect(useUiStore.getState().codeJumpNotice).toBeNull();
   });
 
-  it("routes SettingsModal validation errors to a persistent bottom-right alert toast", () => {
-    useUiStore.setState({ settingsOpen: true });
+  it("routes SettingsPage validation errors to a persistent bottom-right alert toast", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    useUiStore.setState({ settingsOpen: true, settingsSection: "subscriptions" });
     render(
-      <>
-        <SettingsModal
+      <QueryClientProvider client={queryClient}>
+        <SettingsPage
           repos={[
             {
               id: "repo-1",
@@ -167,7 +176,7 @@ describe("Toast notification system", () => {
           onExportJson={vi.fn()}
         />
         <Toast />
-      </>,
+      </QueryClientProvider>,
     );
 
     fireEvent.click(screen.getByRole("button", { name: "添加订阅" }));

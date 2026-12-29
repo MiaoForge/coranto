@@ -6,7 +6,7 @@ import {
   PackageCheck,
   Search,
   Send,
-  SlidersHorizontal,
+  Settings,
   Terminal,
 } from "lucide-react";
 import type { InboxView } from "../generated";
@@ -31,6 +31,7 @@ const VIEW_ITEMS: ReadonlyArray<{
 export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
   const selectedView = useUiStore((s) => s.selectedView);
   const showArchived = useUiStore((s) => s.showArchived);
+  const settingsOpen = useUiStore((s) => s.settingsOpen);
   const setSelectedView = useUiStore((s) => s.setSelectedView);
   const toggleShowArchived = useUiStore((s) => s.toggleShowArchived);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
@@ -58,7 +59,7 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
         />
 
         {VIEW_ITEMS.map(({ view, label, Icon }) => {
-          const active = !showArchived && selectedView === view;
+          const active = !settingsOpen && !showArchived && selectedView === view;
           return (
             <button
               key={view}
@@ -76,9 +77,9 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
 
         <button
           type="button"
-          className={`rail-btn ${showArchived ? "active" : ""}`}
+          className={`rail-btn ${!settingsOpen && showArchived ? "active" : ""}`}
           aria-label="已归档"
-          aria-pressed={showArchived}
+          aria-pressed={!settingsOpen && showArchived}
           title="已归档条目"
           onClick={toggleShowArchived}
         >
@@ -114,7 +115,10 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
           className="rail-btn"
           aria-label="本地 Worktree 构建状态"
           title="构建与 Worktree（M2）"
-          onClick={() => setActiveTab("build")}
+          onClick={() => {
+            setSettingsOpen(false);
+            setActiveTab("build");
+          }}
         >
           <Terminal className="w-[16px] h-[16px]" />
           <span
@@ -124,12 +128,13 @@ export function IconRail({ hasSyncFailure, isSyncing }: IconRailProps) {
 
         <button
           type="button"
-          className="rail-btn"
-          aria-label="仓库与订阅设置"
-          title="仓库、订阅与导出"
-          onClick={() => setSettingsOpen(true)}
+          className={`rail-btn ${settingsOpen ? "active" : ""}`}
+          aria-label="设置"
+          aria-pressed={settingsOpen}
+          title="设置 (⌘,)"
+          onClick={() => setSettingsOpen(!settingsOpen)}
         >
-          <SlidersHorizontal className="w-[16px] h-[16px]" />
+          <Settings className="w-[16px] h-[16px]" />
         </button>
 
         <button

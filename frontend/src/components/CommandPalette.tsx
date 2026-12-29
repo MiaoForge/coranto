@@ -23,6 +23,7 @@ export function CommandPalette({
   const setActiveTab = useUiStore((s) => s.setActiveTab);
   const toggleDrawer = useUiStore((s) => s.toggleDrawer);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const openSettings = useUiStore((s) => s.openSettings);
   const setShortcutsOpen = useUiStore((s) => s.setShortcutsOpen);
 
   if (!open) {
@@ -88,7 +89,12 @@ export function CommandPalette({
               {WORKSPACE_TABS.map((tab) => (
                 <Command.Item
                   key={tab.id}
-                  onSelect={() => runAndClose(() => setActiveTab(tab.id))}
+                  onSelect={() =>
+                    runAndClose(() => {
+                      setSettingsOpen(false);
+                      setActiveTab(tab.id);
+                    })
+                  }
                 >
                   <span>切换到「{tab.label}」</span>
                   <kbd className="kbd-hint">
@@ -99,15 +105,30 @@ export function CommandPalette({
             </Command.Group>
 
             <Command.Group heading="工作台操作">
-              <Command.Item onSelect={() => runAndClose(onRefresh)}>
+              <Command.Item
+                onSelect={() =>
+                  runAndClose(() => {
+                    setSettingsOpen(false);
+                    onRefresh();
+                  })
+                }
+              >
                 <span>手动同步当前仓库或队列</span>
               </Command.Item>
-              <Command.Item onSelect={() => runAndClose(toggleDrawer)}>
+              <Command.Item
+                onSelect={() =>
+                  runAndClose(() => {
+                    setSettingsOpen(false);
+                    toggleDrawer();
+                  })
+                }
+              >
                 <span>收起 / 展开队列抽屉</span>
                 <kbd className="kbd-hint">b</kbd>
               </Command.Item>
-              <Command.Item onSelect={() => runAndClose(() => setSettingsOpen(true))}>
-                <span>打开仓库、订阅与导出设置</span>
+              <Command.Item onSelect={() => runAndClose(() => openSettings())}>
+                <span>打开设置</span>
+                <kbd className="kbd-hint">⌘,</kbd>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setShortcutsOpen(true))}>
                 <span>查看键盘快捷键</span>
@@ -138,7 +159,12 @@ export function CommandPalette({
                   <Command.Item
                     key={item.id}
                     value={`${item.title} ${item.repo_display_name} ${item.external_id}`}
-                    onSelect={() => runAndClose(() => setSelectedItemId(item.id))}
+                    onSelect={() =>
+                      runAndClose(() => {
+                        setSettingsOpen(false);
+                        setSelectedItemId(item.id);
+                      })
+                    }
                   >
                     <span className="truncate">{item.title}</span>
                     <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">

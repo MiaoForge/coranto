@@ -25,7 +25,7 @@ import { IconRail } from "./components/IconRail";
 import { MainCanvas } from "./components/MainCanvas";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { SeriesPrepModal } from "./components/SeriesPrepModal";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsPage } from "./components/SettingsPage";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { Toast } from "./components/Toast";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -49,6 +49,7 @@ export function App() {
   const searchQuery = useUiStore((s) => s.searchQuery);
   const authenticated = useUiStore((s) => s.authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
+  const settingsOpen = useUiStore((s) => s.settingsOpen);
   const publishPlaceholderOpen = useUiStore((s) => s.publishPlaceholderOpen);
 
   const setSelectedItemId = useUiStore((s) => s.setSelectedItemId);
@@ -949,71 +950,87 @@ export function App() {
     <div className="ambient-wash flex h-full w-full overflow-hidden p-2 gap-2">
       <IconRail hasSyncFailure={hasSyncFailure} isSyncing={isSyncing} />
 
-      <QueueDrawer
-        tiles={tiles}
-        items={orderedItems}
-        total={totalCount}
-        hasMore={Boolean(inboxQuery.hasNextPage)}
-        isLoading={authenticated && inboxQuery.isLoading}
-        isLoadingMore={inboxQuery.isFetchingNextPage}
-        errorMessage={
-          inboxQuery.error instanceof Error ? inboxQuery.error.message : null
-        }
-        onLoadMore={() => {
-          void inboxQuery.fetchNextPage();
-        }}
-        onTriage={handleTriage}
-      />
+      {settingsOpen ? (
+        <SettingsPage
+          repos={repos}
+          subscriptions={subscriptions}
+          onCreateRepo={handleCreateRepo}
+          onDeleteRepo={handleDeleteRepo}
+          onSyncRepo={handleSyncRepo}
+          onCreateSubscription={handleCreateSubscription}
+          onToggleSubscription={handleToggleSubscription}
+          onDeleteSubscription={handleDeleteSubscription}
+          onExportJson={handleExportJson}
+        />
+      ) : (
+        <>
+          <QueueDrawer
+            tiles={tiles}
+            items={orderedItems}
+            total={totalCount}
+            hasMore={Boolean(inboxQuery.hasNextPage)}
+            isLoading={authenticated && inboxQuery.isLoading}
+            isLoadingMore={inboxQuery.isFetchingNextPage}
+            errorMessage={
+              inboxQuery.error instanceof Error ? inboxQuery.error.message : null
+            }
+            onLoadMore={() => {
+              void inboxQuery.fetchNextPage();
+            }}
+            onTriage={handleTriage}
+          />
 
-      <MainCanvas
-        selectedItem={selectedItem}
-        detail={detailQuery.data ?? null}
-        discussion={discussionQuery.data ?? null}
-        diff={diffQuery.data ?? null}
-        navigationTargets={navigationTargets}
-        recipes={recipesQuery.data ?? []}
-        buildRuns={buildsQuery.data?.runs ?? []}
-        worktree={activeWorktree}
-        isDetailLoading={detailQuery.isLoading}
-        isDiscussionLoading={discussionQuery.isLoading}
-        isDiffLoading={diffQuery.isLoading}
-        isBuildsLoading={buildsQuery.isLoading}
-        isStartingBuild={startBuildMutation.isPending}
-        isCancellingBuild={cancelBuildMutation.isPending}
-        isPreparingWorktree={prepareWorktreeMutation.isPending}
-        discussionError={
-          discussionQuery.error instanceof Error
-            ? discussionQuery.error.message
-            : null
-        }
-        diffError={
-          diffQuery.error instanceof Error ? diffQuery.error.message : null
-        }
-        buildError={buildError}
-        isSyncing={isSyncing}
-        onRefresh={handleRefresh}
-        onJumpToCode={handleJumpToCode}
-        onReplyToFloor={handleReplyToFloor}
-        onToggleViewed={handleToggleViewed}
-        onPrepareWorktree={() => {
-          if (selectedItemId) {
-            prepareWorktreeMutation.mutate(selectedItemId);
-          }
-        }}
-        onStartBuild={(recipeId) => {
-          if (selectedItemId) {
-            startBuildMutation.mutate({ itemId: selectedItemId, recipeId });
-          }
-        }}
-        onCancelBuild={(runId) => {
-          if (selectedItemId) {
-            cancelBuildMutation.mutate({ runId, itemId: selectedItemId });
-          }
-        }}
-        onCreateRecipe={handleCreateRecipe}
-        onDeleteRecipe={handleDeleteRecipe}
-        onAttachBuildToReply={handleAttachBuildToReply}
-      />
+          <MainCanvas
+            selectedItem={selectedItem}
+            detail={detailQuery.data ?? null}
+            discussion={discussionQuery.data ?? null}
+            diff={diffQuery.data ?? null}
+            navigationTargets={navigationTargets}
+            recipes={recipesQuery.data ?? []}
+            buildRuns={buildsQuery.data?.runs ?? []}
+            worktree={activeWorktree}
+            isDetailLoading={detailQuery.isLoading}
+            isDiscussionLoading={discussionQuery.isLoading}
+            isDiffLoading={diffQuery.isLoading}
+            isBuildsLoading={buildsQuery.isLoading}
+            isStartingBuild={startBuildMutation.isPending}
+            isCancellingBuild={cancelBuildMutation.isPending}
+            isPreparingWorktree={prepareWorktreeMutation.isPending}
+            discussionError={
+              discussionQuery.error instanceof Error
+                ? discussionQuery.error.message
+                : null
+            }
+            diffError={
+              diffQuery.error instanceof Error ? diffQuery.error.message : null
+            }
+            buildError={buildError}
+            isSyncing={isSyncing}
+            onRefresh={handleRefresh}
+            onJumpToCode={handleJumpToCode}
+            onReplyToFloor={handleReplyToFloor}
+            onToggleViewed={handleToggleViewed}
+            onPrepareWorktree={() => {
+              if (selectedItemId) {
+                prepareWorktreeMutation.mutate(selectedItemId);
+              }
+            }}
+            onStartBuild={(recipeId) => {
+              if (selectedItemId) {
+                startBuildMutation.mutate({ itemId: selectedItemId, recipeId });
+              }
+            }}
+            onCancelBuild={(runId) => {
+              if (selectedItemId) {
+                cancelBuildMutation.mutate({ runId, itemId: selectedItemId });
+              }
+            }}
+            onCreateRecipe={handleCreateRecipe}
+            onDeleteRecipe={handleDeleteRecipe}
+            onAttachBuildToReply={handleAttachBuildToReply}
+          />
+        </>
+      )}
 
       <CommandPalette items={orderedItems} repos={repos} onRefresh={handleRefresh} />
       <ShortcutsModal />
@@ -1023,17 +1040,6 @@ export function App() {
         item={selectedItem}
         onClose={() => setPublishPlaceholderOpen(false)}
         onNotify={(msg) => notifySuccess(msg)}
-      />
-      <SettingsModal
-        repos={repos}
-        subscriptions={subscriptions}
-        onCreateRepo={handleCreateRepo}
-        onDeleteRepo={handleDeleteRepo}
-        onSyncRepo={handleSyncRepo}
-        onCreateSubscription={handleCreateSubscription}
-        onToggleSubscription={handleToggleSubscription}
-        onDeleteSubscription={handleDeleteSubscription}
-        onExportJson={handleExportJson}
       />
       {initialConnectionError && (
         <div className="fixed inset-0 z-50 bg-black/[0.16] backdrop-blur-sm flex items-center justify-center p-4">
