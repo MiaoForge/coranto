@@ -389,11 +389,17 @@ impl AgentRunObserver for RecordingObserver {
             .push(run.clone());
     }
 
-    fn on_completed(&self, run: &AgentRunDto) {
-        self.completed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(run.clone());
+    fn on_completed<'a>(
+        &'a self,
+        run: &'a AgentRunDto,
+        _native: Option<&'a coranto_mcp::NativeSession>,
+    ) -> coranto_acp::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.completed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(run.clone());
+        })
     }
 }
 
@@ -796,6 +802,88 @@ fn gate2_trailer_check_and_strip_use_shared_strict_normalization() {
         );
         assert_eq!(cleaned, "Keep this line.");
     }
+}
+
+#[tokio::test]
+async fn coordinator_returns_public_response_without_thoughts_or_tool_text() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let factory = Arc::new(MockAgentTransportFactory::new(|_| {
+        MockAcpTransport::new("review").with_steps(vec![
+            MockPromptStep::TextChunk {
+                text: "Checking.".into(),
+                is_thought: false,
+            },
+            MockPromptStep::ToolCall {
+                tool_call_id: "one".into(),
+                title: "Read file".into(),
+                status: Some("pending".into()),
+                command: Some("private".into()),
+            },
+            MockPromptStep::ToolCall {
+                tool_call_id: "one".into(),
+                title: "".into(),
+                status: Some("completed".into()),
+                command: None,
+            },
+            MockPromptStep::TextChunk {
+                text: "private".into(),
+                is_thought: true,
+            },
+            MockPromptStep::TextChunk {
+                text: "## Re".into(),
+                is_thought: false,
+            },
+            MockPromptStep::TextChunk {
+                text: "sult".into(),
+                is_thought: false,
+            },
+        ])
+    }));
+    let observer = Arc::new(RecordingObserver::default());
+    let coord = AgentSessionCoordinator::new(Some(factory), Some(observer.clone()));
+    coord
+        .start_run(StartAgentSessionInput {
+            run_id: "run".into(),
+            session_id: "session".into(),
+            session_token: "test-token".into(),
+            item_id: "item".into(),
+            revision: "v1".into(),
+            worktree_path: Some(tmp.path().into()),
+            read_only: true,
+            provider: AgentProviderChoice::Codex,
+            contexts: vec![],
+            context_contents: vec![],
+            prompt: "review".into(),
+            started_at: 1,
+            resource_guard: None,
+        })
+        .expect("start");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while observer.completed.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("completion");
+    let run = coord.get_run("run").unwrap();
+    assert_eq!(run.status, AgentRunStatus::Completed);
+    assert_eq!(
+        run.activity,
+        Some(vec!["Read · completed".into(), "Analyzing…".into()])
+    );
+    assert!(observer.progress.lock().unwrap().iter().any(|snapshot| {
+        snapshot.session_mode.is_some()
+            && snapshot.stage == "thinking"
+            && snapshot.response.is_none()
+            && snapshot.activity.is_none()
+    }));
+    assert_eq!(run.response.as_deref(), Some("Checking.\n\n## Result"));
+    assert!(observer
+        .progress
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| !r.progress_message.contains("private")));
 }
 
 #[tokio::test]

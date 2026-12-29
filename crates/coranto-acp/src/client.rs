@@ -112,6 +112,7 @@ struct ClientTasks {
 
 /// Shared JSON-RPC 2.0 stdio client for ACP-compatible coding agents.
 pub struct AcpClient {
+    codex_adapter: bool,
     config: AcpClientConfig,
     next_id: AtomicU64,
     closed: AtomicBool,
@@ -257,14 +258,16 @@ impl AcpClient {
         let stderr_task = stderr.spawn_reader(stderr_pipe);
         let guard = AcpProcessGuard::new(child, config.kill_grace, stderr_task, lifetime_guards);
 
-        Ok(Self::from_streams(
+        let mut client = Self::from_streams(
             stdout,
             stdin,
             validated.permission_policy().handler(),
             stderr,
             Some(guard),
             config,
-        ))
+        );
+        client.codex_adapter = driver.kind() == coranto_core::ProviderKind::Codex;
+        Ok(client)
     }
 
     /// Connects an [`AcpClient`] to an offline deterministic [`MockAcpTransport`].
@@ -364,6 +367,7 @@ impl AcpClient {
         let reader_task = tokio::spawn(run_reader_loop(BufReader::new(reader), reader_ctx));
 
         Self {
+            codex_adapter: false,
             config,
             next_id: AtomicU64::new(1),
             closed: AtomicBool::new(false),
@@ -440,6 +444,21 @@ impl AcpClient {
         &self,
         params: SessionNewParams,
     ) -> Result<SessionNewResult, AcpError> {
+        self.open_session(params, false).await
+    }
+
+    /// The caller owns a private provider store and can retain a native rollout.
+    pub async fn open_session(
+        &self,
+        params: SessionNewParams,
+        persistent: bool,
+    ) -> Result<SessionNewResult, AcpError> {
+        let mut params =
+            serde_json::to_value(params).map_err(|err| AcpError::Io(std::io::Error::other(err)))?;
+        if self.codex_adapter && !persistent {
+            // Worktree confinement leaves the user's Codex session store read-only.
+            params["_meta"] = json!({"codex":{"ephemeral":true}});
+        }
         let res: SessionNewResult = self
             .send_request(methods::SESSION_NEW, params, self.config.request_timeout)
             .await?;
@@ -449,6 +468,41 @@ impl AcpClient {
             .unwrap_or_else(|p| p.into_inner());
         *active = Some(res.session_id.clone());
         Ok(res)
+    }
+
+    /// Prefer non-replaying resume. Older agents only implement session/load.
+    pub async fn restore_session(
+        &self,
+        init: &InitializeResult,
+        id: &str,
+        params: &SessionNewParams,
+    ) -> Result<Option<&'static str>, AcpError> {
+        let caps = &init.agent_capabilities;
+        let method = if caps
+            .get("sessionCapabilities")
+            .and_then(|v| v.get("resume"))
+            .is_some_and(Value::is_object)
+        {
+            methods::SESSION_RESUME
+        } else if caps.get("loadSession").and_then(Value::as_bool) == Some(true) {
+            methods::SESSION_LOAD
+        } else {
+            return Ok(None);
+        };
+        let _: Value = self
+            .send_request(
+                method,
+                json!({
+                    "sessionId": id, "cwd": params.cwd, "mcpServers": params.mcp_servers,
+                }),
+                self.config.request_timeout,
+            )
+            .await?;
+        *self
+            .active_session_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(id.to_owned());
+        Ok(Some(method))
     }
 
     /// Sends a prompt via `session/prompt`, streaming `session/update` notifications

@@ -13,6 +13,8 @@ pub const ACP_PROTOCOL_VERSION: u32 = 1;
 /// Standard ACP method names.
 pub mod methods {
     pub const INITIALIZE: &str = "initialize";
+    pub const SESSION_LOAD: &str = "session/load";
+    pub const SESSION_RESUME: &str = "session/resume";
     pub const SESSION_NEW: &str = "session/new";
     pub const SESSION_PROMPT: &str = "session/prompt";
     pub const SESSION_CANCEL: &str = "session/cancel";

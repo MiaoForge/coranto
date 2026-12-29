@@ -187,6 +187,9 @@ pub struct AgentBuildNoteDto {
 /// Request payload for `POST /api/v1/items/:item_id/agent/runs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct StartAgentRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_run_id: Option<String>,
     pub prompt: String,
     pub provider: AgentProviderChoice,
     #[serde(default)]
@@ -199,6 +202,16 @@ pub struct StartAgentRunRequest {
 /// Snapshot of a managed Coding Agent run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AgentRunDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub review_steps: Option<Vec<String>>,
+    // ACP operation used for this turn, or history replay on a fresh session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_run_id: Option<String>,
     pub run_id: String,
     pub session_id: String,
     pub item_id: String,
@@ -209,6 +222,14 @@ pub struct AgentRunDto {
     pub status: AgentRunStatus,
     pub stage: String,
     pub progress_message: String,
+    // Safe activity labels only. Never include commands, arguments or thought text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub activity: Option<Vec<String>>,
+    // Bounded public agent response. Never includes reasoning or tool events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub response: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub worktree_path: Option<String>,

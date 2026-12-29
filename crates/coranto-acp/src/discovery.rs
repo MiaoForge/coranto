@@ -365,6 +365,24 @@ async fn probe_single_provider(
         }
     };
 
+    let acp_capable = if acp_capable && driver.acp_executable() != driver.executable() {
+        let adapter = driver.acp_executable();
+        let ready = match resolve_provider_executable(adapter, path_env) {
+            Some(bin) => run_probe(runner, &bin, &["--version"], path_env, probe_timeout)
+                .await
+                .is_ok_and(|out| out.success()),
+            None => false,
+        };
+        if !ready {
+            detail_notes.push(format!(
+                "ACP adapter `{adapter}` missing or version probe failed"
+            ));
+        }
+        ready
+    } else {
+        acp_capable
+    };
+
     let (auth_state, auth_hint) = match driver.auth_probe_args() {
         Some(args) => match run_probe(runner, &resolved, args, path_env, probe_timeout).await {
             Ok(out) => {

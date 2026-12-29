@@ -5,4 +5,4 @@ import type { AgentProviderChoice } from "./AgentProviderChoice";
 /**
  * Request payload for `POST /api/v1/items/:item_id/agent/runs`.
  */
-export type StartAgentRunRequest = { prompt: string, provider: AgentProviderChoice, contexts: Array<AgentContextAttachment>, revision?: string, };
+export type StartAgentRunRequest = { parent_run_id?: string, prompt: string, provider: AgentProviderChoice, contexts: Array<AgentContextAttachment>, revision?: string, };

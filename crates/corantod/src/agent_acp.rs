@@ -80,12 +80,12 @@ fn missing_provider_message(driver: &dyn ProviderDriver) -> String {
     if driver.kind() == ProviderKind::GenericAcp {
         format!(
             "configured generic_acp executable `{}` was not found or is not executable; check --generic-acp-bin or CORANTO_GENERIC_ACP_BIN",
-            driver.executable()
+            driver.acp_executable()
         )
     } else {
         format!(
             "provider executable `{}` is not installed or not executable on PATH",
-            driver.executable()
+            driver.acp_executable()
         )
     }
 }
@@ -163,7 +163,7 @@ impl SandboxedAcpTransportFactory {
             self.use_login_shell_path,
         )
         .await;
-        if resolve_provider_executable(driver.executable(), &path_env).is_none() {
+        if resolve_provider_executable(driver.acp_executable(), &path_env).is_none() {
             return Err(McpError::ProviderUnavailable(missing_provider_message(
                 driver.as_ref(),
             )));
@@ -217,8 +217,8 @@ impl SandboxedAcpTransportFactory {
             self.use_login_shell_path,
         )
         .await;
-        let resolved_bin =
-            resolve_provider_executable(driver.executable(), &path_env).ok_or_else(|| {
+        let resolved_bin = resolve_provider_executable(driver.acp_executable(), &path_env)
+            .ok_or_else(|| {
                 McpError::ProviderUnavailable(missing_provider_message(driver.as_ref()))
             })?;
 
@@ -292,6 +292,7 @@ impl SandboxedAcpTransportFactory {
             self.client_config.clone(),
         )
         .await?;
+        let runtime = sandbox_wrapper.runtime_dir();
         drop(sandbox_wrapper);
 
         if cancel.is_cancelled() {
@@ -301,7 +302,7 @@ impl SandboxedAcpTransportFactory {
             }));
         }
 
-        Ok(ConnectedAcpClient::new(client, None))
+        Ok(ConnectedAcpClient::new(client, None).with_runtime(runtime))
     }
 }
 
@@ -401,8 +402,8 @@ impl SandboxedAuthorAgentFactory {
         if let Some(choice) = self.preferred_provider {
             let driver = resolve_driver_for_choice(choice, self.generic_acp_bin.as_deref())
                 .map_err(|err| AuthorError::InvalidConfig(err.to_string()))?;
-            let resolved =
-                resolve_provider_executable(driver.executable(), &path_env).ok_or_else(|| {
+            let resolved = resolve_provider_executable(driver.acp_executable(), &path_env)
+                .ok_or_else(|| {
                     AuthorError::InvalidConfig(missing_provider_message(driver.as_ref()))
                 })?;
             return Ok((driver, resolved));
@@ -410,10 +411,11 @@ impl SandboxedAuthorAgentFactory {
 
         let candidates = build_discovery_drivers(self.generic_acp_bin.as_deref());
         for driver in candidates {
-            if driver.executable().trim().is_empty() {
+            if driver.acp_executable().trim().is_empty() {
                 continue;
             }
-            if let Some(resolved) = resolve_provider_executable(driver.executable(), &path_env) {
+            if let Some(resolved) = resolve_provider_executable(driver.acp_executable(), &path_env)
+            {
                 return Ok((driver, resolved));
             }
         }

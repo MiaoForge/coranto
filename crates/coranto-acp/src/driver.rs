@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use coranto_core::{ProviderAuthState, ProviderKind};
 
@@ -38,13 +38,6 @@ fn validate_extra_args(extra_args: &[OsString]) -> Result<(), AcpError> {
         }
     }
     Ok(())
-}
-
-fn is_codex_acp_binary(program: &OsString) -> bool {
-    Path::new(program)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name == "codex-acp")
 }
 
 /// Permission mode requested for a provider launch.
@@ -114,6 +107,11 @@ pub trait ProviderDriver: Send + Sync {
     fn display_name(&self) -> &str;
     fn executable(&self) -> &str;
 
+    /// The authentication CLI and the stdio transport may be different programs.
+    fn acp_executable(&self) -> &str {
+        self.executable()
+    }
+
     fn version_args(&self) -> &[&str] {
         &["--version"]
     }
@@ -170,6 +168,13 @@ impl ProviderDriver for CodexDriver {
         "codex"
     }
 
+    fn acp_executable(&self) -> &str {
+        self.acp_adapter_program
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .unwrap_or("codex-acp")
+    }
+
     fn auth_probe_args(&self) -> Option<&[&str]> {
         Some(&["login", "status"])
     }
@@ -193,26 +198,27 @@ impl ProviderDriver for CodexDriver {
             .executable_override
             .clone()
             .or_else(|| self.acp_adapter_program.clone())
-            .unwrap_or_else(|| OsString::from(self.executable()));
+            .unwrap_or_else(|| OsString::from(self.acp_executable()));
 
-        let mut args = if is_codex_acp_binary(&program)
-            || (self.acp_adapter_program.is_some() && req.executable_override.is_none())
-        {
-            Vec::new()
-        } else {
-            vec![OsString::from("acp")]
+        // codex-acp drives app-server. It reads CODEX_CONFIG, not Codex TUI flags.
+        let sandbox = match req.permission_mode {
+            PermissionMode::ReadOnly => "read-only",
+            PermissionMode::WorkspaceWrite | PermissionMode::SandboxAutoApprove => {
+                "workspace-write"
+            }
         };
-        args.extend(self.map_permission_mode(req.permission_mode));
+        let mut config =
+            serde_json::json!({"sandbox_mode": sandbox, "approval_policy": "on-request"});
         if let Some(model) = &req.model {
-            args.push(OsString::from("--model"));
-            args.push(OsString::from(model));
+            config["model"] = serde_json::Value::String(model.clone());
         }
-        args.extend(req.extra_args.iter().cloned());
-
         Ok(ProviderLaunchSpec {
             program,
-            args,
-            env_set: BTreeMap::new(),
+            args: req.extra_args.clone(),
+            env_set: BTreeMap::from([(
+                OsString::from("CODEX_CONFIG"),
+                OsString::from(config.to_string()),
+            )]),
             acp_supported: true,
         })
     }
@@ -245,13 +251,30 @@ impl ProviderDriver for OmpDriver {
         Some(&["auth", "status"])
     }
 
-    fn map_permission_mode(&self, mode: PermissionMode) -> Vec<OsString> {
-        let flag = match mode {
-            PermissionMode::ReadOnly => "plan",
-            PermissionMode::WorkspaceWrite => "edit",
-            PermissionMode::SandboxAutoApprove => "sandbox",
-        };
-        vec![OsString::from("--permission-mode"), OsString::from(flag)]
+    fn parse_auth_status(
+        &self,
+        exit_code: Option<i32>,
+        stdout: &str,
+        stderr: &str,
+    ) -> (ProviderAuthState, Option<String>) {
+        // Some OMP releases expose only export/import/key. Never inspect credentials.
+        if exit_code != Some(0)
+            && [stdout, stderr].iter().any(|text| {
+                text.contains("Expected action to be one of:") && text.contains("status")
+            })
+        {
+            return (
+                ProviderAuthState::Unknown,
+                Some("OMP does not support auth status".into()),
+            );
+        }
+        default_parse_auth_status(exit_code, stdout, stderr)
+    }
+
+    fn map_permission_mode(&self, _mode: PermissionMode) -> Vec<OsString> {
+        // OMP ACP has no --permission-mode CLI option. The launch gate enforces
+        // read-only vs. writable worktrees and handles ACP permission requests.
+        Vec::new()
     }
 
     fn build_acp_launch(

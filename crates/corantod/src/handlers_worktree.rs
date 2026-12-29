@@ -343,7 +343,18 @@ pub async fn prepare_worktree_handler(
 ) -> Result<Json<WorktreeDto>, HttpError> {
     require_mutation_auth(&state, &headers)?;
     let req = parse_optional_prepare_request(&body)?;
+    prepare_worktree(&state, item_id, req, state.shutdown.child_token(), false)
+        .await
+        .map(Json)
+}
 
+pub(crate) async fn prepare_worktree(
+    state: &AppState,
+    item_id: String,
+    req: PrepareWorktreeRequest,
+    cancel: tokio_util::sync::CancellationToken,
+    create_only: bool,
+) -> Result<WorktreeDto, HttpError> {
     let item = state
         .db
         .get_item(&item_id)
@@ -409,6 +420,15 @@ pub async fn prepare_worktree_handler(
         .try_begin_exclusive(&worktree_id, &planned_path)
         .map_err(map_worktree_err)?;
 
+    // Automatic reviews must never replace untracked or concurrently prepared trees.
+    if create_only
+        && !matches!(std::fs::symlink_metadata(&planned_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(HttpError::conflict(
+            "worktree_exists",
+            "工作树目录已存在，请先检查本地改动".to_owned(),
+        ));
+    }
     // Re-read existing row under the held exclusive guard to avoid stale metadata.
     let existing = state
         .db
@@ -426,7 +446,6 @@ pub async fn prepare_worktree_handler(
         }
     }
 
-    let cancel = state.shutdown.child_token();
     let prepared = match item.protocol {
         ProtocolKind::GithubPr => {
             let pr_record = state.db.get_pr_record(&item.id).await.map_err(map_db_err)?;
@@ -538,7 +557,7 @@ pub async fn prepare_worktree_handler(
     // Explicitly keep `guard` alive until after the SQLite commit completes.
     drop(guard);
 
-    Ok(Json(record_to_dto(&state, persisted)))
+    Ok(record_to_dto(state, persisted))
 }
 
 /// `DELETE /api/v1/worktrees/:worktree_id`

@@ -649,6 +649,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
         setup_daemon(Some(mock_factory), false).await;
     let chat_addr = chat_handle.addr();
     let chat_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Summarize this patch series".to_owned(),
         provider: AgentProviderChoice::Codex,
         contexts: vec![
@@ -686,7 +687,33 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
         ephemeral_wt.contains(".coranto-agent-"),
         "expected ephemeral workspace under wt root, got `{ephemeral_wt}`"
     );
+    let mut invalid: StartAgentRunRequest = serde_json::from_str(&chat_body).expect("request");
+    invalid.parent_run_id = Some("unknown".into());
+    let rejected = send_http(
+        chat_addr,
+        "POST",
+        "/api/v1/items/item-1/agent/runs",
+        &[
+            ("Origin", &chat_origin),
+            ("Cookie", &chat_cookie),
+            ("X-Coranto-Csrf", &chat_csrf),
+        ],
+        Some(&serde_json::to_string(&invalid).expect("serialize")),
+    )
+    .await;
+    assert_eq!(rejected.status, 409);
     chat_handle.shutdown().await.expect("shutdown chat daemon");
+    let saved = coranto_db::Database::open(&_chat_dir.path().join("test.db"))
+        .await
+        .expect("reopen");
+    let json: String = sqlx::query_scalar("SELECT snapshot_json FROM agent_runs WHERE run_id=?")
+        .bind(&started_run.run_id)
+        .fetch_one(saved.pool())
+        .await
+        .expect("saved snapshot");
+    let snapshot: AgentRunDto = serde_json::from_str(&json).expect("snapshot");
+    assert_eq!(snapshot.prompt, started_run.prompt);
+    assert!(snapshot.worktree_path.is_none());
     assert!(
         !std::path::Path::new(ephemeral_wt).exists(),
         "ephemeral agent workspace must be cleaned up after run shutdown"
@@ -697,6 +724,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
     let addr = handle.addr();
 
     let start_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::GenericAcp,
         contexts: vec![AgentContextAttachment::CurrentDiff],
@@ -729,6 +757,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
 
     // Bogus revision returns 404 revision_not_found.
     let bogus_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Codex,
         contexts: vec![AgentContextAttachment::CurrentDiff],
@@ -802,6 +831,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
     let (_dir2, handle2, origin2, cookie2, csrf2, _wt2) =
         setup_daemon(Some(unavail_factory), true).await;
     let codex_start_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Codex,
         contexts: vec![AgentContextAttachment::CurrentDiff],
@@ -946,6 +976,7 @@ async fn agent_runs_reject_worktree_revision_mismatch_for_ml_and_pr() {
     tx.commit().await.expect("commit");
 
     let ml_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Codex,
         contexts: vec![AgentContextAttachment::CurrentDiff],
@@ -973,6 +1004,7 @@ async fn agent_runs_reject_worktree_revision_mismatch_for_ml_and_pr() {
         .is_empty());
 
     let pr_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Review PR".to_owned(),
         provider: AgentProviderChoice::Codex,
         contexts: vec![AgentContextAttachment::CurrentDiff],
@@ -1474,6 +1506,7 @@ async fn single_agent_run_rejects_ensemble_provider_and_mounts_bounded_contexts(
 
     // Reject `provider: "ensemble"` on single-agent endpoint with HTTP 400.
     let ens_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Ensemble,
         contexts: vec![AgentContextAttachment::CurrentDiff],
@@ -1502,6 +1535,7 @@ async fn single_agent_run_rejects_ensemble_provider_and_mounts_bounded_contexts(
         .expect("write sample.rs");
 
     let run_body = serde_json::to_string(&StartAgentRunRequest {
+        parent_run_id: None,
         prompt: "Check mounted contexts".to_owned(),
         provider: AgentProviderChoice::Codex,
         contexts: vec![

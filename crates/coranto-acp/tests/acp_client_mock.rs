@@ -546,3 +546,59 @@ async fn session_new_serializes_mcp_env_as_acp_array() {
 
     client.shutdown().await;
 }
+
+#[tokio::test]
+async fn restore_negotiates_capabilities_and_rebinds_current_mcp() {
+    let (handler, _) = FixedPermissionHandler::new(AcpPermissionDecision::Cancel { reason: None });
+    let (client, mock) = AcpClient::from_mock(
+        MockAcpTransport::new("native"),
+        Arc::new(handler),
+        AcpClientConfig::default(),
+    );
+    let mut init = client.initialize("test", "1").await.unwrap();
+    let params = SessionNewParams {
+        cwd: "/wt/review".into(),
+        model: None,
+        mcp_servers: vec![McpServerSpec {
+            name: "coranto".into(),
+            command: "bridge".into(),
+            args: vec![],
+            env: vec![McpEnvVar::new("CORANTO_MCP_TOKEN", "fresh")],
+        }],
+    };
+    assert_eq!(
+        client
+            .restore_session(&init, "native", &params)
+            .await
+            .unwrap(),
+        None
+    );
+    init.agent_capabilities
+        .insert("loadSession".into(), serde_json::json!(true));
+    assert_eq!(
+        client
+            .restore_session(&init, "native", &params)
+            .await
+            .unwrap(),
+        Some("session/load")
+    );
+    init.agent_capabilities.insert(
+        "sessionCapabilities".into(),
+        serde_json::json!({"resume":{}}),
+    );
+    assert_eq!(
+        client
+            .restore_session(&init, "native", &params)
+            .await
+            .unwrap(),
+        Some("session/resume")
+    );
+    let frames = mock.recorded_frames();
+    for method in ["session/load", "session/resume"] {
+        let frame = frames.iter().find(|v| v["method"] == method).unwrap();
+        assert_eq!(frame["params"]["sessionId"], "native");
+        assert_eq!(frame["params"]["cwd"], "/wt/review");
+        assert_eq!(frame["params"]["mcpServers"][0]["env"][0]["value"], "fresh");
+    }
+    client.shutdown().await;
+}
