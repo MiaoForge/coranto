@@ -1,4 +1,5 @@
 import type {
+  AgentReviewCommentDto,
   DiffFileDto,
   DiscussionMessageDto,
   ItemDiffResponse,
@@ -261,9 +262,32 @@ function firstEditableLine(
 }
 
 /**
- * Deterministic local AI Shadow Review fixtures for M1.6c until real ACP /
- * Ensemble review runs arrive in M2.4b/M3.1. Anchored strictly to real lines
- * inside the provided `ItemDiffResponse` for the current `item_id + revision`.
+ * Converts a real persisted `AgentReviewCommentDto` returned by `corantod`
+ * into the right-margin card suggestion model shared by `AgentBar` and `DiffTab`.
+ */
+export function agentCommentToMarginSuggestion(
+  comment: AgentReviewCommentDto,
+): AiSuggestionFixture {
+  return {
+    id: comment.suggestion_id,
+    itemId: comment.item_id,
+    revision: comment.revision,
+    filePath: comment.file_path,
+    side: comment.side,
+    startLine: comment.line_start,
+    endLine: comment.line_end,
+    severity: comment.severity === "high" ? "high" : "note",
+    sourceLabel: comment.provider,
+    title: comment.title,
+    evidence: comment.evidence_snippet,
+    detail: comment.suggested_comment || comment.body,
+  };
+}
+
+/**
+ * Deterministic local AI suggestion generator intended strictly for unit tests
+ * and explicit demo harnesses. Production views must only render real review
+ * findings returned by `corantod` (never inject these fixtures automatically).
  */
 export function buildDeterministicAiSuggestions(
   diff: ItemDiffResponse | null,

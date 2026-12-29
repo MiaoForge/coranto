@@ -29,8 +29,8 @@ import type {
 import { useMarginStore } from "../store/marginStore";
 import { useUiStore } from "../store/uiStore";
 import {
+  agentCommentToMarginSuggestion,
   marginScopeKey,
-  type AiSuggestionFixture,
 } from "../utils/marginLayout";
 
 interface AgentBarProps {
@@ -102,25 +102,6 @@ function statusLabel(status: AgentReviewCommentDto["status"]): string {
 
 function isRunActive(run: AgentRunDto): boolean {
   return run.status === "pending" || run.status === "running";
-}
-
-function toMarginSuggestion(
-  comment: AgentReviewCommentDto,
-): AiSuggestionFixture {
-  return {
-    id: comment.suggestion_id,
-    itemId: comment.item_id,
-    revision: comment.revision,
-    filePath: comment.file_path,
-    side: comment.side,
-    startLine: comment.line_start,
-    endLine: comment.line_end,
-    severity: comment.severity === "high" ? "high" : "note",
-    sourceLabel: comment.provider,
-    title: comment.title,
-    evidence: comment.evidence_snippet,
-    detail: comment.suggested_comment || comment.body,
-  };
 }
 
 export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
@@ -234,7 +215,7 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
       const marginStore = useMarginStore.getState();
       const scope = marginScopeKey(vars.comment.item_id, vars.comment.revision);
       if (res.decision === "adopt") {
-        marginStore.adoptSuggestion(toMarginSuggestion(vars.comment));
+        marginStore.adoptSuggestion(agentCommentToMarginSuggestion(vars.comment));
       } else {
         const existingDraft = (marginStore.draftsByScope[scope] ?? []).find(
           (d) => d.sourceSuggestionId === vars.comment.suggestion_id,

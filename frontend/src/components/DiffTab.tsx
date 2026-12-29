@@ -45,10 +45,11 @@ import {
 } from "../utils/diffLayout";
 import { diffLineKey, normalizeRepoPath, resolveDiffAnchor } from "../utils/discussion";
 import {
+  agentCommentToMarginSuggestion,
   buildBezierConnectorPaths,
-  buildDeterministicAiSuggestions,
   clusterMarginCards,
   computeNonCrossingMarginLayout,
+  type AiSuggestionFixture,
   type MarginCommentDraft,
   type MarginConnectorPath,
 } from "../utils/marginLayout";
@@ -600,6 +601,8 @@ export function DiffTab({
   const clearPendingCodeJump = useUiStore((s) => s.clearPendingCodeJump);
   const setCodeJumpNotice = useUiStore((s) => s.setCodeJumpNotice);
   const jumpToCodeAnchor = useUiStore((s) => s.jumpToCodeAnchor);
+  const authenticated = useUiStore((s) => s.authenticated);
+  const notifyError = useUiStore((s) => s.notifyError);
 
   const queryClient = useQueryClient();
   const [ensembleOpen, setEnsembleOpen] = useState(false);
@@ -876,10 +879,21 @@ export function DiffTab({
     ],
   );
 
-  const aiSuggestions = useMemo(
-    () => buildDeterministicAiSuggestions(diff),
-    [diff],
-  );
+  const suggestionsKey = queryKeys.agentSuggestions(itemId, revision);
+  const agentSuggestionsQuery = useQuery({
+    queryKey: suggestionsKey,
+    queryFn: () => apiClient.listAgentSuggestions(itemId, revision),
+    enabled: authenticated && itemId.length > 0 && revision.length > 0,
+  });
+
+  // Render only real pending findings returned by the daemon review API — never
+  // inject simulated local fixtures before a review has actually run.
+  const aiSuggestions = useMemo(() => {
+    const comments = agentSuggestionsQuery.data?.comments ?? [];
+    return comments
+      .filter((comment) => comment.status === "open")
+      .map(agentCommentToMarginSuggestion);
+  }, [agentSuggestionsQuery.data?.comments]);
   const adoptedIdSet = useMemo(() => new Set(adoptedIds), [adoptedIds]);
   const dismissedIdSet = useMemo(() => new Set(dismissedIds), [dismissedIds]);
 
@@ -1562,18 +1576,71 @@ export function DiffTab({
     [deleteDraft, scopeKey],
   );
 
+  const handleAdoptSuggestion = useCallback(
+    (sug: AiSuggestionFixture) => {
+      const draft = adoptSuggestion(sug);
+      if (sug.id.startsWith("ensemble:")) {
+        return;
+      }
+      void apiClient
+        .updateAgentSuggestionDecision(sug.id, { decision: "adopt" })
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: suggestionsKey });
+        })
+        .catch((err: unknown) => {
+          returnDraftToMargin(scopeKey, draft.id);
+          notifyError(err instanceof Error ? err.message : "采纳建议失败");
+        });
+    },
+    [
+      adoptSuggestion,
+      notifyError,
+      queryClient,
+      returnDraftToMargin,
+      scopeKey,
+      suggestionsKey,
+    ],
+  );
+
   const handleReturnDraftToMargin = useCallback(
     (draftId: string) => {
+      const existing = drafts.find((d) => d.id === draftId);
       returnDraftToMargin(scopeKey, draftId);
+      if (
+        existing?.sourceSuggestionId &&
+        !existing.sourceSuggestionId.startsWith("ensemble:")
+      ) {
+        void apiClient
+          .updateAgentSuggestionDecision(existing.sourceSuggestionId, {
+            decision: "restore",
+          })
+          .then(() => {
+            void queryClient.invalidateQueries({ queryKey: suggestionsKey });
+          })
+          .catch((err: unknown) => {
+            notifyError(err instanceof Error ? err.message : "退回建议失败");
+          });
+      }
     },
-    [returnDraftToMargin, scopeKey],
+    [drafts, notifyError, queryClient, returnDraftToMargin, scopeKey, suggestionsKey],
   );
 
   const handleDismissSuggestion = useCallback(
     (suggestionId: string) => {
       dismissSuggestion(scopeKey, suggestionId);
+      if (suggestionId.startsWith("ensemble:")) {
+        return;
+      }
+      void apiClient
+        .updateAgentSuggestionDecision(suggestionId, { decision: "dismiss" })
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: suggestionsKey });
+        })
+        .catch((err: unknown) => {
+          notifyError(err instanceof Error ? err.message : "忽略建议失败");
+        });
     },
-    [dismissSuggestion, scopeKey],
+    [dismissSuggestion, notifyError, queryClient, scopeKey, suggestionsKey],
   );
 
   const clampedTargetIdx =
@@ -2190,7 +2257,7 @@ export function DiffTab({
                           onActivate={setActiveMarginCardId}
                           onDeactivate={() => setActiveMarginCardId(null)}
                           onMeasure={handleMeasureMarginCard}
-                          onAdoptSuggestion={(sug) => adoptSuggestion(sug)}
+                          onAdoptSuggestion={handleAdoptSuggestion}
                           onDismissSuggestion={handleDismissSuggestion}
                           onReplyToFloor={onReplyToFloor}
                         />

@@ -1035,8 +1035,9 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
         return origGetRect.call(this);
       });
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
       if (url === "/api/v1/auth/session") {
         return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
       }
@@ -1045,6 +1046,46 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
       }
       if (url.startsWith("/api/v1/inbox")) {
         return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "pr-margin-1",
+          revision: bigDiff.revision,
+          comments: [
+            {
+              suggestion_id: "sug-big-1",
+              session_id: "sess-big-1",
+              item_id: "pr-margin-1",
+              revision: bigDiff.revision,
+              file_path: "src/big.ts",
+              line_start: 1,
+              line_end: 1,
+              side: "new",
+              severity: "note",
+              category: "correctness",
+              title: "Check line 1 initialization",
+              body: "Ensure value is initialized cleanly.",
+              suggested_comment: "Double check initialization order.",
+              provider: "codex",
+              evidence_snippet: "src/big.ts:1 const x = 1;",
+              status: "open",
+              created_at: 100,
+            },
+          ],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url === "/api/v1/agent/suggestions/sug-big-1/decision" && method === "POST") {
+        return jsonResponse({
+          suggestion_id: "sug-big-1",
+          item_id: "pr-margin-1",
+          revision: bigDiff.revision,
+          decision: "adopt",
+          status: "adopted",
+          audit_id: 1,
+          updated_at: 101,
+        });
       }
       if (url === "/api/v1/items/pr-margin-1/discussion") {
         return jsonResponse({ item_id: "pr-margin-1", protocol: "github_pr", messages: [] });
@@ -1097,8 +1138,7 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     }
   });
 
-  it("renders merged discussion + AI card with SVG connectors, highlights parent floor, adopts/returns AI fixture, and hands off PR targeted reply", async () => {
-    const user = userEvent.setup();
+  it("shows no simulated Fixture AI findings when no agent review has run", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url === "/api/v1/auth/session") {
@@ -1109,6 +1149,15 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
       }
       if (url.startsWith("/api/v1/inbox")) {
         return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url.includes("/agent/suggestions")) {
+        return jsonResponse({
+          item_id: "pr-margin-1",
+          revision: PR_DIFF.revision,
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
       }
       if (url === "/api/v1/items/pr-margin-1/discussion") {
         return jsonResponse(PR_DISCUSSION);
@@ -1124,11 +1173,96 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
 
     renderApp();
     const rail = await screen.findByLabelText("行间讨论与 AI 建议");
+    expect(within(rail).getByText("Good guard, should we also log when start == end?")).toBeInTheDocument();
+    expect(screen.queryByText(/Fixture/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("建议核验边界与空值处理路径")).not.toBeInTheDocument();
+    expect(within(rail).queryByRole("button", { name: "采纳到草稿" })).not.toBeInTheDocument();
+  });
+
+  it("renders merged discussion + real AI card with SVG connectors, highlights parent floor, adopts/returns suggestion, and hands off PR targeted reply", async () => {
+    const user = userEvent.setup();
+    let suggestionStatus: "open" | "adopted" | "dismissed" = "open";
+    const decisions: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/auth/session") {
+        return jsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
+      }
+      if (url === "/api/v1/repos/pinned" || url === "/api/v1/repos" || url.startsWith("/api/v1/subscriptions")) {
+        return url.includes("pinned") ? jsonResponse({ tiles: [] }) : jsonResponse([]);
+      }
+      if (url.startsWith("/api/v1/inbox")) {
+        return jsonResponse({ items: [PR_ITEM], total: 1, limit: 50, offset: 0, has_more: false });
+      }
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "pr-margin-1",
+          revision: PR_DIFF.revision,
+          comments: [
+            {
+              suggestion_id: "sug-real-1",
+              session_id: "sess-1",
+              item_id: "pr-margin-1",
+              revision: PR_DIFF.revision,
+              file_path: "src/tlb.rs",
+              line_start: 11,
+              line_end: 11,
+              side: "new",
+              severity: "high",
+              category: "correctness",
+              title: "建议核验边界与空值处理路径",
+              body: "请确认 start == end 边界行为。",
+              suggested_comment: "建议在 start == end 时提前返回并补充断言。",
+              provider: "codex",
+              evidence_snippet: "src/tlb.rs:11 if start == end",
+              status: suggestionStatus,
+              created_at: 100,
+            },
+          ],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      if (url === "/api/v1/agent/suggestions/sug-real-1/decision" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { decision: string };
+        decisions.push(body.decision);
+        suggestionStatus =
+          body.decision === "adopt"
+            ? "adopted"
+            : body.decision === "dismiss"
+              ? "dismissed"
+              : "open";
+        return jsonResponse({
+          suggestion_id: "sug-real-1",
+          item_id: "pr-margin-1",
+          revision: PR_DIFF.revision,
+          decision: body.decision,
+          status: suggestionStatus,
+          audit_id: 1,
+          updated_at: 101,
+        });
+      }
+      if (url === "/api/v1/items/pr-margin-1/discussion") {
+        return jsonResponse(PR_DISCUSSION);
+      }
+      if (url.startsWith("/api/v1/items/pr-margin-1/diff")) {
+        return jsonResponse(PR_DIFF);
+      }
+      if (url === "/api/v1/items/pr-margin-1") {
+        return jsonResponse(PR_DETAIL);
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    renderApp();
+    const rail = await screen.findByLabelText("行间讨论与 AI 建议");
+    expect(await within(rail).findByText("建议核验边界与空值处理路径")).toBeInTheDocument();
     const cards = rail.querySelectorAll("[data-margin-card]");
     expect(cards).toHaveLength(1);
     expect(within(rail).getByText("讨论 + AI")).toBeInTheDocument();
     expect(within(rail).getByText("Good guard, should we also log when start == end?")).toBeInTheDocument();
-    expect(within(rail).getByText("建议核验边界与空值处理路径")).toBeInTheDocument();
+    expect(screen.queryByText(/Fixture/i)).not.toBeInTheDocument();
 
     // Non-crossing SVG Bézier connector rendered.
     await waitFor(() => {
@@ -1149,12 +1283,18 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     const adoptedDraft = await waitFor(() =>
       requireHtmlElement(document.querySelector('[data-draft-origin="ai"]'), "ai draft"),
     );
+    await waitFor(() => {
+      expect(decisions).toEqual(["adopt"]);
+    });
     expect(within(rail).queryByText("建议核验边界与空值处理路径")).not.toBeInTheDocument();
     expect(within(rail).getByText("Good guard, should we also log when start == end?")).toBeInTheDocument();
 
     // Return adopted AI draft back to margin losslessly.
     await user.click(within(adoptedDraft).getByRole("button", { name: "退回右栏" }));
     expect(await within(rail).findByText("建议核验边界与空值处理路径")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(decisions).toEqual(["adopt", "restore"]);
+    });
     expect(document.querySelector('[data-draft-origin="ai"]')).toBeNull();
 
     // Targeted reply handoff preserves exact PR participant, threadId, and file:line anchor.
