@@ -283,7 +283,13 @@ export function MainCanvas({
       </header>
 
       <div className="flex-1 overflow-y-auto">
-        <div className="w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-28">
+        <div
+          className={
+            selectedItem && activeTab === "diff"
+              ? "w-full px-5 lg:px-6 pt-5 pb-28"
+              : "w-full max-w-[1440px] mx-auto px-6 lg:px-8 pt-6 pb-28"
+          }
+        >
           {!selectedItem && activeTab === "build" ? (
             <section
               aria-label="本地 Worktree 与构建总览"
