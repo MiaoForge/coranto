@@ -803,6 +803,7 @@ export function DiffTab({
                   diff,
                   revision,
                   marginDrafts: mlDraftsSnapshot ?? [],
+                  mutation,
                 })
               : mergePrInlineDraftMutation({
                   existing: current.draft,
@@ -1690,17 +1691,18 @@ export function DiffTab({
         updatedAt: Math.floor(Date.now() / 1000),
       };
       saveDraft(updated);
-      persistPrDraftMutation({ kind: "upsert", draft: updated });
+      persistPrDraftMutation({ kind: "upsert", draft: updated, previousDraft: draft });
     },
     [diff, persistPrDraftMutation, saveDraft],
   );
 
   const handleDeleteDraft = useCallback(
     (draftId: string) => {
+      const existing = drafts.find((d) => d.id === draftId);
       deleteDraft(scopeKey, draftId);
-      persistPrDraftMutation({ kind: "delete", draftId });
+      persistPrDraftMutation({ kind: "delete", draftId, previousDraft: existing });
     },
-    [deleteDraft, persistPrDraftMutation, scopeKey],
+    [deleteDraft, drafts, persistPrDraftMutation, scopeKey],
   );
 
   const handleAdoptSuggestion = useCallback(
@@ -1726,7 +1728,7 @@ export function DiffTab({
         })
         .catch((err: unknown) => {
           returnDraftToMargin(scopeKey, draft.id);
-          persistPrDraftMutation({ kind: "delete", draftId: draft.id });
+          persistPrDraftMutation({ kind: "delete", draftId: draft.id, previousDraft: draft });
           notifyError(err instanceof Error ? err.message : "采纳建议失败");
         });
     },
@@ -1746,7 +1748,7 @@ export function DiffTab({
     (draftId: string) => {
       const existing = drafts.find((d) => d.id === draftId);
       returnDraftToMargin(scopeKey, draftId);
-      persistPrDraftMutation({ kind: "delete", draftId });
+      persistPrDraftMutation({ kind: "delete", draftId, previousDraft: existing });
       if (
         existing?.sourceSuggestionId &&
         !existing.sourceSuggestionId.startsWith("ensemble:")

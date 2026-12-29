@@ -59,7 +59,15 @@ impl EnsembleTaskTracker {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while set.try_join_next().is_some() {}
         set.spawn(fut);
+    }
+
+    pub fn tracked_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     /// Awaits all currently tracked background Ensemble tasks without holding
@@ -1122,4 +1130,53 @@ pub async fn record_ensemble_cluster_decision_handler(
         stance: req.stance,
         recorded_at,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EnsembleTaskTracker;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn ensemble_task_tracker_reaps_completed_tasks_on_subsequent_spawns() {
+        let tracker = EnsembleTaskTracker::new();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let done_notify = Arc::new(Notify::new());
+
+        for _ in 0..20 {
+            let c = Arc::clone(&completed);
+            let n = Arc::clone(&done_notify);
+            tracker.spawn(async move {
+                c.fetch_add(1, Ordering::AcqRel);
+                n.notify_waiters();
+            });
+        }
+
+        // Wait until all 20 fast tasks have completed and settled in JoinSet.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while completed.load(Ordering::Acquire) < 20 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "tasks did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let gate = Arc::new(Notify::new());
+        let gate_wait = Arc::clone(&gate);
+        tracker.spawn(async move {
+            gate_wait.notified().await;
+        });
+        assert_eq!(
+            tracker.tracked_count(),
+            1,
+            "completed handles must be reaped when spawning a new ensemble task"
+        );
+        gate.notify_one();
+        tracker.shutdown().await;
+        assert_eq!(tracker.tracked_count(), 0);
+    }
 }

@@ -645,8 +645,8 @@ export function extractDiffLineContent(
 }
 
 export type PrInlineDraftMutation =
-  | { kind: "upsert"; draft: MarginCommentDraft }
-  | { kind: "delete"; draftId: string };
+  | { kind: "upsert"; draft: MarginCommentDraft; previousDraft?: MarginCommentDraft }
+  | { kind: "delete"; draftId: string; previousDraft?: MarginCommentDraft };
 
 export type MergePrInlineDraftMutationResult =
   | { skippedReason: "stale_revision" }
@@ -717,19 +717,194 @@ export function mergePrInlineDraftMutation(params: {
   };
 }
 
+function formatCleanMlDraftComment(body: string): string {
+  const clean = body
+    .split("\n")
+    .filter((l) => !l.trim().startsWith(">"))
+    .join("\n")
+    .trim();
+  return clean ? wrap72(clean) : "";
+}
+
+function resolveQuotedDiffLineForDraft(
+  diff: ItemDiffResponse | null,
+  draft: MarginCommentDraft,
+): string | null {
+  for (const file of diff?.files ?? []) {
+    if (file.status === "binary" || !fileMatchesDraft(file, draft)) {
+      continue;
+    }
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        if (lineMatchesDraftEnd(file, line, draft)) {
+          const sign =
+            line.kind === "addition" ? "+" : line.kind === "deletion" ? "-" : " ";
+          return `> ${sign}${line.content}`;
+        }
+      }
+    }
+  }
+  const fallback = draft.anchorLineContent?.split("\n").pop()?.trimEnd();
+  return fallback ? `> ${fallback}` : null;
+}
+
+function replaceStandaloneBlock(
+  source: string,
+  target: string,
+  replacement: string | null,
+): { text: string; replaced: boolean } {
+  if (!target) {
+    return { text: source, replaced: false };
+  }
+  const lines = source.replace(/\r\n/g, "\n").split("\n");
+  const targetLines = target.replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i <= lines.length - targetLines.length; i += 1) {
+    const beforeOk = i === 0 || lines[i - 1]!.trim() === "";
+    const afterIdx = i + targetLines.length;
+    const afterOk = afterIdx === lines.length || lines[afterIdx]!.trim() === "";
+    if (!beforeOk || !afterOk) {
+      continue;
+    }
+    let matches = true;
+    for (let j = 0; j < targetLines.length; j += 1) {
+      if (lines[i + j] !== targetLines[j]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      const next =
+        replacement !== null
+          ? [
+              ...lines.slice(0, i),
+              ...replacement.replace(/\r\n/g, "\n").split("\n"),
+              ...lines.slice(afterIdx),
+            ]
+          : [...lines.slice(0, i), ...lines.slice(afterIdx)];
+      return {
+        text: next
+          .join("\n")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim(),
+        replaced: true,
+      };
+    }
+  }
+  return { text: source, replaced: false };
+}
+
+function mergeMlQuoteBlockMutation(params: {
+  existingQuoteBlock: string;
+  diff: ItemDiffResponse | null;
+  mutation: PrInlineDraftMutation;
+  isTargetedReply: boolean;
+}): string {
+  const { existingQuoteBlock, diff, mutation, isTargetedReply } = params;
+  const normalizedQuote = existingQuoteBlock.replace(/\r\n/g, "\n").trim();
+
+  if (mutation.kind === "delete") {
+    const prevComment = mutation.previousDraft
+      ? formatCleanMlDraftComment(mutation.previousDraft.body)
+      : "";
+    if (!prevComment) {
+      return normalizedQuote;
+    }
+    // If deleting a standalone appended snippet (`> line\n\ncomment`) at the end
+    // of a targeted reply or edited quote, remove both the snippet header and
+    // comment; otherwise remove only the comment paragraph and keep the diff line.
+    const quotedLine = mutation.previousDraft
+      ? resolveQuotedDiffLineForDraft(diff, mutation.previousDraft)
+      : null;
+    if (quotedLine) {
+      const snippet = `${quotedLine}\n\n${prevComment}`;
+      const snippetRemoved = replaceStandaloneBlock(normalizedQuote, snippet, null);
+      if (snippetRemoved.replaced) {
+        return snippetRemoved.text;
+      }
+    }
+    return replaceStandaloneBlock(normalizedQuote, prevComment, null).text;
+  }
+
+  const nextComment = formatCleanMlDraftComment(mutation.draft.body);
+  if (!nextComment) {
+    return normalizedQuote;
+  }
+
+  if (mutation.previousDraft) {
+    const prevComment = formatCleanMlDraftComment(mutation.previousDraft.body);
+    if (prevComment) {
+      const updated = replaceStandaloneBlock(normalizedQuote, prevComment, nextComment);
+      if (updated.replaced) {
+        return updated.text;
+      }
+    }
+  }
+
+  const quotedLine = resolveQuotedDiffLineForDraft(diff, mutation.draft);
+  if (!isTargetedReply && quotedLine && normalizedQuote.length > 0) {
+    const lines = normalizedQuote.split("\n");
+    const normPath = normalizeRepoPath(mutation.draft.filePath);
+    const fileHeader = `> diff --git a/${normPath} b/${normPath}`;
+    let searchStart = 0;
+    let searchEnd = lines.length;
+    const headerIdx = lines.findIndex((l) => l.trim() === fileHeader);
+    if (headerIdx >= 0) {
+      searchStart = headerIdx + 1;
+      for (let i = searchStart; i < lines.length; i += 1) {
+        if (lines[i]!.startsWith("> diff --git ")) {
+          searchEnd = i;
+          break;
+        }
+      }
+    }
+    let anchorIdx = -1;
+    for (let i = searchStart; i < searchEnd; i += 1) {
+      if (lines[i] === quotedLine) {
+        anchorIdx = i;
+        break;
+      }
+    }
+    if (anchorIdx >= 0) {
+      // Preserve any existing comments already attached right below `quotedLine`
+      // (for example, saved by another browser on the same line) before inserting.
+      let insertAt = anchorIdx + 1;
+      while (insertAt < searchEnd) {
+        const currentLine = lines[insertAt]!;
+        if (currentLine.startsWith(">") || currentLine.trim() === "[...]") {
+          break;
+        }
+        insertAt += 1;
+      }
+      const before = lines.slice(0, insertAt);
+      const after = lines.slice(insertAt);
+      const mergedLines = [...before, "", ...nextComment.split("\n"), "", ...after];
+      return mergedLines
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    }
+  }
+
+  const appended = quotedLine ? `${quotedLine}\n\n${nextComment}` : nextComment;
+  return normalizedQuote ? `${normalizedQuote}\n\n${appended}` : appended;
+}
+
 /**
- * Builds a Mailing List-compatible `PUT /draft` payload from the current Changes
- * margin drafts. Preserves the single 72-column plain-text reply contract
- * (`inline_comments: []`, `dismissed_inline_ids: []`) while keeping existing
- * headers, handwritten body, closing note, and trailers intact.
+ * Builds a Mailing List-compatible `PUT /draft` payload for a Changes margin
+ * mutation. Preserves the single 72-column plain-text reply contract
+ * (`inline_comments: []`, `dismissed_inline_ids: []`), recovers legacy
+ * `body_text`-only drafts via `splitPersistedMlSections`, and merges mutations
+ * into any existing persisted `quote_block` or targeted participant reply
+ * without discarding comments from another browser or Reply edits.
  */
 export function buildMailingListInlineDraftSavePayload(params: {
   existing: ReplyDraftDto | null | undefined;
   diff: ItemDiffResponse | null;
   revision: string;
   marginDrafts: ReadonlyArray<MarginCommentDraft>;
+  mutation?: PrInlineDraftMutation;
 }): MergePrInlineDraftMutationResult {
-  const { existing, diff, revision, marginDrafts } = params;
+  const { existing, diff, revision, marginDrafts, mutation } = params;
   if (
     existing?.target_revision &&
     existing.target_revision.length > 0 &&
@@ -739,13 +914,44 @@ export function buildMailingListInlineDraftSavePayload(params: {
   }
 
   const trimContext = existing?.trim_context ?? false;
-  const quoteBlock = buildMailingListQuoteBlock({
-    diff,
-    marginDrafts,
-    trimContext,
-  });
-  const manualBody = existing?.manual_body ?? "";
-  const closingNote = existing?.closing_note ?? "";
+  const hasStructuredSections =
+    existing !== null &&
+    existing !== undefined &&
+    (existing.quote_block !== undefined ||
+      existing.manual_body !== undefined ||
+      existing.closing_note !== undefined);
+
+  let existingQuoteBlock = "";
+  let manualBody = "";
+  let closingNote = "";
+  if (hasStructuredSections) {
+    existingQuoteBlock = existing.quote_block ?? "";
+    manualBody = existing.manual_body ?? "";
+    closingNote = existing.closing_note ?? "";
+  } else if (existing?.body_text) {
+    const recovered = splitPersistedMlSections(existing.body_text);
+    manualBody = recovered.manualBody;
+    closingNote = recovered.closingNote;
+  }
+
+  const isTargetedReply = Boolean(existing?.target_message_id);
+  const shouldMergeIntoExistingQuote =
+    mutation !== undefined &&
+    (existingQuoteBlock.trim().length > 0 || isTargetedReply);
+
+  const quoteBlock = shouldMergeIntoExistingQuote
+    ? mergeMlQuoteBlockMutation({
+        existingQuoteBlock,
+        diff,
+        mutation,
+        isTargetedReply,
+      })
+    : buildMailingListQuoteBlock({
+        diff,
+        marginDrafts,
+        trimContext,
+      });
+
   const bodyText = composeMailingListBody({
     quoteBlock,
     manualBody,
@@ -762,8 +968,8 @@ export function buildMailingListInlineDraftSavePayload(params: {
       cc: existing?.cc ?? [],
       body_text: bodyText,
       quote_block: quoteBlock,
-      manual_body: existing?.manual_body,
-      closing_note: existing?.closing_note,
+      manual_body: manualBody,
+      closing_note: closingNote,
       inline_comments: [],
       dismissed_inline_ids: [],
       trim_context: trimContext,

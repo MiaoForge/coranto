@@ -1,6 +1,6 @@
 use coranto_approval::{ApprovalError, PreSendValidationReport};
 use coranto_cli::CliError;
-use coranto_core::{OutboundActionKind, ProtocolKind};
+use coranto_core::{OutboundActionKind, OutboundMailDeliveryStatus, ProtocolKind};
 use coranto_db::{DbError, OutboundMailDeliveryMessageRecord, OutboundMailDeliveryRecord};
 
 /// Typed errors emitted by `coranto-outbound-mail`.
@@ -36,6 +36,13 @@ pub enum OutboundMailError {
         payload_sha256: String,
         existing: Box<OutboundMailDeliveryRecord>,
         messages: Vec<OutboundMailDeliveryMessageRecord>,
+    },
+    #[error("outbound mail delivery `{0}` not found")]
+    DeliveryNotFound(String),
+    #[error("outbound mail delivery `{delivery_id}` has status `{status}` and cannot be resumed (expected `partial_failure`)")]
+    DeliveryNotResumable {
+        delivery_id: String,
+        status: OutboundMailDeliveryStatus,
     },
     #[error("no unsent messages remain to resume")]
     ResumeNothingUnsent,

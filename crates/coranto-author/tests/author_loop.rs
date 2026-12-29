@@ -1726,3 +1726,97 @@ async fn author_iteration_rolls_back_tracked_and_untracked_edits_on_gate1_acp_er
         );
     }
 }
+
+#[tokio::test]
+async fn collect_b4_trailers_deduplicates_stdout_against_commit_trailers() {
+    let (dir, wt_root, wt_path) = init_temp_repo_and_worktree();
+    let mock_b4 = dir.path().join("mock-b4-dup");
+    write_executable(
+        &mock_b4,
+        r#"#!/bin/sh
+git config user.name "Test Author"
+git config user.email "author@example.org"
+git config commit.gpgsign false
+git commit --allow-empty -m "patch v2
+
+Reviewed-by: Alice Reviewer <alice@example.org>
+Acked-by: Bob Maintainer <bob@example.org>" >/dev/null
+printf 'Reviewed-by: Alice Reviewer <alice@example.org>\n'
+printf 'Acked-by: Bob Maintainer <bob@example.org>\n'
+printf 'Tested-by: Stdout Only <ci@example.org>\n'
+"#,
+    );
+
+    let cfg = B4TrailersConfig::new(mock_b4, "git".into(), Duration::from_secs(10));
+    let collection = collect_b4_trailers(
+        &cfg,
+        &CliRunner::new(),
+        &ActiveWorktreeLeases::new(),
+        "wt-dedup",
+        &wt_root,
+        &wt_path,
+        None,
+        Some(1),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("collect trailers");
+
+    // 2 commit-attributed trailers (deduplicated against identical stdout echoes) + 1 stdout-only trailer = 3.
+    assert_eq!(collection.trailers.len(), 3, "{:?}", collection.trailers);
+    let alice: Vec<_> = collection
+        .trailers
+        .iter()
+        .filter(|t| t.value.contains("Alice Reviewer"))
+        .collect();
+    assert_eq!(alice.len(), 1);
+    assert!(
+        alice[0].commit_sha.is_some(),
+        "dedup must prefer commit-attributed entry"
+    );
+    let bob: Vec<_> = collection
+        .trailers
+        .iter()
+        .filter(|t| t.value.contains("Bob Maintainer"))
+        .collect();
+    assert_eq!(bob.len(), 1);
+    assert!(bob[0].commit_sha.is_some());
+    let stdout_only: Vec<_> = collection
+        .trailers
+        .iter()
+        .filter(|t| t.value.contains("Stdout Only"))
+        .collect();
+    assert_eq!(stdout_only.len(), 1);
+    assert!(stdout_only[0].commit_sha.is_none());
+
+    // Verify merge_trailers_preserving_provenance also prefers commit_sha regardless of list order.
+    let unattr = vec![CollectedTrailerDto {
+        key: "reviewed-by".to_owned(),
+        value: " Alice Reviewer <alice@example.org> ".to_owned(),
+        provenance: TrailerProvenance::CommunityCollectedViaB4,
+        commit_sha: None,
+        source_detail: Some("stdout".to_owned()),
+    }];
+    let attr = vec![CollectedTrailerDto {
+        key: "Reviewed-by".to_owned(),
+        value: "Alice Reviewer <alice@example.org>".to_owned(),
+        provenance: TrailerProvenance::CommunityCollectedViaB4,
+        commit_sha: Some("deadbeef".to_owned()),
+        source_detail: Some("commit".to_owned()),
+    }];
+    let local = vec![CollectedTrailerDto {
+        key: "Reviewed-by".to_owned(),
+        value: "Alice Reviewer <alice@example.org>".to_owned(),
+        provenance: TrailerProvenance::LocalDaemonVerified,
+        commit_sha: Some("deadbeef".to_owned()),
+        source_detail: Some("local".to_owned()),
+    }];
+    let merged = merge_trailers_preserving_provenance([unattr, attr, local]);
+    assert_eq!(merged.len(), 2, "{merged:?}");
+    assert_eq!(merged[0].commit_sha.as_deref(), Some("deadbeef"));
+    assert_eq!(
+        merged[0].provenance,
+        TrailerProvenance::CommunityCollectedViaB4
+    );
+    assert_eq!(merged[1].provenance, TrailerProvenance::LocalDaemonVerified);
+}

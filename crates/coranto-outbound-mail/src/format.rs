@@ -17,6 +17,9 @@ pub const DEFAULT_MESSAGE_ID_DOMAIN: &str = "coranto.invalid";
 /// RFC 5322 maximum header line length excluding CRLF.
 const RFC5322_MAX_HEADER_LINE_BYTES: usize = 998;
 
+/// RFC 5322 recommended folding width excluding CRLF.
+const RFC5322_FOLD_TARGET_BYTES: usize = 78;
+
 /// Parsed `git format-patch` envelope extracted from a patch body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormatPatchEnvelope {
@@ -143,7 +146,7 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
                     "format-patch envelope contains duplicate From header".to_owned(),
                 ));
             }
-            reject_header_value("patch.from", &value)?;
+            reject_header_control_chars_or_empty("patch.from", &value)?;
             let trimmed = value.trim().to_owned();
             ensure_rfc5322_line_len(&format!("From: {trimmed}"), "From")?;
             from = Some(trimmed);
@@ -153,7 +156,7 @@ pub fn parse_format_patch_envelope(raw: &str) -> Result<FormatPatchEnvelope, Out
                     "format-patch envelope contains duplicate Date header".to_owned(),
                 ));
             }
-            reject_header_value("patch.date", &value)?;
+            reject_header_control_chars_or_empty("patch.date", &value)?;
             let trimmed = value.trim().to_owned();
             ensure_rfc5322_line_len(&format!("Date: {trimmed}"), "Date")?;
             date = Some(trimmed);
@@ -632,7 +635,7 @@ pub fn validate_no_flag_or_header_injection(
             trailers,
             ..
         } => {
-            reject_header_value("subject", subject)?;
+            reject_header_control_chars_or_empty("subject", subject)?;
             if let Some(mid) = in_reply_to {
                 reject_message_id_value("in_reply_to", mid)?;
             }
@@ -662,11 +665,14 @@ pub fn validate_no_flag_or_header_injection(
             }
             if let Some(cover) = cover_letter {
                 if let Some((subj, _)) = split_optional_cover_subject(cover) {
-                    reject_header_value("cover_letter.subject", subj)?;
+                    reject_header_control_chars_or_empty("cover_letter.subject", subj)?;
                 }
             }
             for (idx, patch) in patches.iter().enumerate() {
-                reject_header_value(&format!("patches[{idx}].subject"), &patch.subject)?;
+                reject_header_control_chars_or_empty(
+                    &format!("patches[{idx}].subject"),
+                    &patch.subject,
+                )?;
                 let _ = parse_format_patch_envelope(&patch.body)?;
             }
             validate_recipient_list("to", to)?;
@@ -792,7 +798,7 @@ pub fn format_mailing_list_messages(
                     target_revision.as_deref(),
                     series_total,
                 );
-                reject_header_value("cover_letter.subject", &subject)?;
+                reject_header_control_chars_or_empty("cover_letter.subject", &subject)?;
                 let message_id = make_message_id(delivery_id, seq);
                 let body = append_trailers_plain(body_raw, trailers);
                 let raw_eml = render_rfc2822_message(
@@ -883,7 +889,10 @@ pub fn ensure_mailing_list_action(
     }
 }
 
-fn reject_header_value(field: &str, value: &str) -> Result<(), OutboundMailError> {
+/// Validates that an `.eml`-only header value is non-empty and free of CR, LF,
+/// NUL, control characters, and Unicode line separators. Leading `-` is allowed
+/// because these values are written into `.eml` files, never passed as CLI flags.
+fn reject_header_control_chars_or_empty(field: &str, value: &str) -> Result<(), OutboundMailError> {
     if has_header_control_chars(value) {
         return Err(OutboundMailError::FlagInjection {
             field: field.to_owned(),
@@ -891,14 +900,20 @@ fn reject_header_value(field: &str, value: &str) -> Result<(), OutboundMailError
                 .to_owned(),
         });
     }
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if value.trim().is_empty() {
         return Err(OutboundMailError::FlagInjection {
             field: field.to_owned(),
             reason: "header value must not be empty".to_owned(),
         });
     }
-    if trimmed.starts_with('-') {
+    Ok(())
+}
+
+/// Validates a value that may be passed as a CLI argument or envelope address:
+/// rejects control characters, empty values, and leading `-` option injection.
+fn reject_cli_safe_value(field: &str, value: &str) -> Result<(), OutboundMailError> {
+    reject_header_control_chars_or_empty(field, value)?;
+    if value.trim().starts_with('-') {
         return Err(OutboundMailError::FlagInjection {
             field: field.to_owned(),
             reason: "value must not start with `-`".to_owned(),
@@ -908,7 +923,7 @@ fn reject_header_value(field: &str, value: &str) -> Result<(), OutboundMailError
 }
 
 fn reject_message_id_value(field: &str, value: &str) -> Result<(), OutboundMailError> {
-    reject_header_value(field, value)?;
+    reject_cli_safe_value(field, value)?;
     let trimmed = value.trim();
     if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return Err(OutboundMailError::FlagInjection {
@@ -932,7 +947,7 @@ fn reject_message_id_value(field: &str, value: &str) -> Result<(), OutboundMailE
 fn validate_recipient_list(field: &str, recipients: &[String]) -> Result<(), OutboundMailError> {
     for (idx, addr) in recipients.iter().enumerate() {
         let entry_field = format!("{field}[{idx}]");
-        reject_header_value(&entry_field, addr)?;
+        reject_cli_safe_value(&entry_field, addr)?;
         let trimmed = addr.trim();
         let addr_spec = extract_addr_spec(trimmed);
         if addr_spec.is_empty()
@@ -951,8 +966,8 @@ fn validate_recipient_list(field: &str, recipients: &[String]) -> Result<(), Out
 
 fn validate_trailer_values(trailers: &[MailTrailer]) -> Result<(), OutboundMailError> {
     for (idx, trailer) in trailers.iter().enumerate() {
-        reject_header_value(&format!("trailers[{idx}].key"), &trailer.key)?;
-        reject_header_value(&format!("trailers[{idx}].value"), &trailer.value)?;
+        reject_header_control_chars_or_empty(&format!("trailers[{idx}].key"), &trailer.key)?;
+        reject_header_control_chars_or_empty(&format!("trailers[{idx}].value"), &trailer.value)?;
     }
     Ok(())
 }
@@ -997,6 +1012,50 @@ fn ensure_rfc5322_line_len(line: &str, header_name: &str) -> Result<(), Outbound
     Ok(())
 }
 
+/// Folds a structured multi-item header (such as `To`, `Cc`, or `References`)
+/// according to RFC 5322 §2.2.3 using `\n ` continuation lines so lines stay
+/// near [`RFC5322_FOLD_TARGET_BYTES`] and never exceed [`RFC5322_MAX_HEADER_LINE_BYTES`].
+fn fold_header_items(
+    header_name: &str,
+    items: &[String],
+    item_separator: &str,
+) -> Result<String, OutboundMailError> {
+    let mut out = String::new();
+    let mut current_line = format!("{header_name}: ");
+
+    for (idx, item) in items.iter().enumerate() {
+        let is_first = idx == 0;
+        let inline_sep = if is_first {
+            ""
+        } else if item_separator.is_empty() {
+            " "
+        } else {
+            ", "
+        };
+
+        if is_first {
+            current_line.push_str(item);
+            ensure_rfc5322_line_len(&current_line, header_name)?;
+        } else if current_line.len() + inline_sep.len() + item.len() <= RFC5322_FOLD_TARGET_BYTES {
+            current_line.push_str(inline_sep);
+            current_line.push_str(item);
+        } else {
+            if !item_separator.is_empty() {
+                current_line.push_str(item_separator);
+            }
+            ensure_rfc5322_line_len(&current_line, header_name)?;
+            out.push_str(&current_line);
+            out.push('\n');
+            current_line = format!(" {item}");
+            ensure_rfc5322_line_len(&current_line, header_name)?;
+        }
+    }
+
+    ensure_rfc5322_line_len(&current_line, header_name)?;
+    out.push_str(&current_line);
+    Ok(out)
+}
+
 fn render_rfc2822_message(
     message_id: &str,
     to: &[String],
@@ -1008,23 +1067,23 @@ fn render_rfc2822_message(
 ) -> Result<String, OutboundMailError> {
     let mid_line = format!("Message-ID: {message_id}");
     ensure_rfc5322_line_len(&mid_line, "Message-ID")?;
-    let to_line = format!("To: {}", to.join(", "));
-    ensure_rfc5322_line_len(&to_line, "To")?;
-    let cc_line = (!cc.is_empty()).then(|| format!("Cc: {}", cc.join(", ")));
-    if let Some(ref line) = cc_line {
-        ensure_rfc5322_line_len(line, "Cc")?;
-    }
+    let to_line = fold_header_items("To", to, ",")?;
+    let cc_line = if cc.is_empty() {
+        None
+    } else {
+        Some(fold_header_items("Cc", cc, ",")?)
+    };
     let subj_line = format!("Subject: {subject}");
     ensure_rfc5322_line_len(&subj_line, "Subject")?;
     let irt_line = in_reply_to.map(|irt| format!("In-Reply-To: {irt}"));
     if let Some(ref line) = irt_line {
         ensure_rfc5322_line_len(line, "In-Reply-To")?;
     }
-    let refs_line =
-        (!references.is_empty()).then(|| format!("References: {}", references.join(" ")));
-    if let Some(ref line) = refs_line {
-        ensure_rfc5322_line_len(line, "References")?;
-    }
+    let refs_line = if references.is_empty() {
+        None
+    } else {
+        Some(fold_header_items("References", references, "")?)
+    };
 
     let mut eml = String::new();
     eml.push_str(&mid_line);

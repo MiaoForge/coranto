@@ -124,29 +124,63 @@ pub fn parse_trailers_with_provenance(
     out
 }
 
-/// Merges trailers while preserving strict provenance separation.
+/// Merges trailers while preserving strict provenance separation and deduplicating
+/// unattributed stdout trailers against commit-attributed entries.
 ///
 /// A `CommunityCollectedViaB4` `Tested-by:` and a `LocalDaemonVerified` `Tested-by:`
-/// are keyed by `(key, value, provenance, commit_sha)` so community provenance is
-/// never upgraded or conflated with locally daemon-verified evidence.
+/// are kept strictly separate by `provenance`. Within the same
+/// `(key_lower, value_trimmed, provenance)`:
+/// - Entries with distinct `commit_sha: Some(sha)` values are all preserved.
+/// - An entry with `commit_sha: None` (e.g. echoed by `b4 trailers -u` stdout)
+///   is deduplicated against any `commit_sha: Some(_)` entry, preferring the
+///   commit-attributed record regardless of input order.
 pub fn merge_trailers_preserving_provenance(
     lists: impl IntoIterator<Item = Vec<CollectedTrailerDto>>,
 ) -> Vec<CollectedTrailerDto> {
-    let mut seen: HashSet<(String, String, TrailerProvenance, Option<String>)> = HashSet::new();
-    let mut out = Vec::new();
+    let mut seen_attributed: HashSet<(String, String, TrailerProvenance, String)> = HashSet::new();
+    let mut seen_base_with_commit: HashSet<(String, String, TrailerProvenance)> = HashSet::new();
+    let mut seen_unattributed: HashSet<(String, String, TrailerProvenance)> = HashSet::new();
+    let mut out: Vec<CollectedTrailerDto> = Vec::new();
+
+    // Pass 1: collect all commit-attributed entries first (preserving original relative order)
+    // and buffer unattributed entries so commit attribution always wins regardless of list order.
+    let mut unattributed: Vec<CollectedTrailerDto> = Vec::new();
     for list in lists {
         for t in list {
-            let dedup_key = (
+            let base_key = (
                 t.key.to_ascii_lowercase(),
                 t.value.trim().to_owned(),
                 t.provenance,
-                t.commit_sha.clone(),
             );
-            if seen.insert(dedup_key) {
-                out.push(t);
+            match &t.commit_sha {
+                Some(sha) => {
+                    let attr_key = (
+                        base_key.0.clone(),
+                        base_key.1.clone(),
+                        base_key.2,
+                        sha.clone(),
+                    );
+                    if seen_attributed.insert(attr_key) {
+                        seen_base_with_commit.insert(base_key);
+                        out.push(t);
+                    }
+                }
+                None => unattributed.push(t),
             }
         }
     }
+
+    for t in unattributed {
+        let base_key = (
+            t.key.to_ascii_lowercase(),
+            t.value.trim().to_owned(),
+            t.provenance,
+        );
+        if !seen_base_with_commit.contains(&base_key) && seen_unattributed.insert(base_key) {
+            out.push(t);
+        }
+    }
+
     out
 }
 

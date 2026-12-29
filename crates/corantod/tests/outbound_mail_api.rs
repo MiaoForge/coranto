@@ -9,8 +9,8 @@ use coranto_core::{
     ItemRole, MailTrailer, MailingListPatchDto, OutboundMailDeliveryDto,
     OutboundMailDeliveryStatus, OutboundMailMessageStatus, OutboundMailTransport,
     OutboundPayloadDto, PreSendCheckRequest, PreSendCheckResponse, PreSendValidationOptionsDto,
-    ProtocolKind, SendOutboundMailRequest, SendOutboundMailResponse, SessionInfo, TriageState,
-    WorktreeStatus,
+    ProtocolKind, ResumeOutboundMailRequest, SendOutboundMailRequest, SendOutboundMailResponse,
+    SessionInfo, TriageState, WorktreeStatus,
 };
 use coranto_db::store::{upsert_item_tx, upsert_repository_tx};
 use coranto_db::worktree::upsert_worktree_tx;
@@ -1391,6 +1391,315 @@ async fn b4_send_rejects_non_ready_and_shared_leased_worktrees() {
     .await;
     assert_eq!(busy.status, 409, "{}", busy.body);
     assert!(busy.body.contains("worktree_busy"));
+
+    handle.shutdown().await.expect("shutdown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_partial_failure_delivery_sends_only_unsent_and_enforces_guards() {
+    let script_dir = tempfile::tempdir().expect("script dir");
+    let calls_log = script_dir.path().join("calls.log");
+    let counter_file = script_dir.path().join("git_count.txt");
+    let git_bin = write_mock_script(
+        script_dir.path(),
+        "mock-git",
+        &format!(
+            r#"if [ "${{1:-}}" = "config" ]; then
+  exit 1
+fi
+printf '%s\n' "$*" >> "{}"
+count=0
+if [ -f "{}" ]; then
+  count=$(cat "{}")
+fi
+count=$((count + 1))
+printf '%s' "$count" > "{}"
+if [ "$count" -eq 2 ]; then
+  printf 'SMTP 451 temporary failure\n' >&2
+  exit 1
+fi
+printf 'Result: 250 OK\n'
+"#,
+            calls_log.display(),
+            counter_file.display(),
+            counter_file.display(),
+            counter_file.display()
+        ),
+    );
+    let b4_bin = write_mock_script(script_dir.path(), "mock-b4", "exit 1");
+    let (_tmp, handle) = start_daemon(git_bin, b4_bin).await;
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(addr, "test-outbound-mail-secret").await;
+
+    let series = OutboundPayloadDto::MailingListSeries {
+        item_id: "item-ml-1".to_owned(),
+        cover_letter: Some("Subject: [PATCH 0/2] riscv: trap cleanup\n\nOverview.".to_owned()),
+        patches: vec![
+            MailingListPatchDto {
+                index: 1,
+                subject: "[PATCH 1/2] riscv: part one".to_owned(),
+                body: "Part one body.\n".to_owned(),
+            },
+            MailingListPatchDto {
+                index: 2,
+                subject: "[PATCH 2/2] riscv: part two".to_owned(),
+                body: "Part two body.\n".to_owned(),
+            },
+        ],
+        to: vec!["palmer@example.org".to_owned()],
+        cc: vec![],
+        trailers: vec![],
+        target_revision: Some("v1".to_owned()),
+        total_patches: None,
+        in_reply_to: None,
+        references: vec![],
+    };
+
+    // Initial send: [0/2] succeeds, [1/2] fails (SMTP 451), [2/2] skipped -> partial_failure.
+    let initial_tok = dry_run_and_approve(addr, &origin, &cookie, &csrf, &series).await;
+    let send_body = serde_json::to_string(&SendOutboundMailRequest {
+        approval_token: initial_tok.approval_token.clone(),
+        transport: OutboundMailTransport::GitSendEmail,
+        payload: series.clone(),
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("json");
+    let send_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/send",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&send_body),
+    )
+    .await;
+    assert_eq!(send_resp.status, 200, "{}", send_resp.body);
+    let partial: SendOutboundMailResponse = serde_json::from_str(&send_resp.body).expect("json");
+    assert_eq!(
+        partial.delivery.status,
+        OutboundMailDeliveryStatus::PartialFailure
+    );
+    assert_eq!(partial.delivery.sent_count, 1);
+    assert_eq!(partial.delivery.failed_count, 1);
+    let cover_mid = partial.delivery.messages[0]
+        .message_id
+        .clone()
+        .expect("cover message-id");
+
+    // 1. Unknown delivery ID -> 404.
+    let resume_dummy_body = serde_json::to_string(&ResumeOutboundMailRequest {
+        approval_token: initial_tok.approval_token.clone(),
+        transport: OutboundMailTransport::GitSendEmail,
+        payload: series.clone(),
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("json");
+    let unknown_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/outbound/mail/deliveries/dlv-does-not-exist/resume",
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&resume_dummy_body),
+    )
+    .await;
+    assert_eq!(unknown_resp.status, 404, "{}", unknown_resp.body);
+    assert!(unknown_resp.body.contains("delivery_not_found"));
+
+    // 2. Unauthenticated / missing CSRF resume -> 401/403.
+    let unauth_resp = send_http(
+        addr,
+        "POST",
+        &format!(
+            "/api/v1/outbound/mail/deliveries/{}/resume",
+            partial.delivery.id
+        ),
+        &[("Origin", &origin)],
+        Some(&resume_dummy_body),
+    )
+    .await;
+    assert!(
+        unauth_resp.status == 401 || unauth_resp.status == 403,
+        "expected 401/403 without auth/CSRF: {} {}",
+        unauth_resp.status,
+        unauth_resp.body
+    );
+
+    // 3a. Reusing the already-consumed initial token is rejected (409 token_already_consumed).
+    let reused_tok_resp = send_http(
+        addr,
+        "POST",
+        &format!(
+            "/api/v1/outbound/mail/deliveries/{}/resume",
+            partial.delivery.id
+        ),
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&resume_dummy_body),
+    )
+    .await;
+    assert_eq!(reused_tok_resp.status, 409, "{}", reused_tok_resp.body);
+    assert!(reused_tok_resp.body.contains("token_already_consumed"));
+
+    // 3b. A fresh token bound to the full original series is rejected (409 payload_sha256_mismatch).
+    let full_series_tok = dry_run_and_approve(addr, &origin, &cookie, &csrf, &series).await;
+    let full_tok_body = serde_json::to_string(&ResumeOutboundMailRequest {
+        approval_token: full_series_tok.approval_token,
+        transport: OutboundMailTransport::GitSendEmail,
+        payload: series.clone(),
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("json");
+    let bad_tok_resp = send_http(
+        addr,
+        "POST",
+        &format!(
+            "/api/v1/outbound/mail/deliveries/{}/resume",
+            partial.delivery.id
+        ),
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&full_tok_body),
+    )
+    .await;
+    assert_eq!(bad_tok_resp.status, 409, "{}", bad_tok_resp.body);
+    assert!(bad_tok_resp.body.contains("payload_sha256_mismatch"));
+
+    // 4. Approve a fresh token bound strictly to the unsent subset ([1/2] and [2/2], threaded to cover).
+    let unsent_subset = OutboundPayloadDto::MailingListSeries {
+        item_id: "item-ml-1".to_owned(),
+        cover_letter: None,
+        patches: vec![
+            MailingListPatchDto {
+                index: 1,
+                subject: "[PATCH 1/2] riscv: part one".to_owned(),
+                body: "Part one body.\n".to_owned(),
+            },
+            MailingListPatchDto {
+                index: 2,
+                subject: "[PATCH 2/2] riscv: part two".to_owned(),
+                body: "Part two body.\n".to_owned(),
+            },
+        ],
+        to: vec!["palmer@example.org".to_owned()],
+        cc: vec![],
+        trailers: vec![],
+        target_revision: Some("v1".to_owned()),
+        total_patches: Some(2),
+        in_reply_to: Some(cover_mid.clone()),
+        references: vec![cover_mid],
+    };
+    let resume_tok = dry_run_and_approve(addr, &origin, &cookie, &csrf, &unsent_subset).await;
+    let resume_body = serde_json::to_string(&ResumeOutboundMailRequest {
+        approval_token: resume_tok.approval_token,
+        transport: OutboundMailTransport::GitSendEmail,
+        payload: series.clone(),
+        options: PreSendValidationOptionsDto::default(),
+    })
+    .expect("json");
+    let resume_resp = send_http(
+        addr,
+        "POST",
+        &format!(
+            "/api/v1/outbound/mail/deliveries/{}/resume",
+            partial.delivery.id
+        ),
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&resume_body),
+    )
+    .await;
+    assert_eq!(resume_resp.status, 200, "{}", resume_resp.body);
+    let resumed: SendOutboundMailResponse = serde_json::from_str(&resume_resp.body).expect("json");
+    assert_eq!(resumed.delivery.status, OutboundMailDeliveryStatus::Sent);
+    assert_eq!(resumed.delivery.total_messages, 2);
+    assert_eq!(resumed.delivery.sent_count, 2);
+    assert_eq!(resumed.delivery.messages[0].label, "[1/2]");
+    assert_eq!(resumed.delivery.messages[1].label, "[2/2]");
+
+    // Exactly 4 transport calls total: 2 from initial ([0/2] ok, [1/2] fail) + 2 from resume ([1/2], [2/2]).
+    let calls = fs::read_to_string(&calls_log).expect("calls log");
+    assert_eq!(calls.lines().count(), 4, "unexpected calls:\n{calls}");
+
+    // 5. Attempting to resume a non-PartialFailure delivery (Sent) returns 409 delivery_not_resumable.
+    let sent_resume_resp = send_http(
+        addr,
+        "POST",
+        &format!(
+            "/api/v1/outbound/mail/deliveries/{}/resume",
+            resumed.delivery.id
+        ),
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&resume_body),
+    )
+    .await;
+    assert_eq!(sent_resume_resp.status, 409, "{}", sent_resume_resp.body);
+    assert!(sent_resume_resp.body.contains("delivery_not_resumable"));
+
+    // 6. Seed Failed and Indeterminate deliveries and verify both reject resume with 409.
+    for (id, status) in [
+        ("dlv-failed-1", OutboundMailDeliveryStatus::Failed),
+        ("dlv-indet-1", OutboundMailDeliveryStatus::Indeterminate),
+    ] {
+        let tok = dry_run_and_approve(addr, &origin, &cookie, &csrf, &series).await;
+        let mut tx = handle.db().begin_immediate().await.expect("begin tx");
+        coranto_db::outbound_mail::insert_delivery_tx(
+            &mut tx,
+            &coranto_db::OutboundMailDeliveryRecord {
+                id: id.to_owned(),
+                item_id: "item-ml-1".to_owned(),
+                action_kind: coranto_core::OutboundActionKind::MailingListSeries,
+                transport: OutboundMailTransport::GitSendEmail,
+                payload_sha256: format!("synthetic-sha-{id}"),
+                approval_token_id: tok.token_id,
+                status,
+                total_messages: 2,
+                sent_count: 0,
+                failed_count: 1,
+                error_summary: Some("synthetic".to_owned()),
+                created_at: 2000,
+                updated_at: 2000,
+            },
+        )
+        .await
+        .expect("insert synthetic delivery");
+        tx.commit().await.expect("commit");
+
+        let resp = send_http(
+            addr,
+            "POST",
+            &format!("/api/v1/outbound/mail/deliveries/{id}/resume"),
+            &[
+                ("Origin", &origin),
+                ("Cookie", &cookie),
+                ("X-Coranto-Csrf", &csrf),
+            ],
+            Some(&resume_body),
+        )
+        .await;
+        assert_eq!(resp.status, 409, "status={status}: {}", resp.body);
+        assert!(resp.body.contains("delivery_not_resumable"));
+    }
 
     handle.shutdown().await.expect("shutdown");
 }

@@ -248,11 +248,13 @@ pub(crate) struct SessionTermination {
     wake_pipe: Option<Arc<WakePipe>>,
     kill_grace: Duration,
     cancel: CancellationToken,
+    runtime_handle: Option<tokio::runtime::Handle>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     input_tx: Mutex<Option<mpsc::Sender<PtyInputCommand>>>,
     exit_status: Mutex<Option<PtyExitStatus>>,
     leader_exited: AtomicBool,
     leader_notify: Notify,
+    reaper_active: AtomicBool,
     reader_exited: AtomicBool,
     reader_notify: Notify,
     termination_started: AtomicBool,
@@ -275,6 +277,7 @@ impl SessionTermination {
         slot_guard: ActiveSlotGuard,
         cleanup_handle: SessionCleanupHandle,
     ) -> Arc<Self> {
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
         Arc::new(Self {
             #[cfg(unix)]
             pgid,
@@ -282,11 +285,13 @@ impl SessionTermination {
             wake_pipe: Some(wake_pipe),
             kill_grace,
             cancel,
+            runtime_handle,
             master: Mutex::new(Some(master)),
             input_tx: Mutex::new(Some(input_tx)),
             exit_status: Mutex::new(None),
             leader_exited: AtomicBool::new(false),
             leader_notify: Notify::new(),
+            reaper_active: AtomicBool::new(false),
             reader_exited: AtomicBool::new(false),
             reader_notify: Notify::new(),
             termination_started: AtomicBool::new(false),
@@ -298,8 +303,17 @@ impl SessionTermination {
         })
     }
 
+    pub(crate) fn mark_reaper_active(&self) {
+        self.reaper_active.store(true, Ordering::Release);
+    }
+
     pub(crate) fn mark_leader_exited(&self, status: PtyExitStatus) {
         *self.exit_status.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+        self.leader_exited.store(true, Ordering::Release);
+        self.leader_notify.notify_waiters();
+    }
+
+    pub(crate) fn mark_reaper_done(&self) {
         self.leader_exited.store(true, Ordering::Release);
         self.leader_notify.notify_waiters();
     }
@@ -440,7 +454,10 @@ impl SessionTermination {
         }
 
         let this = Arc::clone(self);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let rt_handle = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime_handle.clone());
+        if let Some(handle) = rt_handle {
             let task = handle.spawn(async move {
                 this.run_cleanup(
                     #[cfg(unix)]
@@ -450,14 +467,97 @@ impl SessionTermination {
             });
             *self.cleanup_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
         } else {
-            // No Tokio runtime active during drop: escalate immediately to avoid orphans.
+            // No Tokio runtime active: run grace-period escalation and reap wait
+            // on a helper OS thread so `coranto-pty-read` releases its master fd
+            // immediately while honoring `kill_grace` and waiting for `child.wait()`.
             #[cfg(unix)]
-            for pgid in initial_pgids {
-                send_signal_to_group(pgid, libc::SIGKILL);
+            let fallback_pgids = initial_pgids.clone();
+            let thread_term = Arc::clone(&this);
+            let spawned = std::thread::Builder::new()
+                .name("coranto-pty-cleanup".to_owned())
+                .spawn(move || {
+                    thread_term.run_cleanup_blocking(
+                        #[cfg(unix)]
+                        fallback_pgids,
+                    );
+                });
+            if spawned.is_err() {
+                this.run_cleanup_blocking(
+                    #[cfg(unix)]
+                    initial_pgids,
+                );
             }
-            self.drop_io_handles();
-            self.finish_tracking();
         }
+    }
+
+    fn run_cleanup_blocking(self: &Arc<Self>, #[cfg(unix)] initial_pgids: Vec<i32>) {
+        let deadline = std::time::Instant::now() + self.kill_grace;
+        self.drop_io_handles();
+
+        let reader_deadline = std::time::Instant::now() + READER_EXIT_WAIT_LIMIT;
+        while !self.reader_exited.load(Ordering::Acquire)
+            && std::time::Instant::now() < reader_deadline
+        {
+            std::thread::sleep(GROUP_POLL_INTERVAL);
+        }
+
+        while !self.is_leader_exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(GROUP_POLL_INTERVAL);
+        }
+        let leader_done = self.is_leader_exited();
+
+        #[cfg(unix)]
+        let mut pgids = initial_pgids;
+        #[cfg(unix)]
+        {
+            for p in collect_pgids_for_session(self.pgid, None) {
+                if !pgids.contains(&p) {
+                    pgids.push(p);
+                }
+            }
+            if leader_done {
+                while pgids.iter().copied().any(process_group_alive)
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(GROUP_POLL_INTERVAL);
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        let need_sigkill = !leader_done || pgids.iter().copied().any(process_group_alive);
+        #[cfg(not(unix))]
+        let need_sigkill = !leader_done;
+
+        if need_sigkill {
+            #[cfg(unix)]
+            {
+                for p in collect_pgids_for_session(self.pgid, None) {
+                    if !pgids.contains(&p) {
+                        pgids.push(p);
+                    }
+                }
+                for &pgid in &pgids {
+                    send_signal_to_group(pgid, libc::SIGKILL);
+                }
+            }
+            if !leader_done && self.reaper_active.load(Ordering::Acquire) {
+                while !self.is_leader_exited() {
+                    std::thread::sleep(GROUP_POLL_INTERVAL);
+                }
+            }
+            #[cfg(unix)]
+            {
+                let kill_deadline = std::time::Instant::now() + POST_SIGKILL_POLL_LIMIT;
+                while pgids.iter().copied().any(process_group_alive)
+                    && std::time::Instant::now() < kill_deadline
+                {
+                    std::thread::sleep(GROUP_POLL_INTERVAL);
+                }
+            }
+        }
+
+        self.finish_tracking();
     }
 
     async fn run_cleanup(self: &Arc<Self>, #[cfg(unix)] initial_pgids: Vec<i32>) {
@@ -505,10 +605,10 @@ impl SessionTermination {
                     send_signal_to_group(pgid, libc::SIGKILL);
                 }
             }
-            if !leader_done {
-                let _ = self
-                    .wait_leader_until(Instant::now() + POST_SIGKILL_POLL_LIMIT)
-                    .await;
+            if !leader_done && self.reaper_active.load(Ordering::Acquire) {
+                // Wait until `coranto-pty-reap` finishes `child.wait()` (or unwinds
+                // via `ReaperDoneGuard`) so the session slot is never released early.
+                self.wait_leader_reaped().await;
             }
             #[cfg(unix)]
             {
@@ -522,6 +622,18 @@ impl SessionTermination {
         }
 
         self.finish_tracking();
+    }
+
+    async fn wait_leader_reaped(&self) {
+        loop {
+            let notified = self.leader_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_leader_exited() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     async fn wait_leader_until(&self, deadline: Instant) -> bool {
@@ -882,9 +994,17 @@ pub(crate) fn spawn_io_threads(
     let reaper_term = Arc::clone(&termination);
     let reaper_child = Arc::new(Mutex::new(Some(child)));
     let thread_child = Arc::clone(&reaper_child);
+    termination.mark_reaper_active();
+    struct ReaperDoneGuard(Arc<SessionTermination>);
+    impl Drop for ReaperDoneGuard {
+        fn drop(&mut self) {
+            self.0.mark_reaper_done();
+        }
+    }
     if let Err(err) = std::thread::Builder::new()
         .name("coranto-pty-reap".to_owned())
         .spawn(move || {
+            let _done_guard = ReaperDoneGuard(Arc::clone(&reaper_term));
             let Some(mut child) = thread_child
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -948,6 +1068,7 @@ pub(crate) fn spawn_io_threads(
             reaper_term.start_termination();
         })
     {
+        termination.mark_reaper_done();
         if let Some(child) = reaper_child
             .lock()
             .unwrap_or_else(|p| p.into_inner())

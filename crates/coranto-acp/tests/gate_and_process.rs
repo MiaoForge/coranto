@@ -50,6 +50,7 @@ impl SandboxWrapper for StubSandbox {
             extra_env_remove: Vec::new(),
             env_clear: false,
             extra_env_set: Vec::new(),
+            guard: None,
         })
     }
 }
@@ -884,5 +885,143 @@ async fn drop_terminates_term_ignoring_grandchild() {
     assert!(
         wait_until_dead(grandchild_pid).await,
         "grandchild PID {grandchild_pid} must not linger after drop"
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn drop_holds_sandbox_and_lease_guards_until_process_group_reaped() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct GuardedSandbox {
+        proof: SandboxProof,
+        temp_dir_path: PathBuf,
+        temp_dir_guard: std::sync::Mutex<Option<tempfile::TempDir>>,
+        sandbox_dropped: Arc<AtomicBool>,
+    }
+
+    impl SandboxWrapper for GuardedSandbox {
+        fn proof(&self) -> SandboxProof {
+            self.proof.clone()
+        }
+
+        fn wrap(
+            &self,
+            program: &OsStr,
+            args: &[OsString],
+            _worktree: &Path,
+        ) -> Result<SandboxedCommand, AcpError> {
+            let td = self
+                .temp_dir_guard
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            let flag = DropFlag(Arc::clone(&self.sandbox_dropped));
+            Ok(SandboxedCommand {
+                program: program.to_owned(),
+                args: args.to_vec(),
+                extra_env_remove: Vec::new(),
+                env_clear: false,
+                extra_env_set: Vec::new(),
+                guard: Some(Box::new((td, flag, self.temp_dir_path.clone()))),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let wt = valid_worktree(tmp.path());
+    let sbx_tmp = tempfile::tempdir().expect("sandbox tempdir");
+    let sbx_tmp_path = sbx_tmp.path().to_path_buf();
+    let ready_file = tmp.path().join("ready.txt");
+    let script = tmp.path().join("term-delay-acp.sh");
+    let body = format!(
+        "#!/bin/sh\n\
+trap 'sleep 0.2; exit 0' TERM\n\
+echo ready > \"{}\"\n\
+while true; do sleep 0.05; done\n",
+        ready_file.display()
+    );
+    std::fs::write(&script, body).expect("write script");
+    let mut perms = std::fs::metadata(&script).expect("meta").permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).expect("chmod");
+
+    let sandbox_dropped = Arc::new(AtomicBool::new(false));
+    let lease_dropped = Arc::new(AtomicBool::new(false));
+    let sandbox = Arc::new(GuardedSandbox {
+        proof: SandboxProof {
+            backend: SandboxBackend::Bubblewrap,
+            writable_roots: vec![wt.worktree_path().to_path_buf(), sbx_tmp_path.clone()],
+            credentials_stripped: true,
+        },
+        temp_dir_path: sbx_tmp_path.clone(),
+        temp_dir_guard: std::sync::Mutex::new(Some(sbx_tmp)),
+        sandbox_dropped: Arc::clone(&sandbox_dropped),
+    });
+
+    let driver = GenericAcpDriver::new("DelayedTerm", "delayed-term");
+    let req = ProviderLaunchRequest::new(wt.worktree_path()).with_executable_override(&script);
+    let gate = LiveExecutionGate::new()
+        .with_worktree(wt.clone())
+        .with_sandbox(sandbox)
+        .with_permission_policy(valid_policy());
+    let config = AcpClientConfig {
+        kill_grace: Duration::from_millis(1000),
+        ..Default::default()
+    };
+
+    let client = AcpClient::spawn_provider(&driver, &req, &gate, config)
+        .await
+        .expect("spawn delayed term server");
+    let child_pid = client.pid().expect("child pid") as i32;
+    client.attach_lifetime_guard(Box::new(DropFlag(Arc::clone(&lease_dropped))));
+
+    // Wait until the script has installed its SIGTERM trap.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !ready_file.exists() {
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "script did not install SIGTERM trap in time"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Dropping the client must trigger SIGTERM asynchronously while KEEPING
+    // both the sandbox temp dir guard and the external lease guard alive.
+    drop(client);
+    assert!(
+        !sandbox_dropped.load(Ordering::Acquire),
+        "sandbox guard must not drop synchronously before process group reap"
+    );
+    assert!(
+        !lease_dropped.load(Ordering::Acquire),
+        "external lease guard must not drop synchronously before process group reap"
+    );
+    assert!(
+        sbx_tmp_path.exists(),
+        "sandbox temp dir must still exist while child is still exiting"
+    );
+
+    // Wait until the background reap task finishes after the child exits.
+    let done_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !sandbox_dropped.load(Ordering::Acquire) || !lease_dropped.load(Ordering::Acquire) {
+        assert!(
+            tokio::time::Instant::now() < done_deadline,
+            "guards were not dropped after child exited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(wait_until_dead(child_pid).await);
+    assert!(
+        !sbx_tmp_path.exists(),
+        "sandbox temp dir must be cleaned up promptly after reap"
     );
 }

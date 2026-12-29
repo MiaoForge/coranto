@@ -1206,7 +1206,7 @@ async fn rejects_mutations_replays_expiry_protocol_mismatch_and_header_injection
         Err(OutboundMailError::Approval(ApprovalError::ActionMismatch))
     ));
 
-    // 4. Unicode line separator & RFC 5322 >998-byte combined header line rejected.
+    // 4. Unicode line separator rejected; long To list folds cleanly under 998 bytes per line.
     let mut bad_unicode_sep = base.clone();
     if let OutboundPayloadDto::MailingListReply { subject, .. } = &mut bad_unicode_sep {
         *subject = "Re: ok\u{2028}Bcc: evil@example.org".to_owned();
@@ -1222,10 +1222,12 @@ async fn rejects_mutations_replays_expiry_protocol_mismatch_and_header_injection
             .map(|i| format!("reviewer-{i:02}@subdomain.example.org"))
             .collect();
     }
-    assert!(matches!(
-        format_mailing_list_messages(&huge_to, "dlv-len"),
-        Err(OutboundMailError::MessageFormatting(_))
-    ));
+    let folded_msgs =
+        format_mailing_list_messages(&huge_to, "dlv-len").expect("long To must fold cleanly");
+    assert!(
+        folded_msgs[0].raw_eml.lines().all(|line| line.len() <= 998),
+        "every folded header line must be <= 998 bytes"
+    );
 
     // 5. Flag injection & GithubPrReview rejected.
     let mut bad_to = base.clone();
@@ -2597,4 +2599,100 @@ async fn interrupted_git_and_single_patch_b4_failures_block_retry() {
         }
         db.close().await;
     }
+}
+
+#[test]
+fn folds_long_cc_and_references_and_allows_leading_dash_in_eml_headers() {
+    let long_cc: Vec<String> = (0..40)
+        .map(|i| format!("maintainer-{i:02}@subsystem.kernel.example.org"))
+        .collect();
+    let long_refs: Vec<String> = (0..35)
+        .map(|i| format!("<thread-message-{i:02}@archive.kernel.example.org>"))
+        .collect();
+    assert!(long_cc.join(", ").len() > 1200);
+    assert!(long_refs.join(" ").len() > 1200);
+
+    let payload = OutboundPayloadDto::MailingListReply {
+        item_id: "item-141".to_owned(),
+        subject: "-Werror build fix for strict warnings".to_owned(),
+        in_reply_to: Some("<root@archive.kernel.example.org>".to_owned()),
+        references: long_refs.clone(),
+        to: vec!["alice@example.org".to_owned()],
+        cc: long_cc.clone(),
+        body_72col: "Fix compiler warnings under -Werror.\n".to_owned(),
+        trailers: vec![MailTrailer {
+            key: "Link".to_owned(),
+            value: "-internal-ref".to_owned(),
+        }],
+        target_revision: Some("v1".to_owned()),
+    };
+
+    let report = coranto_approval::validate_outbound_payload(
+        &payload,
+        PreSendValidationOptionsDto::default(),
+        None,
+    );
+    assert!(report.ok, "unexpected approval errors: {:?}", report.errors);
+
+    let msgs = format_mailing_list_messages(&payload, "dlv-141").expect("format should succeed");
+    assert_eq!(msgs.len(), 1);
+    let eml = &msgs[0].raw_eml;
+    assert!(eml.contains("Subject: -Werror build fix for strict warnings\n"));
+    assert!(eml.contains("Link: -internal-ref\n"));
+    assert!(eml.contains("\nCc: "));
+    assert!(eml.contains("\nReferences: "));
+    assert!(eml.contains("\n "));
+    for line in eml.lines() {
+        assert!(
+            line.len() <= 998,
+            "line exceeded RFC 5322 998 bytes ({} bytes): {line}",
+            line.len()
+        );
+    }
+
+    // Round-trip parse with mail-parser to confirm folded headers unfold losslessly.
+    let parsed = mail_parser::MessageParser::default()
+        .parse(eml.as_bytes())
+        .expect("parse folded eml");
+    assert_eq!(
+        parsed.subject(),
+        Some("-Werror build fix for strict warnings")
+    );
+    assert_eq!(parsed.cc().map(|a| a.iter().count()), Some(long_cc.len()));
+
+    // Single oversized recipient > 998 bytes is still rejected cleanly.
+    let oversized_recipient = OutboundPayloadDto::MailingListReply {
+        item_id: "item-141".to_owned(),
+        subject: "ok".to_owned(),
+        in_reply_to: None,
+        references: vec![],
+        to: vec![format!("{}@example.org", "a".repeat(995))],
+        cc: vec![],
+        body_72col: "Body.\n".to_owned(),
+        trailers: vec![],
+        target_revision: Some("v1".to_owned()),
+    };
+    assert!(matches!(
+        format_mailing_list_messages(&oversized_recipient, "dlv-141-big"),
+        Err(OutboundMailError::MessageFormatting(_))
+    ));
+
+    // CLI flag injection in recipient addresses and CRLF/Unicode header injection remain blocked.
+    let mut bad_cc = payload.clone();
+    if let OutboundPayloadDto::MailingListReply { cc, .. } = &mut bad_cc {
+        *cc = vec!["--exec=evil@example.org".to_owned()];
+    }
+    assert!(matches!(
+        format_mailing_list_messages(&bad_cc, "dlv-141-cc"),
+        Err(OutboundMailError::FlagInjection { .. })
+    ));
+
+    let mut bad_subj_crlf = payload;
+    if let OutboundPayloadDto::MailingListReply { subject, .. } = &mut bad_subj_crlf {
+        *subject = "-Werror\r\nBcc: evil@example.org".to_owned();
+    }
+    assert!(matches!(
+        format_mailing_list_messages(&bad_subj_crlf, "dlv-141-crlf"),
+        Err(OutboundMailError::FlagInjection { .. })
+    ));
 }

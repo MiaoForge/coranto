@@ -9,6 +9,7 @@ import type {
   CreateBuildRecipeRequest,
   CreateRepositoryRequest,
   CreateSubscriptionRequest,
+  SaveReplyDraftRequest,
   SubscriptionDto,
   TriageAction,
 } from "./generated";
@@ -36,6 +37,22 @@ import {
   useUiStore,
 } from "./store/uiStore";
 import { normalizeRepoPath, resolveDiffAnchor } from "./utils/discussion";
+import { enqueueDraftOperation } from "./utils/draftQueue";
+import {
+  composeMailingListBody,
+  splitPersistedMlSections,
+} from "./utils/replyComposer";
+
+function appendDraftNote(existing: string, note: string): string {
+  const trimmedNote = note.trim();
+  if (!trimmedNote || existing.includes(trimmedNote)) {
+    return existing;
+  }
+  const trimmedExisting = existing.trimEnd();
+  return trimmedExisting.length > 0
+    ? `${trimmedExisting}\n\n${trimmedNote}`
+    : trimmedNote;
+}
 
 const INBOX_PAGE_SIZE = 50;
 
@@ -63,9 +80,6 @@ export function App() {
   const clearStaleItemState = useUiStore((s) => s.clearStaleItemState);
   const setCodeJumpNotice = useUiStore((s) => s.setCodeJumpNotice);
   const setReplyTarget = useUiStore((s) => s.setReplyTarget);
-  const appendReplyDraftAttachment = useUiStore(
-    (s) => s.appendReplyDraftAttachment,
-  );
   const pushToast = useUiStore((s) => s.pushToast);
   const notifyInfo = useUiStore((s) => s.notifyInfo);
   const notifySuccess = useUiStore((s) => s.notifySuccess);
@@ -74,14 +88,29 @@ export function App() {
   const clearAgentLiveProgress = useUiStore((s) => s.clearAgentLiveProgress);
 
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [attachingBuildItemId, setAttachingBuildItemId] = useState<
+    string | null
+  >(null);
 
   const wsRef = useRef<CorantoWsClient | null>(null);
   const reauthInFlightRef = useRef<Promise<void> | null>(null);
   const autoReauthExhaustedRef = useRef(false);
   const selectedItemIdRef = useRef<string | null>(selectedItemId);
+  const inFlightViewedRef = useRef<Map<string, number>>(new Map());
+  const deferredViewedItemsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     selectedItemIdRef.current = selectedItemId;
   }, [selectedItemId]);
+
+  const hasInFlightViewedForItem = useCallback((itemId: string): boolean => {
+    const prefix = `${itemId}:`;
+    for (const [key, count] of inFlightViewedRef.current.entries()) {
+      if (key.startsWith(prefix) && count > 0) {
+        return true;
+      }
+    }
+    return false;
+  }, []);
 
   const beginAutoReauth = useCallback(() => {
     if (reauthInFlightRef.current) {
@@ -201,6 +230,10 @@ export function App() {
         invalidateQueriesForWsEvent(queryClient, event, {
           isReconnectReady: meta.isReconnectReady,
           activeItemId: selectedItemIdRef.current,
+          isViewedToggleInFlight: hasInFlightViewedForItem,
+          onViewedInvalidationDeferred: (itemId) => {
+            deferredViewedItemsRef.current.add(itemId);
+          },
         });
         if (event.type === "sync_progress") {
           pushToast({
@@ -247,6 +280,7 @@ export function App() {
     authenticated,
     beginAutoReauth,
     clearAgentLiveProgress,
+    hasInFlightViewedForItem,
     pushToast,
     queryClient,
     setAgentLiveProgress,
@@ -497,15 +531,89 @@ export function App() {
   );
 
   const handleAttachBuildToReply = useCallback(
-    (text: string, label: string) => {
-      if (!selectedItemId) {
+    async (text: string, label: string) => {
+      const item = selectedItem;
+      if (!item) {
         return;
       }
-      appendReplyDraftAttachment(selectedItemId, text);
-      setActiveTab("reply");
-      notifySuccess(label);
+      setAttachingBuildItemId(item.id);
+      try {
+        const saved = await enqueueDraftOperation(item.id, async () => {
+          const { draft: existing } = await apiClient.getReplyDraft(item.id);
+          let payload: SaveReplyDraftRequest;
+          if (item.protocol === "mailing_list") {
+            const quoteBlock = existing?.quote_block;
+            let closingNote = existing?.closing_note;
+            let manualBody: string;
+            if (
+              existing &&
+              (existing.manual_body !== undefined ||
+                existing.quote_block !== undefined ||
+                existing.closing_note !== undefined)
+            ) {
+              manualBody = appendDraftNote(existing.manual_body ?? "", text);
+            } else if (existing?.body_text) {
+              const split = splitPersistedMlSections(existing.body_text);
+              manualBody = appendDraftNote(split.manualBody, text);
+              closingNote = split.closingNote || undefined;
+            } else {
+              manualBody = text.trim();
+            }
+            const bodyText = composeMailingListBody({
+              quoteBlock: quoteBlock ?? "",
+              manualBody,
+              closingNote: closingNote ?? "",
+            });
+            payload = {
+              target_revision: existing?.target_revision ?? item.latest_revision,
+              target_message_id: existing?.target_message_id,
+              reply_to_addr: existing?.reply_to_addr,
+              subject: existing?.subject,
+              to: existing?.to ?? [],
+              cc: existing?.cc ?? [],
+              body_text: bodyText,
+              quote_block: quoteBlock,
+              manual_body: manualBody,
+              closing_note: closingNote,
+              inline_comments: [],
+              dismissed_inline_ids: [],
+              trim_context: existing?.trim_context ?? true,
+              trailers: existing?.trailers ?? [],
+            };
+          } else {
+            payload = {
+              target_revision: existing?.target_revision ?? item.latest_revision,
+              to: [],
+              cc: [],
+              review_decision: existing?.review_decision ?? "comment",
+              body_text: appendDraftNote(existing?.body_text ?? "", text),
+              inline_comments: existing?.inline_comments ?? [],
+              dismissed_inline_ids: existing?.dismissed_inline_ids ?? [],
+              trim_context: false,
+              trailers: [],
+            };
+          }
+          return apiClient.saveReplyDraft(item.id, payload);
+        });
+        queryClient.setQueryData(queryKeys.itemDraft(item.id), {
+          draft: saved.draft,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.itemDraft(item.id),
+        });
+        if (selectedItemIdRef.current === item.id) {
+          setActiveTab("reply");
+        }
+        notifySuccess(label);
+      } catch (err) {
+        notifyError(
+          err instanceof Error ? err.message : "附加构建记录到回信草稿失败",
+        );
+      } finally {
+        setAttachingBuildItemId((prev) => (prev === item.id ? null : prev));
+      }
     },
-    [appendReplyDraftAttachment, notifySuccess, selectedItemId, setActiveTab],
+    [notifyError, notifySuccess, queryClient, selectedItem, setActiveTab],
   );
 
   const buildError =
@@ -607,37 +715,69 @@ export function App() {
   });
 
   const syncMutation = useMutation({
-    mutationFn: async (repoId: string | null) => {
-      if (repoId) {
-        return apiClient.syncRepo(repoId);
+    mutationFn: async (repoIds: string[]) => {
+      if (repoIds.length === 0) {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: queryKeys.inbox }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.repos }),
+        ]);
+        return { syncedCount: 0, totalTouched: 0, failures: [] as string[] };
       }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.inbox }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.repos }),
-      ]);
-      return null;
+      const settled = await Promise.allSettled(
+        repoIds.map((id) => apiClient.syncRepo(id)),
+      );
+      let totalTouched = 0;
+      const failures: string[] = [];
+      for (let idx = 0; idx < settled.length; idx += 1) {
+        const outcome = settled[idx]!;
+        const repoId = repoIds[idx]!;
+        if (outcome.status === "rejected") {
+          const reason =
+            outcome.reason instanceof Error
+              ? outcome.reason.message
+              : "未知错误";
+          failures.push(`${repoId}: ${reason}`);
+        } else if (outcome.value.status === "failed") {
+          failures.push(
+            `${repoId}: ${outcome.value.error ?? "未知错误"}`,
+          );
+        } else {
+          totalTouched += outcome.value.items_touched;
+        }
+      }
+      return {
+        syncedCount: repoIds.length,
+        totalTouched,
+        failures,
+      };
     },
-    onSuccess: (result) => {
+    onSuccess: ({ syncedCount, totalTouched, failures }) => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.repos });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
       if (selectedItemIdRef.current) {
         void queryClient.invalidateQueries({
           queryKey: queryKeys.itemDetail(selectedItemIdRef.current),
         });
       }
-      if (result && result.status === "failed") {
+      if (failures.length > 0) {
         pushToast({
           severity: "error",
-          message: `同步失败：${result.error ?? "未知错误"}`,
+          message:
+            syncedCount === 1
+              ? `同步失败：${failures[0]}`
+              : `部分仓库同步失败（${failures.length}/${syncedCount}）：${failures.join("；")}`,
           dedupeKey: "sync",
         });
       } else {
         pushToast({
           severity: "success",
-          message: result
-            ? `同步完成（更新 ${result.items_touched} 条）`
-            : "已刷新队列",
+          message:
+            syncedCount > 0
+              ? `同步完成（更新 ${totalTouched} 条）`
+              : "已刷新队列",
           dedupeKey: "sync",
         });
       }
@@ -655,9 +795,12 @@ export function App() {
     if (!authenticated) {
       return;
     }
-    const targetRepoId = selectedRepoId ?? selectedItem?.repo_id ?? null;
-    syncMutation.mutate(targetRepoId);
-  }, [authenticated, selectedItem?.repo_id, selectedRepoId, syncMutation]);
+    const targetRepoIds =
+      selectedRepoId !== null
+        ? [selectedRepoId]
+        : repos.map((repo) => repo.id);
+    syncMutation.mutate(targetRepoIds);
+  }, [authenticated, repos, selectedRepoId, syncMutation]);
 
   // Queue jump immediately and resolve reactively once the matching revision's
   // diff payload arrives (never firing false missing_file while loading or stale).
@@ -755,8 +898,6 @@ export function App() {
     [setActiveTab, setReplyTarget],
   );
 
-  const inFlightViewedRef = useRef<Map<string, number>>(new Map());
-
   const viewedMutation = useMutation({
     mutationFn: ({
       itemId,
@@ -828,11 +969,21 @@ export function App() {
         const remaining = (inFlightViewedRef.current.get(ctx.scopeKey) ?? 1) - 1;
         if (remaining <= 0) {
           inFlightViewedRef.current.delete(ctx.scopeKey);
+        } else {
+          inFlightViewedRef.current.set(ctx.scopeKey, remaining);
+        }
+        if (!hasInFlightViewedForItem(vars.itemId)) {
           void queryClient.invalidateQueries({
             queryKey: queryKeys.itemDiff(vars.itemId),
           });
-        } else {
-          inFlightViewedRef.current.set(ctx.scopeKey, remaining);
+          if (deferredViewedItemsRef.current.delete(vars.itemId)) {
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.itemDetail(vars.itemId),
+            });
+            void queryClient.invalidateQueries({
+              queryKey: queryKeys.itemDiscussion(vars.itemId),
+            });
+          }
         }
       }
     },
@@ -1061,6 +1212,7 @@ export function App() {
             onCreateRecipe={handleCreateRecipe}
             onDeleteRecipe={handleDeleteRecipe}
             onAttachBuildToReply={handleAttachBuildToReply}
+            isAttachingBuildToReply={attachingBuildItemId === selectedItemId}
           />
         </>
       )}

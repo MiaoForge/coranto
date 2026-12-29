@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   ArrowRight,
@@ -13,26 +14,29 @@ import {
   RefreshCw,
   Reply,
   RotateCw,
+  Save,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import type {
   AuthorChecklistEntryDto,
-  AuthorIterationResultDto,
   B4TrailersUpdateResponse,
   CollectedTrailerDto,
   DiscussionMessageDto,
   ItemDetailResponse,
   ItemDiscussionResponse,
   ProtocolKind,
+  SaveReplyDraftRequest,
   TrailerProvenance,
 } from "../generated";
 import { apiClient } from "../api/client";
+import { queryKeys } from "../api/ws";
 import {
   type CodeAnchor,
   type ReplyTarget,
   useUiStore,
 } from "../store/uiStore";
+import { enqueueDraftOperation } from "../utils/draftQueue";
 import {
   buildReplyTargetFromMessage,
   computeHiddenDescendantCounts,
@@ -165,8 +169,18 @@ export function DiscussionTab({
   onJumpToCode,
   onReplyToFloor,
 }: DiscussionTabProps) {
+  const queryClient = useQueryClient();
   const viewMode = useUiStore((s) => s.discussionViewMode);
   const setViewMode = useUiStore((s) => s.setDiscussionViewMode);
+  const iterationResult = useUiStore(
+    (s) => s.authorIterationsByItem[itemId] ?? null,
+  );
+  const editableChangelog = useUiStore(
+    (s) => s.authorChangelogsByItem[itemId] ?? "",
+  );
+  const setAuthorIterationResult = useUiStore((s) => s.setAuthorIterationResult);
+  const setAuthorChangelogDraft = useUiStore((s) => s.setAuthorChangelogDraft);
+  const notifySuccess = useUiStore((s) => s.notifySuccess);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
 
   const messages = useMemo(
@@ -226,16 +240,20 @@ export function DiscussionTab({
   const [syncingTrailersItemId, setSyncingTrailersItemId] = useState<
     string | null
   >(null);
+  const [savingChangelogItemId, setSavingChangelogItemId] = useState<
+    string | null
+  >(null);
+  const [changelogSavedNotice, setChangelogSavedNotice] = useState<
+    string | null
+  >(null);
   const [authorError, setAuthorError] = useState<string | null>(null);
-  const [iterationResult, setIterationResult] =
-    useState<AuthorIterationResultDto | null>(null);
-  const [editableChangelog, setEditableChangelog] = useState("");
   const [trailerResult, setTrailerResult] =
     useState<B4TrailersUpdateResponse | null>(null);
 
   const activeItemIdRef = useRef(itemId);
   const iterationSeqRef = useRef(0);
   const trailersSeqRef = useRef(0);
+  const saveChangelogSeqRef = useRef(0);
   const lastChecklistKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -260,17 +278,40 @@ export function DiscussionTab({
   useEffect(() => {
     iterationSeqRef.current += 1;
     trailersSeqRef.current += 1;
-    setIterationResult(null);
-    setEditableChangelog("");
+    saveChangelogSeqRef.current += 1;
     setTrailerResult(null);
     setAuthorError(null);
+    setChangelogSavedNotice(null);
     setExtraInstruction("");
     setIteratingItemId(null);
     setSyncingTrailersItemId(null);
+    setSavingChangelogItemId(null);
   }, [itemId]);
 
   const isIterating = iteratingItemId === itemId;
   const isSyncingTrailers = syncingTrailersItemId === itemId;
+  const isSavingChangelog = savingChangelogItemId === itemId;
+
+  const invalidateAuthorCaches = (targetItemId: string) => {
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDetail(targetItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDraft(targetItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDiff(targetItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.itemDiscussion(targetItemId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.worktrees,
+    });
+    void queryClient.invalidateQueries({
+      queryKey: queryKeys.seriesPrep(targetItemId),
+    });
+  };
 
   const toggleFeedbackSelection = (entryId: string) => {
     setSelectedFeedbackIds((prev) => {
@@ -309,8 +350,9 @@ export function DiscussionTab({
       ) {
         return;
       }
-      setIterationResult(result);
-      setEditableChangelog(result.changelog_text);
+      setAuthorIterationResult(reqItemId, result);
+      setChangelogSavedNotice(null);
+      invalidateAuthorCaches(reqItemId);
     } catch (err) {
       if (
         activeItemIdRef.current !== reqItemId ||
@@ -350,6 +392,7 @@ export function DiscussionTab({
         return;
       }
       setTrailerResult(result);
+      invalidateAuthorCaches(reqItemId);
     } catch (err) {
       if (
         activeItemIdRef.current !== reqItemId ||
@@ -366,6 +409,122 @@ export function DiscussionTab({
         trailersSeqRef.current === reqSeq
       ) {
         setSyncingTrailersItemId(null);
+      }
+    }
+  };
+
+  const handleSaveChangelog = async () => {
+    if (isSavingChangelog) {
+      return;
+    }
+    const trimmed = editableChangelog.trim();
+    if (!trimmed) {
+      setAuthorError("Changelog 内容不能为空。");
+      return;
+    }
+    const reqItemId = itemId;
+    const reqProtocol = protocol;
+    const reqSeq = (saveChangelogSeqRef.current += 1);
+    const nextRevLabel =
+      iterationResult?.version_bump.next_revision ?? latestRevision;
+    setAuthorError(null);
+    setChangelogSavedNotice(null);
+    setSavingChangelogItemId(reqItemId);
+    try {
+      if (reqProtocol === "mailing_list") {
+        const prep = await apiClient.getSeriesPrep(reqItemId);
+        const versionMatch = /^v?(\d+)$/i.exec(nextRevLabel.trim());
+        const parsedVersion = versionMatch
+          ? Number.parseInt(versionMatch[1] ?? "", 10)
+          : NaN;
+        const nextVersion = Number.isFinite(parsedVersion)
+          ? Math.max(prep.cover_letter.version, parsedVersion)
+          : prep.cover_letter.version;
+        const entryVersion = nextRevLabel.trim() || `v${nextVersion}`;
+        const existingIdx = prep.cover_letter.changelog.findIndex(
+          (entry) => entry.version === entryVersion,
+        );
+        const nextChangelog =
+          existingIdx >= 0
+            ? prep.cover_letter.changelog.map((entry, idx) =>
+                idx === existingIdx
+                  ? { version: entryVersion, notes: trimmed }
+                  : entry,
+              )
+            : [
+                ...prep.cover_letter.changelog,
+                { version: entryVersion, notes: trimmed },
+              ];
+        await apiClient.saveCoverLetter(reqItemId, {
+          subject: prep.cover_letter.subject,
+          version: nextVersion,
+          body_72col: prep.cover_letter.body_72col,
+          changelog: nextChangelog,
+          to: prep.cover_letter.to,
+          cc: prep.cover_letter.cc,
+          trailers: prep.cover_letter.trailers,
+          base_ref: prep.cover_letter.base_ref,
+        });
+        await queryClient.invalidateQueries({
+          queryKey: queryKeys.seriesPrep(reqItemId),
+        });
+        if (
+          activeItemIdRef.current !== reqItemId ||
+          saveChangelogSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        const msg = "已将编辑后的 Changelog 保存至 Cover Letter 草稿";
+        setChangelogSavedNotice(msg);
+        notifySuccess(msg);
+      } else {
+        const saved = await enqueueDraftOperation(reqItemId, async () => {
+          const { draft: existing } = await apiClient.getReplyDraft(reqItemId);
+          const payload: SaveReplyDraftRequest = {
+            target_revision: existing?.target_revision ?? nextRevLabel,
+            to: [],
+            cc: [],
+            review_decision: existing?.review_decision ?? "comment",
+            body_text: trimmed,
+            inline_comments: existing?.inline_comments ?? [],
+            dismissed_inline_ids: existing?.dismissed_inline_ids ?? [],
+            trim_context: false,
+            trailers: [],
+          };
+          return apiClient.saveReplyDraft(reqItemId, payload);
+        });
+        queryClient.setQueryData(queryKeys.itemDraft(reqItemId), {
+          draft: saved.draft,
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.itemDraft(reqItemId),
+        });
+        if (
+          activeItemIdRef.current !== reqItemId ||
+          saveChangelogSeqRef.current !== reqSeq
+        ) {
+          return;
+        }
+        const msg = "已将编辑后的 Changelog 保存至回信草稿";
+        setChangelogSavedNotice(msg);
+        notifySuccess(msg);
+      }
+    } catch (err) {
+      if (
+        activeItemIdRef.current !== reqItemId ||
+        saveChangelogSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      setAuthorError(
+        err instanceof Error ? err.message : "保存 Changelog 失败",
+      );
+    } finally {
+      if (
+        activeItemIdRef.current === reqItemId &&
+        saveChangelogSeqRef.current === reqSeq
+      ) {
+        setSavingChangelogItemId(null);
       }
     }
   };
@@ -599,11 +758,33 @@ export function DiscussionTab({
                   <textarea
                     aria-label="生成的 Changelog"
                     value={editableChangelog}
-                    onChange={(e) => setEditableChangelog(e.target.value)}
+                    onChange={(e) => {
+                      setAuthorChangelogDraft(itemId, e.target.value);
+                      setChangelogSavedNotice(null);
+                    }}
                     rows={5}
                     className="w-full font-mono-code text-[11.5px] leading-[1.5] p-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3]"
                   />
                 </label>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#1A7F37]">
+                    {changelogSavedNotice ?? ""}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSavingChangelog || editableChangelog.trim().length === 0}
+                    onClick={() => void handleSaveChangelog()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium text-[#1D1D1F] bg-black/[0.05] hover:bg-black/[0.09] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer transition-colors"
+                  >
+                    <Save className="w-3 h-3" />
+                    {isSavingChangelog
+                      ? "保存中…"
+                      : protocol === "mailing_list"
+                        ? "保存 Changelog 到 Cover Letter"
+                        : "保存 Changelog 到回信草稿"}
+                  </button>
+                </div>
 
                 {iterationResult.modified_files.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6E6E73]">

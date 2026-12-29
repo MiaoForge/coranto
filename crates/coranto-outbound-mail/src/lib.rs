@@ -12,8 +12,8 @@ pub use format::{
     DEFAULT_MESSAGE_ID_DOMAIN,
 };
 pub use service::{
-    resume_unsent_payload, OutboundMailConfig, OutboundMailSender, SendOutboundMailInput,
-    SendOutboundMailOutcome,
+    resume_unsent_payload, OutboundMailConfig, OutboundMailSender, ResumeOutboundMailInput,
+    SendOutboundMailInput, SendOutboundMailOutcome,
 };
 pub use transport::{
     build_b4_output_spec, build_b4_send_spec, build_git_identity_query_spec,

@@ -20,6 +20,7 @@ import {
   clusterMarginCards,
   computeNonCrossingMarginLayout,
 } from "../utils/marginLayout";
+import { buildMailingListInlineDraftSavePayload } from "../utils/replyComposer";
 
 function evalCubicBezierY(y1: number, y2: number, t: number): number {
   const mt = 1 - t;
@@ -1638,5 +1639,180 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     expect(putPayloads[0]!.body_text).toContain("Existing intro");
     expect(putPayloads[0]!.body_text).toContain("Thanks");
     view.unmount();
+  });
+
+  it("preserves another browser's quote comments, Reply edits, targeted participant quotes, and legacy ML sections (#79)", () => {
+    const newDraft = {
+      id: "manual-b-1",
+      itemId: "ml-margin-1",
+      revision: "v2",
+      filePath: "src/tlb.rs",
+      side: "new" as const,
+      startLine: 12,
+      endLine: 12,
+      body: "Browser B comment on len.",
+      origin: "manual" as const,
+      anchorLineContent: "  let len = end - start;",
+      updatedAt: 500,
+    };
+
+    // (a) Existing quote_block already contains Browser A's comment AND a direct Reply edit.
+    const existingFromOtherBrowser = {
+      id: "draft-ml-other",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["author@example.org"],
+      cc: ["linux-mm@kvack.org"],
+      body_text: "old",
+      quote_block: [
+        "> diff --git a/src/tlb.rs b/src/tlb.rs",
+        "> -  flush_tlb(start, end);",
+        "> +  if start >= end { return; }",
+        "",
+        "Browser A comment saved earlier.",
+        "",
+        "> +  let len = end - start;",
+        "",
+        "Hand-edited inline note in Reply.",
+      ].join("\n"),
+      manual_body: "Overall looks close.",
+      closing_note: "Best",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+      updated_at: 410,
+    };
+
+    const mergedAdd = buildMailingListInlineDraftSavePayload({
+      existing: existingFromOtherBrowser,
+      diff: ML_DIFF,
+      revision: "v2",
+      marginDrafts: [newDraft],
+      mutation: { kind: "upsert", draft: newDraft },
+    });
+    expect(mergedAdd.skippedReason).toBeUndefined();
+    if (!mergedAdd.skippedReason) {
+      expect(mergedAdd.payload.quote_block).toContain("Browser A comment saved earlier.");
+      expect(mergedAdd.payload.quote_block).toContain("Hand-edited inline note in Reply.");
+      expect(mergedAdd.payload.quote_block).toContain("Browser B comment on len.");
+      expect(mergedAdd.payload.manual_body).toBe("Overall looks close.");
+      expect(mergedAdd.payload.closing_note).toBe("Best");
+      expect(mergedAdd.payload.body_text).toContain("Browser A comment saved earlier.");
+      expect(mergedAdd.payload.body_text).toContain("Browser B comment on len.");
+
+      // Editing Browser B's comment updates only Browser B's comment in place.
+      const editedDraft = { ...newDraft, body: "Browser B edited comment." };
+      const mergedEdit = buildMailingListInlineDraftSavePayload({
+        existing: {
+          ...existingFromOtherBrowser,
+          quote_block: mergedAdd.payload.quote_block,
+          body_text: mergedAdd.payload.body_text,
+        },
+        diff: ML_DIFF,
+        revision: "v2",
+        marginDrafts: [editedDraft],
+        mutation: { kind: "upsert", draft: editedDraft, previousDraft: newDraft },
+      });
+      expect(mergedEdit.skippedReason).toBeUndefined();
+      if (!mergedEdit.skippedReason) {
+        expect(mergedEdit.payload.quote_block).toContain("Browser A comment saved earlier.");
+        expect(mergedEdit.payload.quote_block).toContain("Hand-edited inline note in Reply.");
+        expect(mergedEdit.payload.quote_block).toContain("Browser B edited comment.");
+        expect(mergedEdit.payload.quote_block).not.toContain("Browser B comment on len.");
+
+        // Deleting Browser B's comment removes only Browser B's comment.
+        const mergedDelete = buildMailingListInlineDraftSavePayload({
+          existing: {
+            ...existingFromOtherBrowser,
+            quote_block: mergedEdit.payload.quote_block,
+            body_text: mergedEdit.payload.body_text,
+          },
+          diff: ML_DIFF,
+          revision: "v2",
+          marginDrafts: [],
+          mutation: { kind: "delete", draftId: editedDraft.id, previousDraft: editedDraft },
+        });
+        expect(mergedDelete.skippedReason).toBeUndefined();
+        if (!mergedDelete.skippedReason) {
+          expect(mergedDelete.payload.quote_block).toContain("Browser A comment saved earlier.");
+          expect(mergedDelete.payload.quote_block).toContain("Hand-edited inline note in Reply.");
+          expect(mergedDelete.payload.quote_block).not.toContain("Browser B edited comment.");
+        }
+      }
+    }
+
+    // (b) Targeted participant reply keeps the participant's quoted email instead of replacing with patch diff.
+    const targetedReplyDraft = {
+      id: "draft-ml-target",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      target_message_id: "<review-1@example.org>",
+      reply_to_addr: "alice@example.org",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["alice@example.org"],
+      cc: ["linux-mm@kvack.org"],
+      body_text: "On Thu, Alice wrote:\n> Please verify edge case.",
+      quote_block: "On Thu, Alice wrote:\n> Please verify edge case.",
+      manual_body: "Good point.",
+      closing_note: "",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+      updated_at: 420,
+    };
+
+    const mergedTargeted = buildMailingListInlineDraftSavePayload({
+      existing: targetedReplyDraft,
+      diff: ML_DIFF,
+      revision: "v2",
+      marginDrafts: [newDraft],
+      mutation: { kind: "upsert", draft: newDraft },
+    });
+    expect(mergedTargeted.skippedReason).toBeUndefined();
+    if (!mergedTargeted.skippedReason) {
+      expect(mergedTargeted.payload.target_message_id).toBe("<review-1@example.org>");
+      expect(mergedTargeted.payload.quote_block).toContain("On Thu, Alice wrote:");
+      expect(mergedTargeted.payload.quote_block).toContain("> Please verify edge case.");
+      expect(mergedTargeted.payload.quote_block).not.toContain("> diff --git a/src/tlb.rs");
+      expect(mergedTargeted.payload.quote_block).toContain("Browser B comment on len.");
+    }
+
+    // (c) Legacy Mailing List draft without structured section fields recovers manual_body and closing_note.
+    const legacyDraft = {
+      id: "draft-ml-legacy",
+      item_id: "ml-margin-1",
+      protocol: "mailing_list" as const,
+      target_revision: "v2",
+      subject: "Re: [PATCH v2 1/1] mm: fix tlb flush",
+      to: ["author@example.org"],
+      cc: [],
+      body_text: "Legacy handwritten reply body.\n\n-- \nRegards, Reviewer",
+      inline_comments: [],
+      dismissed_inline_ids: [],
+      trim_context: false,
+      trailers: [],
+      updated_at: 430,
+    };
+
+    const mergedLegacy = buildMailingListInlineDraftSavePayload({
+      existing: legacyDraft,
+      diff: ML_DIFF,
+      revision: "v2",
+      marginDrafts: [newDraft],
+      mutation: { kind: "upsert", draft: newDraft },
+    });
+    expect(mergedLegacy.skippedReason).toBeUndefined();
+    if (!mergedLegacy.skippedReason) {
+      expect(mergedLegacy.payload.manual_body).toBe("Legacy handwritten reply body.");
+      expect(mergedLegacy.payload.closing_note).toBe("Regards, Reviewer");
+      expect(mergedLegacy.payload.body_text).toContain("Legacy handwritten reply body.");
+      expect(mergedLegacy.payload.body_text).toContain("Regards, Reviewer");
+      expect(mergedLegacy.payload.body_text).toContain("Browser B comment on len.");
+    }
   });
 });

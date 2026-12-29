@@ -1,5 +1,6 @@
 use coranto_core::{
-    has_header_control_chars, CoverLetterDraftDto, PreSendIssueDto, PreSendIssueSeverity,
+    has_header_control_chars, strip_patch_subject_prefix, CoverLetterDraftDto, PreSendIssueDto,
+    PreSendIssueSeverity,
 };
 
 use crate::error::SeriesError;
@@ -149,9 +150,14 @@ pub fn format_cover_letter_body(draft: &CoverLetterDraftDto, patch_total: usize)
         } else {
             String::new()
         };
-        out.push_str(&format!(
-            "Subject: [PATCH {version_tag}0/{patch_total}] {}\n\n",
+        let stripped = strip_patch_subject_prefix(&draft.subject);
+        let base_subject = if stripped.is_empty() {
             draft.subject.trim()
+        } else {
+            stripped.as_str()
+        };
+        out.push_str(&format!(
+            "Subject: [PATCH {version_tag}0/{patch_total}] {base_subject}\n\n"
         ));
     }
 

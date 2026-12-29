@@ -385,7 +385,6 @@ pub struct SandboxProof {
 }
 
 /// Command rewritten by a [`SandboxWrapper`] to execute inside an OS sandbox.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxedCommand {
     pub program: OsString,
     pub args: Vec<OsString>,
@@ -396,6 +395,23 @@ pub struct SandboxedCommand {
     /// Non-secret environment variables enforced by the sandbox wrapper
     /// (e.g., `HOME`, `TMPDIR`, `GIT_CONFIG_GLOBAL=/dev/null`, Landlock vars).
     pub extra_env_set: Vec<(OsString, OsString)>,
+    /// Optional RAII lifetime guard (e.g. `PreparedSandbox`, temp dir, RO mask
+    /// file) kept alive until after the sandboxed child process group has been
+    /// fully terminated and reaped.
+    pub guard: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for SandboxedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxedCommand")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("extra_env_remove", &self.extra_env_remove)
+            .field("env_clear", &self.env_clear)
+            .field("extra_env_set", &self.extra_env_set)
+            .field("has_guard", &self.guard.is_some())
+            .finish()
+    }
 }
 
 /// Hook implemented by `M2.3` (`bwrap` / Landlock sandbox crate) to confine
