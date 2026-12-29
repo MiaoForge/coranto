@@ -1292,3 +1292,78 @@ async fn translate_without_worktree_stays_inside_wt_root_and_cleans_up() {
         "ephemeral translation dir `{cwd}` must be cleaned up by RAII drop guard"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn only_an_enabled_turn_can_start_and_collect_a_long_check() {
+    let server = McpServer::new(Arc::new(InMemoryMcpSink::new()));
+    let b = binding();
+    let v = coranto_mcp::verification::Verification::new(Box::new(|c| {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(21)).await;
+            c.stdin.unwrap_or_default()
+        })
+    }));
+    let call = tool_call(
+        1,
+        "run_verification",
+        json!({"name":"compile","program":"build/clang","args":["-"],"stdin":"int x;"}),
+    );
+    assert!(server.handle_rpc(call.clone(), &b).await.unwrap()["error"].is_object());
+    let list = server
+        .handle_rpc_with_verification(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            &b,
+            Some(&v),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+    let start = server
+        .handle_rpc_with_verification(call.clone(), &b, Some(&v))
+        .await
+        .unwrap();
+    assert!(start["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("wait_verification"));
+    assert!(server
+        .handle_rpc_with_verification(call, &b, Some(&v))
+        .await
+        .unwrap()["error"]
+        .is_object());
+    let end = server
+        .handle_rpc_with_verification(tool_call(3, "wait_verification", json!({})), &b, Some(&v))
+        .await
+        .unwrap();
+    assert_eq!(end["result"]["content"][0]["text"], "int x;");
+}
+
+#[tokio::test]
+async fn cmake_plan_is_turn_scoped_and_cannot_supply_a_command() {
+    let server = McpServer::new(Arc::new(InMemoryMcpSink::new()));
+    let b = binding();
+    let v = coranto_mcp::verification::Verification::new(Box::new(|c| {
+        Box::pin(async move { c.plan.unwrap().targets.join(",") })
+    }));
+    let call = tool_call(
+        1,
+        "verify_cmake",
+        json!({"targets":["clang"],"tests":["clang/test/sample.cpp"]}),
+    );
+    assert!(server.handle_rpc(call.clone(), &b).await.unwrap()["error"].is_object());
+    let response = server
+        .handle_rpc_with_verification(call, &b, Some(&v))
+        .await
+        .unwrap();
+    assert_eq!(response["result"]["content"][0]["text"], "clang");
+    let bad = tool_call(
+        2,
+        "verify_cmake",
+        json!({"targets":[],"tests":[],"program":"sh"}),
+    );
+    assert!(server
+        .handle_rpc_with_verification(bad, &b, Some(&v))
+        .await
+        .unwrap()["error"]
+        .is_object());
+}

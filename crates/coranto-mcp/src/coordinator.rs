@@ -154,6 +154,7 @@ pub type ReviewPreparation = Box<
 >;
 
 pub struct PreparedReview {
+    pub verification: Option<Arc<crate::verification::Verification>>,
     pub instructions: String,
     pub contexts: Vec<MountedContextSection>,
     pub guard: Box<dyn std::any::Any + Send + Sync>,
@@ -217,6 +218,7 @@ pub fn truncate_utf8_bounded(text: &str, max_bytes: usize) -> (String, bool) {
 pub const MAX_RETAINED_TERMINAL_RUNS: usize = 256;
 
 struct ManagedRunEntry {
+    verification: Option<Arc<crate::verification::Verification>>,
     native: Option<NativeSession>,
     dto: AgentRunDto,
     binding: McpSessionBinding,
@@ -528,6 +530,7 @@ impl AgentSessionCoordinator {
             let mut review_guard = None;
             let mut context_contents = input.context_contents;
             let mut review_instructions = String::new();
+            let mut can_verify = false;
             if let Some(prepare) = review {
                 let (runs, id, events) = (state_map.clone(), run_id.clone(), observer.clone());
                 let progress: ReviewProgress = Box::new(move |stage, label| {
@@ -536,6 +539,9 @@ impl AgentSessionCoordinator {
                         let Some(entry) = state.runs.get_mut(&id) else {
                             return;
                         };
+                        if !entry.token_active {
+                            return;
+                        }
                         entry.dto.stage = stage.to_owned();
                         entry.dto.progress_message = label.clone();
                         entry
@@ -551,6 +557,15 @@ impl AgentSessionCoordinator {
                 });
                 match prepare(run_cancel.clone(), progress).await {
                     Ok(prepared) => {
+                        if let Some(entry) = state_map
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .runs
+                            .get_mut(&run_id)
+                        {
+                            can_verify = prepared.verification.is_some();
+                            entry.verification = prepared.verification;
+                        }
                         review_guard = Some(prepared.guard);
                         context_contents = prepared.contexts;
                         review_instructions = prepared.instructions;
@@ -681,10 +696,10 @@ impl AgentSessionCoordinator {
                              and context above; do not assume repository files are checked out in cwd.\n",
                         );
                     }
-                    let prompt_res = connected
-                        .client
-                        .session_prompt(SessionPromptParams::text(session_id, prompt_text))
-                        .await?;
+                    let params=SessionPromptParams::text(session_id,prompt_text);
+                    let prompt_res = if can_verify {
+                        connected.client.session_prompt_with_timeout(params,std::time::Duration::from_secs(3*3600)).await?
+                    }else{connected.client.session_prompt(params).await?};
                     Ok::<String, McpError>(prompt_res.stop_reason)
                 } => res,
             };
@@ -773,6 +788,7 @@ impl AgentSessionCoordinator {
         state.runs.insert(
             run_id_for_store,
             ManagedRunEntry {
+                verification: None,
                 native: None,
                 dto: dto.clone(),
                 binding,
@@ -831,6 +847,16 @@ impl AgentSessionCoordinator {
             state.runs.get(run_id).map(|e| e.dto.clone())
         };
         dto.ok_or_else(|| McpError::RunNotFound(run_id.to_owned()))
+    }
+
+    pub fn verification(&self, token: &str) -> Option<Arc<crate::verification::Verification>> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .runs
+            .values()
+            .find(|e| e.token_active && constant_time_eq(e.token.as_bytes(), token.as_bytes()))
+            .and_then(|e| e.verification.clone())
     }
 
     /// Validates a session-scoped MCP bearer token against currently active runs.
@@ -901,6 +927,8 @@ impl AgentSessionCoordinator {
 }
 
 fn revoke_entry_token(entry: &mut ManagedRunEntry) {
+    entry.verification = None;
+    entry.cancel.cancel();
     entry.token_active = false;
     entry.token.clear();
 }
@@ -1215,6 +1243,10 @@ fn update_progress(
         }
         if !activity.is_empty() && entry.dto.activity.as_deref() != Some(activity) {
             entry.dto.activity = Some(activity.to_vec());
+        }
+        // ACP tool polling must not obscure the live build stage.
+        if entry.dto.stage == "review_test" {
+            return;
         }
         entry.dto.stage = stage;
         entry.dto.progress_message = message;

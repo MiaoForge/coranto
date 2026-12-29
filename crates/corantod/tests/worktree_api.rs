@@ -359,11 +359,117 @@ async fn seeded_review_items(
     (handle, repo_dir, wt_root, base_sha, pr_sha)
 }
 
+async fn run_local_review(
+    handle: &DaemonHandle,
+    id: &str,
+    prompt: &str,
+    revision: &str,
+) -> coranto_core::AgentRunDto {
+    let (origin, cookie, csrf) = login(handle).await;
+    let req = serde_json::json!({"provider":"codex","prompt":prompt,"revision":revision});
+    let res = send_http(
+        handle.addr(),
+        "POST",
+        &format!("/api/v1/items/{id}/agent/runs"),
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", &csrf),
+        ],
+        Some(&req.to_string()),
+    )
+    .await;
+    assert_eq!(res.status, 202, "{}", res.body);
+    let start: coranto_core::AgentRunDto = serde_json::from_str(&res.body).unwrap();
+    let run = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let turn = handle.agent_coordinator().get_run(&start.run_id).unwrap();
+            if turn.completed_at.is_some() {
+                break turn;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        run.status,
+        coranto_core::AgentRunStatus::Completed,
+        "{:?}",
+        run.error
+    );
+
+    run
+}
+
+#[tokio::test]
+async fn review_detects_conflicts_and_tests_merged_files_without_changing_head() {
+    for conflict in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (handle, repo, wt_root, _, _) = seeded_review_items(&tmp).await;
+        let filename = if conflict { "app.c" } else { "base-only.txt" };
+        fs::write(repo.join(filename), "different base").unwrap();
+        git(&repo, &["add", filename]);
+        git(&repo, &["commit", "-m", "diverge"]);
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["switch", "pr-42"]);
+        fs::write(repo.join("pyproject.toml"), "").unwrap();
+        fs::write(repo.join("tox.ini"), "commands=python -m unittest").unwrap();
+        fs::create_dir(repo.join("tests")).unwrap();
+        fs::write(repo.join("tests/test_base.py"),"import unittest, os\nclass Check(unittest.TestCase):\n def test_head(self): self.assertFalse(os.path.exists('base-only.txt'))\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "add checks"]);
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["switch", "main"]);
+        let db = handle.db();
+        let mut item = db.get_item("item-pr").await.unwrap().unwrap();
+        item.latest_revision = head.clone();
+        let mut pr = db.get_pr_record("item-pr").await.unwrap().unwrap();
+        pr.head_sha = head.clone();
+        pr.base_sha = base.clone();
+        let mut tx = db.begin().await.unwrap();
+        upsert_item_tx(&mut tx, &item).await.unwrap();
+        upsert_pr_record_tx(&mut tx, &pr).await.unwrap();
+        tx.commit().await.unwrap();
+        let run = run_local_review(&handle, "item-pr", "帮我 review 一下这个 PR", &head).await;
+        let steps = run.review_steps.unwrap();
+        assert!(steps.iter().any(|s| s.contains("自动验证")), "{steps:?}");
+        if conflict {
+            assert!(
+                steps.iter().any(|s| s.contains("合并冲突 · app.c")),
+                "{steps:?}"
+            );
+        } else if coranto_build::probe_sandbox(&coranto_build::SandboxConfig {
+            unshare_net: true,
+            ..Default::default()
+        })
+        .backend
+        .is_some()
+        {
+            assert!(steps.iter().any(|s| s.starts_with("验证通过")), "{steps:?}");
+            assert!(
+                steps.iter().any(|s| s.starts_with("合并后验证失败")),
+                "{steps:?}"
+            );
+        } else {
+            assert!(!steps.iter().any(|s| s.contains("验证通过")));
+        }
+        let wt = db.get_worktree_by_item("item-pr").await.unwrap().unwrap();
+        assert_eq!(git(Path::new(&wt.path), &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+        assert!(!fs::read_dir(wt_root).unwrap().any(|p| p
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("integration-")));
+        handle.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn review_prepares_both_protocols_without_a_prior_worktree() {
     let tmp = tempfile::tempdir().unwrap();
     let (handle, repo_dir, _, base, head) = seeded_review_items(&tmp).await;
-    let (origin, cookie, csrf) = login(&handle).await;
     for (id, prompt, revision, file, expected) in [
         (
             "item-pr",
@@ -386,41 +492,19 @@ async fn review_prepares_both_protocols_without_a_prior_worktree() {
             .await
             .unwrap()
             .is_none());
-        let req = serde_json::json!({"provider":"codex","prompt":prompt,"revision":revision});
-        let res = send_http(
-            handle.addr(),
-            "POST",
-            &format!("/api/v1/items/{id}/agent/runs"),
-            &[
-                ("Origin", &origin),
-                ("Cookie", &cookie),
-                ("X-Coranto-Csrf", &csrf),
-            ],
-            Some(&req.to_string()),
-        )
-        .await;
-        assert_eq!(res.status, 202, "{}", res.body);
-        let start: coranto_core::AgentRunDto = serde_json::from_str(&res.body).unwrap();
-        let run = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                let turn = handle.agent_coordinator().get_run(&start.run_id).unwrap();
-                if turn.completed_at.is_some() {
-                    break turn;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            run.status,
-            coranto_core::AgentRunStatus::Completed,
-            "{:?}",
-            run.error
-        );
+        let run = run_local_review(&handle, id, prompt, revision).await;
         let steps = run.review_steps.unwrap();
         assert!(steps.iter().any(|s| s.contains("工作树已就绪")));
-        assert!(steps.iter().any(|s| s.contains("没有启用")));
+        assert!(steps.iter().any(|s| s.contains(if id == "item-pr" {
+            "Agent 规划验证"
+        } else {
+            "没有启用"
+        })));
+        assert_eq!(
+            steps.iter().any(|s| s.contains("可合并")),
+            id == "item-pr",
+            "{steps:?}"
+        );
         let wt = handle.db().get_worktree_by_item(id).await.unwrap().unwrap();
         assert_eq!(wt.applied_revision, revision);
         assert!(fs::read_to_string(Path::new(&wt.path).join(file))
