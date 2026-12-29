@@ -47,6 +47,31 @@ pub trait AgentTransportFactory: Send + Sync {
         worktree_path: Option<&'a Path>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ConnectedAcpClient, McpError>>;
+
+    /// Optional fail-fast preflight check run before accepting a live agent run
+    /// so missing binaries, unconfigured providers, or unavailable OS sandboxes
+    /// return actionable HTTP 503 diagnostics immediately.
+    fn preflight<'a>(
+        &'a self,
+        _provider: AgentProviderChoice,
+        _worktree_path: Option<&'a Path>,
+    ) -> BoxFuture<'a, Result<(), McpError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Connects with explicit item scope and read-only enforcement.
+    ///
+    /// Defaults to [`Self::connect`] for offline mock factories.
+    fn connect_scoped<'a>(
+        &'a self,
+        provider: AgentProviderChoice,
+        worktree_path: Option<&'a Path>,
+        _item_id: Option<&'a str>,
+        _read_only: bool,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ConnectedAcpClient, McpError>> {
+        self.connect(provider, worktree_path, cancel)
+    }
 }
 
 /// Permission handler used strictly inside offline mock ACP sessions.
@@ -442,7 +467,13 @@ impl AgentSessionCoordinator {
                     finish_run(&state_map, &run_id, observer.as_deref(), AgentRunStatus::Cancelled, None);
                     return;
                 }
-                res = factory.connect(input.provider, Some(worktree_path.as_path()), &run_cancel) => res,
+                res = factory.connect_scoped(
+                    input.provider,
+                    Some(worktree_path.as_path()),
+                    Some(input.item_id.as_str()),
+                    false,
+                    &run_cancel,
+                ) => res,
             };
 
             let mut connected = match connect_res {
@@ -735,6 +766,7 @@ fn provider_label(provider: AgentProviderChoice) -> &'static str {
         AgentProviderChoice::Codex => "Codex",
         AgentProviderChoice::Omp => "OMP",
         AgentProviderChoice::Agy => "AGY",
+        AgentProviderChoice::GenericAcp => "Generic ACP",
         AgentProviderChoice::Ensemble => "Ensemble",
     }
 }

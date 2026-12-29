@@ -249,9 +249,16 @@ pub async fn translate_draft_with_timeout(
     };
     let cwd = cwd_path.display().to_string();
 
+    let inner_cancel = cancel.child_token();
     let timed_outcome = tokio::time::timeout(timeout, async {
         let mut connected = factory
-            .connect(chosen_provider, Some(cwd_path), cancel)
+            .connect_scoped(
+                chosen_provider,
+                Some(cwd_path),
+                Some(item_id),
+                true,
+                &inner_cancel,
+            )
             .await?;
 
         let translate_res = match req.target {
@@ -261,7 +268,7 @@ pub async fn translate_draft_with_timeout(
                     &cwd,
                     &source,
                     req.context_hint.as_deref(),
-                    cancel,
+                    &inner_cancel,
                 )
                 .await
             }
@@ -271,7 +278,7 @@ pub async fn translate_draft_with_timeout(
                     &cwd,
                     &source,
                     req.context_hint.as_deref(),
-                    cancel,
+                    &inner_cancel,
                 )
                 .await
             }
@@ -280,6 +287,9 @@ pub async fn translate_draft_with_timeout(
     })
     .await;
 
+    if timed_outcome.is_err() {
+        inner_cancel.cancel();
+    }
     drop(isolated_temp);
 
     match timed_outcome {

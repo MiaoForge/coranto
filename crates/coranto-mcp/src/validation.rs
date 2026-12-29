@@ -24,6 +24,7 @@ pub fn validate_provider_for_binding(
         AgentProviderChoice::Codex => raw == "codex",
         AgentProviderChoice::Omp => raw == "omp",
         AgentProviderChoice::Agy => raw == "agy",
+        AgentProviderChoice::GenericAcp => raw == "generic_acp",
         AgentProviderChoice::Ensemble => matches!(raw, "codex" | "omp" | "agy" | "generic_acp"),
     };
     if !allowed {

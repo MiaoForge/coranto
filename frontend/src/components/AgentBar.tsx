@@ -23,6 +23,7 @@ import type {
   AgentRunDto,
   AgentSuggestionDecision,
   ProtocolKind,
+  ProviderStatusDto,
   TranslateDraftResponse,
   TranslateTargetKind,
 } from "../generated";
@@ -56,8 +57,55 @@ const PROVIDER_OPTIONS: ReadonlyArray<{
   { id: "codex", label: "Codex" },
   { id: "omp", label: "OMP" },
   { id: "agy", label: "AGY" },
+  { id: "generic_acp", label: "Generic ACP" },
   { id: "ensemble", label: "Ensemble" },
 ];
+
+function providerStatusBadge(status: ProviderStatusDto | undefined): {
+  suffix: string;
+  label: string;
+  dotClass: string;
+  title?: string;
+} | null {
+  if (!status) {
+    return null;
+  }
+  const detail = status.detail ?? status.auth_hint ?? undefined;
+  if (!status.installed) {
+    const isUnconfigured =
+      status.kind === "generic_acp" &&
+      (status.executable.length === 0 ||
+        (status.detail?.includes("not configured") ?? false));
+    return {
+      suffix: isUnconfigured ? " (未配置)" : " (未安装)",
+      label: isUnconfigured ? "未配置" : "未安装",
+      dotClass: "bg-[#86868B]",
+      title: detail,
+    };
+  }
+  if (!status.acp_capable) {
+    return {
+      suffix: " (不可用)",
+      label: "ACP 不可用",
+      dotClass: "bg-[#CF222E]",
+      title: detail,
+    };
+  }
+  if (status.auth_state === "unauthenticated") {
+    return {
+      suffix: " (未登录)",
+      label: "未登录",
+      dotClass: "bg-[#FF9500]",
+      title: detail,
+    };
+  }
+  return {
+    suffix: "",
+    label: status.version ? `就绪 · ${status.version}` : "就绪",
+    dotClass: "bg-[#34C759]",
+    title: detail,
+  };
+}
 
 function providerDisplayName(provider: AgentProviderChoice): string {
   return (
@@ -137,6 +185,25 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const suggestionsKey = queryKeys.agentSuggestions(itemId, revision);
+
+  const providersQuery = useQuery({
+    queryKey: queryKeys.agentProviders,
+    queryFn: () => apiClient.listAgentProviders(),
+    enabled: authenticated,
+    staleTime: 30_000,
+    retry: false,
+  });
+
+  const providerStatusById = useMemo(() => {
+    const map = new Map<AgentProviderChoice, ProviderStatusDto>();
+    for (const status of providersQuery.data?.providers ?? []) {
+      map.set(status.kind, status);
+    }
+    return map;
+  }, [providersQuery.data?.providers]);
+
+  const selectedProviderStatus = providerStatusById.get(provider);
+  const selectedStatusBadge = providerStatusBadge(selectedProviderStatus);
 
   const suggestionsQuery = useQuery({
     queryKey: suggestionsKey,
@@ -323,12 +390,22 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
             <div className="flex items-center gap-2 min-w-0">
               <span
                 className={`w-[6px] h-[6px] rounded-full shrink-0 ${
-                  runningBanner ? "bg-[#0071E3] animate-pulse" : "bg-[#34C759]"
+                  runningBanner
+                    ? "bg-[#0071E3] animate-pulse"
+                    : (selectedStatusBadge?.dotClass ?? "bg-[#34C759]")
                 }`}
               />
               <span className="font-medium text-[#1D1D1F] truncate">
                 {providerDisplayName(provider)} · 本地 Coding Agent
               </span>
+              {selectedStatusBadge && (
+                <span
+                  title={selectedStatusBadge.title}
+                  className="text-[11px] text-[#6E6E73] bg-black/[0.05] px-1.5 py-0.5 rounded-full truncate max-w-[200px]"
+                >
+                  {selectedStatusBadge.label}
+                </span>
+              )}
               {totalItems > 0 && (
                 <span className="text-[11px] text-[#6E6E73] bg-black/[0.05] px-1.5 py-0.5 rounded-full">
                   {openCount} 条待处理 / {totalItems} 项
@@ -730,6 +807,7 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
                 val === "codex" ||
                 val === "omp" ||
                 val === "agy" ||
+                val === "generic_acp" ||
                 val === "ensemble"
               ) {
                 setProvider(val);
@@ -737,11 +815,20 @@ export function AgentBar({ itemId, revision, protocol }: AgentBarProps) {
             }}
             className="text-[12.5px] font-medium text-[#424245] hover:text-[#1D1D1F] bg-transparent hover:bg-black/[0.04] rounded-full pl-2.5 pr-6 py-1.5 outline-none cursor-pointer transition-colors appearance-none"
           >
-            {PROVIDER_OPTIONS.map((opt) => (
-              <option key={opt.id} value={opt.id}>
-                {opt.label}
-              </option>
-            ))}
+            {PROVIDER_OPTIONS.map((opt) => {
+              const status = providerStatusById.get(opt.id);
+              const badge = providerStatusBadge(status);
+              return (
+                <option
+                  key={opt.id}
+                  value={opt.id}
+                  title={badge?.title ?? opt.label}
+                >
+                  {opt.label}
+                  {badge?.suffix ?? ""}
+                </option>
+              );
+            })}
           </select>
           <ChevronDown className="w-3.5 h-3.5 text-[#86868B] pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
         </div>

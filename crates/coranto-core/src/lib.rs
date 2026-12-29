@@ -73,11 +73,11 @@ pub use inbox::{
     UpdateSubscriptionRequest,
 };
 pub use mcp::{
-    AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentReviewCommentDto,
-    AgentReviewSeverity, AgentReviewSide, AgentRunDto, AgentRunStatus, AgentSuggestionDecision,
-    AgentSuggestionStatus, AgentSuggestionsResponse, StartAgentRunRequest, TranslateDraftRequest,
-    TranslateDraftResponse, TranslateTargetKind, UpdateAgentSuggestionRequest,
-    UpdateAgentSuggestionResponse, AGENT_BUILD_NOTE_SOURCE,
+    AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentProvidersResponse,
+    AgentReviewCommentDto, AgentReviewSeverity, AgentReviewSide, AgentRunDto, AgentRunStatus,
+    AgentSuggestionDecision, AgentSuggestionStatus, AgentSuggestionsResponse, StartAgentRunRequest,
+    TranslateDraftRequest, TranslateDraftResponse, TranslateTargetKind,
+    UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse, AGENT_BUILD_NOTE_SOURCE,
 };
 pub use onboarding::{
     DiscoveredMailingListDto, DiscoveredMailingListsResponse, GithubRepoSearchItemDto,

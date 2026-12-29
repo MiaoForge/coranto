@@ -1,4 +1,5 @@
 import type {
+  AgentProvidersResponse,
   AgentRunDto,
   AgentSuggestionsResponse,
   AuthorIterationRequest,
@@ -76,6 +77,7 @@ import type {
   WorktreeListResponse,
 } from "../generated";
 import {
+  decodeAgentProvidersResponse,
   decodeAgentRun,
   decodeAgentSuggestionsResponse,
   decodeAuthorIterationResult,
@@ -640,6 +642,14 @@ export class CorantoApiClient {
       "POST",
       `/subscriptions/${encodeURIComponent(subscriptionId)}/sync`,
       decodeSyncRunResult,
+    );
+  }
+
+  listAgentProviders(): Promise<AgentProvidersResponse> {
+    return this.requestJson(
+      "GET",
+      "/agent/providers",
+      decodeAgentProvidersResponse,
     );
   }
 
