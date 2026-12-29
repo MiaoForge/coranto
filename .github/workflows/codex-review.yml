@@ -1,21 +1,29 @@
 name: Codex review
 
 on:
-  # Actions has no native review-thread resolution trigger.
+  # Best-effort fallback. Avoid the top of the hour.
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "2-59/5 * * * *"
   # Initialize the status from trusted workflow metadata, never PR code.
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, PR review activity]
     types: [requested]
+  pull_request_target:
+    types: [edited, reopened, closed]
+  # Optional bridge for the webhook-only pull_request_review_thread event.
+  repository_dispatch:
+    types: [codex-review-thread]
   issue_comment:
     types: [created, edited, deleted]
   workflow_dispatch:
     inputs:
       pr:
-        description: Pull request number to recheck
-        required: true
-        type: number
+        description: PR number for reconciliation (leave blank when refreshing all)
+        type: string
+      all_open:
+        description: Refresh all open PRs without resolving threads
+        type: boolean
+        default: false
       confirmed_head:
         description: Full PR head SHA where you verified the fixes (optional)
         type: string
@@ -28,15 +36,16 @@ permissions: {}
 jobs:
   gate:
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+       !inputs.all_open && inputs.pr != '') ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.pull_requests[0].number != null) ||
-      (github.event.issue.pull_request && github.event.comment.user.id == 199175422)
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.comment.user.id == 199175422)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: codex-gate-${{ github.event.workflow_run.pull_requests[0].number || github.event.issue.number || inputs.pr }}
-      cancel-in-progress: false
+      queue: max
     permissions:
       # GitHub's resolveReviewThread mutation requires contents: write alongside pull-requests: write.
       contents: write
@@ -60,35 +69,46 @@ jobs:
         run: python3 .github/scripts/codex_gate.py "$PR"
 
   open-prs:
-    if: github.event_name == 'schedule'
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'repository_dispatch' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+       (inputs.all_open || inputs.pr == '')) ||
+      (github.event_name == 'pull_request_target' &&
+       (github.event.action != 'edited' || github.event.changes.base != null)) ||
+      (github.event_name == 'workflow_run' &&
+       (github.event.workflow_run.event == 'pull_request_review' ||
+        github.event.workflow_run.event == 'pull_request_review_comment'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: read
     outputs:
       numbers: ${{ steps.list.outputs.numbers }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
       - id: list
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          numbers=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
-            jq -c '[.[][] | .number]')
-          echo "numbers=$numbers" >> "$GITHUB_OUTPUT"
-        shell: bash
+        run: python3 .github/scripts/codex_refresh.py
 
   refresh:
     needs: open-prs
     if: needs.open-prs.outputs.numbers != '[]'
     strategy:
       fail-fast: false
+      max-parallel: 6
       matrix:
         pr: ${{ fromJSON(needs.open-prs.outputs.numbers) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
       group: codex-gate-${{ matrix.pr }}
-      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       pull-requests: read
