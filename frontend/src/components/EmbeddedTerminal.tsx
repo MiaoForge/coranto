@@ -5,6 +5,7 @@ import { ChevronDown, ChevronRight, RotateCw, TerminalSquare, Trash2, X } from "
 import { apiClient } from "../api/client";
 import { buildPtyWebSocketUrl, parsePtyServerFrame } from "../api/ws";
 import type { PtyClientFrame } from "../generated";
+import { codeFontMap } from "../utils/typography";
 import { useUiStore } from "../store/uiStore";
 
 const PRESET_DIAGNOSTIC_COMMANDS: ReadonlyArray<{
@@ -119,12 +120,12 @@ export function EmbeddedTerminal({
           return;
         }
 
+        const { codeFontSize, codeFontFamily } = useUiStore.getState().preferences;
         const terminal = new XTerm({
           cursorBlink: true,
           convertEol: false,
-          fontSize: 12,
-          fontFamily:
-            '"SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace',
+          fontSize: codeFontSize,
+          fontFamily: codeFontMap[codeFontFamily],
           theme: {
             background: "#181A1F",
             foreground: "#E6E8EE",

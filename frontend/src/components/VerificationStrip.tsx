@@ -74,7 +74,15 @@ export function VerificationStrip({
   onOpenBuildTab,
 }: VerificationStripProps) {
   if (!latestRun) {
-    return null;
+    return (
+      <button
+        type="button"
+        onClick={onOpenBuildTab}
+        className="mt-1.5 text-[12px] font-medium text-[#0058B3] hover:underline cursor-pointer"
+      >
+        查看构建与验证 →
+      </button>
+    );
   }
 
   const invalidated =

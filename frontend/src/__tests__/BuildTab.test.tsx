@@ -330,6 +330,16 @@ describe("Dual Build UI (Issue #17)", () => {
     vi.unstubAllGlobals();
   });
 
+  it("opens the build tab from the header before the first run", async () => {
+    installFetchMock({ current: [] });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+    render(<QueryClientProvider client={qc}><App /></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: /查看构建与验证/ }));
+    expect(await screen.findByLabelText("选择构建配方")).toBeInTheDocument();
+    expect(useUiStore.getState().activeTab).toBe("build");
+  });
+
   it("renders inline verification strip across 讨论/改动/回信 and jumps directly to expanded step in 构建", async () => {
     const runsRef = { current: [MIXED_FAIL_RUN] };
     installFetchMock(runsRef);
@@ -548,6 +558,8 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(saved.manual_body).toContain("Looks good overall.");
     expect(saved.manual_body).toContain("2/2 steps passed");
     expect(saved.body_text).toContain("2/2 steps passed");
+    expect(saved.body_text).not.toContain("Tree digest:");
+    expect(saved.body_text).not.toContain("daemon_recipe_runner");
     expect(saved.review_decision).toBeUndefined();
     expect(saved.inline_comments).toEqual([]);
     expect(saved.dismissed_inline_ids).toEqual([]);
@@ -682,6 +694,16 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(cached?.runs[0]?.steps[1]?.stdout.length).toBeLessThanOrEqual(
       MAX_LIVE_LOG_CHARS,
     );
+  });
+
+  it("does not present the previous revision as verified after sync", async () => {
+    installFetchMock({ current: [{...PASSED_INVALIDATED_RUN, tested_by_eligible:true, revision:"old-head"}] });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+    render(<QueryClientProvider client={qc}><App /></QueryClientProvider>);
+    await user.click(await screen.findByRole("button", { name: /查看构建与验证/ }));
+    await screen.findByTestId("tested-by-indicator");
+    expect(screen.getByTestId("tested-by-indicator")).toHaveTextContent("此记录属于其他版本");
   });
 
   it("edits an existing multi-step recipe with env vars, reordering, timeout, and continue_on_error (#178)", async () => {

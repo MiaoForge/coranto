@@ -1,3 +1,5 @@
+import { useRepoSync, syncRepository } from "./store/repoSync";
+import { codeFontMap, uiFontMap } from "./utils/typography";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useInfiniteQuery,
@@ -92,19 +94,6 @@ export function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    const uiFontMap: Record<typeof preferences.uiFontFamily, string> = {
-      system:
-        '-apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Inter", system-ui, sans-serif',
-      inter: '"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif',
-      "noto-sans":
-        '"Noto Sans SC", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif',
-    };
-    const codeFontMap: Record<typeof preferences.codeFontFamily, string> = {
-      "sf-mono": '"SF Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace',
-      "jetbrains-mono": '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace',
-      "fira-code": '"Fira Code", "SF Mono", ui-monospace, Menlo, Consolas, monospace',
-      "system-mono": 'ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-    };
     root.style.setProperty("--font-sans", uiFontMap[preferences.uiFontFamily]);
     root.style.setProperty("--font-mono", codeFontMap[preferences.codeFontFamily]);
     root.style.setProperty("--ui-font-size", `${preferences.uiFontSize}px`);
@@ -295,10 +284,14 @@ export function App() {
         if (event.type === "sync_progress") {
           pushToast({
             severity: "info",
-            message: event.payload.message,
+            message: event.payload.stage === "discovering"
+              ? "正在查找我提交的和邀请我评审的 PR…"
+              : event.payload.stage === "fetching" ? "正在获取改动与讨论…"
+              : event.payload.stage === "pr_error" ? "部分 PR 读取失败，正在继续同步…" : "正在同步仓库…",
             dedupeKey: "sync",
           });
         } else if (event.type === "sync_completed") {
+          if (!event.payload.subscription_id) useRepoSync.getState().record(event.payload);
           if (event.payload.status === "failed") {
             pushToast({
               severity: "error",
@@ -321,6 +314,13 @@ export function App() {
           });
         } else if (event.type === "agent_run_completed") {
           clearAgentLiveProgress(event.payload.item_id, event.payload.run_id);
+          const failed = event.payload.status === "failed";
+          pushToast({
+            severity: failed ? "error" : "info",
+            message: failed ? "Agent 运行失败，请在任务记录中查看原因" :
+              event.payload.status === "cancelled" ? "Agent 已停止" : "Agent 已完成，可查看任务记录",
+            dedupeKey: event.payload.run_id,
+          });
         }
       },
     });
@@ -845,7 +845,7 @@ export function App() {
         return { syncedCount: 0, totalTouched: 0, failures: [] as string[] };
       }
       const settled = await Promise.allSettled(
-        repoIds.map((id) => apiClient.syncRepo(id)),
+        repoIds.map((id) => syncRepository(id)),
       );
       let totalTouched = 0;
       const failures: string[] = [];
@@ -878,6 +878,9 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.repos });
       void queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
       if (selectedItemIdRef.current) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.agentSuggestions(selectedItemIdRef.current),
+        });
         void queryClient.invalidateQueries({
           queryKey: queryKeys.itemDetail(selectedItemIdRef.current),
         });
@@ -1147,10 +1150,17 @@ export function App() {
   };
 
   const handleCreateRepo = async (payload: CreateRepositoryRequest) => {
-    await apiClient.createRepo(payload);
+    const created = await apiClient.createRepo(payload);
     await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
-    notifySuccess("已添加仓库");
+    if (created.protocol === "github_pr") {
+      // Saving succeeded independently of the read-only first sync.
+      void handleSyncRepo(created.id).catch((error: unknown) =>
+        notifyError(error instanceof Error ? error.message : "仓库已添加，首次同步失败"),
+      );
+    } else {
+      notifySuccess("已添加仓库，请在订阅规则中选择邮件列表");
+    }
   };
 
   const handleUpdateRepo = async (
@@ -1166,6 +1176,7 @@ export function App() {
 
   const handleDeleteRepo = async (repoId: string) => {
     await apiClient.deleteRepo(repoId);
+    useRepoSync.getState().forget(repoId);
     await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
@@ -1173,10 +1184,13 @@ export function App() {
   };
 
   const handleSyncRepo = async (repoId: string) => {
-    const result = await apiClient.syncRepo(repoId);
+    const result = await syncRepository(repoId);
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
     if (selectedItemIdRef.current) {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.agentSuggestions(selectedItemIdRef.current),
+      });
       await queryClient.invalidateQueries({
         queryKey: queryKeys.itemDetail(selectedItemIdRef.current),
       });
@@ -1260,12 +1274,21 @@ export function App() {
     startBuildMutation.isPending,
     worktreesQuery.data?.worktrees,
   ]);
+  const { recent, pending } = useRepoSync();
+  const scope = repos.filter((repo) => !selectedRepoId || repo.id === selectedRepoId);
   const isSyncing =
-    syncMutation.isPending || tiles.some((tile) => tile.sync_status === "running");
+    scope.some((repo) => pending[repo.id]) || syncMutation.isPending || tiles.some((tile) => tile.sync_status === "running");
 
   return (
-    <div className="ambient-wash flex h-full w-full overflow-hidden p-2 gap-2">
-      <IconRail worktreeBuildStatus={worktreeBuildStatus} />
+    <>
+    <div className="viewport-notice">
+      建议将窗口扩大至至少 1024 × 640，或缩小浏览器缩放比例，以完整显示工作台。
+    </div>
+    <div className="ambient-wash flex flex-1 min-h-0 w-full overflow-hidden p-2 gap-2">
+      <IconRail
+        worktreeBuildStatus={worktreeBuildStatus}
+        canPrepareSeries={selectedItem?.protocol === "mailing_list"}
+      />
 
       {settingsOpen ? (
         <SettingsPage
@@ -1302,6 +1325,10 @@ export function App() {
           />
 
           <MainCanvas
+            emptyState={!reposQuery.isSuccess || orderedItems.length ? undefined
+              : !repos.length ? "setup"
+              : scope.some((repo) => recent[repo.id]?.status === "failed") ? "failed"
+              : scope.length && scope.every((repo) => repo.protocol === "github_pr") ? "github" : "empty"}
             selectedItem={selectedItem}
             detail={detailQuery.data ?? null}
             discussion={discussionQuery.data ?? null}
@@ -1417,6 +1444,7 @@ export function App() {
       )}
       <Toast />
     </div>
+    </>
   );
 }
 

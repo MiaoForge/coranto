@@ -1,3 +1,4 @@
+import { useRepoSync } from "../store/repoSync";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -134,7 +135,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     group: "workspace",
     groupLabel: "工作区与同步",
     label: "仓库接入",
-    description: "管理 GitHub PR 与邮件列表仓库、本地路径及固定槽位。",
+    description: "连接 GitHub 或邮件列表，管理评审来源和同步状态。",
     keywords: ["repo", "github", "git", "slot", "仓库", "接入", "槽位"],
     Icon: FolderGit2,
   },
@@ -210,8 +211,8 @@ function SettingRow({
   return (
     <div className="px-4 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4">
       <div className="min-w-0 space-y-0.5">
-        <div className="text-[13px] font-medium text-[#1D1D1F]">{title}</div>
-        <p className="text-[11.5px] text-[#6E6E73] leading-[1.45]">
+        <div className="text-ui font-medium text-[#1D1D1F]">{title}</div>
+        <p className="text-ui-sm text-[#6E6E73] leading-[1.45]">
           {description}
         </p>
       </div>
@@ -270,6 +271,8 @@ export function SettingsPage({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const { recent, pending } = useRepoSync();
+  const [adding, setAdding] = useState(false);
   const [repoSlug, setRepoSlug] = useState("");
   const [repoName, setRepoName] = useState("");
   const [repoProtocol, setRepoProtocol] = useState<ProtocolKind>("github_pr");
@@ -397,8 +400,12 @@ export function SettingsPage({
   const activeNav =
     SETTINGS_NAV_ITEMS.find((item) => item.id === section) ??
     SETTINGS_NAV_ITEMS[0]!;
-  const effectiveSubRepoId = subRepoId || repos[0]?.id || "";
-  const selectedSubRepo = repos.find((r) => r.id === effectiveSubRepoId);
+  const selectedSubRepo = repos.find((r) => r.id === subRepoId) ?? repos[0];
+  const effectiveSubRepoId = selectedSubRepo?.id ?? "";
+  const isMail = selectedSubRepo?.protocol === "mailing_list";
+  const kinds = SUB_KINDS.filter((kind) => kind.value.startsWith("github_") !== isMail);
+  const effectiveKind = kinds.find((kind) => kind.value === subKind)?.value ??
+    (isMail ? "lei_query" : "github_pr_query");
 
   const mailingListsQuery = useQuery({
     queryKey: queryKeys.discoveredMailingLists(effectiveSubRepoId),
@@ -406,7 +413,7 @@ export function SettingsPage({
     enabled:
       authenticated &&
       section === "subscriptions" &&
-      effectiveSubRepoId.length > 0,
+      isMail && effectiveSubRepoId.length > 0,
   });
 
   const runAction = async (
@@ -491,14 +498,16 @@ export function SettingsPage({
 
   const handleAddRepo = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (adding || ghSearching || inspectingLocal) return;
     const slug = repoSlug.trim();
     const displayName = repoName.trim();
     if (!slug || !displayName) {
-      notifyError("请填写仓库 slug 与显示名称");
+      notifyError("请填写仓库标识和显示名称");
       return;
     }
     const parsedSlot =
       repoSlot === "" ? undefined : Number.parseInt(repoSlot, 10);
+    setAdding(true);
     await runAction(async () => {
       await onCreateRepo({
         slug,
@@ -507,6 +516,10 @@ export function SettingsPage({
         local_git_path: repoLocalPath.trim() || undefined,
         pinned_slot: Number.isNaN(parsedSlot) ? undefined : parsedSlot,
       });
+      setGhSearchQuery("");
+      setGhSearchResults(null);
+      setGhSearchError(null);
+      setRepoProtocol("github_pr");
       setRepoSlug("");
       setRepoName("");
       setRepoLocalPath("");
@@ -514,6 +527,7 @@ export function SettingsPage({
       setInspectedRepo(null);
       setInspectError(null);
     }, "添加仓库失败");
+    setAdding(false);
   };
 
   const handleStartEditRepo = (repo: RepositoryDto) => {
@@ -620,7 +634,7 @@ export function SettingsPage({
     await runAction(async () => {
       await onCreateSubscription({
         repo_id: effectiveSubRepoId,
-        kind: subKind,
+        kind: effectiveKind,
         query: subQuery.trim(),
         enabled: true,
       });
@@ -735,7 +749,7 @@ export function SettingsPage({
             <>
               {generalNavItems.length > 0 && (
                 <div className="space-y-1">
-                  <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[#86868B]">
+                  <div className="px-2.5 pb-0.5 text-ui-meta font-semibold uppercase tracking-[0.05em] text-[#606067]">
                     通用
                   </div>
                   {generalNavItems.map(({ id, label, Icon }) => {
@@ -762,7 +776,7 @@ export function SettingsPage({
 
               {workspaceNavItems.length > 0 && (
                 <div className="space-y-1">
-                  <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[#86868B]">
+                  <div className="px-2.5 pb-0.5 text-ui-meta font-semibold uppercase tracking-[0.05em] text-[#606067]">
                     工作区与同步
                   </div>
                   {workspaceNavItems.map(({ id, label, Icon }) => {
@@ -790,7 +804,7 @@ export function SettingsPage({
               <div className="mt-auto pt-3 border-t border-black/[0.06] space-y-2">
                 {utilityNavItems.length > 0 && (
                   <div className="space-y-1">
-                    <div className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.05em] text-[#86868B]">
+                    <div className="px-2.5 pb-0.5 text-ui-meta font-semibold uppercase tracking-[0.05em] text-[#606067]">
                       维护与诊断
                     </div>
                     {utilityNavItems.map(({ id, label, Icon }) => {
@@ -825,7 +839,7 @@ export function SettingsPage({
         </nav>
 
         <div className="flex-1 overflow-y-auto px-6 py-6 lg:px-10 lg:py-8 bg-white">
-          <div className="w-full max-w-[1160px] 2xl:max-w-[1320px] mx-auto space-y-6">
+          <div className={`w-full mx-auto space-y-6 ${section === "repositories" || section === "subscriptions" ? "max-w-[960px]" : "max-w-[1160px] 2xl:max-w-[1320px]"}`}>
             <div className="pb-4 hairline-b">
               <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[#1D1D1F]">
                 {activeNav.label}
@@ -839,7 +853,7 @@ export function SettingsPage({
               <section aria-label="常规设置" className="space-y-5">
                 <SettingCard
                   title="外观与排版"
-                  description="调整界面与代码 Diff 视图使用的字体族和字号，更改会立即生效并保存在本地。"
+                  description="字体和字号会保存在本机。未安装所选字体时，自动使用本机可用的替代字体。"
                 >
                   <SettingRow
                     title="界面字体"
@@ -855,8 +869,8 @@ export function SettingsPage({
                         }
                         className="h-[32px] min-w-[180px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
                       >
-                        <option value="system">系统默认 (SF Pro / PingFang)</option>
-                        <option value="inter">Inter</option>
+                        <option value="system">系统字体</option>
+                        <option value="inter">Inter（默认）</option>
                         <option value="noto-sans">Noto Sans SC</option>
                       </select>
                     }
@@ -876,8 +890,8 @@ export function SettingsPage({
                         className="h-[32px] min-w-[120px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
                       >
                         <option value="12">12 px（紧凑）</option>
-                        <option value="13">13 px（默认）</option>
-                        <option value="14">14 px（舒适）</option>
+                        <option value="13">13 px</option>
+                        <option value="14">14 px（默认）</option>
                         <option value="15">15 px（大号）</option>
                       </select>
                     }
@@ -897,7 +911,7 @@ export function SettingsPage({
                         className="h-[32px] min-w-[180px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
                       >
                         <option value="sf-mono">SF Mono / JetBrains Mono</option>
-                        <option value="jetbrains-mono">JetBrains Mono</option>
+                        <option value="jetbrains-mono">JetBrains Mono（默认）</option>
                         <option value="fira-code">Fira Code</option>
                         <option value="system-mono">系统等宽 (ui-monospace)</option>
                       </select>
@@ -918,8 +932,8 @@ export function SettingsPage({
                         className="h-[32px] min-w-[120px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/[0.10] text-[12.5px] text-[#1D1D1F] outline-none focus:bg-white focus:border-[#0071E3]"
                       >
                         <option value="11">11 px</option>
-                        <option value="12">12 px（默认）</option>
-                        <option value="13">13 px</option>
+                        <option value="12">12 px</option>
+                        <option value="13">13 px（默认）</option>
                         <option value="14">14 px</option>
                       </select>
                     }
@@ -933,8 +947,7 @@ export function SettingsPage({
                         评审摘要：保持邮件正文在 72 列内换行，确保引用与补丁上下文清晰可读。
                       </div>
                       <div
-                        className="font-mono-code text-[#24292F]"
-                        style={{ fontSize: `${preferences.codeFontSize}px` }}
+                        className="font-mono-code text-code text-[#24292F] break-all"
                       >
                         + fn verify_worktree_path(root: &amp;Path, leaf: &amp;Path) -&gt; Result&lt;PathBuf&gt;
                       </div>
@@ -1127,17 +1140,13 @@ export function SettingsPage({
 
             {section === "repositories" && (
               <section className="space-y-4">
-                <h2 className="text-[12px] font-semibold text-[#6E6E73] uppercase tracking-[0.04em]">
+                {repos.length > 0 && <h2 className="text-[14px] font-semibold">
                   已接入仓库 ({repos.length})
-                </h2>
-
-                <div className="space-y-2">
-                  {repos.length === 0 && (
-                    <p className="text-[12.5px] text-[#86868B] py-4 px-4 rounded-[10px] bg-black/[0.02] border border-dashed border-black/[0.08]">
-                      暂无仓库配置，请在下方表单添加 GitHub PR 或邮件列表仓库。
-                    </p>
-                  )}
+                </h2>}
+                <div className="space-y-2 empty:hidden">
                   {repos.map((repo) => {
+                    const result = recent[repo.id];
+                    const syncing = pending[repo.id];
                     const isEditing = editingRepoId === repo.id;
                     if (isEditing) {
                       return (
@@ -1214,21 +1223,19 @@ export function SettingsPage({
                         key={repo.id}
                         className="px-4 py-3 rounded-[10px] bg-white border border-black/[0.075] shadow-[0_1px_2px_rgba(15,23,42,0.03)] flex items-center justify-between gap-3 text-[12.5px]"
                       >
-                        <div className="min-w-0 space-y-0.5">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <span className="font-medium text-[#1D1D1F] truncate">
-                              {repo.display_name}
-                            </span>
-                            <span className="font-mono-code text-[11.5px] text-[#6E6E73] truncate">
-                              {repo.slug}
-                            </span>
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div className="shrink-0 rounded-[10px] bg-[#F1F6FE] p-2.5 text-[#0071E3]">
+                            {repo.protocol === "github_pr" ? <FolderGit2 size={19} /> : <Mail size={19} />}
                           </div>
-                          <div className="text-[11.5px] text-[#86868B] flex flex-wrap items-center gap-x-2">
-                            <span>
-                              {repo.protocol === "github_pr"
-                                ? "GitHub PR"
-                                : "Mailing List"}
-                            </span>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="font-semibold text-[14px] truncate" title={repo.display_name}>{repo.display_name}</span>
+                              <span className="shrink-0 text-[11px] bg-[#F5F5F7] text-[#55555D] px-2 py-0.5 rounded-md">
+                                {repo.protocol === "github_pr" ? "GitHub PR" : "Mailing List"}
+                              </span>
+                            </div>
+                            <div className="text-[12px] text-[#6E6E73] flex gap-2 mt-1">
+                              <span className="truncate" title={repo.slug}>{repo.slug}</span>
                             {repo.pinned_slot !== undefined && (
                               <span>· 固定槽位 {repo.pinned_slot + 1}</span>
                             )}
@@ -1238,6 +1245,17 @@ export function SettingsPage({
                               </span>
                             )}
                           </div>
+                        </div>
+                        </div>
+                        <div role="status" className="shrink-0 text-right text-[12px] text-[#6E6E73]">
+                          {syncing ? "正在同步…" : result ? (
+                            <>
+                              <div className={result.status === "failed" ? "text-[#CF222E]" : "text-[#1A7F37]"}>
+                                {result.status === "failed" ? "同步失败" : `同步成功 · 更新 ${result.items_touched} 条`}
+                              </div>
+                              <time title="此浏览器最近一次同步">{new Date(result.synced_at * 1000).toLocaleString("zh-CN", {hour12:false})}</time>
+                            </>
+                          ) : "暂无同步记录"}
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           {onUpdateRepo && (
@@ -1254,17 +1272,19 @@ export function SettingsPage({
                           <button
                             type="button"
                             className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
+                            disabled={syncing}
                             title="手动只读同步"
                             aria-label={`同步 ${repo.display_name}`}
                             onClick={() =>
                               void runAction(() => onSyncRepo(repo.id), "同步仓库失败")
                             }
                           >
-                            <RefreshCw className="w-3.5 h-3.5" />
+                            <RefreshCw className={syncing ? "w-4 h-4 animate-spin" : "w-4 h-4"} />
                           </button>
                           <button
                             type="button"
                             className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
+                            disabled={syncing}
                             title="删除仓库"
                             aria-label={`删除 ${repo.display_name}`}
                             onClick={() =>
@@ -1279,14 +1299,11 @@ export function SettingsPage({
                   })}
                 </div>
 
-                <div className="p-4 rounded-[10px] bg-[#FAFAFC] border border-black/[0.06] space-y-3">
+                <fieldset disabled={adding} className="min-w-0 rounded-xl border border-black/10 overflow-hidden shadow-[0_2px_6px_rgba(15,23,42,0.04)]">
+                <div className="px-5 py-4 bg-[#F7F9FC] border-b border-black/[0.07] space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <h3 className="text-[12.5px] font-semibold text-[#1D1D1F]">
-                      从 GitHub 搜索并预填
-                    </h3>
-                    <span className="text-[11px] text-[#86868B]">
-                      通过本机只读 `gh search repos` 查询
-                    </span>
+                    <h2 className="text-[15px] font-semibold">接入新仓库</h2>
+                    <span className="text-[12px] text-[#62626B]">选择搜索结果可自动填表，也可直接手动填写</span>
                   </div>
                   <form
                     onSubmit={(e) => void handleSearchGithub(e)}
@@ -1297,9 +1314,10 @@ export function SettingsPage({
                       <input
                         type="text"
                         aria-label="搜索 GitHub 仓库"
-                        placeholder="搜索 GitHub 仓库（如 torvalds/linux）"
+                        placeholder="输入仓库名或组织名/仓库名"
+                        disabled={ghSearching}
                         value={ghSearchQuery}
-                        onChange={(e) => setGhSearchQuery(e.target.value)}
+                        onChange={(e) => { setGhSearchQuery(e.target.value); setGhSearchResults(null); setGhSearchError(null); }}
                         className="w-full h-[34px] pl-8 pr-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
                       />
                     </div>
@@ -1379,62 +1397,77 @@ export function SettingsPage({
 
                 <form
                   onSubmit={(e) => void handleAddRepo(e)}
-                  className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 p-4 rounded-[10px] bg-black/[0.02] border border-black/[0.06]"
+                  className="grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-4 p-5 text-[13px] text-[#3A3A40]"
                 >
-                  <input
-                    type="text"
-                    placeholder="Slug（如 torvalds/linux）"
-                    value={repoSlug}
-                    onChange={(e) => setRepoSlug(e.target.value)}
-                    className="h-[34px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
-                  />
-                  <input
-                    type="text"
-                    placeholder="显示名（如 Linux）"
-                    value={repoName}
-                    onChange={(e) => setRepoName(e.target.value)}
-                    className="h-[34px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none focus:border-[#0071E3]"
-                  />
-                  <select
-                    value={repoProtocol}
-                    onChange={(e) =>
-                      setRepoProtocol(
-                        e.target.value === "mailing_list"
-                          ? "mailing_list"
-                          : "github_pr",
-                      )
-                    }
-                    aria-label="仓库协议"
-                    className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
-                  >
-                    <option value="github_pr">GitHub PR</option>
-                    <option value="mailing_list">Mailing List</option>
-                  </select>
-                  <select
-                    value={repoSlot}
-                    onChange={(e) => setRepoSlot(e.target.value)}
-                    aria-label="固定槽位"
-                    className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
-                  >
-                    <option value="">不固定</option>
-                    <option value="0">槽位 1</option>
-                    <option value="1">槽位 2</option>
-                    <option value="2">槽位 3</option>
-                    <option value="3">槽位 4</option>
-                  </select>
-                  <div className="sm:col-span-2 flex gap-2">
+                  <label className="grid gap-1.5 min-w-0">
+                    <span className="font-medium">仓库标识</span>
                     <input
                       type="text"
-                      placeholder="可选本地 Git 路径"
+                      placeholder="例如 team/project"
+                      value={repoSlug}
+                      onChange={(e) => setRepoSlug(e.target.value)}
+                      className="h-[38px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[13px] outline-none focus:border-[#0071E3]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 min-w-0">
+                    <span className="font-medium">显示名称</span>
+                    <input
+                      type="text"
+                      placeholder="例如 Project"
+                      value={repoName}
+                      onChange={(e) => setRepoName(e.target.value)}
+                      className="h-[38px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[13px] outline-none focus:border-[#0071E3]"
+                    />
+                  </label>
+                  <label className="grid gap-1.5 min-w-0">
+                    <span className="font-medium">仓库协议</span>
+                    <select
+                      value={repoProtocol}
+                      onChange={(e) =>
+                        setRepoProtocol(
+                          e.target.value === "mailing_list"
+                            ? "mailing_list"
+                            : "github_pr",
+                        )
+                      }
+                      aria-label="仓库协议"
+                      className="h-[38px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[13px] outline-none focus:border-[#0071E3]"
+                    >
+                      <option value="github_pr">GitHub PR</option>
+                      <option value="mailing_list">Mailing List</option>
+                    </select>
+                  </label>
+                  <label className="grid gap-1.5 min-w-0">
+                    <span className="font-medium">固定槽位</span>
+                    <select
+                      value={repoSlot}
+                      onChange={(e) => setRepoSlot(e.target.value)}
+                      aria-label="固定槽位"
+                      className="h-[38px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[13px] outline-none focus:border-[#0071E3]"
+                    >
+                      <option value="">不固定</option>
+                      <option value="0">槽位 1</option>
+                      <option value="1">槽位 2</option>
+                      <option value="2">槽位 3</option>
+                      <option value="3">槽位 4</option>
+                    </select>
+                  </label>
+                  <div className="sm:col-span-2 space-y-1.5">
+                  <label htmlFor="repo-local-path" className="font-medium">本地 Git 路径 <span className="font-normal text-[#6E6E73]">（可选）</span></label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      id="repo-local-path"
+                      placeholder="例如 /home/user/workspace/project"
                       value={repoLocalPath}
                       onChange={(e) => setRepoLocalPath(e.target.value)}
-                      className="flex-1 min-w-0 h-[34px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] font-mono-code outline-none focus:border-[#0071E3]"
+                      className="flex-1 min-w-0 h-[38px] px-3 rounded-[7px] bg-white border border-black/[0.10] text-[13px] font-mono-code outline-none focus:border-[#0071E3]"
                     />
                     <button
                       type="button"
                       disabled={inspectingLocal || !repoLocalPath.trim()}
                       onClick={() => void handleInspectLocalRepo()}
-                      className="h-[34px] px-3 rounded-[7px] bg-white hover:bg-black/[0.04] border border-black/[0.10] text-[12.5px] font-medium text-[#1D1D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
+                      className="h-[38px] px-3 rounded-[7px] bg-white hover:bg-black/[0.04] border border-black/[0.10] text-[13px] font-medium text-[#1D1D1F] inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0"
                     >
                       {inspectingLocal ? (
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1445,6 +1478,8 @@ export function SettingsPage({
                     </button>
                   </div>
 
+                  <p className="text-[12px] text-[#65656D]">本地构建会用这个路径创建隔离的 Worktree。仅同步 GitHub PR 时可留空。</p>
+                  </div>
                   {inspectError && (
                     <p
                       role="alert"
@@ -1564,16 +1599,18 @@ export function SettingsPage({
                     </div>
                   )}
 
-                  <div className="sm:col-span-2 flex justify-end">
-                    <button
-                      type="submit"
-                      className="h-[34px] px-4 rounded-[7px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      添加仓库
+                  <div className="sm:col-span-2 flex items-center justify-between gap-3 pt-4 border-t border-black/[0.07]">
+                    <p className="text-[12px] text-[#62626B]">
+                      {repoProtocol === "github_pr" ? "添加后自动同步你提交或受邀评审的开放 PR。" : "添加后，请前往订阅规则选择邮件列表。"}
+                    </p>
+                    <button type="submit" disabled={adding || ghSearching || inspectingLocal}
+                      className="h-[38px] px-5 rounded-lg bg-[#0071E3] hover:bg-[#0062C4] text-white text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50">
+                      <Plus size={16} />
+                      {adding ? "添加中…" : "添加仓库"}
                     </button>
                   </div>
                 </form>
+                </fieldset>
               </section>
             )}
 
@@ -1650,58 +1687,17 @@ export function SettingsPage({
 
                 {repos.length > 0 ? (
                   <div className="space-y-4">
-                    <div className="p-4 rounded-[10px] bg-[#FAFAFC] border border-black/[0.06] space-y-3">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="min-w-0">
-                          <h3 className="text-[12.5px] font-semibold text-[#1D1D1F] flex items-center gap-1.5">
-                            <Mail className="w-3.5 h-3.5 text-[#6E6E73]" />
-                            发现的邮件列表（可选订阅）
-                          </h3>
-                          <p className="mt-0.5 text-[11.5px] text-[#6E6E73]">
-                            仅根据目录与本地仓库配置给出候选，勾选后才会创建订阅，不会自动订阅。
-                          </p>
-                        </div>
-                        <select
-                          value={effectiveSubRepoId}
-                          onChange={(e) => setSubRepoId(e.target.value)}
-                          aria-label="选择要查看邮件列表的仓库"
-                          className="h-[30px] px-2.5 rounded-[6px] bg-white border border-black/[0.10] text-[12px] outline-none shrink-0"
-                        >
-                          {repos.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              {r.display_name}（
-                              {r.protocol === "mailing_list"
-                                ? "Mailing List"
-                                : "GitHub PR"}
-                              ）
-                            </option>
-                          ))}
-                        </select>
+                    {!isMail ? (
+                      <div className="p-4 rounded-[10px] bg-[#F4F8FE] text-[13px]">
+                        <h3 className="font-semibold">GitHub PR 同步范围</h3>
+                        <p className="mt-1 text-[#55555D]">默认同步你提交或受邀评审的开放 PR，无需添加规则。想跟踪其他 PR，可添加查询条件或指定 PR 编号。</p>
                       </div>
-
-                      {selectedSubRepo?.protocol === "github_pr" && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[7px] bg-[#FFF8E6] border border-[#9A6700]/20 text-[11.5px] text-[#9A6700]">
-                          <span>
-                            当前仓库为 GitHub PR 协议；订阅 `lei` 邮件列表需要以 Mailing List 协议接入对应仓库。
-                          </span>
-                          <button
-                            type="button"
-                            className="px-2.5 py-1 rounded-[6px] bg-white border border-[#9A6700]/30 text-[#9A6700] hover:bg-[#FFF3D1] font-medium cursor-pointer shrink-0"
-                            onClick={() => {
-                              setRepoSlug(selectedSubRepo.slug);
-                              setRepoName(selectedSubRepo.display_name);
-                              setRepoProtocol("mailing_list");
-                              setRepoLocalPath(
-                                selectedSubRepo.local_git_path ?? "",
-                              );
-                              setSettingsSection("repositories");
-                            }}
-                          >
-                            以 Mailing List 协议接入
-                          </button>
-                        </div>
-                      )}
-
+                    ) : (
+                    <div className="p-4 rounded-[10px] bg-[#FAFAFC] border border-black/[0.06] space-y-3">
+                      <h3 className="text-[13px] font-semibold flex items-center gap-1.5">
+                        <Mail size={15} />发现的邮件列表（可选订阅）
+                      </h3>
+                      <p className="text-[12px] text-[#6E6E73]">勾选后才会创建订阅。</p>
                       {mailingListsQuery.isLoading ? (
                         <div className="flex items-center gap-2 text-[12px] text-[#86868B] py-2">
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1720,8 +1716,6 @@ export function SettingsPage({
                       ) : (
                         <ul className="divide-y divide-black/[0.06] rounded-[8px] border border-black/[0.08] bg-white">
                           {mailingListsQuery.data?.items.map((item) => {
-                            const isGithubRepo =
-                              selectedSubRepo?.protocol === "github_pr";
                             const isBusy = togglingMlId === item.id;
                             return (
                               <li
@@ -1731,7 +1725,7 @@ export function SettingsPage({
                                 <input
                                   type="checkbox"
                                   checked={item.subscribed}
-                                  disabled={isGithubRepo || isBusy}
+                                  disabled={isBusy}
                                   aria-label={`订阅邮件列表 ${item.list_address}`}
                                   onChange={(e) =>
                                     void handleToggleDiscoveredList(
@@ -1771,6 +1765,7 @@ export function SettingsPage({
                         </ul>
                       )}
                     </div>
+                    )}
 
                     <div className="space-y-2">
                       <h3 className="text-[12px] font-semibold text-[#6E6E73] uppercase tracking-[0.04em]">
@@ -1782,7 +1777,7 @@ export function SettingsPage({
                       >
                         <select
                           value={effectiveSubRepoId}
-                          onChange={(e) => setSubRepoId(e.target.value)}
+                          onChange={(e) => { setSubRepoId(e.target.value); setSubQuery(""); }}
                           aria-label="订阅所属仓库"
                           className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
                         >
@@ -1793,9 +1788,9 @@ export function SettingsPage({
                           ))}
                         </select>
                         <select
-                          value={subKind}
+                          value={effectiveKind}
                           onChange={(e) => {
-                            const matched = SUB_KINDS.find(
+                            const matched = kinds.find(
                               (k) => k.value === e.target.value,
                             );
                             if (matched) {
@@ -1805,7 +1800,7 @@ export function SettingsPage({
                           aria-label="订阅类型"
                           className="h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.10] text-[12.5px] outline-none"
                         >
-                          {SUB_KINDS.map((k) => (
+                          {kinds.map((k) => (
                             <option key={k.value} value={k.value}>
                               {k.label}
                             </option>
