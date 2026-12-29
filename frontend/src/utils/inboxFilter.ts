@@ -5,7 +5,7 @@ import type {
 } from "../generated";
 import type { QueueTriageFilter } from "../store/uiStore";
 
-export type QueueSortField = "updated" | "created" | "diff_size" | "title";
+export type QueueSortField = "updated" | "created" | "oldest" | "smallest" | "diff_size" | "title";
 export type QueueDraftFilter = "any" | "draft" | "ready";
 export type QueueConflictFilter = "any" | "conflict" | "clean";
 export type QueueChecksFilter = "any" | "passing" | "failing" | "running";
@@ -56,24 +56,24 @@ export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
     repoId: null,
   },
   {
-    id: "builtin-review-requested",
-    name: "待我评审",
+    id: "builtin-open-pr",
+    name: "全部开放 PR",
     builtIn: true,
-    searchQuery: "",
+    searchQuery: "is:open",
     sortField: "updated",
     filters: { ...DEFAULT_QUEUE_FILTERS },
-    view: "to_review",
+    view: "all",
     triage: "active",
     repoId: null,
   },
   {
-    id: "builtin-authored",
-    name: "我提交的",
+    id: "builtin-involved",
+    name: "与我相关",
     builtIn: true,
     searchQuery: "",
     sortField: "updated",
     filters: { ...DEFAULT_QUEUE_FILTERS },
-    view: "authored",
+    view: "involved",
     triage: "active",
     repoId: null,
   },
@@ -114,6 +114,9 @@ export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
 
 export interface ParsedSearchQualifiers {
   textQuery: string;
+  path?: string;
+  openOnly: boolean;
+  prNumber?: string;
   labels: string[];
   authors: string[];
   repos: string[];
@@ -154,11 +157,26 @@ export function parseSearchQualifiers(raw: string): ParsedSearchQualifiers {
   const authors: string[] = [];
   const repos: string[] = [];
   const checks: Array<"passing" | "failing" | "running"> = [];
+  let path: string | undefined;
+  let prNumber: string | undefined;
+  let openOnly = false;
   let isDraft = false;
   let isConflict = false;
 
   for (const token of tokens) {
     const lower = token.toLowerCase();
+    if (lower.startsWith("path:") && token.length > 5) {
+      path = token.slice(5);
+      continue;
+    }
+    if (/^#[1-9]\d*$/.test(token)) {
+      prNumber = token.slice(1);
+      continue;
+    }
+    if (lower === "is:open") {
+      openOnly = true;
+      continue;
+    }
     if (lower.startsWith("label:") && token.length > 6) {
       labels.push(token.slice(6).toLowerCase());
       continue;
@@ -195,6 +213,9 @@ export function parseSearchQualifiers(raw: string): ParsedSearchQualifiers {
 
   return {
     textQuery: freeText.join(" "),
+    path,
+    prNumber,
+    openOnly,
     labels,
     authors,
     repos,
@@ -309,11 +330,11 @@ function itemDiffSize(item: InboxItemSummaryDto): number {
 
 export function filterAndSortInboxItems(
   items: ReadonlyArray<InboxItemSummaryDto>,
-  searchQuery: string,
+  searchQuery: string | ParsedSearchQualifiers,
   filters: QueueFilterState,
   sortField: QueueSortField,
 ): InboxItemSummaryDto[] {
-  const parsed = parseSearchQualifiers(searchQuery);
+  const parsed = typeof searchQuery === "string" ? parseSearchQualifiers(searchQuery) : searchQuery;
   const labelFilter = filters.label.trim().toLowerCase();
 
   const filtered = items.filter((item) => {
@@ -325,6 +346,12 @@ export function filterAndSortInboxItems(
     const reviewStatus = resolveItemReviewStatus(item);
 
     // Search qualifiers
+    if (parsed.openOnly && (!isPr || !["open", "draft"].includes(item.status.toLowerCase()))) {
+      return false;
+    }
+    if (parsed.prNumber && resolvePrNumber(item) !== Number(parsed.prNumber)) {
+      return false;
+    }
     if (parsed.isDraft && (!isPr || !draft)) {
       return false;
     }
@@ -388,6 +415,8 @@ export function filterAndSortInboxItems(
       (a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id),
     );
   }
+  if (sortField === "oldest") return [...filtered].sort((a,b)=>a.created_at-b.created_at);
+  if (sortField === "smallest") return [...filtered].sort((a,b)=>itemDiffSize(a)-itemDiffSize(b));
   if (sortField === "created") {
     return [...filtered].sort(
       (a, b) => b.created_at - a.created_at || b.updated_at - a.updated_at,
@@ -446,7 +475,8 @@ export function buildQueueSections(
     sections.push({ id: "authored", label: "我提交的", items: authored });
   }
   if (watching.length > 0) {
-    sections.push({ id: "watching", label: "关注", items: watching });
+    const label = watching.every((item) => item.protocol === "github_pr") ? "其他 PR" : "关注";
+    sections.push({ id: "watching", label, items: watching });
   }
   return sections;
 }

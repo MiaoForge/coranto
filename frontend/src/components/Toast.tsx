@@ -141,11 +141,11 @@ function ToastCard({ toast, onDismiss }: ToastCardProps) {
   );
 }
 
-export function Toast() {
+export function Toast({ children }: {children?: React.ReactNode} = {}) {
   const toasts = useUiStore((s) => s.toasts);
   const dismissToast = useUiStore((s) => s.dismissToast);
 
-  if (toasts.length === 0) {
+  if (!children && toasts.length === 0) {
     return null;
   }
 
@@ -154,6 +154,7 @@ export function Toast() {
       data-testid="toast-stack"
       className="fixed bottom-5 right-5 z-[60] flex flex-col items-end gap-2 max-w-[380px] w-[calc(100vw-2.5rem)] pointer-events-none"
     >
+      {children}
       {toasts.map((toast) => (
         <ToastCard key={toast.id} toast={toast} onDismiss={dismissToast} />
       ))}
