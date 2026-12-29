@@ -19,6 +19,7 @@ import {
   queryKeys,
 } from "./api/ws";
 import { AuthGate } from "./components/AuthGate";
+import { BrandAppIcon } from "./components/BrandMark";
 import { CommandPalette } from "./components/CommandPalette";
 import { IconRail } from "./components/IconRail";
 import { MainCanvas } from "./components/MainCanvas";
@@ -963,10 +964,16 @@ export function App() {
             aria-label="连接守护进程失败"
             className="raycast-glass animate-pop w-full max-w-[400px] rounded-[14px] p-6"
           >
-            <h2 className="text-[15px] font-semibold text-[#1D1D1F]">
-              无法连接本地 corantod
-            </h2>
-            <p className="mt-2 text-[12.5px] text-[#6E6E73] leading-[1.55]">
+            <div className="flex items-center gap-2.5">
+              <BrandAppIcon
+                className="w-[30px] h-[30px] rounded-[8px] shadow-[0_2px_6px_rgba(0,0,0,0.16)] shrink-0"
+                aria-label="Coranto"
+              />
+              <h2 className="text-[15px] font-semibold text-[#1D1D1F]">
+                无法连接本地 corantod
+              </h2>
+            </div>
+            <p className="mt-2.5 text-[12.5px] text-[#6E6E73] leading-[1.55]">
               {initialConnectionError}
             </p>
             <button

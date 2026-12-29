@@ -23,6 +23,7 @@ import {
   useUiStore,
 } from "../store/uiStore";
 import { AgentBar } from "./AgentBar";
+import { BrandLogo, BrandMark } from "./BrandMark";
 import { BuildTab } from "./BuildTab";
 import { DiffTab } from "./DiffTab";
 import { DiscussionTab } from "./DiscussionTab";
@@ -169,6 +170,9 @@ export function MainCanvas({
           </button>
 
           <div className="flex items-center gap-1.5 text-[13px] min-w-0">
+            {!selectedItem && (
+              <BrandMark className="w-4 h-4 shrink-0" />
+            )}
             <span className="font-medium text-[#1D1D1F] truncate">
               {selectedItem ? selectedItem.repo_display_name : "Coranto"}
             </span>
@@ -251,6 +255,7 @@ export function MainCanvas({
 
           {!selectedItem ? (
             <div className="pt-20 text-center">
+              <BrandLogo className="h-9 w-auto mx-auto mb-5 opacity-95" />
               <p className="text-[15px] font-medium text-[#1D1D1F]">
                 从左侧队列选择一条补丁系列或 PR
               </p>

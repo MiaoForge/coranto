@@ -1,6 +1,7 @@
 import { Command } from "cmdk";
 import type { InboxItemSummaryDto, RepositoryDto } from "../generated";
 import { WORKSPACE_TABS, useUiStore } from "../store/uiStore";
+import { BrandMark } from "./BrandMark";
 
 interface CommandPaletteProps {
   items: ReadonlyArray<InboxItemSummaryDto>;
@@ -150,7 +151,10 @@ export function CommandPalette({
           </Command.List>
 
           <div className="px-4 py-2 hairline-t bg-black/[0.02] flex items-center justify-between text-[11px] text-[#86868B]">
-            <span>Coranto · 只读收件箱</span>
+            <span className="inline-flex items-center gap-1.5">
+              <BrandMark className="w-3.5 h-3.5 shrink-0" />
+              <span>Coranto · 只读收件箱</span>
+            </span>
             <span>
               <kbd className="kbd-hint">Esc</kbd> 关闭
             </span>
