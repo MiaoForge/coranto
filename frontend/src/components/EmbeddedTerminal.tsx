@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import type { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -48,17 +49,17 @@ function statusMeta(
 ): { text: string; dotClass: string } {
   switch (state) {
     case "idle":
-      return { text: "未连接", dotClass: "bg-[#C7C7CC]" };
+      return { text: tr("未连接"), dotClass: "bg-[#C7C7CC]" };
     case "connecting":
-      return { text: "连接中…", dotClass: "bg-[#FF9500]" };
+      return { text: tr("连接中…"), dotClass: "bg-[#FF9500]" };
     case "connected":
-      return { text: "已连接", dotClass: "bg-[#34C759]" };
+      return { text: tr("已连接"), dotClass: "bg-[#34C759]" };
     case "exited":
-      return { text: exitLabel ?? "已退出", dotClass: "bg-[#8E8E93]" };
+      return { text: exitLabel ?? tr("已退出"), dotClass: "bg-[#8E8E93]" };
     case "disconnected":
-      return { text: "已断开", dotClass: "bg-[#FF9500]" };
+      return { text: tr("已断开"), dotClass: "bg-[#FF9500]" };
     case "error":
-      return { text: "错误", dotClass: "bg-[#FF3B30]" };
+      return { text: tr("错误"), dotClass: "bg-[#FF3B30]" };
   }
 }
 
@@ -180,7 +181,7 @@ export function EmbeddedTerminal({
           socket = new WebSocket(wsUrl);
         } catch (err) {
           setConnState("error");
-          setErrorMessage(err instanceof Error ? err.message : "无法建立终端连接");
+          setErrorMessage(err instanceof Error ? err.message : tr("无法建立终端连接"));
           terminal.dispose();
           terminalRef.current = null;
           return;
@@ -224,10 +225,10 @@ export function EmbeddedTerminal({
               break;
             case "exited": {
               const detail = frame.payload.signal
-                ? `已退出 (${frame.payload.signal})`
+                ? tr("已退出 ({0})", frame.payload.signal)
                 : frame.payload.exit_code !== undefined
-                  ? `已退出 (code ${frame.payload.exit_code})`
-                  : "已退出";
+                  ? tr("已退出 (code {0})", frame.payload.exit_code)
+                  : tr("已退出");
               setExitLabel(detail);
               setConnState("exited");
               terminal.writeln(`\r\n[${detail}]`);
@@ -249,7 +250,7 @@ export function EmbeddedTerminal({
           }
           if (closeEvent.code === 1008) {
             setConnState("error");
-            setErrorMessage("会话已过期，请重新登录工作台");
+            setErrorMessage(tr("会话已过期，请重新登录工作台"));
             if (onAuthExpiredRef.current) {
               onAuthExpiredRef.current();
             } else {
@@ -270,7 +271,7 @@ export function EmbeddedTerminal({
           setConnState((prev) =>
             prev === "exited" || prev === "error" ? prev : "error",
           );
-          setErrorMessage((prev) => prev ?? "终端 WebSocket 连接异常");
+          setErrorMessage((prev) => prev ?? tr("终端 WebSocket 连接异常"));
         };
 
         socket.addEventListener("open", handleOpen);
@@ -310,7 +311,7 @@ export function EmbeddedTerminal({
           return;
         }
         setConnState("error");
-        setErrorMessage(err instanceof Error ? err.message : "加载终端组件失败");
+        setErrorMessage(err instanceof Error ? err.message : tr("加载终端组件失败"));
       });
 
     return () => {
@@ -348,7 +349,7 @@ export function EmbeddedTerminal({
 
   return (
     <section
-      aria-label="内嵌 Worktree 调试终端"
+      aria-label={tr("内嵌 Worktree 调试终端")}
       className="rounded-[10px] bg-white border border-black/[0.08] overflow-hidden shadow-[0_1px_2px_rgba(15,23,42,0.03)]"
     >
       <div className="px-4 py-2.5 bg-[#FAFAFC] hairline-b flex items-center justify-between gap-3">
@@ -364,7 +365,7 @@ export function EmbeddedTerminal({
             <ChevronRight className="w-4 h-4 text-[#86868B] shrink-0" />
           )}
           <TerminalSquare className="w-4 h-4 text-[#6E6E73] shrink-0" />
-          <span className="truncate">Worktree 调试终端</span>
+          <span className="truncate">{tr("Worktree 调试终端")}</span>
           <span className="inline-flex items-center gap-1.5 text-[11.5px] font-normal text-[#6E6E73] shrink-0">
             <span className={`w-1.5 h-1.5 rounded-full ${badge.dotClass}`} />
             {badge.text}
@@ -390,15 +391,15 @@ export function EmbeddedTerminal({
                 onClick={handleReconnect}
               >
                 <RotateCw className="w-3.5 h-3.5" />
-                <span>重连</span>
+                <span>{tr("重连")}</span>
               </button>
             )}
           {expanded && (
             <>
               <button
                 type="button"
-                aria-label="清空终端输出"
-                title="清空终端输出"
+                aria-label={tr("清空终端输出")}
+                title={tr("清空终端输出")}
                 className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] transition-colors cursor-pointer"
                 onClick={handleClear}
               >
@@ -406,8 +407,8 @@ export function EmbeddedTerminal({
               </button>
               <button
                 type="button"
-                aria-label="关闭终端"
-                title="关闭并终止终端会话"
+                aria-label={tr("关闭终端")}
+                title={tr("关闭并终止终端会话")}
                 className="p-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] transition-colors cursor-pointer"
                 onClick={handleClose}
               >
@@ -421,7 +422,7 @@ export function EmbeddedTerminal({
       {expanded && (
         <div className="flex flex-col">
           <div className="px-4 py-2 bg-[#F7F7F9] hairline-b flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] text-[#86868B] mr-1">诊断命令：</span>
+            <span className="text-[11px] text-[#86868B] mr-1">{tr("诊断命令：")}</span>
             {PRESET_DIAGNOSTIC_COMMANDS.map((preset) => (
               <button
                 key={preset.command}

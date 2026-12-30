@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useLayoutEffect, useRef, useState, useImperativeHandle, type Ref, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -86,7 +87,7 @@ export function GithubComment({
   return (
     <section
       hidden={hidden}
-      aria-label="PR 普通评论"
+      aria-label={tr("PR 普通评论")}
       className="min-w-0"
     >
       <div className="raycast-glass discussion-composer rounded-[18px] px-3 py-2 space-y-2">
@@ -94,28 +95,28 @@ export function GithubComment({
           <>
             {target && (
               <div className="flex items-center gap-2 px-1.5 pt-1 text-ui-sm">
-                <strong className="shrink-0">回复 @{target.author_login || target.author_name}</strong>
+                <strong className="shrink-0">{tr("回复 @")}{target.author_login || target.author_name}</strong>
                 <div className="min-w-0 line-clamp-1 text-[#62626B]">
-                  <ReviewText text={excerpt ?? "原评论"} />
+                  <ReviewText text={excerpt ?? tr("原评论")} />
                 </div>
                 <button className="ml-auto shrink-0 text-[#0062C4]" onClick={() => open(null)}>
-                  写顶层评论
+                  {tr("写顶层评论")}
                 </button>
               </div>
             )}
             <ReviewEditor
               key={editorVersion}
-              label="普通评论"
+              label={tr("普通评论")}
               autoFocus
               floating={{
                 modes: modeSwitch,
                 actions: (
                   <>
-                    <button aria-label="收起" title="收起" className="rounded-full p-1.5 text-[#62626B] hover:bg-black/5" onClick={() => setEditing(false)}>
+                    <button aria-label={tr("收起")} title={tr("收起")} className="rounded-full p-1.5 text-[#62626B] hover:bg-black/5" onClick={() => setEditing(false)}>
                       <ChevronDown size={16} />
                     </button>
                     <button
-                      title="发布到 PR 讨论，不提交评审"
+                      title={tr("发布到 PR 讨论，不提交评审")}
                       disabled={!body.trim() || body.trim() === mention.trim()}
                       className="bg-[#0071E3] text-white rounded-full px-3 py-1.5 disabled:opacity-50"
                       onClick={() =>
@@ -131,7 +132,7 @@ export function GithubComment({
                         })
                       }
                     >
-                      预检并评论
+                      {tr("预检并评论")}
                     </button>
                   </>
                 ),
@@ -141,7 +142,7 @@ export function GithubComment({
                 setMentionCleared(true);
                 update(key, value);
               }}
-              placeholder="写下评论，支持 Markdown"
+              placeholder={tr("写下评论，支持 Markdown")}
             />
           </>
         ) : (
@@ -151,14 +152,14 @@ export function GithubComment({
               className="min-w-0 flex-1 truncate border-l border-black/10 pl-3 py-1.5 text-left text-ui text-[#62626B] hover:text-[#0071E3] cursor-text"
               onClick={() => open(null)}
             >
-              {topDraft || "写下普通评论…"}
+              {topDraft || tr("写下普通评论…")}
             </button>
             {target && body.trim() && body.trim() !== mention.trim() && (
               <button
                 className="shrink-0 text-[#0062C4]"
                 onClick={() => open(target)}
               >
-                继续回复
+                {tr("继续回复")}
               </button>
             )}
           </div>
@@ -172,15 +173,15 @@ export function GithubComment({
       {pending && (
         <OutboundConfirmModal
           open
-          title="发布普通评论"
+          title={tr("发布普通评论")}
           options={options}
           payload={pending}
           previewText={
             target
-              ? "PR 讨论 · 回复 @" + (target.author_login || target.author_name)
-              : "PR 讨论"
+              ? tr("PR 讨论 · 回复 @") + (target.author_login || target.author_name)
+              : tr("PR 讨论")
           }
-          confirmLabel="确认并发布普通评论"
+          confirmLabel={tr("确认并发布普通评论")}
           onClose={() => setPending(null)}
           onExecute={async ({ approvalToken }) => {
             await apiClient.submitGithubComment({
@@ -194,12 +195,12 @@ export function GithubComment({
               setEditing(false);
             }
             setPending(null);
-            setNotice("已发布，正在同步…");
+            setNotice(tr("已发布，正在同步…"));
             try {
               await refreshReview(client, item);
-              setNotice("普通评论已发布。");
+              setNotice(tr("普通评论已发布。"));
             } catch {
-              setNotice("已发布到 GitHub，同步失败，请刷新核对。");
+              setNotice(tr("已发布到 GitHub，同步失败，请刷新核对。"));
             }
           }}
         />

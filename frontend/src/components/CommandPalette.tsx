@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useDialogFocus } from "../hooks/useDialogFocus";
 import { useEffect, useMemo, useState } from "react";
 import { Command } from "cmdk";
@@ -80,43 +81,43 @@ export function CommandPalette({
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="命令面板"
+        aria-label={tr("命令面板")}
         className="raycast-glass animate-pop w-full max-w-[540px] rounded-[14px] max-h-[80vh] overflow-y-auto"
       >
-        <Command label="命令面板">
+        <Command label={tr("命令面板")}>
           <div className="hairline-b px-4 py-3">
             <Command.Input
               value={search}
               onValueChange={setSearch}
-              placeholder="输入命令、视图或补丁标题…"
+              placeholder={tr("输入命令、视图或补丁标题…")}
               className="w-full bg-transparent text-[14px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none"
             />
           </div>
 
           <Command.List className="max-h-[340px] overflow-y-auto p-2">
             <Command.Empty className="py-8 text-center text-[12.5px] text-[#86868B]">
-              无匹配命令或条目
+              {tr("无匹配命令或条目")}
             </Command.Empty>
 
-            <Command.Group heading="视图">
+            <Command.Group heading={tr("视图")}>
               <Command.Item onSelect={() => runAndClose(() => setSelectedView("involved"))}>
-                <span>与我相关</span>
+                <span>{tr("与我相关")}</span>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setSelectedView("all"))}>
-                <span>全部信箱</span>
+                <span>{tr("全部信箱")}</span>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setTriageFilter("snoozed"))}>
-                <span>稍后处理</span>
+                <span>{tr("稍后处理")}</span>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setTriageFilter("muted"))}>
-                <span>已静音线程</span>
+                <span>{tr("已静音线程")}</span>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setTriageFilter("archived"))}>
-                <span>已归档条目</span>
+                <span>{tr("已归档条目")}</span>
               </Command.Item>
             </Command.Group>
 
-            <Command.Group heading="标签页">
+            <Command.Group heading={tr("标签页")}>
               {WORKSPACE_TABS.map((tab) => (
                 <Command.Item
                   key={tab.id}
@@ -127,7 +128,7 @@ export function CommandPalette({
                     })
                   }
                 >
-                  <span>切换到「{tab.label}」</span>
+                  <span>{tr("切换到「{0}」", tab.label)}</span>
                   <kbd className="kbd-hint">
                     {tab.id === "reply" ? `${tab.keyHint} / r` : tab.keyHint}
                   </kbd>
@@ -135,7 +136,7 @@ export function CommandPalette({
               ))}
             </Command.Group>
 
-            <Command.Group heading="工作台操作">
+            <Command.Group heading={tr("工作台操作")}>
               <Command.Item
                 onSelect={() =>
                   runAndClose(() => {
@@ -144,7 +145,7 @@ export function CommandPalette({
                   })
                 }
               >
-                <span>手动同步当前仓库或队列</span>
+                <span>{tr("手动同步当前仓库或队列")}</span>
               </Command.Item>
               <Command.Item
                 onSelect={() =>
@@ -154,21 +155,21 @@ export function CommandPalette({
                   })
                 }
               >
-                <span>收起 / 展开队列抽屉</span>
+                <span>{tr("收起 / 展开队列抽屉")}</span>
                 <kbd className="kbd-hint">b</kbd>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => openSettings())}>
-                <span>打开设置</span>
+                <span>{tr("打开设置")}</span>
                 <kbd className="kbd-hint">⌘,</kbd>
               </Command.Item>
               <Command.Item onSelect={() => runAndClose(() => setShortcutsOpen(true))}>
-                <span>查看键盘快捷键</span>
+                <span>{tr("查看键盘快捷键")}</span>
                 <kbd className="kbd-hint">?</kbd>
               </Command.Item>
             </Command.Group>
 
             {repos.length > 0 && (
-              <Command.Group heading="仓库过滤">
+              <Command.Group heading={tr("仓库过滤")}>
                 {repos.map((repo) => (
                   <Command.Item
                     key={repo.id}
@@ -185,7 +186,7 @@ export function CommandPalette({
             )}
 
             {displayedItems.length > 0 && (
-              <Command.Group heading="跳转条目">
+              <Command.Group heading={tr("跳转条目")}>
                 {displayedItems.map((item) => (
                   <Command.Item
                     key={item.id}
@@ -210,10 +211,10 @@ export function CommandPalette({
           <div className="px-4 py-2 hairline-t bg-black/[0.02] flex items-center justify-between text-[11px] text-[#86868B]">
             <span className="inline-flex items-center gap-1.5">
               <BrandMark className="w-3.5 h-3.5 shrink-0" />
-              <span>Coranto · 工作台</span>
+              <span>{tr("Coranto · 工作台")}</span>
             </span>
             <span>
-              <kbd className="kbd-hint">Esc</kbd> 关闭
+              <kbd className="kbd-hint">Esc</kbd> {tr("关闭")}
             </span>
           </div>
         </Command>

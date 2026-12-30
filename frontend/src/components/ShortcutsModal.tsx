@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useDialogFocus } from "../hooks/useDialogFocus";
 import { X } from "lucide-react";
 import { useUiStore } from "../store/uiStore";
@@ -26,14 +27,14 @@ export function ShortcutsModal() {
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="键盘快捷键"
+        aria-label={tr("键盘快捷键")}
         className="raycast-glass animate-pop w-full max-w-[440px] rounded-[14px] max-h-[80vh] overflow-y-auto"
       >
         <div className="px-5 py-3.5 hairline-b flex items-center justify-between">
-          <h2 className="text-[14px] font-semibold text-[#1D1D1F]">键盘快捷键</h2>
+          <h2 className="text-[14px] font-semibold text-[#1D1D1F]">{tr("键盘快捷键")}</h2>
           <button
             type="button"
-            aria-label="关闭快捷键弹窗"
+            aria-label={tr("关闭快捷键弹窗")}
             className="text-[#86868B] hover:text-[#1D1D1F] p-1 rounded-[6px] hover:bg-black/[0.04] cursor-pointer"
             onClick={() => setShortcutsOpen(false)}
           >
@@ -54,7 +55,7 @@ export function ShortcutsModal() {
         </ul>
 
         <div className="px-5 py-2.5 hairline-t bg-black/[0.02] text-[11px] text-[#86868B]">
-          单键快捷键在输入框、文本框、下拉框、可编辑区域或弹窗打开时自动禁用。
+          {tr("单键快捷键在输入框、文本框、下拉框、可编辑区域或弹窗打开时自动禁用。")}
         </div>
       </div>
     </div>

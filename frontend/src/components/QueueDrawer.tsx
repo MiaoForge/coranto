@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useQuery } from "@tanstack/react-query";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
@@ -77,21 +78,21 @@ interface QueueDrawerProps {
 const DEFAULT_SNOOZE_SECONDS = 4 * 3600;
 
 const TRIAGE_TABS: ReadonlyArray<{ id: QueueTriageFilter; label: string }> = [
-  { id: "active", label: "活跃" },
-  { id: "snoozed", label: "稍后" },
-  { id: "muted", label: "静音" },
-  { id: "archived", label: "归档" },
+  { id: "active", get label() { return tr("活跃"); } },
+  { id: "snoozed", get label() { return tr("稍后"); } },
+  { id: "muted", get label() { return tr("静音"); } },
+  { id: "archived", get label() { return tr("归档"); } },
 ];
 
 const SORT_OPTIONS: ReadonlyArray<{ id: QueueSortField; label: string; icon: LucideIcon }> = [
-  { id: "readiness", label: "合并就绪度", icon: ListChecks },
-  { id: "attention", label: "待我处理", icon: UserRoundCheck },
-  { id: "updated", label: "最近更新", icon: Clock },
-  { id: "created", label: "最新创建", icon: CalendarArrowDown },
-  { id: "oldest", label: "最早创建", icon: CalendarArrowUp },
-  { id: "diff_size", label: "改动最多", icon: ArrowDownWideNarrow },
-  { id: "smallest", label: "改动最少", icon: ArrowUpNarrowWide },
-  { id: "title", label: "标题", icon: ArrowDownAZ },
+  { id: "readiness", get label() { return tr("合并就绪度"); }, icon: ListChecks },
+  { id: "attention", get label() { return tr("待我处理"); }, icon: UserRoundCheck },
+  { id: "updated", get label() { return tr("最近更新"); }, icon: Clock },
+  { id: "created", get label() { return tr("最新创建"); }, icon: CalendarArrowDown },
+  { id: "oldest", get label() { return tr("最早创建"); }, icon: CalendarArrowUp },
+  { id: "diff_size", get label() { return tr("改动最多"); }, icon: ArrowDownWideNarrow },
+  { id: "smallest", get label() { return tr("改动最少"); }, icon: ArrowUpNarrowWide },
+  { id: "title", get label() { return tr("标题"); }, icon: ArrowDownAZ },
 ];
 
 function isActivelySnoozed(
@@ -132,7 +133,7 @@ function itemDotClass(item: InboxItemSummaryDto): string {
 function formatCompactTime(unixSecs: number): string {
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
   if (diff < 60) {
-    return "刚刚";
+    return tr("刚刚");
   }
   if (diff < 3600) {
     return `${Math.floor(diff / 60)}m`;
@@ -182,21 +183,21 @@ function renderReviewBadge(item: InboxItemSummaryDto) {
   if (reviewStatus === "approved") {
     return (
       <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#34C759]/12 text-[#1A7F37] text-ui-meta font-medium tabular-nums">
-        已批准{approvals > 0 ? ` (${approvals})` : ""}
+        {tr("已批准")}{approvals > 0 ? ` (${approvals})` : ""}
       </span>
     );
   }
   if (reviewStatus === "changes_requested") {
     return (
       <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#FF9500]/14 text-[#9A5200] text-ui-meta font-medium">
-        需要修改
+        {tr("需要修改")}
       </span>
     );
   }
   if (reviewStatus === "review_required") {
     return (
       <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-[#0071E3]/10 text-[#0058B3] text-ui-meta font-medium">
-        待评审
+        {tr("待评审")}
       </span>
     );
   }
@@ -339,21 +340,21 @@ export function QueueDrawer({
   const activeRepo = repos.find((r) => r.id === selectedRepoId) ?? null;
   const heading =
     triageFilter === "archived"
-      ? "已归档条目"
+      ? tr("已归档条目")
       : triageFilter === "snoozed"
-        ? "稍后处理"
+        ? tr("稍后处理")
         : triageFilter === "muted"
-          ? "已静音线程"
-          : selectedView === "involved" ? "与我相关"
+          ? tr("已静音线程")
+          : selectedView === "involved" ? tr("与我相关")
           : activeTile
             ? activeTile.display_name
             : activeRepo
               ? activeRepo.display_name
               : selectedView === "to_review"
-                ? "待我评审"
+                ? tr("待我评审")
                 : selectedView === "authored"
-                  ? "我提交的"
-                  : "全部信箱";
+                  ? tr("我提交的")
+                  : tr("全部信箱");
 
   function relationship(item: InboxItemSummaryDto) {
     if (!personal) return null;
@@ -361,7 +362,7 @@ export function QueueDrawer({
     const requested = item.role === "to_review" || item.review_requested_for_me;
     const tone = authored ? "bg-violet-50 text-violet-800" : requested ? "bg-blue-50 text-blue-800" : "bg-slate-100 text-slate-700";
     return <span className={"shrink-0 rounded px-1.5 py-px text-ui-meta font-medium " + tone}>
-      {authored ? "我提交的" : requested ? "待我评审" : "我参与的"}
+      {authored ? tr("我提交的") : requested ? tr("待我评审") : tr("我参与的")}
     </span>;
   }
 
@@ -386,7 +387,7 @@ export function QueueDrawer({
           className="px-1.5 py-0.5 rounded bg-[#0071E3]/10 text-[11px] text-[#0071E3] font-medium cursor-pointer"
           onClick={() => onTriage(item.id, "restore")}
         >
-          恢复到信箱
+          {tr("恢复到信箱")}
         </button>
       ) : (
         <>
@@ -403,21 +404,21 @@ export function QueueDrawer({
               )
             }
           >
-            {isSnoozed ? "取消稍后" : "稍后"}
+            {isSnoozed ? tr("取消稍后") : tr("稍后")}
           </button>
           <button
             type="button"
             className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-black/[0.10] text-[11px] text-[#424245] cursor-pointer"
             onClick={() => onTriage(item.id, isMuted ? "restore" : "mute")}
           >
-            {isMuted ? "取消静音" : "静音"}
+            {isMuted ? tr("取消静音") : tr("静音")}
           </button>
           <button
             type="button"
             className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-[#0071E3]/15 hover:text-[#0071E3] text-[11px] text-[#424245] cursor-pointer"
             onClick={() => onTriage(item.id, "archive")}
           >
-            归档
+            {tr("归档")}
           </button>
         </>
       )}
@@ -462,7 +463,7 @@ export function QueueDrawer({
         <div className="flex items-start gap-1.5">
           <span
             className="mt-[2px] shrink-0"
-            title={hasConflicts ? "存在合并冲突" : isDraft ? "草稿 PR" : "Open PR"}
+            title={hasConflicts ? tr("存在合并冲突") : isDraft ? tr("草稿 PR") : "Open PR"}
           >
             {hasConflicts ? (
               <AlertTriangle className="w-3.5 h-3.5 text-[#CF222E]" />
@@ -488,13 +489,13 @@ export function QueueDrawer({
 
           <div className="flex items-center gap-1 shrink-0 group-hover:hidden">
             {isSnoozed && (
-              <span className="text-[11px] text-[#B25E00]" title="已稍后处理">
-                稍后
+              <span className="text-[11px] text-[#B25E00]" title={tr("已稍后处理")}>
+                {tr("稍后")}
               </span>
             )}
             {isMuted && (
-              <span className="text-ui-meta text-[#606067]" title="已静音线程">
-                静音
+              <span className="text-ui-meta text-[#606067]" title={tr("已静音线程")}>
+                {tr("静音")}
               </span>
             )}
             <span className="tabular-nums">{formatCompactTime(item.updated_at)}</span>
@@ -520,7 +521,7 @@ export function QueueDrawer({
             )}
             {hasConflicts && (
               <span className="px-1.5 py-[1px] rounded bg-[#FF3B30]/12 text-[#CF222E] text-ui-meta font-medium">
-                冲突
+                {tr("冲突")}
               </span>
             )}
             {reviewBadge}
@@ -609,13 +610,13 @@ export function QueueDrawer({
 
           <div className="flex items-center gap-1 shrink-0 group-hover:hidden">
             {isSnoozed && (
-              <span className="text-[11px] text-[#B25E00]" title="已稍后处理">
-                稍后
+              <span className="text-[11px] text-[#B25E00]" title={tr("已稍后处理")}>
+                {tr("稍后")}
               </span>
             )}
             {isMuted && (
-              <span className="text-ui-meta text-[#606067]" title="已静音线程">
-                静音
+              <span className="text-ui-meta text-[#606067]" title={tr("已静音线程")}>
+                {tr("静音")}
               </span>
             )}
             <span>{formatCompactTime(item.updated_at)}</span>
@@ -641,7 +642,7 @@ export function QueueDrawer({
 
   return (
     <aside
-      aria-label="队列抽屉"
+      aria-label={tr("队列抽屉")}
       data-compact={compact}
       className="relative w-[272px] lg:w-[288px] xl:w-[clamp(320px,17.5vw,360px)] shrink-0 flex flex-col h-full select-none pr-0.5"
     >
@@ -651,8 +652,8 @@ export function QueueDrawer({
             {heading}
           </span>
           <span className="text-ui-meta text-[#606067] tabular-nums shrink-0"
-            title={githubId && selectedView === "all" ? "已缓存的匹配条目，包含个人队列和之前加载的页面" : "匹配条目"}>
-            {githubId && selectedView === "all" ? "本地 " : ""}{total}
+            title={githubId && selectedView === "all" ? tr("已缓存的匹配条目，包含个人队列和之前加载的页面") : tr("匹配条目")}>
+            {githubId && selectedView === "all" ? tr("本地 ") : ""}{total}
           </span>
         </div>
 
@@ -660,7 +661,7 @@ export function QueueDrawer({
           {repos.length > 0 && (
             <div className="relative inline-flex items-center">
               <select
-                aria-label="仓库范围"
+                aria-label={tr("仓库范围")}
                 value={selectedRepoId ?? ""}
                 onChange={(e) => {
                   const value = e.target.value;
@@ -672,7 +673,7 @@ export function QueueDrawer({
                 }}
                 className="h-7 max-w-[112px] cursor-pointer appearance-none truncate rounded-lg bg-transparent pl-2 pr-6 text-xs font-medium text-[#424245] transition-colors hover:bg-white/60 focus-visible:bg-white"
               >
-                <option value="">全部仓库</option>
+                <option value="">{tr("全部仓库")}</option>
                 {repos.map((repo) => (
                   <option key={repo.id} value={repo.id}>
                     {repo.display_name}
@@ -684,8 +685,8 @@ export function QueueDrawer({
           )}
           <button
             type="button"
-            aria-label="刷新队列"
-            title="刷新队列"
+            aria-label={tr("刷新队列")}
+            title={tr("刷新队列")}
             disabled={isSyncing}
             onClick={onRefresh}
             className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-[#525965] transition-colors hover:bg-white/65 hover:text-[#1D1D1F] disabled:opacity-50"
@@ -702,7 +703,7 @@ export function QueueDrawer({
       )}
       {tiles.length > 0 && (
         <div
-          aria-label="固定仓库"
+          aria-label={tr("固定仓库")}
           className="grid grid-cols-2 gap-1.5 px-1 pb-2 shrink-0"
         >
           {tiles.slice(0, 4).map((tile) => {
@@ -723,7 +724,7 @@ export function QueueDrawer({
                   />
                   <span
                     className={`w-[6px] h-[6px] rounded-full ${syncDotClass(tile.sync_status, tile.failing_checks_count)}`}
-                    title={`同步状态: ${tile.sync_status}`}
+                    title={tr("同步状态: {0}", tile.sync_status)}
                   />
                 </div>
                 <div className="flex items-baseline justify-between gap-1">
@@ -749,15 +750,15 @@ export function QueueDrawer({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜索 PR、补丁或 #编号"
-            title="单个 GitHub 仓库中，关键词、#编号、author:、label:、is:draft、checks:passing 可远端查询；path:、is:conflict 在本地筛选"
-            aria-label="检索收件箱"
+            placeholder={tr("搜索 PR、补丁或 #编号")}
+            title={tr("单个 GitHub 仓库中，关键词、#编号、author:、label:、is:draft、checks:passing 可远端查询；path:、is:conflict 在本地筛选")}
+            aria-label={tr("检索收件箱")}
             className="w-full h-9 pl-8 pr-7 rounded-[10px] bg-white/65 hover:bg-white/85 border border-black/[0.06] shadow-[0_1px_2px_rgba(15,23,42,0.03)] text-ui-sm text-[#1D1D1F] placeholder:text-[#606067] outline-none focus:bg-white focus:border-[#0071E3]/45 focus:ring-2 focus:ring-[#0071E3]/12 transition-all"
           />
           {searchQuery.length > 0 && (
             <button
               type="button"
-              aria-label="清空检索"
+              aria-label={tr("清空检索")}
               className="absolute right-2 text-[#606067] hover:text-[#1D1D1F] cursor-pointer"
               onClick={() => setSearchQuery("")}
             >
@@ -769,7 +770,7 @@ export function QueueDrawer({
         <div ref={toolbarRef} className="relative flex items-center gap-0.5 text-[#46546A]">
           <button
             type="button"
-            aria-label="视图"
+            aria-label={tr("视图")}
             aria-expanded={viewsOpen}
             onClick={() => {
               setMenu(viewsOpen ? null : "views");
@@ -782,12 +783,12 @@ export function QueueDrawer({
             }`}
           >
             <Bookmark size={14} />
-            <span>视图</span>
+            <span>{tr("视图")}</span>
           </button>
 
           <button
             type="button"
-            aria-label="筛选"
+            aria-label={tr("筛选")}
             aria-expanded={filtersOpen}
             onClick={() => {
               setMenu(filtersOpen ? null : "filters");
@@ -800,10 +801,10 @@ export function QueueDrawer({
             }`}
           >
             <SlidersHorizontal size={14} />
-            <span>筛选</span>
+            <span>{tr("筛选")}</span>
             {activeFilterCount > 0 && (
               <span
-                aria-label={`已启用 ${activeFilterCount} 个筛选`}
+                aria-label={tr("已启用 {0} 个筛选", activeFilterCount)}
                 className="min-w-[16px] h-[16px] px-1 rounded-full bg-[#0071E3] text-white text-[11px] font-semibold inline-flex items-center justify-center tabular-nums"
               >
                 {activeFilterCount}
@@ -815,7 +816,7 @@ export function QueueDrawer({
             <button
               ref={sortButton}
               type="button"
-              aria-label="排序"
+              aria-label={tr("排序")}
               aria-haspopup="menu"
               aria-expanded={sortOpen}
               onClick={() => setMenu(sortOpen ? null : "sort")}
@@ -834,7 +835,7 @@ export function QueueDrawer({
             {sortOpen && (
               <div
                 role="menu"
-                aria-label="排序方式"
+                aria-label={tr("排序方式")}
                 className="absolute right-0 top-full z-30 mt-1 max-h-[65vh] w-44 overflow-y-auto rounded-xl border border-black/10 bg-white/95 p-1 text-[13px] text-[#26344B] shadow-xl backdrop-blur-xl"
                 onKeyDown={(event) => {
                   if (event.key === "Tab") {
@@ -880,11 +881,11 @@ export function QueueDrawer({
           {viewsOpen && (
             <div
               role="dialog"
-              aria-label="保存的视图"
+              aria-label={tr("保存的视图")}
               className="absolute left-0 top-full z-30 mt-1 w-full max-h-[60vh] overflow-y-auto rounded-2xl border border-black/[0.06] bg-white/95 shadow-[0_8px_32px_#23345425,0_0_0_1px_#2334540d] backdrop-blur-xl p-2.5 space-y-2"
             >
               <div className="text-[11.5px] font-semibold text-[#606067] px-1">
-                内置与自定义视图
+                {tr("内置与自定义视图")}
               </div>
               <div className="max-h-[180px] overflow-y-auto space-y-0.5">
                 {allSavedViews.map((view) => {
@@ -911,7 +912,7 @@ export function QueueDrawer({
                       {!view.builtIn && (
                         <button
                           type="button"
-                          aria-label={`删除视图 ${view.name}`}
+                          aria-label={tr("删除视图 {0}", view.name)}
                           className="text-[#606067] hover:text-[#CF222E] cursor-pointer p-0.5"
                           onClick={() => deleteCustomView(view.id)}
                         >
@@ -933,8 +934,8 @@ export function QueueDrawer({
                       handleSaveView();
                     }
                   }}
-                  placeholder="新视图名称…"
-                  aria-label="新视图名称"
+                  placeholder={tr("新视图名称…")}
+                  aria-label={tr("新视图名称")}
                   className="min-w-0 flex-1 h-8 px-2 rounded-[6px] border border-black/[0.08] text-[11px] text-[#1D1D1F] outline-none focus:border-[#0071E3]/45"
                 />
                 <button
@@ -943,7 +944,7 @@ export function QueueDrawer({
                   onClick={handleSaveView}
                   className="h-8 px-3 rounded-[6px] bg-[#0071E3] text-white text-[11px] font-medium cursor-pointer disabled:opacity-45"
                 >
-                  保存
+                  {tr("保存")}
                 </button>
               </div>
             </div>
@@ -964,7 +965,7 @@ export function QueueDrawer({
       <div className="px-1 pb-2 shrink-0">
         <div
           role="tablist"
-          aria-label="队列状态筛选"
+          aria-label={tr("队列状态筛选")}
           className="flex items-center gap-1 border-b border-black/[0.08]"
         >
           {TRIAGE_TABS.map((tab) => {
@@ -992,19 +993,19 @@ export function QueueDrawer({
       {selectedView === "all" && triageFilter === "active" && (githubId
         ? <PrBrowser repoId={githubId} busy={isSyncing} />
         : repos.length > 1 && repos.some(r => r.protocol === "github_pr") && (
-          <p className="mx-2 mb-2 text-ui-meta text-[#545963]">当前为本地队列，选择单个仓库可查询远端</p>
+          <p className="mx-2 mb-2 text-ui-meta text-[#545963]">{tr("当前为本地队列，选择单个仓库可查询远端")}</p>
         ))}
 
 
       <div
         key={page}
         role={personal ? "region" : "listbox"}
-        aria-label="补丁与 PR 队列"
+        aria-label={tr("补丁与 PR 队列")}
         className={`flex-1 overflow-y-auto px-1 ${personal ? "flex flex-col gap-3" : "space-y-3.5"} ${!showPagination && repos.length ? "pb-12 scroll-pb-12" : "pb-2"}`}
       >
         {isLoading && (
           <div className="px-3 py-6 text-center text-[12px] text-[#606067]">
-            正在读取队列…
+            {tr("正在读取队列…")}
           </div>
         )}
 
@@ -1017,14 +1018,14 @@ export function QueueDrawer({
         {!isLoading && !errorMessage && !progress && items.length === 0 && (
           <div className="px-3 py-8 text-center text-[12px] text-[#606067]">
             {triageFilter === "archived"
-              ? "暂无已归档条目"
+              ? tr("暂无已归档条目")
               : triageFilter === "snoozed"
-                ? "暂无稍后处理条目"
+                ? tr("暂无稍后处理条目")
                 : triageFilter === "muted"
-                  ? "暂无已静音条目"
+                  ? tr("暂无已静音条目")
                   : searchQuery.trim() || activeFilterCount > 0
-                    ? "未找到匹配条目"
-                    : "当前筛选下暂无条目"}
+                    ? tr("未找到匹配条目")
+                    : tr("当前筛选下暂无条目")}
           </div>
         )}
 
@@ -1054,13 +1055,13 @@ export function QueueDrawer({
               >
                 <Icon size={14} className={tone} />
                 {section.label}
-                <span title={showPagination ? "本页条目数" : "条目数"} className="rounded-full bg-white/70 px-1.5 text-[11px] font-medium tabular-nums text-[#525E70]">{count}</span>
+                <span title={showPagination ? tr("本页条目数") : tr("条目数")} className="rounded-full bg-white/70 px-1.5 text-[11px] font-medium tabular-nums text-[#525E70]">{count}</span>
                 <ChevronRight size={14} className={`ml-auto text-[#64748B] ${collapsed ? "" : "rotate-90"}`} />
               </button>
               <div role="listbox" aria-label={section.label} hidden={collapsed}
                 className="min-h-0 space-y-1 overflow-y-auto rounded-b-xl px-1 pb-1">
                 {count ? section.items.map(renderRow) : (
-                  <div className="px-2 pb-1 text-ui-meta text-[#606067]">{showPagination ? "本页暂无条目" : "暂无条目"}</div>
+                  <div className="px-2 pb-1 text-ui-meta text-[#606067]">{showPagination ? tr("本页暂无条目") : tr("暂无条目")}</div>
                 )}
               </div>
               {resizable && next !== -1 && (
@@ -1090,8 +1091,8 @@ export function QueueDrawer({
           : "absolute bottom-3 left-2 z-10"}>
           {repos.length > 0 && <StorageBar key={selectedRepoId ?? "all"} repos={repos} scope={repoScope} />}
           {showPagination && onPageChange && (
-            <nav aria-label="队列分页" className="ml-auto flex items-center gap-0.5 text-xs tabular-nums text-[#46546A]">
-              <button aria-label="上一页" title="上一页" disabled={page === 1} className="grid size-7 place-items-center rounded-lg enabled:hover:bg-white/70 disabled:opacity-35" onClick={() => onPageChange(page-1)}>
+            <nav aria-label={tr("队列分页")} className="ml-auto flex items-center gap-0.5 text-xs tabular-nums text-[#46546A]">
+              <button aria-label={tr("上一页")} title={tr("上一页")} disabled={page === 1} className="grid size-7 place-items-center rounded-lg enabled:hover:bg-white/70 disabled:opacity-35" onClick={() => onPageChange(page-1)}>
                 <ChevronLeft size={16} />
               </button>
               <form className="flex items-center gap-1" onSubmit={event => {
@@ -1099,12 +1100,12 @@ export function QueueDrawer({
                 const target = Number(new FormData(event.currentTarget).get("page"));
                 if (Number.isInteger(target) && target >= 1 && target <= pageCount) onPageChange(target);
               }}>
-                <input key={page} name="page" aria-label="跳转页码" type="number" min={1} max={pageCount} defaultValue={page}
+                <input key={page} name="page" aria-label={tr("跳转页码")} type="number" min={1} max={pageCount} defaultValue={page}
                   className="h-7 w-10 rounded-lg bg-white/75 text-center [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none" />
                 <span>/ {pageCount}</span>
-                <button aria-label="跳转" title="跳转" className="grid size-6 place-items-center rounded-md hover:bg-white/70 hover:text-[#0058B3]"><CornerDownLeft size={13} /></button>
+                <button aria-label={tr("跳转")} title={tr("跳转")} className="grid size-6 place-items-center rounded-md hover:bg-white/70 hover:text-[#0058B3]"><CornerDownLeft size={13} /></button>
               </form>
-              <button aria-label="下一页" title="下一页" disabled={page === pageCount} className="grid size-7 place-items-center rounded-lg enabled:hover:bg-white/70 disabled:opacity-35" onClick={() => onPageChange(page+1)}>
+              <button aria-label={tr("下一页")} title={tr("下一页")} disabled={page === pageCount} className="grid size-7 place-items-center rounded-lg enabled:hover:bg-white/70 disabled:opacity-35" onClick={() => onPageChange(page+1)}>
                 <ChevronRight size={16} />
               </button>
             </nav>

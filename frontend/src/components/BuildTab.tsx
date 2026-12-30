@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -114,12 +115,12 @@ function parseStepEnv(
     }
     const eqIdx = trimmed.indexOf("=");
     if (eqIdx <= 0) {
-      return { error: `环境变量格式应为 KEY=VALUE：${trimmed}` };
+      return { error: tr("环境变量格式应为 KEY=VALUE：{0}", trimmed) };
     }
     const key = trimmed.slice(0, eqIdx).trim();
     const val = trimmed.slice(eqIdx + 1);
     if (!key) {
-      return { error: `环境变量名不能为空：${trimmed}` };
+      return { error: tr("环境变量名不能为空：{0}", trimmed) };
     }
     env[key] = val;
   }
@@ -127,12 +128,12 @@ function parseStepEnv(
 }
 
 const RECIPE_KINDS: ReadonlyArray<{ value: BuildRecipeKind; label: string }> = [
-  { value: "build", label: "编译 (build)" },
-  { value: "test", label: "测试 (test)" },
+  { value: "build", get label() { return tr("编译 (build)"); } },
+  { value: "test", get label() { return tr("测试 (test)"); } },
   { value: "qemu", label: "QEMU (qemu)" },
   { value: "lit", label: "LLVM Lit (lit)" },
   { value: "twister", label: "Twister (twister)" },
-  { value: "custom", label: "自定义 (custom)" },
+  { value: "custom", get label() { return tr("自定义 (custom)"); } },
 ];
 
 function isBuildRecipeKind(value: string): value is BuildRecipeKind {
@@ -159,49 +160,49 @@ function stepBadge(status: VerificationStepStatus): {
   switch (status) {
     case "passed":
       return {
-        label: "通过",
+        label: tr("通过"),
         dot: "bg-[#34C759]",
         text: "text-[#1A7F37]",
         bg: "bg-[#F2FBF5] border-[#34C759]/25",
       };
     case "running":
       return {
-        label: "运行中",
+        label: tr("运行中"),
         dot: "bg-[#0071E3] animate-pulse",
         text: "text-[#0058B3]",
         bg: "bg-[#EFF6FF] border-[#0071E3]/25",
       };
     case "failed":
       return {
-        label: "失败",
+        label: tr("失败"),
         dot: "bg-[#FF3B30]",
         text: "text-[#C5221F]",
         bg: "bg-[#FFF4F4] border-[#FF3B30]/25",
       };
     case "error":
       return {
-        label: "异常",
+        label: tr("异常"),
         dot: "bg-[#FF3B30]",
         text: "text-[#C5221F]",
         bg: "bg-[#FFF4F4] border-[#FF3B30]/25",
       };
     case "cancelled":
       return {
-        label: "已取消",
+        label: tr("已取消"),
         dot: "bg-[#FF9500]",
         text: "text-[#B25E00]",
         bg: "bg-[#FFF9F0] border-[#FF9500]/25",
       };
     case "skipped":
       return {
-        label: "已跳过",
+        label: tr("已跳过"),
         dot: "bg-[#C7C7CC]",
         text: "text-[#86868B]",
         bg: "bg-[#F5F5F7] border-black/[0.08]",
       };
     case "pending":
       return {
-        label: "等待中",
+        label: tr("等待中"),
         dot: "bg-[#C7C7CC]",
         text: "text-[#86868B]",
         bg: "bg-[#F5F5F7] border-black/[0.08]",
@@ -212,23 +213,23 @@ function stepBadge(status: VerificationStepStatus): {
 function invalidationLabel(reason?: string): string {
   switch (reason) {
     case "worktree_modified_during_run":
-      return "工作树在运行期间发生修改或 HEAD 变动，需重新验证";
+      return tr("工作树在运行期间发生修改或 HEAD 变动，需重新验证");
     case "worktree_modified_after_run":
-      return "工作树在运行完成后发生修改，需重新验证";
+      return tr("工作树在运行完成后发生修改，需重新验证");
     case "untrusted_verification_source":
-      return "Agent 自拟命令的退出状态仅供参考，不能用作 Tested-by 依据";
+      return tr("Agent 自拟命令的退出状态仅供参考，不能用作 Tested-by 依据");
     case "worktree_unavailable":
-      return "隔离工作树目录不可用或已清理";
+      return tr("隔离工作树目录不可用或已清理");
     case "run_in_progress":
-      return "构建仍在执行中";
+      return tr("构建仍在执行中");
     case "run_cancelled":
-      return "构建已取消";
+      return tr("构建已取消");
     case "missing_worktree_digest":
-      return "缺少工作树摘要指纹";
+      return tr("缺少工作树摘要指纹");
     case "run_did_not_pass":
-      return "构建未全部通过";
+      return tr("构建未全部通过");
     default:
-      return reason ?? "当前不可用于 Tested-by:";
+      return reason ?? tr("当前不可用于 Tested-by:");
   }
 }
 
@@ -440,11 +441,11 @@ export function BuildTab({
     e.preventDefault();
     const trimmedName = recipeName.trim();
     if (!trimmedName) {
-      setRecipeFormError("请填写配方名称");
+      setRecipeFormError(tr("请填写配方名称"));
       return;
     }
     if (recipeSteps.length === 0) {
-      setRecipeFormError("请至少保留一个构建步骤");
+      setRecipeFormError(tr("请至少保留一个构建步骤"));
       return;
     }
 
@@ -455,21 +456,21 @@ export function BuildTab({
       const trimmedStepName = draft.name.trim() || `Step ${i + 1}`;
       const timeoutNum = Number(draft.timeout);
       if (!trimmedProgram) {
-        setRecipeFormError(`步骤 ${i + 1} 请填写可执行程序路径或命令名`);
+        setRecipeFormError(tr("步骤 {0} 请填写可执行程序路径或命令名", i + 1));
         return;
       }
       if (!Number.isFinite(timeoutNum) || timeoutNum < 1 || timeoutNum > 7200) {
-        setRecipeFormError(`步骤 ${i + 1} 超时时间需在 1–7200 秒之间`);
+        setRecipeFormError(tr("步骤 {0} 超时时间需在 1–7200 秒之间", i + 1));
         return;
       }
       const envParsed = parseStepEnv(draft.envText);
       if ("error" in envParsed) {
-        setRecipeFormError(`步骤 ${i + 1}：${envParsed.error}`);
+        setRecipeFormError(tr("步骤 {0}：{1}", i + 1, envParsed.error));
         return;
       }
       const parsedArgs = parseRecipeArgs(draft.args);
       if ("error" in parsedArgs) {
-        setRecipeFormError(`步骤 ${i + 1}：${parsedArgs.error}`);
+        setRecipeFormError(tr("步骤 {0}：{1}", i + 1, parsedArgs.error));
         return;
       }
       compiledSteps.push({
@@ -504,7 +505,7 @@ export function BuildTab({
       resetRecipeForm();
       setRecipeDrawerOpen(false);
     } catch (err) {
-      setRecipeFormError(err instanceof Error ? err.message : "保存配方失败");
+      setRecipeFormError(err instanceof Error ? err.message : tr("保存配方失败"));
     } finally {
       setIsSavingRecipe(false);
     }
@@ -524,7 +525,7 @@ export function BuildTab({
           <div className="flex items-center gap-2 min-w-0">
             <Cpu className="w-4 h-4 text-[#1D1D1F] shrink-0" />
             <h2 className="text-[14px] font-semibold text-[#1D1D1F]">
-              构建与验证流水线
+              {tr("构建与验证流水线")}
             </h2>
             {worktree && (
               <span className="inline-flex items-center gap-1.5 text-[11.5px] font-mono-code text-[#86868B] max-w-[360px] min-w-0">
@@ -533,8 +534,8 @@ export function BuildTab({
                   <button
                     type="button"
                     disabled={deletingWorktreeId === worktree.id}
-                    aria-label="清理当前工作树"
-                    title="删除并清理此隔离工作树"
+                    aria-label={tr("清理当前工作树")}
+                    title={tr("删除并清理此隔离工作树")}
                     className="p-1 rounded-[5px] text-[#86868B] hover:text-[#CF222E] hover:bg-[#FFF3F2] disabled:opacity-50 cursor-pointer shrink-0"
                     onClick={() => onDeleteWorktree(worktree.id)}
                   >
@@ -554,19 +555,19 @@ export function BuildTab({
                 onClick={onPrepareWorktree}
               >
                 <FolderGit2 className="w-3.5 h-3.5" />
-                <span>{isPreparingWorktree ? "准备中…" : "准备工作树"}</span>
+                <span>{isPreparingWorktree ? tr("准备中…") : tr("准备工作树")}</span>
               </button>
             )}
 
             <select
-              aria-label="选择构建配方"
+              aria-label={tr("选择构建配方")}
               disabled={enabledRecipes.length === 0}
               value={effectiveRecipeId}
               onChange={(e) => setSelectedRecipeId(e.target.value)}
               className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-[#F7F7F9] text-ui text-[#1D1D1F] outline-none"
             >
               {enabledRecipes.length === 0 ? (
-                <option value="">暂无可用配方</option>
+                <option value="">{tr("暂无可用配方")}</option>
               ) : (
                 enabledRecipes.map((r) => (
                   <option key={r.id} value={r.id}>
@@ -582,7 +583,7 @@ export function BuildTab({
               onClick={() => setRecipeDrawerOpen((v) => !v)}
             >
               <Settings2 className="w-3.5 h-3.5" />
-              <span>配置配方</span>
+              <span>{tr("配置配方")}</span>
             </button>
 
             {isRunning && activeRun ? (
@@ -593,7 +594,7 @@ export function BuildTab({
                 onClick={() => onCancelBuild(activeRun.id)}
               >
                 <Square className="w-3 h-3 fill-current" />
-                <span>{isCancelling ? "取消中…" : "取消构建"}</span>
+                <span>{isCancelling ? tr("取消中…") : tr("取消构建")}</span>
               </button>
             ) : (
               <button
@@ -604,10 +605,10 @@ export function BuildTab({
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] transition-colors cursor-pointer disabled:opacity-50"
                 title={
                   !worktreeReady
-                    ? "请先准备隔离 Worktree"
+                    ? tr("请先准备隔离 Worktree")
                     : effectiveRecipeId.length === 0
-                      ? "请先添加构建配方"
-                      : "在隔离 Worktree 中执行配方"
+                      ? tr("请先添加构建配方")
+                      : tr("在隔离 Worktree 中执行配方")
                 }
                 onClick={() => {
                   if (effectiveRecipeId) {
@@ -616,7 +617,7 @@ export function BuildTab({
                 }}
               >
                 <Play className="w-3 h-3 fill-current" />
-                <span>{isStarting ? "启动中…" : "运行构建"}</span>
+                <span>{isStarting ? tr("启动中…") : tr("运行构建")}</span>
               </button>
             )}
           </div>
@@ -636,11 +637,11 @@ export function BuildTab({
           <div className="pt-3 border-t border-black/[0.06] space-y-4">
             <div className="space-y-2">
               <div className="text-[12px] font-semibold text-[#1D1D1F]">
-                已配置的仓库配方（{recipes.length}）
+                {tr("已配置的仓库配方（")}{recipes.length}）
               </div>
               {recipes.length === 0 ? (
                 <p className="text-[12px] text-[#86868B]">
-                  暂无配方，可在下方添加结构化 argv 命令配方。
+                  {tr("暂无配方，可在下方添加结构化 argv 命令配方。")}
                 </p>
               ) : (
                 <ul className="divide-y divide-black/[0.06] rounded-[8px] border border-black/[0.07] bg-[#FAFAFC]">
@@ -654,15 +655,15 @@ export function BuildTab({
                           {recipe.name}
                         </span>
                         <span className="ml-2 text-[#86868B]">
-                          [{recipe.kind}] · {recipe.steps.length} 步
-                          {!recipe.enabled ? " · 已停用" : ""}
+                          [{recipe.kind}] · {recipe.steps.length} {tr("步")}
+                          {!recipe.enabled ? tr(" · 已停用") : ""}
                         </span>
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
                         {onUpdateRecipe && (
                           <button
                             type="button"
-                            aria-label={`编辑配方 ${recipe.name}`}
+                            aria-label={tr("编辑配方 {0}", recipe.name)}
                             className="p-1 rounded-[6px] text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.06] cursor-pointer"
                             onClick={() => handleStartEditRecipe(recipe)}
                           >
@@ -671,7 +672,7 @@ export function BuildTab({
                         )}
                         <button
                           type="button"
-                          aria-label={`删除配方 ${recipe.name}`}
+                          aria-label={tr("删除配方 {0}", recipe.name)}
                           className="p-1 rounded-[6px] text-[#86868B] hover:text-[#CF222E] hover:bg-[#FFF3F2] cursor-pointer"
                           onClick={() => void onDeleteRecipe(recipe.id)}
                         >
@@ -695,7 +696,7 @@ export function BuildTab({
                   ) : (
                     <Plus className="w-3.5 h-3.5" />
                   )}
-                  <span>{editingRecipeId ? "编辑构建配方" : "新增构建配方"}</span>
+                  <span>{editingRecipeId ? tr("编辑构建配方") : tr("新增构建配方")}</span>
                 </div>
                 <div className="flex items-center gap-3">
                   <label className="flex items-center gap-1.5 text-[11.5px] text-[#424245] cursor-pointer select-none">
@@ -705,7 +706,7 @@ export function BuildTab({
                       onChange={(e) => setRecipeEnabled(e.target.checked)}
                       className="accent-[#0071E3]"
                     />
-                    <span>启用</span>
+                    <span>{tr("启用")}</span>
                   </label>
                   {editingRecipeId && (
                     <button
@@ -713,26 +714,26 @@ export function BuildTab({
                       onClick={resetRecipeForm}
                       className="text-[11.5px] text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
                     >
-                      取消编辑
+                      {tr("取消编辑")}
                     </button>
                   )}
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
-                  配方名称
+                  {tr("配方名称")}
                   <input
                     type="text"
-                    placeholder="配方名称（如 QEMU smoke）"
+                    placeholder={tr("配方名称（如 QEMU smoke）")}
                     value={recipeName}
                     onChange={(e) => setRecipeName(e.target.value)}
                     className="h-[32px] px-2.5 rounded-[7px] border border-black/[0.1] bg-white text-ui outline-none"
                   />
                 </label>
                 <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
-                  配方类型
+                  {tr("配方类型")}
                   <select
-                    aria-label="配方类型"
+                    aria-label={tr("配方类型")}
                     value={recipeKind}
                     onChange={(e) => {
                       const next = e.target.value;
@@ -754,7 +755,7 @@ export function BuildTab({
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[11.5px] font-medium text-[#6E6E73]">
-                    构建步骤（{recipeSteps.length}）
+                    {tr("构建步骤（")}{recipeSteps.length}）
                   </span>
                   <button
                     type="button"
@@ -767,7 +768,7 @@ export function BuildTab({
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-[6px] text-[11.5px] font-medium text-[#0071E3] hover:bg-[#0071E3]/[0.08] cursor-pointer"
                   >
                     <Plus className="w-3 h-3" />
-                    <span>添加步骤</span>
+                    <span>{tr("添加步骤")}</span>
                   </button>
                 </div>
                 {recipeSteps.map((step, idx) => (
@@ -778,13 +779,13 @@ export function BuildTab({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-[#6E6E73]">
-                        步骤 {idx + 1}
+                        {tr("步骤")} {idx + 1}
                       </span>
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
                           disabled={idx === 0}
-                          aria-label={`上移步骤 ${idx + 1}`}
+                          aria-label={tr("上移步骤 {0}", idx + 1)}
                           onClick={() => handleMoveStep(idx, -1)}
                           className="p-1 rounded text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
                         >
@@ -793,7 +794,7 @@ export function BuildTab({
                         <button
                           type="button"
                           disabled={idx === recipeSteps.length - 1}
-                          aria-label={`下移步骤 ${idx + 1}`}
+                          aria-label={tr("下移步骤 {0}", idx + 1)}
                           onClick={() => handleMoveStep(idx, 1)}
                           className="p-1 rounded text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] disabled:opacity-35 cursor-pointer"
                         >
@@ -802,7 +803,7 @@ export function BuildTab({
                         {recipeSteps.length > 1 && (
                           <button
                             type="button"
-                            aria-label={`删除步骤 ${idx + 1}`}
+                            aria-label={tr("删除步骤 {0}", idx + 1)}
                             onClick={() =>
                               setRecipeSteps((prev) =>
                                 prev.filter((_, i) => i !== idx),
@@ -817,11 +818,11 @@ export function BuildTab({
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
-                        步骤名称
+                        {tr("步骤名称")}
                         <input
                           type="text"
-                          aria-label={`步骤 ${idx + 1} 名称`}
-                          placeholder="步骤名称（如 Compile）"
+                          aria-label={tr("步骤 {0} 名称", idx + 1)}
+                          placeholder={tr("步骤名称（如 Compile）")}
                           value={step.name}
                           onChange={(e) =>
                             handleUpdateStepField(idx, "name", e.target.value)
@@ -830,13 +831,13 @@ export function BuildTab({
                         />
                       </label>
                       <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
-                        超时（秒）
+                        {tr("超时（秒）")}
                         <input
                           type="number"
                           min={1}
                           max={7200}
-                          aria-label={`步骤 ${idx + 1} 超时（秒）`}
-                          placeholder="超时（秒）"
+                          aria-label={tr("步骤 {0} 超时（秒）", idx + 1)}
+                          placeholder={tr("超时（秒）")}
                           value={step.timeout}
                           onChange={(e) =>
                             handleUpdateStepField(idx, "timeout", e.target.value)
@@ -845,11 +846,11 @@ export function BuildTab({
                         />
                       </label>
                       <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
-                        程序
+                        {tr("程序")}
                         <input
                           type="text"
-                          aria-label={`步骤 ${idx + 1} 程序`}
-                          placeholder="程序（如 make / ninja / llvm-lit）"
+                          aria-label={tr("步骤 {0} 程序", idx + 1)}
+                          placeholder={tr("程序（如 make / ninja / llvm-lit）")}
                           value={step.program}
                           onChange={(e) =>
                             handleUpdateStepField(idx, "program", e.target.value)
@@ -858,11 +859,11 @@ export function BuildTab({
                         />
                       </label>
                       <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245]">
-                        参数（空格分隔）
+                        {tr("参数（空格分隔）")}
                         <input
                           type="text"
-                          aria-label={`步骤 ${idx + 1} 参数`}
-                          placeholder="参数（空格分隔，直接传 argv）"
+                          aria-label={tr("步骤 {0} 参数", idx + 1)}
+                          placeholder={tr("参数（空格分隔，直接传 argv）")}
                           value={step.args}
                           onChange={(e) =>
                             handleUpdateStepField(idx, "args", e.target.value)
@@ -871,11 +872,11 @@ export function BuildTab({
                         />
                       </label>
                       <label className="grid min-w-0 gap-1 text-[12px] font-medium text-[#424245] sm:col-span-2">
-                        环境变量（可选）
+                        {tr("环境变量（可选）")}
                         <textarea
                           rows={2}
-                          aria-label={`步骤 ${idx + 1} 环境变量`}
-                          placeholder="可选环境变量（每行一个 KEY=VALUE）"
+                          aria-label={tr("步骤 {0} 环境变量", idx + 1)}
+                          placeholder={tr("可选环境变量（每行一个 KEY=VALUE）")}
                           value={step.envText}
                           onChange={(e) =>
                             handleUpdateStepField(idx, "envText", e.target.value)
@@ -897,7 +898,7 @@ export function BuildTab({
                         }
                         className="accent-[#0071E3]"
                       />
-                      <span>失败后继续执行后续步骤 (continue_on_error)</span>
+                      <span>{tr("失败后继续执行后续步骤 (continue_on_error)")}</span>
                     </label>
                   </div>
                 ))}
@@ -914,10 +915,10 @@ export function BuildTab({
                   className="px-3.5 py-1.5 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] cursor-pointer disabled:opacity-60"
                 >
                   {isSavingRecipe
-                    ? "保存中…"
+                    ? tr("保存中…")
                     : editingRecipeId
-                      ? "更新配方"
-                      : "保存配方"}
+                      ? tr("更新配方")
+                      : tr("保存配方")}
                 </button>
               </div>
             </form>
@@ -927,7 +928,7 @@ export function BuildTab({
 
       {isLoading && (
         <div className="rounded-[12px] border border-black/[0.06] bg-[#F7F7F9] px-5 py-10 text-center text-[12.5px] text-[#86868B]">
-          正在加载构建记录…
+          {tr("正在加载构建记录…")}
         </div>
       )}
 
@@ -937,12 +938,12 @@ export function BuildTab({
             <Cpu className="w-4 h-4" />
           </div>
           <div className="text-[14px] font-semibold text-[#1D1D1F]">
-            尚未运行构建与实机验证
+            {tr("尚未运行构建与实机验证")}
           </div>
           <p className="text-[12.5px] text-[#6E6E73] max-w-[440px] mx-auto leading-[1.6]">
             {enabledRecipes.length === 0
-              ? "请先在「配置配方」中添加或启用构建配方，再运行构建。"
-              : "选择配方并点击「运行构建」，即可在隔离的 Worktree 中执行验证并查看实时日志。"}
+              ? tr("请先在「配置配方」中添加或启用构建配方，再运行构建。")
+              : tr("选择配方并点击「运行构建」，即可在隔离的 Worktree 中执行验证并查看实时日志。")}
           </p>
         </div>
       )}
@@ -961,20 +962,20 @@ export function BuildTab({
                 </span>
                 <span className="text-[11.5px] px-2 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73]">
                   {activeRun.source === "daemon_recipe_runner"
-                    ? "守护进程执行"
-                    : "Agent 规划 · Coranto 本地执行"}
+                    ? tr("守护进程执行")
+                    : tr("Agent 规划 · Coranto 本地执行")}
                 </span>
               </div>
               <p className="text-[12.5px] text-[#6E6E73]">
-                {agentCommand && isRunning ? "正在执行本地命令…" :
-                  exitCode != null ? `命令结束 · 退出码 ${exitCode}` : activeRun.summary_text}
+                {agentCommand && isRunning ? tr("正在执行本地命令…") :
+                  exitCode != null ? tr("命令结束 · 退出码 {0}", exitCode) : activeRun.summary_text}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {runs.length > 1 && (
                 <select
-                  aria-label="选择历史运行记录"
+                  aria-label={tr("选择历史运行记录")}
                   value={activeRun.id}
                   onChange={(e) => setSelectedRunId(e.target.value)}
                   className="h-[30px] px-2 rounded-[7px] border border-black/[0.1] bg-[#F7F7F9] text-[12px] text-[#1D1D1F]"
@@ -995,15 +996,15 @@ export function BuildTab({
                   onClick={() =>
                     void onAttachToReplyDraft(
                       formatSummaryAttachment(activeRun),
-                      "已将验证结论附加到回信草稿（未自动发送）",
+                      tr("已将验证结论附加到回信草稿（未自动发送）"),
                     )
                   }
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" />
                   <span>
                     {isAttachingToReplyDraft
-                      ? "附加中…"
-                      : "附加验证结论到回信草稿"}
+                      ? tr("附加中…")
+                      : tr("附加验证结论到回信草稿")}
                   </span>
                 </button>
               ) : activeRun.status === "failed" ||
@@ -1015,29 +1016,29 @@ export function BuildTab({
                   onClick={() =>
                     void onAttachToReplyDraft(
                       formatFailureAttachment(activeRun),
-                      "已将失败归因附加到回信草稿（未自动发送）",
+                      tr("已将失败归因附加到回信草稿（未自动发送）"),
                     )
                   }
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" />
                   <span>
                     {isAttachingToReplyDraft
-                      ? "附加中…"
-                      : "附加失败归因到回信草稿"}
+                      ? tr("附加中…")
+                      : tr("附加失败归因到回信草稿")}
                   </span>
                 </button>
               ) : (
                 <button
                   type="button"
                   disabled
-                  title="仅支持在构建通过或失败后附加到回信草稿"
+                  title={tr("仅支持在构建通过或失败后附加到回信草稿")}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12px] font-medium text-[#6E6E73] bg-[#F2F2F7] border border-black/[0.06] opacity-70 cursor-not-allowed"
                 >
                   <MessageSquarePlus className="w-3.5 h-3.5" />
                   <span>
                     {activeRun.status === "cancelled"
-                      ? "已取消，不可附加到回信草稿"
-                      : "构建完成后可附加到回信草稿"}
+                      ? tr("已取消，不可附加到回信草稿")
+                      : tr("构建完成后可附加到回信草稿")}
                   </span>
                 </button>
               )}
@@ -1061,7 +1062,7 @@ export function BuildTab({
             <div className="leading-[1.5]">
               {!outdated && activeRun.tested_by_eligible ? (
                 <span>
-                  <strong>Tested-by: 可用</strong> — 守护进程实测记录与当前工作树摘要一致（
+                  <strong>{tr("Tested-by: 可用")}</strong> {tr("— 守护进程实测记录与当前工作树摘要一致（")}
                   <code className="font-mono-code text-[11.5px]">
                     {activeRun.worktree_tree_digest.slice(0, 12)}
                   </code>
@@ -1069,8 +1070,8 @@ export function BuildTab({
                 </span>
               ) : (
                 <span>
-                  <strong>{activeRun.source === "agent_mcp_note" ? "Agent 本地执行" : "Tested-by: 不可用 / 已失效"}</strong> —{" "}
-                  {outdated ? "此记录属于其他版本，请在当前版本重新验证" : invalidationLabel(activeRun.invalidation_reason)}
+                  <strong>{activeRun.source === "agent_mcp_note" ? tr("Agent 本地执行") : tr("Tested-by: 不可用 / 已失效")}</strong> —{" "}
+                  {outdated ? tr("此记录属于其他版本，请在当前版本重新验证") : invalidationLabel(activeRun.invalidation_reason)}
                 </span>
               )}
             </div>
@@ -1080,7 +1081,7 @@ export function BuildTab({
             <div className="rounded-[9px] bg-[#FFF4F4] border border-[#FF3B30]/20 px-3.5 py-2.5 text-[12.5px] text-[#7C1D24] flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0 mt-[1px]" />
               <span className="leading-[1.5]">
-                失败归因：{activeRun.failure_attribution}
+                {tr("失败归因：")}{activeRun.failure_attribution}
               </span>
             </div>
           )}
@@ -1142,7 +1143,7 @@ export function BuildTab({
                         {step.name}
                       </span>
                       <span className={`text-[11.5px] font-medium ${badge.text}`}>
-                        {agentCommand && step.exit_code != null ? "已结束" : badge.label}
+                        {agentCommand && step.exit_code != null ? tr("已结束") : badge.label}
                       </span>
                     </div>
                     <div className="flex items-center gap-3 text-[11.5px] font-mono-code text-[#86868B] shrink-0">
@@ -1173,7 +1174,7 @@ export function BuildTab({
                       )}
                       {!step.stdout && !step.stderr && (
                         <div className="text-[#86868B] text-[11.5px]">
-                          （暂无输出日志）
+                          {tr("（暂无输出日志）")}
                         </div>
                       )}
                     </div>

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useRef, useState } from "react";
 import type { QueueSection } from "../utils/inboxFilter";
 
@@ -54,10 +55,10 @@ export function QueueDivider({ layout, upper, lower, sections }: {
   return (
     <div
       role="separator"
-      aria-label={`调整「${sections[upper]?.label}」与「${sections[lower]?.label}」高度`}
+      aria-label={tr("调整「{0}」与「{1}」高度", sections[upper]?.label, sections[lower]?.label)}
       aria-orientation="horizontal"
       aria-valuenow={Math.round(100 * first / total)}
-      title="拖动或按上下方向键调整高度，双击或按 Home 恢复等高"
+      title={tr("拖动或按上下方向键调整高度，双击或按 Home 恢复等高")}
       tabIndex={0}
       className="group absolute inset-x-1 top-[calc(100%+0.375rem)] z-10 flex h-3 -translate-y-1/2 touch-none cursor-row-resize items-center justify-center rounded focus-visible:outline-blue-500"
       onPointerDown={event => {

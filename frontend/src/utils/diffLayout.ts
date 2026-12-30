@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   DiffContextLineDto,
   DiffFileDto,
@@ -167,27 +168,27 @@ export function hunkContextKey(fileIndex: number, hunkIndex: number): string {
 export function formatUnavailableReason(reason?: UnavailableReason): string {
   switch (reason) {
     case "local_repo_unset":
-      return "未配置本地 Git 仓库路径";
+      return tr("未配置本地 Git 仓库路径");
     case "local_repo_missing":
-      return "本地 Git 仓库路径不存在";
+      return tr("本地 Git 仓库路径不存在");
     case "not_git_repository":
-      return "配置路径不是有效的 Git 仓库";
+      return tr("配置路径不是有效的 Git 仓库");
     case "missing_git_objects":
-      return "本地缺少所需的 Git 对象";
+      return tr("本地缺少所需的 Git 对象");
     case "binary_file":
-      return "二进制文件不支持展开上下文";
+      return tr("二进制文件不支持展开上下文");
     case "file_too_large":
-      return "文件超过上下文展开体积上限";
+      return tr("文件超过上下文展开体积上限");
     case "side_unavailable":
-      return "当前变更侧不存在该文件";
+      return tr("当前变更侧不存在该文件");
     case "missing_range_metadata":
-      return "缺少可用的基线或版本提交元数据";
+      return tr("缺少可用的基线或版本提交元数据");
     case "invalid_revision":
-      return "无效的版本标识";
+      return tr("无效的版本标识");
     case "git_command_failed":
-      return "只读 git 命令执行失败";
+      return tr("只读 git 命令执行失败");
     default:
-      return "当前不可用";
+      return tr("当前不可用");
   }
 }
 

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useState } from "react";
 import { useMarginStore } from "../store/marginStore";
 import { marginScopeKey, type AiSuggestionFixture } from "../utils/marginLayout";
@@ -24,22 +25,22 @@ export function AdoptSuggestionButton({ suggestion: s, className, disabled, onAd
     d.body.trim() === s.draftText?.trim() ||
     d.body.trim() === `${s.title}\n${s.detail}`.trim());
   if (!matches.length) {
-    return <button type="button" className={className} disabled={disabled} onClick={onAdopt}>采纳到草稿</button>;
+    return <button type="button" className={className} disabled={disabled} onClick={onAdopt}>{tr("采纳到草稿")}</button>;
   }
   if (!comparing) {
     return <button type="button" className={className} disabled={disabled}
-      onClick={() => setComparing(true)}>{duplicate ? "已在草稿中" : "对比已有草稿"}</button>;
+      onClick={() => setComparing(true)}>{duplicate ? tr("已在草稿中") : tr("对比已有草稿")}</button>;
   }
   return (
     <div className="min-w-0 flex-1 rounded-lg border border-black/10 bg-white p-2 text-ui-sm">
-      <strong>{duplicate ? "这条建议已在草稿中" : "同一位置已有草稿"}</strong>
+      <strong>{duplicate ? tr("这条建议已在草稿中") : tr("同一位置已有草稿")}</strong>
       <div className="my-2 max-h-32 overflow-auto">
         {matches.map(d => <p key={d.id} className="whitespace-pre-wrap break-words py-1">{d.body}</p>)}
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className={className} onClick={() => setComparing(false)}>保留原稿</button>
+        <button type="button" className={className} onClick={() => setComparing(false)}>{tr("保留原稿")}</button>
         {!duplicate && <button type="button" disabled={disabled} className="text-[#0062C4]"
-          onClick={onAdopt}>作为不同问题另存</button>}
+          onClick={onAdopt}>{tr("作为不同问题另存")}</button>}
       </div>
     </div>
   );

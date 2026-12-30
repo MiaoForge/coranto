@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { SubmittedComment } from "./SubmittedComment";
 import { useAgentConversation } from "../store/useAgentConversation";
 import { ExternalLink } from "lucide-react";
@@ -98,39 +99,39 @@ function providerStatusBadge(status: ProviderStatusDto | undefined): {
       (status.executable.length === 0 ||
         (status.detail?.includes("not configured") ?? false));
     return {
-      suffix: isUnconfigured ? " (未配置)" : " (未安装)",
-      label: isUnconfigured ? "未配置" : "未安装",
+      suffix: isUnconfigured ? tr(" (未配置)") : tr(" (未安装)"),
+      label: isUnconfigured ? tr("未配置") : tr("未安装"),
       dotClass: "bg-[#86868B]",
       title: detail,
     };
   }
   if (!status.acp_capable) {
     return {
-      suffix: " (不可用)",
-      label: "ACP 不可用",
+      suffix: tr(" (不可用)"),
+      label: tr("ACP 不可用"),
       dotClass: "bg-[#CF222E]",
       title: detail,
     };
   }
   if (status.kind === "omp" && status.auth_state === "unknown") {
     return {
-      suffix: " (登录状态未知)",
-      label: "登录状态未知",
+      suffix: tr(" (登录状态未知)"),
+      label: tr("登录状态未知"),
       dotClass: "bg-[#86868B]",
       title: detail,
     };
   }
   if (status.auth_state === "unauthenticated") {
     return {
-      suffix: " (未登录)",
-      label: "未登录",
+      suffix: tr(" (未登录)"),
+      label: tr("未登录"),
       dotClass: "bg-[#FF9500]",
       title: detail,
     };
   }
   return {
     suffix: "",
-    label: status.kind === "codex" ? (status.auth_state === "authenticated" ? "CLI 已登录" : "登录状态未知") : status.version ? `就绪 · ${status.version}` : "就绪",
+    label: status.kind === "codex" ? (status.auth_state === "authenticated" ? tr("CLI 已登录") : tr("登录状态未知")) : status.version ? tr("就绪 · {0}", status.version) : tr("就绪"),
     dotClass: "bg-[#34C759]",
     title: detail,
   };
@@ -145,11 +146,11 @@ function providerDisplayName(provider: AgentProviderChoice): string {
 function severityLabel(severity: AgentReviewCommentDto["severity"]): string {
   switch (severity) {
     case "high":
-      return "高";
+      return tr("高");
     case "medium":
-      return "中";
+      return tr("中");
     case "note":
-      return "提示";
+      return tr("提示");
   }
 }
 
@@ -169,13 +170,13 @@ function severityBadgeClass(
 function statusLabel(status: AgentReviewCommentDto["status"]): string {
   switch (status) {
     case "open":
-      return "本地建议 · 未发布";
+      return tr("本地建议 · 未发布");
     case "submitted":
-      return "已发布";
+      return tr("已发布");
     case "adopted":
-      return "已采纳到草稿 · 未发布";
+      return tr("已采纳到草稿 · 未发布");
     case "dismissed":
-      return "已忽略";
+      return tr("已忽略");
   }
 }
 
@@ -292,7 +293,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     setPanel("chat");
     setCollapsed(false);
     setErrorMessage(null);
-    requestAnimationFrame(() => shell.current?.querySelector<HTMLElement>('[aria-label="Coding Agent 指令输入"]')?.focus({preventScroll:true}));
+    requestAnimationFrame(() => shell.current?.querySelector<HTMLElement>("[data-agent-prompt] textarea")?.focus({preventScroll:true}));
   }
   // Limit scrolling to the conversation pane. Keep the disclosure in view
   // even if the evidence is longer than the available height.
@@ -348,7 +349,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       void queryClient.invalidateQueries({ queryKey: suggestionsKey });
     },
     onError: (err) => {
-      const msg = err instanceof Error ? err.message : "启动 Coding Agent 失败";
+      const msg = err instanceof Error ? err.message : tr("启动 Coding Agent 失败");
       setErrorMessage(msg);
       setSheetOpen(true);
       notifyError(msg);
@@ -359,11 +360,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     mutationFn: (runId: string) => apiClient.stopAgentRun(runId),
     onSuccess: (_data, stoppedRunId) => {
       clearAgentLiveProgress(itemId, stoppedRunId);
-      notifyInfo("已停止 Coding Agent");
+      notifyInfo(tr("已停止 Coding Agent"));
       void queryClient.invalidateQueries({ queryKey: suggestionsKey });
     },
     onError: (err) => {
-      const msg = err instanceof Error ? err.message : "停止 Coding Agent 失败";
+      const msg = err instanceof Error ? err.message : tr("停止 Coding Agent 失败");
       setErrorMessage(msg);
       notifyError(msg);
     },
@@ -416,14 +417,14 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       void queryClient.invalidateQueries({ queryKey: suggestionsKey });
       const label =
         res.decision === "adopt"
-          ? "已采纳建议到草稿"
+          ? tr("已采纳建议到草稿")
           : res.decision === "dismiss"
-            ? "已忽略该建议"
-            : "已退回建议到待处理";
+            ? tr("已忽略该建议")
+            : tr("已退回建议到待处理");
       notifySuccess(label);
     },
     onError: (err) => {
-      const msg = err instanceof Error ? err.message : "更新建议状态失败";
+      const msg = err instanceof Error ? err.message : tr("更新建议状态失败");
       setErrorMessage(msg);
       notifyError(msg);
     },
@@ -441,7 +442,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       setTranslationSuggestion(res);
     },
     onError: (err) => {
-      const msg = err instanceof Error ? err.message : "翻译建议生成失败";
+      const msg = err instanceof Error ? err.message : tr("翻译建议生成失败");
       setErrorMessage(msg);
       notifyError(msg);
     },
@@ -467,7 +468,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       return;
     }
     if (provider === "codex" && selectedProviderStatus && !selectedProviderStatus.acp_capable) {
-      setErrorMessage("Codex 需要可用的 codex 和 codex-acp。请检查 PATH 并安装 @agentclientprotocol/codex-acp。");
+      setErrorMessage(tr("Codex 需要可用的 codex 和 codex-acp。请检查 PATH 并安装 @agentclientprotocol/codex-acp。"));
       setSheetOpen(true);
       return;
     }
@@ -511,12 +512,12 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const conversationToggle = (totalItems > 0 || runs.length > 0) && (
     <button
       type="button"
-      aria-label={sheetOpen ? "收起 Agent 建议" : "展开 Agent 建议"}
+      aria-label={sheetOpen ? tr("收起 Agent 建议") : tr("展开 Agent 建议")}
       className="flex items-center gap-1 px-2 py-1 rounded-full text-[11.5px] font-medium text-[#0058B3] bg-[#0071E3]/[0.09] hover:bg-[#0071E3]/[0.15] shrink-0 transition-colors cursor-pointer"
       onClick={() => { setCollapsed(false); setSheetOpen((prev) => !prev); }}
     >
       <Sparkles className="w-3 h-3" />
-      <span>{runs.length ? (parent ? "继续会话" : "会话") : totalItems}</span>
+      <span>{runs.length ? (parent ? tr("继续会话") : tr("会话")) : totalItems}</span>
       {sheetOpen ? (
         <ChevronDown className="w-3 h-3" />
       ) : (
@@ -528,10 +529,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     <>
       <button
         type="button"
-        aria-label="附加上下文"
+        aria-label={tr("附加上下文")}
         aria-expanded={ctxMenuOpen}
         className="w-8 h-8 rounded-full flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] transition-colors shrink-0 cursor-pointer"
-        title="附加 Diff / Worktree 上下文"
+        title={tr("附加 Diff / Worktree 上下文")}
         onClick={() => setCtxMenuOpen((prev) => !prev)}
       >
         <Plus className="w-4 h-4" />
@@ -539,7 +540,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
 
       <button
         type="button"
-        aria-label="打开翻译辅助"
+        aria-label={tr("打开翻译辅助")}
         className="w-7 h-7 rounded-full flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] transition-colors shrink-0 cursor-pointer"
         title="Translate to 72-col English / PR Summary"
         onClick={() => {
@@ -554,7 +555,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
 
       <div className="relative shrink-0 ml-auto rounded-full bg-black/[0.045] [&>select]:[field-sizing:content]">
         <select
-          aria-label="选择 Coding Agent Provider"
+          aria-label={tr("选择 Coding Agent Provider")}
           value={provider}
           onChange={(e) => {
             const val = e.target.value;
@@ -590,17 +591,17 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         <ChevronDown className="w-3.5 h-3.5 text-[#86868B] pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
       </div>
 
-      <button type="button" aria-label="收起" title="收起"
+      <button type="button" aria-label={tr("收起")} title={tr("收起")}
         className="rounded-full p-1.5 text-[#62626B] hover:bg-black/5"
         onClick={collapse}>
         <ChevronDown size={16} />
       </button>
       <button
         type="button"
-        aria-label="发送给 Coding Agent"
+        aria-label={tr("发送给 Coding Agent")}
         disabled={!prompt.trim() || startRunMutation.isPending || Boolean(activeRun) || suggestionsQuery.isPending}
         className="w-8 h-8 rounded-full bg-[#1D1D1F] hover:bg-[#0071E3] disabled:opacity-45 text-white flex items-center justify-center transition-colors shrink-0 active:scale-95 cursor-pointer"
-        title="发送给 Coding Agent"
+        title={tr("发送给 Coding Agent")}
         onClick={handleSubmit}
       >
         <ArrowUp className="w-4 h-4" />
@@ -620,7 +621,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
             const el = e.currentTarget;
             followTail(el.scrollHeight - el.clientHeight - el.scrollTop < 40);
           }}
-          aria-label="Coding Agent 建议与构建观察"
+          aria-label={tr("Coding Agent 建议与构建观察")}
           className="agent-transcript raycast-glass discussion-composer animate-pop w-full max-w-[824px] mb-2.5 rounded-[16px] min-h-0 overflow-y-auto overscroll-contain"
         >
           <div className="sticky top-0 z-10 px-4 py-2.5 hairline-b flex items-center justify-between gap-2 text-[12px] bg-white">
@@ -633,7 +634,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 }`}
               />
               <span className="font-medium text-[#1D1D1F] truncate">
-                {providerDisplayName(provider)} · 本地 Coding Agent
+                {providerDisplayName(provider)} {tr("· 本地 Coding Agent")}
               </span>
               {selectedStatusBadge && (
                 <span
@@ -643,14 +644,14 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                   {selectedStatusBadge.label}
                 </span>
               )}
-              {panel === "chat" && leaf && <span className="shrink-0 text-[#62626B] text-ui-sm" title="优先恢复原生会话，无法恢复时带入最近八轮公开问答">{turns.length} 轮</span>}
+              {panel === "chat" && leaf && <span className="shrink-0 text-[#62626B] text-ui-sm" title={tr("优先恢复原生会话，无法恢复时带入最近八轮公开问答")}>{turns.length} {tr("轮")}</span>}
               {panel === "chat" && totalItems > 0 && (
                 <span className="text-[11px] text-[#6E6E73] bg-black/[0.05] px-1.5 py-0.5 rounded-full">
                   {[
-                    openCount > 0 && `${openCount} 条待处理`,
-                    draftCount > 0 && `${draftCount} 条草稿`,
-                    comments.length > 0 && `已发布 ${publishedCount} 条`,
-                    buildNotes.length > 0 && `${buildNotes.length} 条构建观察`,
+                    openCount > 0 && tr("{0} 条待处理", openCount),
+                    draftCount > 0 && tr("{0} 条草稿", draftCount),
+                    comments.length > 0 && tr("已发布 {0} 条", publishedCount),
+                    buildNotes.length > 0 && tr("{0} 条构建观察", buildNotes.length),
                   ].filter(Boolean).join(" · ")}
                 </span>
               )}
@@ -659,9 +660,9 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               {reading && panel === "chat" && <button type="button" className="text-ui-sm text-[#0062C4]" onClick={() => {
                 followTail(true);
                 if (sheet.current) sheet.current.scrollTop = sheet.current.scrollHeight;
-              }}>跳至最新</button>}
-              <button type="button" className="text-ui-sm text-[#0062C4] px-1" onClick={() => setPanel(panel === "chat" ? "history" : "chat")}>{panel === "chat" ? "历史会话" : "返回会话"}</button>
-              <button type="button" className="text-ui-sm text-[#0062C4] px-1 disabled:opacity-40" disabled={Boolean(activeRun || startRunMutation.isPending)} onClick={() => switchSession()}>新会话</button>
+              }}>{tr("跳至最新")}</button>}
+              <button type="button" className="text-ui-sm text-[#0062C4] px-1" onClick={() => setPanel(panel === "chat" ? "history" : "chat")}>{panel === "chat" ? tr("历史会话") : tr("返回会话")}</button>
+              <button type="button" className="text-ui-sm text-[#0062C4] px-1 disabled:opacity-40" disabled={Boolean(activeRun || startRunMutation.isPending)} onClick={() => switchSession()}>{tr("新会话")}</button>
               <button
                 type="button"
                 className={`flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11.5px] font-medium transition-colors cursor-pointer ${
@@ -672,11 +673,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 onClick={() => setTranslateOpen((prev) => !prev)}
               >
                 <Languages className="w-3 h-3" />
-                <span>翻译辅助</span>
+                <span>{tr("翻译辅助")}</span>
               </button>
               <button
                 type="button"
-                aria-label="收起 Agent 面板"
+                aria-label={tr("收起 Agent 面板")}
                 className="text-[#86868B] hover:text-[#1D1D1F] p-1 rounded-[5px] hover:bg-black/[0.04] transition-colors cursor-pointer"
                 onClick={() => setSheetOpen(false)}
               >
@@ -694,7 +695,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 <span>{errorMessage}</span>
                 <button
                   type="button"
-                  aria-label="关闭错误提示"
+                  aria-label={tr("关闭错误提示")}
                   className="text-[#7C1D24]/70 hover:text-[#7C1D24] cursor-pointer"
                   onClick={() => setErrorMessage(null)}
                 >
@@ -707,10 +708,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               <div className="rounded-[10px] border border-black/[0.08] bg-white/90 p-3 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-[#1D1D1F]">
-                    译文建议（不锁定手动编辑）
+                    {tr("译文建议（不锁定手动编辑）")}
                   </span>
                   <select
-                    aria-label="翻译目标格式"
+                    aria-label={tr("翻译目标格式")}
                     value={translateTarget}
                     onChange={(e) => {
                       const next = e.target.value;
@@ -731,11 +732,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 </div>
 
                 <textarea
-                  aria-label="待翻译草稿"
+                  aria-label={tr("待翻译草稿")}
                   rows={3}
                   value={translateSource}
                   onChange={(e) => setTranslateSource(e.target.value)}
-                  placeholder="输入中文评审意见或回复草稿，可随时手动编辑…"
+                  placeholder={tr("输入中文评审意见或回复草稿，可随时手动编辑…")}
                   className="w-full rounded-[8px] border border-black/[0.1] bg-white px-2.5 py-2 text-[12px] text-[#1D1D1F] outline-none focus:border-[#0071E3] resize-y"
                 />
 
@@ -748,7 +749,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                     className="px-2.5 py-1 rounded-[6px] text-[11.5px] font-medium bg-[#1D1D1F] text-white hover:bg-[#0071E3] disabled:opacity-50 transition-colors cursor-pointer"
                     onClick={() => translateMutation.mutate()}
                   >
-                    {translateMutation.isPending ? "生成中…" : "生成译文建议"}
+                    {translateMutation.isPending ? tr("生成中…") : tr("生成译文建议")}
                   </button>
                 </div>
 
@@ -756,8 +757,8 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                   <div className="rounded-[8px] bg-[#F7F7F9] border border-black/[0.06] p-2.5 space-y-2">
                     <div className="flex items-center justify-between text-[11px] text-[#6E6E73]">
                       <span>
-                        建议译文 · {translationSuggestion.provider}
-                        {translationSuggestion.used_fallback ? " · 回退草稿" : ""}
+                        {tr("建议译文 ·")} {translationSuggestion.provider}
+                        {translationSuggestion.used_fallback ? tr(" · 回退草稿") : ""}
                       </span>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -770,14 +771,14 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                             setTranslationSuggestion(null);
                           }}
                         >
-                          应用到编辑框
+                          {tr("应用到编辑框")}
                         </button>
                         <button
                           type="button"
                           className="text-[#86868B] hover:text-[#1D1D1F] cursor-pointer"
                           onClick={() => setTranslationSuggestion(null)}
                         >
-                          丢弃
+                          {tr("丢弃")}
                         </button>
                       </div>
                     </div>
@@ -795,9 +796,9 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               </div>
             )}
 
-            {panel === "help" && <div className="space-y-2 p-3 text-ui-sm"><p>/review 独立评审当前版本，自动准备工作树并运行验证</p><p>/review --quick 仅静态评审</p><p>/new 新建会话</p><p>/resume 或 /history 切换历史会话</p><p>/help 查看可用指令</p><p>追问优先恢复同一版本的原生会话。旧版记录、历史分支或缓存失效时，最多带入最近八轮公开问答。新会话不带入之前的问答。</p></div>}
+            {panel === "help" && <div className="space-y-2 p-3 text-ui-sm"><p>{tr("/review 独立评审当前版本，自动准备工作树并运行验证")}</p><p>{tr("/review --quick 仅静态评审")}</p><p>{tr("/new 新建会话")}</p><p>{tr("/resume 或 /history 切换历史会话")}</p><p>{tr("/help 查看可用指令")}</p><p>{tr("追问优先恢复同一版本的原生会话。旧版记录、历史分支或缓存失效时，最多带入最近八轮公开问答。新会话不带入之前的问答。")}</p></div>}
             {panel === "history" && <div className="divide-y divide-black/5">
-              {!sessions.length && <p>此版本暂无会话</p>}
+              {!sessions.length && <p>{tr("此版本暂无会话")}</p>}
               {sessions.map(run => {
                 const chain = conversation(runs, run);
                 const selected = run.run_id === leaf?.run_id;
@@ -809,20 +810,20 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                       <span className="block truncate font-medium" title={chain[0]?.prompt}>{chain[0]?.prompt}</span>
                       {chain.length > 1 && (
                         <span className="mt-1 block truncate text-[#62626B]" title={run.prompt}>
-                          {run.session_mode === "history" ? "回放追问" : "最近提问"} · {run.prompt}
+                          {run.session_mode === "history" ? tr("回放追问") : tr("最近提问")} · {run.prompt}
                         </span>
                       )}
                     </span>
                     <span className="shrink-0 text-right text-[#666672]">
-                      {selected && <span className="mr-2 text-[#0062C4]">当前</span>}
-                      {providerDisplayName(run.provider)} · {chain.length} 轮
-                      <time className="mt-1 block text-xs">{new Date(run.started_at * 1000).toLocaleString("zh-CN")}</time>
+                      {selected && <span className="mr-2 text-[#0062C4]">{tr("当前")}</span>}
+                      {providerDisplayName(run.provider)} · {chain.length} {tr("轮")}
+                      <time className="mt-1 block text-xs">{new Date(run.started_at * 1000).toLocaleString(currentLocale())}</time>
                     </span>
                   </button>
                 );
               })}
             </div>}
-            {panel === "chat" && !leaf && !activeRun && !errorMessage && runs.length > 0 && <p className="p-3 text-ui-sm text-[#62626B]">新会话 · 输入 /help 查看指令</p>}
+            {panel === "chat" && !leaf && !activeRun && !errorMessage && runs.length > 0 && <p className="p-3 text-ui-sm text-[#62626B]">{tr("新会话 · 输入 /help 查看指令")}</p>}
             {panel === "chat" && leaf && (
               <AgentHistory reading={reading} pause={() => followTail(false)} builds={buildRuns} openLog={(id) => {
                   collapse();
@@ -840,7 +841,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
             {panel === "chat" && (comments.length === 0 && buildNotes.length === 0 ? (
               !runs.length && !errorMessage && !runningBanner &&
               <p className="text-[12px] text-[#6E6E73] py-2 text-center">
-                暂无 AI 评审建议或构建观察。输入指令即可在隔离 Worktree 中启动本地 Agent。
+                {tr("暂无 AI 评审建议或构建观察。输入指令即可在隔离 Worktree 中启动本地 Agent。")}
               </p>
             ) : (
               <div className="space-y-2.5">
@@ -862,7 +863,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                           <ReviewText text={comment.title} />
                         </div>
                         <button type="button" className="font-mono-code text-ui-sm text-[#0062C4] hover:underline"
-                          aria-label={`定位到 ${comment.file_path}:${comment.line_start}`}
+                          aria-label={tr("定位到 {0}:{1}", comment.file_path, comment.line_start)}
                           onClick={() => {
                             collapse();
                             useUiStore.getState().jumpToCodeAnchor({
@@ -893,11 +894,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                         if (comment.status === "submitted") {
                           const url = comment.submitted_url;
                           if (!url || !/^https:\/\/github\.com\/[^/?#]+\/[^/?#]+\/pull\/\d+#(?:discussion_r|pullrequestreview-)\d+$/.test(url)) {
-                            return <span className="text-ui-sm text-[#62626B]">评论链接尚未同步</span>;
+                            return <span className="text-ui-sm text-[#62626B]">{tr("评论链接尚未同步")}</span>;
                           }
                           return <a href={url} target="_blank" rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 text-ui-sm text-[#0062C4] hover:underline">
-                            {url.includes("#discussion_r") ? "在 GitHub 查看原评论" : "在 GitHub 查看评审"}
+                            {url.includes("#discussion_r") ? tr("在 GitHub 查看原评论") : tr("在 GitHub 查看评审")}
                             <ExternalLink size={13} aria-hidden="true" />
                           </a>;
                         }
@@ -931,7 +932,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                                 })
                               }
                             >
-                              忽略
+                              {tr("忽略")}
                             </button>
                           </>
                         ) : (
@@ -948,7 +949,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                             }
                           >
                             <RotateCcw className="w-3 h-3" />
-                            <span>退回</span>
+                            <span>{tr("退回")}</span>
                           </button>
                         );
                       })()}
@@ -969,13 +970,13 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                         </span>
                       </div>
                       <span className="px-1.5 py-0.5 rounded-[4px] bg-[#FF9500]/15 text-[#8A4B00] text-[10.5px] font-medium shrink-0">
-                        Agent 观察 · 未获 Tested-by 资格
+                        {tr("Agent 观察 · 未获 Tested-by 资格")}
                       </span>
                     </div>
                     <details className="text-ui-sm text-[#62626B]">
                       <summary className="cursor-pointer">
-                        查看命令 · {note.provider} · {new Date(note.created_at * 1000).toLocaleString("zh-CN")}
-                        {note.exit_code != null && ` · 退出码 ${note.exit_code}`}
+                        {tr("查看命令 ·")} {note.provider} · {new Date(note.created_at * 1000).toLocaleString(currentLocale())}
+                        {note.exit_code != null && tr(" · 退出码 {0}", note.exit_code)}
                       </summary>
                       <pre className="mt-2 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono-code text-[12px]">{note.command}</pre>
                       {note.notes && <p className="mt-1 [overflow-wrap:anywhere]">{note.notes}</p>}
@@ -991,10 +992,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       {!minimized && ctxMenuOpen && (
         <div
           role="region"
-          aria-label="附加给 Agent 的上下文"
+          aria-label={tr("附加给 Agent 的上下文")}
           className="pointer-events-auto raycast-glass discussion-composer animate-pop w-full max-w-[680px] mb-2 rounded-[12px] px-3 py-2 flex flex-wrap items-center gap-1.5 text-[12px]"
         >
-          <span className="text-[#86868B] mr-1">附加给 Agent 的上下文：</span>
+          <span className="text-[#86868B] mr-1">{tr("附加给 Agent 的上下文：")}</span>
           {CONTEXT_OPTIONS.map((option) => {
             const selected = contexts.includes(option.id);
             return (
@@ -1036,7 +1037,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               onClick={() => stopRunMutation.mutate(runningBanner.runId)}
             >
               <Square className="w-2.5 h-2.5 fill-current" />
-              <span>停止</span>
+              <span>{tr("停止")}</span>
             </button>
           </div>
         </div>
@@ -1047,27 +1048,27 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
           {completions.map(cmd =>
             <button key={cmd} type="button" className="px-2 py-1 hover:bg-black/5 rounded-lg text-[#0062C4]" onClick={() => {
               setPrompt(cmd);
-              shell.current?.querySelector<HTMLElement>('[aria-label="Coding Agent 指令输入"]')?.focus({preventScroll:true});
+              shell.current?.querySelector<HTMLElement>("[data-agent-prompt] textarea")?.focus({preventScroll:true});
             }}>{cmd}</button>
           )}
         </div>
       )}
       {!minimized && (
-        <section aria-label="Agent 指令" className="raycast-glass discussion-composer w-full shrink-0 rounded-[18px] px-3 py-2">
+        <section data-agent-prompt aria-label={tr("Agent 指令")} className="raycast-glass discussion-composer w-full shrink-0 rounded-[18px] px-3 py-2">
           {collapsed ? (
             <div className="flex items-center gap-3 text-ui-sm">
               {modeSwitch}
-              <button type="button" aria-label="继续输入 Agent 指令"
+              <button type="button" aria-label={tr("继续输入 Agent 指令")}
                 className="min-w-0 flex-1 truncate border-l border-black/10 pl-3 py-1.5 text-left text-ui text-[#62626B] hover:text-[#0071E3] cursor-text"
                 onClick={() => setCollapsed(false)}>
-                {prompt || "输入 Coding Agent 指令…"}
+                {prompt || tr("输入 Coding Agent 指令…")}
               </button>
               {conversationToggle}
             </div>
           ) : (
             <ReviewEditor
-              label="Coding Agent 指令输入"
-              placeholder={parent ? "继续追问，或输入 /new 新建会话…" : "让 Coding Agent 检查补丁、复现测试或修改草稿…"}
+              label={tr("Coding Agent 指令输入")}
+              placeholder={parent ? tr("继续追问，或输入 /new 新建会话…") : tr("让 Coding Agent 检查补丁、复现测试或修改草稿…")}
               autoFocus
               value={prompt}
               onChange={setPrompt}

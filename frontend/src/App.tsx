@@ -1,3 +1,4 @@
+import { tr, useLocale } from "./i18n";
 import { usePrRefresh, useRefreshDelivery } from "./hooks/usePrRefresh";
 import { useRepoSync, syncRepository } from "./store/repoSync";
 import { codeFontMap, uiFontMap } from "./utils/typography";
@@ -72,6 +73,11 @@ function appendDraftNote(existing: string, note: string): string {
 const INBOX_PAGE_SIZE = 50;
 
 export function App() {
+  const locale = useLocale();
+  useEffect(() => {
+    document.documentElement.lang = locale;
+  }, [locale]);
+
   const queryClient = useQueryClient();
 
   const selectedView = useUiStore((s) => s.selectedView);
@@ -168,7 +174,7 @@ export function App() {
           setSessionError(
             err instanceof Error
               ? err.message
-              : "无法连接本地 corantod 守护进程",
+              : tr("无法连接本地 corantod 守护进程"),
           );
         }
       })
@@ -250,7 +256,7 @@ export function App() {
     )
       ? sessionQuery.error instanceof Error
         ? sessionQuery.error.message
-        : "无法连接本地 corantod 守护进程"
+        : tr("无法连接本地 corantod 守护进程")
       : null);
 
   useEffect(() => {
@@ -296,28 +302,28 @@ export function App() {
                 summary: { ...summary, [repo_id]: stage === "starting" ? "" : message },
               }));
             }
-            const label = stage === "mainline" ? "正在同步默认分支…"
-              : stage === "discovering" ? "正在加载最近更新的开放 PR…"
-              : stage === "pr_summary" ? "个人队列已更新，等待仓库同步完成…"
+            const label = stage === "mainline" ? tr("正在同步默认分支…")
+              : stage === "discovering" ? tr("正在加载最近更新的开放 PR…")
+              : stage === "pr_summary" ? tr("个人队列已更新，等待仓库同步完成…")
               : stage === "pr_personal" || stage === "pr_page" || stage === "pr_detail" ? message
-              : stage === "pr_error" ? "部分 PR 读取失败，继续同步…"
-              : "正在同步仓库…";
+              : stage === "pr_error" ? tr("部分 PR 读取失败，继续同步…")
+              : tr("正在同步仓库…");
             useRepoSync.getState().report(repo_id, label, event.payload.completed, event.payload.total);
           }
         } else if (event.type === "sync_completed") {
           if (!event.payload.subscription_id) useRepoSync.getState().record(event.payload);
           if (event.payload.status === "cancelled") {
-            pushToast({severity:"success",message:"已停止同步，保留已加载的条目",dedupeKey:"sync"});
+            pushToast({severity:"success",message:tr("已停止同步，保留已加载的条目"),dedupeKey:"sync"});
           } else if (event.payload.status === "failed") {
             pushToast({
               severity: "error",
-              message: `同步失败：${event.payload.error ?? "未知错误"}`,
+              message: tr("同步失败：{0}", event.payload.error ?? tr("未知错误")),
               dedupeKey: "sync",
             });
           } else {
             pushToast({
               severity: "success",
-              message: useRepoSync.getState().summary[event.payload.repo_id] || `同步完成：更新 ${event.payload.items_touched} 条记录`,
+              message: useRepoSync.getState().summary[event.payload.repo_id] || tr("同步完成：更新 {0} 条记录", event.payload.items_touched),
               dedupeKey: "sync",
             });
           }
@@ -327,9 +333,9 @@ export function App() {
           if (live?.stage === "review_test" && (event.payload.step_id === "clang-basic" || event.payload.step_id === `agent-check-${live.runId}`)) {
             const match = [...chunk.matchAll(/(?:^|[\r\n])\[(\d{1,7})\/(\d{1,7})\]/g)].at(-1);
             if (event.payload.step_id === "clang-basic" && chunk.includes("Running Clang BasicTests")) {
-              setAgentLiveProgress(item_id, {...live, message: "正在运行 Clang BasicTests"});
+              setAgentLiveProgress(item_id, {...live, message: tr("正在运行 Clang BasicTests")});
             } else if (match && Number(match[2]) >= Number(match[1])) {
-              const name = event.payload.step_id === "clang-basic" ? "正在构建 Clang BasicTests" : live.message.replace(/ · \d+\/\d+$/, "");
+              const name = event.payload.step_id === "clang-basic" ? tr("正在构建 Clang BasicTests") : live.message.replace(/ · \d+\/\d+$/, "");
               setAgentLiveProgress(item_id, {...live, message: `${name} · ${match[1]}/${match[2]}`});
             }
           }
@@ -345,8 +351,8 @@ export function App() {
           const failed = event.payload.status === "failed";
           pushToast({
             severity: failed ? "error" : "info",
-            message: failed ? "Agent 运行失败，请在任务记录中查看原因" :
-              event.payload.status === "cancelled" ? "Agent 已停止" : "Agent 已完成，可查看任务记录",
+            message: failed ? tr("Agent 运行失败，请在任务记录中查看原因") :
+              event.payload.status === "cancelled" ? tr("Agent 已停止") : tr("Agent 已完成，可查看任务记录"),
             dedupeKey: event.payload.run_id,
           });
         }
@@ -569,10 +575,10 @@ export function App() {
     mutationFn: (itemId: string) => apiClient.prepareWorktree(itemId),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
-      notifySuccess("已准备隔离 Worktree");
+      notifySuccess(tr("已准备隔离 Worktree"));
     },
     onError: (err) => {
-      notifyError(err instanceof Error ? err.message : "准备 Worktree 失败");
+      notifyError(err instanceof Error ? err.message : tr("准备 Worktree 失败"));
     },
   });
 
@@ -585,10 +591,10 @@ export function App() {
           queryKey: queryKeys.itemBuilds(selectedItemIdRef.current),
         });
       }
-      notifySuccess("已清理本地 Worktree");
+      notifySuccess(tr("已清理本地 Worktree"));
     },
     onError: (err) => {
-      notifyError(err instanceof Error ? err.message : "清理 Worktree 失败");
+      notifyError(err instanceof Error ? err.message : tr("清理 Worktree 失败"));
     },
   });
 
@@ -602,11 +608,11 @@ export function App() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
       notifySuccess(
-        vars.role === "authored" ? "已切换为我提交的" : "已切换为待我评审",
+        vars.role === "authored" ? tr("已切换为我提交的") : tr("已切换为待我评审"),
       );
     },
     onError: (err) => {
-      notifyError(err instanceof Error ? err.message : "切换角色失败");
+      notifyError(err instanceof Error ? err.message : tr("切换角色失败"));
     },
   });
 
@@ -618,10 +624,10 @@ export function App() {
         queryKey: queryKeys.itemBuilds(vars.itemId),
       });
       void queryClient.invalidateQueries({ queryKey: queryKeys.worktrees });
-      notifyInfo("已启动构建验证");
+      notifyInfo(tr("已启动构建验证"));
     },
     onError: (err) => {
-      notifyError(err instanceof Error ? err.message : "启动构建失败");
+      notifyError(err instanceof Error ? err.message : tr("启动构建失败"));
     },
   });
 
@@ -632,10 +638,10 @@ export function App() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.itemBuilds(vars.itemId),
       });
-      notifyInfo("已请求取消构建");
+      notifyInfo(tr("已请求取消构建"));
     },
     onError: (err) => {
-      notifyError(err instanceof Error ? err.message : "取消构建失败");
+      notifyError(err instanceof Error ? err.message : tr("取消构建失败"));
     },
   });
 
@@ -662,7 +668,7 @@ export function App() {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.recipes(activeRepoId),
       });
-      notifySuccess("已保存构建配方");
+      notifySuccess(tr("已保存构建配方"));
     },
     [activeRepoId, notifySuccess, queryClient],
   );
@@ -676,7 +682,7 @@ export function App() {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.recipes(activeRepoId),
       });
-      notifySuccess("已更新构建配方");
+      notifySuccess(tr("已更新构建配方"));
     },
     [activeRepoId, notifySuccess, queryClient],
   );
@@ -690,7 +696,7 @@ export function App() {
       await queryClient.invalidateQueries({
         queryKey: queryKeys.recipes(activeRepoId),
       });
-      notifySuccess("已删除构建配方");
+      notifySuccess(tr("已删除构建配方"));
     },
     [activeRepoId, notifySuccess, queryClient],
   );
@@ -772,7 +778,7 @@ export function App() {
         notifySuccess(label);
       } catch (err) {
         notifyError(
-          err instanceof Error ? err.message : "附加构建记录到回信草稿失败",
+          err instanceof Error ? err.message : tr("附加构建记录到回信草稿失败"),
         );
       } finally {
         setAttachingBuildItemId((prev) => (prev === item.id ? null : prev));
@@ -866,16 +872,16 @@ export function App() {
       });
       const label =
         vars.action === "archive"
-          ? "已归档该条目"
+          ? tr("已归档该条目")
           : vars.action === "snooze"
-            ? "已标记为稍后处理"
+            ? tr("已标记为稍后处理")
             : vars.action === "mute"
-              ? "已静音该线程"
-              : "已恢复到活跃信箱";
+              ? tr("已静音该线程")
+              : tr("已恢复到活跃信箱");
       notifySuccess(label);
     },
     onError: (err) => {
-      notifyError(err instanceof Error ? err.message : "操作失败");
+      notifyError(err instanceof Error ? err.message : tr("操作失败"));
     },
   });
 
@@ -901,11 +907,11 @@ export function App() {
           const reason =
             outcome.reason instanceof Error
               ? outcome.reason.message
-              : "未知错误";
+              : tr("未知错误");
           failures.push(`${repoId}: ${reason}`);
         } else if (outcome.value.status === "failed") {
           failures.push(
-            `${repoId}: ${outcome.value.error ?? "未知错误"}`,
+            `${repoId}: ${outcome.value.error ?? tr("未知错误")}`,
           );
         } else {
           totalTouched += outcome.value.items_touched;
@@ -931,7 +937,7 @@ export function App() {
         });
       }
       if (!failures.length && repoIds.some(id=>useRepoSync.getState().recent[id]?.status==="cancelled")) {
-        pushToast({severity:"success",message:"已停止同步，保留已加载的条目",dedupeKey:"sync"});
+        pushToast({severity:"success",message:tr("已停止同步，保留已加载的条目"),dedupeKey:"sync"});
         return;
       }
       if (failures.length > 0) {
@@ -943,15 +949,15 @@ export function App() {
           severity: "error",
           message:
             syncedCount === 1
-              ? `同步失败：${failures[0]}`
-              : `部分仓库同步失败（${failures.length}/${syncedCount}）：${failures.join("；")}`,
+              ? tr("同步失败：{0}", failures[0])
+              : tr("部分仓库同步失败（{0}/{1}）：{2}", failures.length, syncedCount, failures.join("；")),
           dedupeKey: "sync",
         });
       } else {
         pushToast({
           severity: "success",
           message: (syncedCount === 1 && useRepoSync.getState().summary[repoIds[0] ?? ""])
-            || (syncedCount > 0 ? `同步完成（更新 ${totalTouched} 条）` : "已刷新队列"),
+            || (syncedCount > 0 ? tr("同步完成（更新 {0} 条）", totalTouched) : tr("已刷新队列")),
           dedupeKey: "sync",
         });
       }
@@ -959,7 +965,7 @@ export function App() {
     onError: (err) => {
       pushToast({
         severity: "error",
-        message: err instanceof Error ? err.message : "刷新失败",
+        message: err instanceof Error ? err.message : tr("刷新失败"),
         dedupeKey: "sync",
       });
     },
@@ -992,9 +998,7 @@ export function App() {
     if (diffQuery.isError) {
       clearPendingCodeJump();
       setCodeJumpNotice(
-        `Diff 加载失败：${
-          diffQuery.error instanceof Error ? diffQuery.error.message : "未知错误"
-        }`,
+        tr("Diff 加载失败：{0}", diffQuery.error instanceof Error ? diffQuery.error.message : tr("未知错误")),
       );
       return;
     }
@@ -1010,13 +1014,13 @@ export function App() {
     const { anchor } = pendingCodeJump;
     const revNote =
       anchor.sourceRevision && anchor.sourceRevision !== anchor.revision
-        ? `（引用自历史版本 ${anchor.sourceRevision}）`
+        ? tr("（引用自历史版本 {0}）", anchor.sourceRevision)
         : "";
 
     if (resolution.status === "missing_file") {
       clearPendingCodeJump();
       setCodeJumpNotice(
-        `未在当前版本 ${anchor.revision} 的改动中找到文件 ${anchor.filePath}${revNote}`,
+        tr("未在当前版本 {0} 的改动中找到文件 {1}{2}", anchor.revision, anchor.filePath, revNote),
       );
       return;
     }
@@ -1048,7 +1052,7 @@ export function App() {
     if (resolution.status === "missing_line") {
       clearPendingCodeJump();
       setCodeJumpNotice(
-        `在 ${resolution.file.display_path}（${anchor.revision}）的当前改动 hunk 中未找到第 ${anchor.startLine} 行${revNote}`,
+        tr("在 {0}（{1}）的当前改动 hunk 中未找到第 {2} 行{3}", resolution.file.display_path, anchor.revision, anchor.startLine, revNote),
       );
     }
   }, [
@@ -1142,7 +1146,7 @@ export function App() {
           };
         });
       }
-      notifyError(err instanceof Error ? err.message : "更新已阅状态失败");
+      notifyError(err instanceof Error ? err.message : tr("更新已阅状态失败"));
     },
     onSettled: (_data, _err, vars, ctx) => {
       if (ctx) {
@@ -1191,7 +1195,7 @@ export function App() {
     setAuthenticated(true);
     setAuthPromptOpen(false);
     await queryClient.invalidateQueries();
-    notifySuccess("已连接本地 corantod");
+    notifySuccess(tr("已连接本地 corantod"));
   };
 
   const handleTriage = (
@@ -1209,10 +1213,10 @@ export function App() {
     if (created.protocol === "github_pr") {
       // Saving succeeded independently of the read-only first sync.
       void handleSyncRepo(created.id).catch((error: unknown) =>
-        notifyError(error instanceof Error ? error.message : "仓库已添加，首次同步失败"),
+        notifyError(error instanceof Error ? error.message : tr("仓库已添加，首次同步失败")),
       );
     } else {
-      notifySuccess("已添加仓库，请在订阅规则中选择邮件列表");
+      notifySuccess(tr("已添加仓库，请在订阅规则中选择邮件列表"));
     }
   };
 
@@ -1224,7 +1228,7 @@ export function App() {
     await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
-    notifySuccess("已更新仓库配置");
+    notifySuccess(tr("已更新仓库配置"));
   };
 
   const handleDeleteRepo = async (repoId: string) => {
@@ -1233,7 +1237,7 @@ export function App() {
     await queryClient.invalidateQueries({ queryKey: queryKeys.repos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
     await queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
-    notifySuccess("已删除仓库");
+    notifySuccess(tr("已删除仓库"));
   };
 
   const handleSyncRepo = async (repoId: string) => {
@@ -1250,15 +1254,15 @@ export function App() {
       });
     }
     if (result.status === "cancelled") {
-      pushToast({severity:"success",message:"已停止同步，保留已加载的条目",dedupeKey:"sync"});
+      pushToast({severity:"success",message:tr("已停止同步，保留已加载的条目"),dedupeKey:"sync"});
       return;
     }
     if (result.status === "failed") {
-      throw new Error(`同步失败：${result.error ?? "未知错误"}`);
+      throw new Error(tr("同步失败：{0}", result.error ?? tr("未知错误")));
     }
     pushToast({
       severity: "success",
-      message: useRepoSync.getState().summary[repoId] || `同步完成：更新 ${result.items_touched} 条记录`,
+      message: useRepoSync.getState().summary[repoId] || tr("同步完成：更新 {0} 条记录", result.items_touched),
       dedupeKey: "sync",
     });
   };
@@ -1268,7 +1272,7 @@ export function App() {
   ) => {
     await apiClient.createSubscription(payload);
     await queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
-    notifySuccess("已添加订阅");
+    notifySuccess(tr("已添加订阅"));
   };
 
   const handleToggleSubscription = async (sub: SubscriptionDto) => {
@@ -1279,7 +1283,7 @@ export function App() {
   const handleDeleteSubscription = async (subId: string) => {
     await apiClient.deleteSubscription(subId);
     await queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });
-    notifySuccess("已删除订阅");
+    notifySuccess(tr("已删除订阅"));
   };
 
   const handleExportJson = async () => {
@@ -1295,7 +1299,7 @@ export function App() {
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    notifySuccess("已导出 JSON 备份");
+    notifySuccess(tr("已导出 JSON 备份"));
   };
 
   const worktreeBuildStatus: WorktreeBuildStatus = useMemo(() => {
@@ -1341,7 +1345,7 @@ export function App() {
   return (
     <>
     <div className="viewport-notice">
-      建议将窗口扩大至至少 1024 × 640，或缩小浏览器缩放比例，以完整显示工作台。
+      {tr("建议将窗口扩大至至少 1024 × 640，或缩小浏览器缩放比例，以完整显示工作台。")}
     </div>
     <div className="ambient-wash flex flex-1 min-h-0 w-full overflow-hidden p-2 gap-2">
       <IconRail
@@ -1402,9 +1406,9 @@ export function App() {
                 {openQuery.isError ? (
                   <>
                     <p className="text-[#CF222E] break-words">{openQuery.error.message}</p>
-                    <button className="text-[#0071E3]" onClick={() => void openQuery.refetch()}>重试加载</button>
+                    <button className="text-[#0071E3]" onClick={() => void openQuery.refetch()}>{tr("重试加载")}</button>
                   </>
-                ) : <p className="text-[#606067]">正在加载讨论和 Diff…</p>}
+                ) : <p className="text-[#606067]">{tr("正在加载讨论和 Diff…")}</p>}
               </div>
             </main>
           ) : <MainCanvas
@@ -1493,7 +1497,7 @@ export function App() {
           <div
             role="alertdialog"
             aria-modal="true"
-            aria-label="连接守护进程失败"
+            aria-label={tr("连接守护进程失败")}
             className="raycast-glass animate-pop w-full max-w-[400px] rounded-[14px] p-6"
           >
             <div className="flex items-center gap-2.5">
@@ -1502,7 +1506,7 @@ export function App() {
                 aria-label="Coranto"
               />
               <h2 className="text-[15px] font-semibold text-[#1D1D1F]">
-                无法连接本地 corantod
+                {tr("无法连接本地 corantod")}
               </h2>
             </div>
             <p className="mt-2.5 text-[12.5px] text-[#6E6E73] leading-[1.55]">
@@ -1517,7 +1521,7 @@ export function App() {
                 void sessionQuery.refetch();
               }}
             >
-              重试连接
+              {tr("重试连接")}
             </button>
           </div>
         </div>

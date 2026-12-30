@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 /**
  * Formats an argv array into a single-line human-editable string that
  * round-trips losslessly through `parseRecipeArgs`, quoting any argument that
@@ -42,7 +43,7 @@ export function parseRecipeArgs(
       }
       if (ch === "\\") {
         if (i + 1 >= raw.length) {
-          return { error: "参数不能以单独的反斜杠结尾" };
+          return { error: tr("参数不能以单独的反斜杠结尾") };
         }
         const next = raw[i + 1]!;
         i += 1;
@@ -86,7 +87,7 @@ export function parseRecipeArgs(
     }
     if (ch === "\\") {
       if (i + 1 >= raw.length) {
-        return { error: "参数不能以单独的反斜杠结尾" };
+        return { error: tr("参数不能以单独的反斜杠结尾") };
       }
       current += raw[i + 1]!;
       i += 1;
@@ -96,10 +97,10 @@ export function parseRecipeArgs(
   }
 
   if (quote === '"') {
-    return { error: "参数中存在未闭合的双引号" };
+    return { error: tr("参数中存在未闭合的双引号") };
   }
   if (quote === "'") {
-    return { error: "参数中存在未闭合的单引号" };
+    return { error: tr("参数中存在未闭合的单引号") };
   }
   if (inToken) {
     args.push(current);

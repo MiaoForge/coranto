@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../../i18n";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   Check,
@@ -122,7 +123,7 @@ export function ConnectRepoModal({
   const handleSearchGithub = async () => {
     const trimmed = ghSearchQuery.trim();
     if (!trimmed) {
-      setGhSearchError("请输入 GitHub 仓库搜索关键词");
+      setGhSearchError(tr("请输入 GitHub 仓库搜索关键词"));
       return;
     }
     setGhSearching(true);
@@ -133,7 +134,7 @@ export function ConnectRepoModal({
     } catch (err) {
       setGhSearchResults(null);
       setGhSearchError(
-        err instanceof Error ? err.message : "搜索 GitHub 仓库失败",
+        err instanceof Error ? err.message : tr("搜索 GitHub 仓库失败"),
       );
     } finally {
       setGhSearching(false);
@@ -150,7 +151,7 @@ export function ConnectRepoModal({
   const handleInspectLocalRepo = async () => {
     const trimmed = repoLocalPath.trim();
     if (!trimmed) {
-      setInspectError("请先填写本地 Git 仓库路径");
+      setInspectError(tr("请先填写本地 Git 仓库路径"));
       return;
     }
     setInspectingLocal(true);
@@ -163,7 +164,7 @@ export function ConnectRepoModal({
     } catch (err) {
       setInspectedRepo(null);
       setInspectError(
-        err instanceof Error ? err.message : "检测本地仓库上游失败",
+        err instanceof Error ? err.message : tr("检测本地仓库上游失败"),
       );
     } finally {
       setInspectingLocal(false);
@@ -192,7 +193,7 @@ export function ConnectRepoModal({
     const slug = repoIdentifier;
     const displayName = repoName.trim() || defaultName;
     if (!slug || !displayName) {
-      notifyError("请填写仓库标识和显示名称");
+      notifyError(tr("请填写仓库标识和显示名称"));
       return;
     }
     const parsedSlot =
@@ -211,7 +212,7 @@ export function ConnectRepoModal({
       resetForm();
       onClose();
     } catch (err) {
-      notifyError(err instanceof Error ? err.message : "添加仓库失败");
+      notifyError(err instanceof Error ? err.message : tr("添加仓库失败"));
     } finally {
       setAdding(false);
     }
@@ -229,16 +230,16 @@ export function ConnectRepoModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="接入新仓库"
+        aria-label={tr("接入新仓库")}
         className="animate-pop w-full max-w-[540px] max-h-[86vh] flex flex-col rounded-[16px] bg-white border border-black/[0.08] shadow-[0_24px_60px_-14px_rgba(15,23,42,0.22),0_4px_16px_rgba(15,23,42,0.06)] overflow-hidden"
       >
         <div className="px-5 py-4 flex items-center justify-between gap-3 border-b border-black/[0.06]">
           <h2 className="text-[15.5px] font-semibold text-[#111827]">
-            接入新仓库
+            {tr("接入新仓库")}
           </h2>
           <button
             type="button"
-            aria-label="关闭接入仓库弹窗"
+            aria-label={tr("关闭接入仓库弹窗")}
             onClick={handleClose}
             className="w-7 h-7 rounded-[7px] flex items-center justify-center text-[#6B7280] hover:text-[#111827] hover:bg-black/[0.05] transition-colors cursor-pointer"
           >
@@ -255,7 +256,7 @@ export function ConnectRepoModal({
             className="flex-1 overflow-y-auto px-5 py-4 space-y-4 min-w-0"
           >
             <SettingSegmented
-              ariaLabel="接入方式"
+              ariaLabel={tr("接入方式")}
               fullWidth
               value={mode}
               onChange={(next) => {
@@ -265,8 +266,8 @@ export function ConnectRepoModal({
                 }
               }}
               options={[
-                { value: "github", label: "GitHub 仓库" },
-                { value: "local", label: "本地路径 / 邮件列表" },
+                { value: "github", label: tr("GitHub 仓库") },
+                { value: "local", label: tr("本地路径 / 邮件列表") },
               ]}
             />
 
@@ -278,8 +279,8 @@ export function ConnectRepoModal({
                       <Search className="w-3.5 h-3.5 text-[#86868B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <input
                         type="text"
-                        aria-label="搜索 GitHub 仓库"
-                        placeholder="搜索 GitHub 仓库名或组织名/仓库名…"
+                        aria-label={tr("搜索 GitHub 仓库")}
+                        placeholder={tr("搜索 GitHub 仓库名或组织名/仓库名…")}
                         disabled={ghSearching}
                         value={ghSearchQuery}
                         onChange={(e) => {
@@ -307,7 +308,7 @@ export function ConnectRepoModal({
                       ) : (
                         <Search className="w-3.5 h-3.5" />
                       )}
-                      搜索 GitHub
+                      {tr("搜索 GitHub")}
                     </button>
                   </div>
 
@@ -322,12 +323,12 @@ export function ConnectRepoModal({
 
                   {ghSearchResults !== null && (
                     <div
-                      aria-label="GitHub 搜索结果"
+                      aria-label={tr("GitHub 搜索结果")}
                       className="rounded-[10px] border border-black/[0.08] bg-white divide-y divide-black/[0.05] max-h-[200px] overflow-y-auto"
                     >
                       {ghSearchResults.length === 0 ? (
                         <p className="px-3 py-3 text-[12px] text-[#86868B] text-center">
-                          未找到匹配的 GitHub 仓库
+                          {tr("未找到匹配的 GitHub 仓库")}
                         </p>
                       ) : (
                         ghSearchResults.map((item) => {
@@ -351,7 +352,7 @@ export function ConnectRepoModal({
                                   {item.is_private && (
                                     <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-black/[0.05] text-[10.5px] text-[#6B7280] shrink-0">
                                       <Lock className="w-2.5 h-2.5" />
-                                      私有
+                                      {tr("私有")}
                                     </span>
                                   )}
                                 </div>
@@ -364,13 +365,13 @@ export function ConnectRepoModal({
                               <div className="flex items-center gap-2 shrink-0 text-[11.5px] text-[#6B7280]">
                                 <span className="inline-flex items-center gap-1 tabular-nums">
                                   <Star className="w-3 h-3" />
-                                  {item.stargazers_count.toLocaleString()}
+                                  {item.stargazers_count.toLocaleString(currentLocale())}
                                 </span>
                                 {selected ? (
                                   <Check className="w-4 h-4 text-[#0071E3]" />
                                 ) : (
                                   <span className="text-[#0071E3] font-medium">
-                                    选择
+                                    {tr("选择")}
                                   </span>
                                 )}
                               </div>
@@ -384,11 +385,11 @@ export function ConnectRepoModal({
 
                 <label className="grid gap-1.5">
                   <span className="text-[12.5px] font-medium text-[#374151]">
-                    仓库标识
+                    {tr("仓库标识")}
                   </span>
                   <input
                     type="text"
-                    placeholder="team/project 或 GitHub 仓库网址"
+                    placeholder={tr("team/project 或 GitHub 仓库网址")}
                     value={repoSlug}
                     onChange={(e) => setRepoSlug(e.target.value)}
                     className={`${SETTING_INPUT_CLASS} w-full font-mono-code`}
@@ -399,16 +400,16 @@ export function ConnectRepoModal({
                   <div className="flex items-center justify-between gap-3 py-1">
                     <div className="min-w-0 space-y-0.5">
                       <div className="text-[13px] font-medium text-[#111827]">
-                        由 Coranto 自动克隆并同步主线
+                        {tr("由 Coranto 自动克隆并同步主线")}
                       </div>
                       <p className="text-[11.5px] text-[#6B7280]">
                         {autoClone
-                          ? "共享一份默认分支的 Git 对象库，首次准备工作树时按需拉取 PR 提交。"
-                          : "仅同步 PR 元数据，后续可再绑定本地路径。"}
+                          ? tr("共享一份默认分支的 Git 对象库，首次准备工作树时按需拉取 PR 提交。")
+                          : tr("仅同步 PR 元数据，后续可再绑定本地路径。")}
                       </p>
                     </div>
                     <SettingSwitch
-                      label="由 Coranto 自动克隆并同步主线"
+                      label={tr("由 Coranto 自动克隆并同步主线")}
                       checked={autoClone}
                       onChange={setAutoClone}
                     />
@@ -426,18 +427,18 @@ export function ConnectRepoModal({
                     ) : (
                       <ChevronRight className="w-3.5 h-3.5" />
                     )}
-                    更多选项（显示名称、固定槽位、本地路径）
+                    {tr("更多选项（显示名称、固定槽位、本地路径）")}
                   </button>
 
                   {showAdvanced && (
                     <div className="mt-3 pt-3 border-t border-black/[0.06] grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <label className="grid gap-1.5">
                         <span className="text-[12px] font-medium text-[#374151]">
-                          显示名称
+                          {tr("显示名称")}
                         </span>
                         <input
                           type="text"
-                          placeholder={defaultName || "例如 Project"}
+                          placeholder={defaultName || tr("例如 Project")}
                           value={repoName}
                           onChange={(e) => setRepoName(e.target.value)}
                           className={`${SETTING_INPUT_CLASS} w-full`}
@@ -445,19 +446,19 @@ export function ConnectRepoModal({
                       </label>
                       <label className="grid gap-1.5">
                         <span className="text-[12px] font-medium text-[#374151]">
-                          固定槽位
+                          {tr("固定槽位")}
                         </span>
                         <SettingSelect
-                          aria-label="固定槽位"
+                          aria-label={tr("固定槽位")}
                           value={repoSlot}
                           onChange={(e) => setRepoSlot(e.target.value)}
                           className="w-full h-[34px]"
                         >
-                          <option value="">不固定</option>
-                          <option value="0">槽位 1</option>
-                          <option value="1">槽位 2</option>
-                          <option value="2">槽位 3</option>
-                          <option value="3">槽位 4</option>
+                          <option value="">{tr("不固定")}</option>
+                          <option value="0">{tr("槽位 1")}</option>
+                          <option value="1">{tr("槽位 2")}</option>
+                          <option value="2">{tr("槽位 3")}</option>
+                          <option value="3">{tr("槽位 4")}</option>
                         </SettingSelect>
                       </label>
                       <div className="sm:col-span-2 space-y-1.5">
@@ -465,15 +466,15 @@ export function ConnectRepoModal({
                           htmlFor="modal-github-local-path"
                           className="text-[12px] font-medium text-[#374151]"
                         >
-                          本地 Git 路径{" "}
+                          {tr("本地 Git 路径")}{" "}
                           <span className="font-normal text-[#86868B]">
-                            （可选）
+                            {tr("（可选）")}
                           </span>
                         </label>
                         <input
                           id="modal-github-local-path"
                           type="text"
-                          placeholder="例如 /home/user/workspace/project"
+                          placeholder={tr("例如 /home/user/workspace/project")}
                           value={repoLocalPath}
                           onChange={(e) => setRepoLocalPath(e.target.value)}
                           className={`${SETTING_INPUT_CLASS} w-full font-mono-code`}
@@ -490,16 +491,16 @@ export function ConnectRepoModal({
                     htmlFor="repo-local-path"
                     className="text-[12.5px] font-medium text-[#374151]"
                   >
-                    本地 Git 路径{" "}
+                    {tr("本地 Git 路径")}{" "}
                     <span className="font-normal text-[#86868B]">
-                      （用于检测上游或邮件列表）
+                      {tr("（用于检测上游或邮件列表）")}
                     </span>
                   </label>
                   <div className="flex gap-2">
                     <input
                       type="text"
                       id="repo-local-path"
-                      placeholder="例如 /home/user/workspace/linux"
+                      placeholder={tr("例如 /home/user/workspace/linux")}
                       value={repoLocalPath}
                       onChange={(e) => setRepoLocalPath(e.target.value)}
                       className={`${SETTING_INPUT_CLASS} flex-1 min-w-0 font-mono-code`}
@@ -515,7 +516,7 @@ export function ConnectRepoModal({
                       ) : (
                         <GitFork className="w-3.5 h-3.5" />
                       )}
-                      检测上游
+                      {tr("检测上游")}
                     </button>
                   </div>
                 </div>
@@ -531,7 +532,7 @@ export function ConnectRepoModal({
 
                 {inspectedRepo && (
                   <div
-                    aria-label="本地仓库检测结果"
+                    aria-label={tr("本地仓库检测结果")}
                     className="p-3.5 rounded-[10px] bg-[#F8FAFF] border border-[#0071E3]/25 space-y-2.5 text-[12px]"
                   >
                     <div className="flex items-start justify-between gap-2">
@@ -541,7 +542,7 @@ export function ConnectRepoModal({
                           inspectedRepo.upstream_slug ? (
                             <>
                               <GitFork className="w-3.5 h-3.5 text-[#0071E3] shrink-0" />
-                              <span>检测到 Fork 上游：</span>
+                              <span>{tr("检测到 Fork 上游：")}</span>
                               {inspectedRepo.detected_slug && (
                                 <span className="font-mono-code text-[#6B7280]">
                                   {inspectedRepo.detected_slug}
@@ -555,7 +556,7 @@ export function ConnectRepoModal({
                           ) : inspectedRepo.detected_slug ? (
                             <>
                               <FolderGit2 className="w-3.5 h-3.5 text-[#1A7F37] shrink-0" />
-                              <span>检测到仓库：</span>
+                              <span>{tr("检测到仓库：")}</span>
                               <span className="font-mono-code text-[#111827]">
                                 {inspectedRepo.detected_slug}
                               </span>
@@ -564,10 +565,10 @@ export function ConnectRepoModal({
                             <>
                               <Mail className="w-3.5 h-3.5 text-[#6B7280] shrink-0" />
                               <span>
-                                未检测到 GitHub 远端
+                                {tr("未检测到 GitHub 远端")}
                                 {inspectedRepo.discovered_mailing_lists.length >
                                 0
-                                  ? `（发现 ${inspectedRepo.discovered_mailing_lists.length} 个邮件列表）`
+                                  ? tr("（发现 {0} 个邮件列表）", inspectedRepo.discovered_mailing_lists.length)
                                   : ""}
                               </span>
                             </>
@@ -579,7 +580,7 @@ export function ConnectRepoModal({
                       </div>
                       <button
                         type="button"
-                        aria-label="关闭检测结果"
+                        aria-label={tr("关闭检测结果")}
                         onClick={() => setInspectedRepo(null)}
                         className="p-1 rounded text-[#6B7280] hover:text-[#111827] hover:bg-black/[0.05] cursor-pointer shrink-0"
                       >
@@ -613,14 +614,14 @@ export function ConnectRepoModal({
 
                     {inspectedRepo.discovered_mailing_lists.length > 0 && (
                       <div className="text-[11.5px] text-[#6B7280] border-t border-black/[0.06] pt-2">
-                        已发现邮件列表：{" "}
+                        {tr("已发现邮件列表：")}{" "}
                         <span className="font-mono-code text-[#111827]">
                           {inspectedRepo.discovered_mailing_lists
                             .slice(0, 4)
                             .map((ml) => ml.list_address)
                             .join("、")}
                           {inspectedRepo.discovered_mailing_lists.length > 4
-                            ? ` 等 ${inspectedRepo.discovered_mailing_lists.length} 个`
+                            ? tr(" 等 {0} 个", inspectedRepo.discovered_mailing_lists.length)
                             : ""}
                         </span>
                       </div>
@@ -633,7 +634,7 @@ export function ConnectRepoModal({
                         className={`${SETTING_BTN_PRIMARY} h-[28px] px-2.5 text-[12px]`}
                       >
                         <Check className="w-3.5 h-3.5" />
-                        应用推荐配置
+                        {tr("应用推荐配置")}
                       </button>
                     </div>
                   </div>
@@ -642,11 +643,11 @@ export function ConnectRepoModal({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="grid gap-1.5">
                     <span className="text-[12.5px] font-medium text-[#374151]">
-                      仓库标识
+                      {tr("仓库标识")}
                     </span>
                     <input
                       type="text"
-                      placeholder="例如 torvalds/linux"
+                      placeholder={tr("例如 torvalds/linux")}
                       value={repoSlug}
                       onChange={(e) => setRepoSlug(e.target.value)}
                       className={`${SETTING_INPUT_CLASS} w-full font-mono-code`}
@@ -654,11 +655,11 @@ export function ConnectRepoModal({
                   </label>
                   <label className="grid gap-1.5">
                     <span className="text-[12.5px] font-medium text-[#374151]">
-                      显示名称
+                      {tr("显示名称")}
                     </span>
                     <input
                       type="text"
-                      placeholder={defaultName || "例如 Linux"}
+                      placeholder={defaultName || tr("例如 Linux")}
                       value={repoName}
                       onChange={(e) => setRepoName(e.target.value)}
                       className={`${SETTING_INPUT_CLASS} w-full`}
@@ -666,10 +667,10 @@ export function ConnectRepoModal({
                   </label>
                   <label className="grid gap-1.5">
                     <span className="text-[12.5px] font-medium text-[#374151]">
-                      仓库协议
+                      {tr("仓库协议")}
                     </span>
                     <SettingSelect
-                      aria-label="仓库协议"
+                      aria-label={tr("仓库协议")}
                       value={repoProtocol}
                       onChange={(e) =>
                         setRepoProtocol(
@@ -686,19 +687,19 @@ export function ConnectRepoModal({
                   </label>
                   <label className="grid gap-1.5">
                     <span className="text-[12.5px] font-medium text-[#374151]">
-                      固定槽位
+                      {tr("固定槽位")}
                     </span>
                     <SettingSelect
-                      aria-label="固定槽位"
+                      aria-label={tr("固定槽位")}
                       value={repoSlot}
                       onChange={(e) => setRepoSlot(e.target.value)}
                       className="w-full h-[34px]"
                     >
-                      <option value="">不固定</option>
-                      <option value="0">槽位 1</option>
-                      <option value="1">槽位 2</option>
-                      <option value="2">槽位 3</option>
-                      <option value="3">槽位 4</option>
+                      <option value="">{tr("不固定")}</option>
+                      <option value="0">{tr("槽位 1")}</option>
+                      <option value="1">{tr("槽位 2")}</option>
+                      <option value="2">{tr("槽位 3")}</option>
+                      <option value="3">{tr("槽位 4")}</option>
                     </SettingSelect>
                   </label>
                 </div>
@@ -709,8 +710,8 @@ export function ConnectRepoModal({
           <div className="px-5 py-3.5 bg-[#FAFAFB] border-t border-black/[0.06] flex items-center justify-between gap-3">
             <p className="text-[11.5px] text-[#6B7280] leading-[1.4]">
               {repoProtocol === "github_pr"
-                ? "同步个人相关的开放 PR 及最近更新，其余按需加载。"
-                : "添加后可前往订阅规则选择邮件列表。"}
+                ? tr("同步个人相关的开放 PR 及最近更新，其余按需加载。")
+                : tr("添加后可前往订阅规则选择邮件列表。")}
             </p>
             <div className="flex items-center gap-2 shrink-0">
               <button
@@ -719,7 +720,7 @@ export function ConnectRepoModal({
                 onClick={handleClose}
                 className={SETTING_BTN_GHOST}
               >
-                取消
+                {tr("取消")}
               </button>
               <button
                 type="submit"
@@ -731,7 +732,7 @@ export function ConnectRepoModal({
                 ) : (
                   <Plus className="w-3.5 h-3.5" />
                 )}
-                {adding ? "添加中…" : "添加仓库"}
+                {adding ? tr("添加中…") : tr("添加仓库")}
               </button>
             </div>
           </div>

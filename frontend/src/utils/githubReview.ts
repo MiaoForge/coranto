@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   DiscussionMessageDto as Message,
   GithubReviewSubmissionStatus,
@@ -42,29 +43,29 @@ export function githubSubmissionStatusBadge(
   switch (status) {
     case "submitted":
       return {
-        label: "已发送",
+        label: tr("已发送"),
         className: "bg-[#F2FBF4] text-[#1A7F37] border-[#34C759]/25",
       };
     case "indeterminate":
       return {
-        label: "结果待核对",
+        label: tr("结果待核对"),
         className: "bg-[#FFF8EB] text-[#9A5B00] border-[#FF9500]/30",
       };
     case "failed":
       return {
-        label: "发送失败",
+        label: tr("发送失败"),
         className: "bg-[#FFF1F0] text-[#CF222E] border-[#CF222E]/25",
       };
     case "in_progress":
       return {
-        label: "发送中",
+        label: tr("发送中"),
         className: "bg-[#F0F7FF] text-[#0058B3] border-[#0071E3]/25",
       };
   }
 }
 
 export const decisionLabels = {
-  comment: "评论",
-  approve: "批准",
-  request_changes: "请求修改",
+  get comment() { return tr("评论"); },
+  get approve() { return tr("批准"); },
+  get request_changes() { return tr("请求修改"); },
 };

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -79,10 +80,10 @@ const SECTION_ITEMS: ReadonlyArray<{
   Icon: typeof FileText;
 }> = [
   { id: "cover", label: "Cover Letter", Icon: FileText },
-  { id: "reorder", label: "调序 (↑/↓)", Icon: ListOrdered },
-  { id: "maintainers", label: "收件人解析", Icon: Users },
+  { id: "reorder", get label() { return tr("调序 (↑/↓)"); }, Icon: ListOrdered },
+  { id: "maintainers", get label() { return tr("收件人解析"); }, Icon: Users },
   { id: "checkpatch", label: "Checkpatch", Icon: AlertTriangle },
-  { id: "preflight", label: "预检 Dry-Run", Icon: ShieldCheck },
+  { id: "preflight", get label() { return tr("预检 Dry-Run"); }, Icon: ShieldCheck },
 ];
 
 let nextChangelogRowId = 1;
@@ -167,7 +168,7 @@ function ToolStatusPill({
 }) {
   return (
     <span
-      title={status.reason ?? (status.available ? `${name} 可用` : `${name} 不可用`)}
+      title={status.reason ?? (status.available ? tr("{0} 可用", name) : tr("{0} 不可用", name))}
       className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border ${
         status.available
           ? "bg-[#F2FBF4] text-[#1A7F37] border-[#34C759]/25"
@@ -180,7 +181,7 @@ function ToolStatusPill({
         }`}
       />
       <span className="font-mono-code">{name}</span>
-      <span>{status.available ? "就绪" : "不可用"}</span>
+      <span>{status.available ? tr("就绪") : tr("不可用")}</span>
     </span>
   );
 }
@@ -331,8 +332,8 @@ export function SeriesPrepModal({
       setStatusError(null);
       const msg =
         res.line_warnings.length > 0
-          ? `已保存草稿（audit #${res.audit_id}，${res.line_warnings.length} 行超过 72 列）`
-          : `已保存 Cover Letter 草稿（audit #${res.audit_id}）`;
+          ? tr("已保存草稿（audit #{0}，{1} 行超过 72 列）", res.audit_id, res.line_warnings.length)
+          : tr("已保存 Cover Letter 草稿（audit #{0}）", res.audit_id);
       setStatusNotice(msg);
       onNotify?.(msg);
       void queryClient.invalidateQueries({
@@ -344,7 +345,7 @@ export function SeriesPrepModal({
         return;
       }
       setStatusNotice(null);
-      setStatusError(err instanceof Error ? err.message : "保存失败");
+      setStatusError(err instanceof Error ? err.message : tr("保存失败"));
     },
   });
 
@@ -370,8 +371,8 @@ export function SeriesPrepModal({
       setOrderedCommits(res.commits);
       setReorderDirty(false);
       invalidateSeriesPreflight();
-      const b4Note = res.b4_prep_detected ? "，检测到 b4 prep" : "";
-      const msg = `已完成调序（${res.method}${b4Note}，audit #${res.audit_id}）`;
+      const b4Note = res.b4_prep_detected ? tr("，检测到 b4 prep") : "";
+      const msg = tr("已完成调序（{0}{1}，audit #{2}）", res.method, b4Note, res.audit_id);
       setStatusNotice(msg);
       onNotify?.(msg);
       void queryClient.invalidateQueries({
@@ -383,7 +384,7 @@ export function SeriesPrepModal({
         return;
       }
       setStatusNotice(null);
-      setStatusError(err instanceof Error ? err.message : "调序失败");
+      setStatusError(err instanceof Error ? err.message : tr("调序失败"));
     },
   });
 
@@ -401,10 +402,10 @@ export function SeriesPrepModal({
       setStatusError(null);
       setMaintainers(res);
       if (!res.available) {
-        setStatusNotice(res.reason ?? "get_maintainer.pl 不可用");
+        setStatusNotice(res.reason ?? tr("get_maintainer.pl 不可用"));
       } else {
         setStatusNotice(
-          `已解析 ${res.to.length} 位 To、${res.cc.length} 位 Cc 收件人`,
+          tr("已解析 {0} 位 To、{1} 位 Cc 收件人", res.to.length, res.cc.length),
         );
       }
     },
@@ -413,7 +414,7 @@ export function SeriesPrepModal({
         return;
       }
       setStatusNotice(null);
-      setStatusError(err instanceof Error ? err.message : "解析收件人失败");
+      setStatusError(err instanceof Error ? err.message : tr("解析收件人失败"));
     },
   });
 
@@ -431,10 +432,10 @@ export function SeriesPrepModal({
       setStatusError(null);
       setCheckpatch(res);
       if (!res.available) {
-        setStatusNotice(res.reason ?? "checkpatch.pl 不可用");
+        setStatusNotice(res.reason ?? tr("checkpatch.pl 不可用"));
       } else {
         setStatusNotice(
-          `已检查 ${res.patches_checked} 个补丁：${res.error_count} error / ${res.warning_count} warning / ${res.check_count} check`,
+          tr("已检查 {0} 个补丁：{1} error / {2} warning / {3} check", res.patches_checked, res.error_count, res.warning_count, res.check_count),
         );
       }
     },
@@ -443,7 +444,7 @@ export function SeriesPrepModal({
         return;
       }
       setStatusNotice(null);
-      setStatusError(err instanceof Error ? err.message : "checkpatch 运行失败");
+      setStatusError(err instanceof Error ? err.message : tr("checkpatch 运行失败"));
     },
   });
 
@@ -485,11 +486,11 @@ export function SeriesPrepModal({
       if (res.checkpatch) {
         setCheckpatch(res.checkpatch);
       }
-      const savedPrefix = saveBeforeRun ? "已自动保存草稿，" : "";
+      const savedPrefix = saveBeforeRun ? tr("已自动保存草稿，") : "";
       setStatusNotice(
         res.ok
-          ? `${savedPrefix}Dry-Run 预检通过，audit #${res.dry_run_audit_id}`
-          : `${savedPrefix}Dry-Run 预检发现 ${res.errors.length} 项错误，audit #${res.dry_run_audit_id}`,
+          ? tr("{0}Dry-Run 预检通过，audit #{1}", savedPrefix, res.dry_run_audit_id)
+          : tr("{0}Dry-Run 预检发现 {1} 项错误，audit #{2}", savedPrefix, res.errors.length, res.dry_run_audit_id),
       );
       if (openConfirmAfter) {
         setConfirmSession({
@@ -512,7 +513,7 @@ export function SeriesPrepModal({
         return;
       }
       setStatusNotice(null);
-      setStatusError(err instanceof Error ? err.message : "预检失败");
+      setStatusError(err instanceof Error ? err.message : tr("预检失败"));
     },
   });
 
@@ -569,7 +570,7 @@ export function SeriesPrepModal({
       });
     } catch (err) {
       setStatusError(
-        err instanceof Error ? err.message : "准备续发预检失败",
+        err instanceof Error ? err.message : tr("准备续发预检失败"),
       );
     } finally {
       setResumingDeliveryId(null);
@@ -582,11 +583,11 @@ export function SeriesPrepModal({
   }: OutboundConfirmExecutionInput): Promise<void> => {
     const session = confirmSession;
     if (!session) {
-      throw new Error("确认会话已失效，请重新预检");
+      throw new Error(tr("确认会话已失效，请重新预检"));
     }
     if (session.mode === "resume") {
       if (!session.resumeDeliveryId || !session.originalPayload) {
-        throw new Error("缺少原始系列载荷或投递 ID");
+        throw new Error(tr("缺少原始系列载荷或投递 ID"));
       }
       try {
         const res = await apiClient.resumeOutboundMail(
@@ -600,7 +601,7 @@ export function SeriesPrepModal({
         );
         setLastDelivery(res.delivery);
         setConfirmSession(null);
-        const msg = `续发完成：${res.delivery.status}（${res.delivery.sent_count}/${res.delivery.total_messages} 已发送）`;
+        const msg = tr("续发完成：{0}（{1}/{2} 已发送）", res.delivery.status, res.delivery.sent_count, res.delivery.total_messages);
         setStatusNotice(msg);
         onNotify?.(msg);
       } finally {
@@ -620,7 +621,7 @@ export function SeriesPrepModal({
       });
       setLastDelivery(res.delivery);
       setConfirmSession(null);
-      const msg = `补丁系列发送结束：${res.delivery.status}（${res.delivery.sent_count}/${res.delivery.total_messages} 已发送）`;
+      const msg = tr("补丁系列发送结束：{0}（{1}/{2} 已发送）", res.delivery.status, res.delivery.sent_count, res.delivery.total_messages);
       setStatusNotice(msg);
       onNotify?.(msg);
     } finally {
@@ -674,7 +675,7 @@ export function SeriesPrepModal({
     setCcText(nextCc.join("\n"));
     setCoverDirty(true);
     invalidateSeriesPreflight();
-    setStatusNotice("已将解析出的 To/Cc 合并至 Cover Letter 草稿");
+    setStatusNotice(tr("已将解析出的 To/Cc 合并至 Cover Letter 草稿"));
   };
 
   const addChangelogRow = () => {
@@ -716,27 +717,27 @@ export function SeriesPrepModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="发包与 Cover Letter 编排"
+        aria-label={tr("发包与 Cover Letter 编排")}
         className="raycast-glass animate-pop w-full max-w-[1040px] max-h-[88vh] rounded-[14px] flex flex-col overflow-hidden"
       >
         <div className="px-5 py-3.5 hairline-b flex items-center justify-between gap-4 shrink-0 bg-white/75">
           <div className="min-w-0">
             <h2 className="text-[14.5px] font-semibold text-[#1D1D1F] truncate">
-              发包与 Cover Letter 编排
+              {tr("发包与 Cover Letter 编排")}
             </h2>
             <p className="text-[11.5px] text-[#6E6E73] truncate mt-0.5">
               {item
                 ? `${item.external_id} · ${item.title}`
-                : "请先选择一条 Mailing List 补丁系列"}
+                : tr("请先选择一条 Mailing List 补丁系列")}
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-[#F5F5F7] text-[#6E6E73] border border-black/[0.06]">
-              人工确认后发信
+              {tr("人工确认后发信")}
             </span>
             <button
               type="button"
-              aria-label="关闭发包弹窗"
+              aria-label={tr("关闭发包弹窗")}
               className="text-[#86868B] hover:text-[#1D1D1F] p-1 rounded-[6px] hover:bg-black/[0.04] cursor-pointer"
               onClick={onClose}
             >
@@ -747,13 +748,13 @@ export function SeriesPrepModal({
 
         {!item || !isMailingList ? (
           <div className="p-8 text-[13px] text-[#6E6E73] leading-[1.6]">
-            请在左侧队列中选择一条 <strong className="text-[#1D1D1F]">Mailing List</strong>{" "}
-            补丁系列以编排 Cover Letter、调序 Commit 和运行发包前预检。
+            {tr("请在左侧队列中选择一条")} <strong className="text-[#1D1D1F]">Mailing List</strong>{" "}
+            {tr("补丁系列以编排 Cover Letter、调序 Commit 和运行发包前预检。")}
           </div>
         ) : (
           <>
             <div className="px-5 py-2.5 hairline-b flex flex-wrap items-center justify-between gap-3 bg-white/55 shrink-0">
-              <div className="seg-track" role="tablist" aria-label="发包准备步骤">
+              <div className="seg-track" role="tablist" aria-label={tr("发包准备步骤")}>
                 {SECTION_ITEMS.map(({ id, label, Icon }) => (
                   <button
                     key={id}
@@ -810,20 +811,19 @@ export function SeriesPrepModal({
                 >
                   {prepQuery.error instanceof Error
                     ? prepQuery.error.message
-                    : "加载系列准备状态失败"}
+                    : tr("加载系列准备状态失败")}
                 </div>
               )}
 
               {!isHydratedForItem && !prepQuery.isError && (
                 <div className="px-3.5 py-2 rounded-[8px] bg-[#F5F5F7] border border-black/[0.06] text-[12px] text-[#6E6E73]">
-                  正在加载系列准备状态…
+                  {tr("正在加载系列准备状态…")}
                 </div>
               )}
 
               {isHydratedForItem && prepQuery.data && !worktreeAvailable && (
                 <div className="px-3.5 py-2.5 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/25 text-[12px] text-[#8A4B00]">
-                  当前条目尚未准备隔离 Worktree（{prepQuery.data.worktree_reason ?? "请先准备 Worktree"}）。
-                  您仍可提前编辑并保存 Cover Letter 草稿；调序、收件人解析、checkpatch 与 Dry-Run 预检需要已准备的 Worktree。
+                  {tr("当前条目尚未准备隔离 Worktree（")}{prepQuery.data.worktree_reason ?? tr("请先准备 Worktree")}{tr("）。 您仍可提前编辑并保存 Cover Letter 草稿；调序、收件人解析、checkpatch 与 Dry-Run 预检需要已准备的 Worktree。")}
                 </div>
               )}
 
@@ -843,13 +843,13 @@ export function SeriesPrepModal({
                           setCoverDirty(true);
                           invalidateSeriesPreflight();
                         }}
-                        placeholder="系列标题，例如 sched/fair: fix load tracking"
+                        placeholder={tr("系列标题，例如 sched/fair: fix load tracking")}
                         className="w-full h-[34px] px-3 rounded-[8px] bg-white border border-black/[0.1] text-[13px] text-[#1D1D1F] focus:outline-none focus:border-[#0071E3] disabled:opacity-60"
                       />
                     </label>
                     <label className="block space-y-1">
                       <span className="text-[11.5px] font-medium text-[#6E6E73]">
-                        版本 (vN)
+                        {tr("版本 (vN)")}
                       </span>
                       <input
                         type="number"
@@ -867,7 +867,7 @@ export function SeriesPrepModal({
                     </label>
                     <label className="block space-y-1">
                       <span className="text-[11.5px] font-medium text-[#6E6E73]">
-                        Base Ref（可选）
+                        {tr("Base Ref（可选）")}
                       </span>
                       <input
                         type="text"
@@ -887,7 +887,7 @@ export function SeriesPrepModal({
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11.5px]">
                       <span className="font-medium text-[#6E6E73]">
-                        Cover Letter 正文（72 列纯文本）
+                        {tr("Cover Letter 正文（72 列纯文本）")}
                       </span>
                       <span
                         className={
@@ -895,8 +895,8 @@ export function SeriesPrepModal({
                         }
                       >
                         {longLineCount > 0
-                          ? `${longLineCount} 行超过 72 列`
-                          : "全部行符合 72 列规范"}
+                          ? tr("{0} 行超过 72 列", longLineCount)
+                          : tr("全部行符合 72 列规范")}
                       </span>
                     </div>
                     <div className="relative rounded-[8px] bg-white border border-black/[0.1] overflow-x-auto">
@@ -906,7 +906,7 @@ export function SeriesPrepModal({
                         style={{ left: "calc(12px + 72ch)" }}
                       />
                       <textarea
-                        aria-label="Cover Letter 正文"
+                        aria-label={tr("Cover Letter 正文")}
                         value={body72}
                         disabled={!isHydratedForItem}
                         onChange={(e) => {
@@ -916,7 +916,7 @@ export function SeriesPrepModal({
                         }}
                         rows={10}
                         spellCheck={false}
-                        placeholder="概述本补丁系列的动机、背景、设计取舍与测试情况…"
+                        placeholder={tr("概述本补丁系列的动机、背景、设计取舍与测试情况…")}
                         className="relative w-full min-w-[76ch] p-3 bg-transparent font-mono-code text-[12.5px] leading-[1.55] text-[#1D1D1F] focus:outline-none resize-y disabled:opacity-60"
                       />
                     </div>
@@ -925,7 +925,7 @@ export function SeriesPrepModal({
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-[11.5px] font-medium text-[#6E6E73]">
-                        跨版本 Changelog
+                        {tr("跨版本 Changelog")}
                       </span>
                       <button
                         type="button"
@@ -934,12 +934,12 @@ export function SeriesPrepModal({
                         onClick={addChangelogRow}
                       >
                         <Plus className="w-3 h-3" />
-                        <span>添加版本</span>
+                        <span>{tr("添加版本")}</span>
                       </button>
                     </div>
                     {changelog.length === 0 ? (
                       <p className="text-[12px] text-[#86868B]">
-                        暂无跨版本变更记录。
+                        {tr("暂无跨版本变更记录。")}
                       </p>
                     ) : (
                       <div className="space-y-2">
@@ -947,7 +947,7 @@ export function SeriesPrepModal({
                           <div key={entry.id} className="flex items-start gap-2">
                             <input
                               type="text"
-                              aria-label={`Changelog 版本 ${idx + 1}`}
+                              aria-label={tr("Changelog 版本 {0}", idx + 1)}
                               value={entry.version}
                               disabled={!isHydratedForItem}
                               onChange={(e) =>
@@ -958,7 +958,7 @@ export function SeriesPrepModal({
                               className="w-[84px] h-[34px] px-2.5 rounded-[7px] bg-white border border-black/[0.1] font-mono-code text-[12px] text-[#1D1D1F] disabled:opacity-60"
                             />
                             <textarea
-                              aria-label={`Changelog 说明 ${idx + 1}`}
+                              aria-label={tr("Changelog 说明 {0}", idx + 1)}
                               rows={2}
                               value={entry.notes}
                               disabled={!isHydratedForItem}
@@ -967,12 +967,12 @@ export function SeriesPrepModal({
                                   notes: e.target.value,
                                 })
                               }
-                              placeholder="例如：- Address Palmer's comment on fence ordering"
+                              placeholder={tr("例如：- Address Palmer's comment on fence ordering")}
                               className="flex-1 p-2 rounded-[7px] bg-white border border-black/[0.1] font-mono-code text-[12px] text-[#1D1D1F] resize-y disabled:opacity-60"
                             />
                             <button
                               type="button"
-                              aria-label={`删除 Changelog 条目 ${idx + 1}`}
+                              aria-label={tr("删除 Changelog 条目 {0}", idx + 1)}
                               disabled={!isHydratedForItem}
                               className="p-2 text-[#86868B] hover:text-[#CF222E] cursor-pointer disabled:opacity-40"
                               onClick={() => removeChangelogRow(entry.id)}
@@ -988,10 +988,10 @@ export function SeriesPrepModal({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <label className="block space-y-1">
                       <span className="text-[11.5px] font-medium text-[#6E6E73]">
-                        To（每行一个地址）
+                        {tr("To（每行一个地址）")}
                       </span>
                       <textarea
-                        aria-label="To 收件人列表"
+                        aria-label={tr("To 收件人列表")}
                         rows={3}
                         value={toText}
                         disabled={!isHydratedForItem}
@@ -1006,10 +1006,10 @@ export function SeriesPrepModal({
                     </label>
                     <label className="block space-y-1">
                       <span className="text-[11.5px] font-medium text-[#6E6E73]">
-                        Cc（每行一个地址）
+                        {tr("Cc（每行一个地址）")}
                       </span>
                       <textarea
-                        aria-label="Cc 收件人列表"
+                        aria-label={tr("Cc 收件人列表")}
                         rows={3}
                         value={ccText}
                         disabled={!isHydratedForItem}
@@ -1027,7 +1027,7 @@ export function SeriesPrepModal({
                   <div className="flex items-center justify-end gap-2 pt-1">
                     {coverDirty && isHydratedForItem && (
                       <span className="text-[11.5px] text-[#9A5B00]">
-                        有未保存修改
+                        {tr("有未保存修改")}
                       </span>
                     )}
                     <button
@@ -1036,7 +1036,7 @@ export function SeriesPrepModal({
                       className="px-4 py-1.5 rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[12.5px] font-medium cursor-pointer disabled:opacity-40"
                       onClick={() => saveCoverMutation.mutate(itemId)}
                     >
-                      {saveCoverMutation.isPending ? "保存中…" : "保存 Cover Letter 草稿"}
+                      {saveCoverMutation.isPending ? tr("保存中…") : tr("保存 Cover Letter 草稿")}
                     </button>
                   </div>
                 </div>
@@ -1046,7 +1046,7 @@ export function SeriesPrepModal({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
-                      在隔离 Worktree 内通过受校验的顺序重放调整补丁顺序（严格校验 Commit 集合排列与最终树一致）。
+                      {tr("在隔离 Worktree 内通过受校验的顺序重放调整补丁顺序（严格校验 Commit 集合排列与最终树一致）。")}
                     </p>
                     <button
                       type="button"
@@ -1064,18 +1064,18 @@ export function SeriesPrepModal({
                         })
                       }
                     >
-                      {reorderMutation.isPending ? "调序中…" : "应用新顺序"}
+                      {reorderMutation.isPending ? tr("调序中…") : tr("应用新顺序")}
                     </button>
                   </div>
 
                   {orderedCommits.length === 0 ? (
                     <div className="rounded-[10px] border border-black/[0.06] bg-white/70 p-6 text-[12.5px] text-[#86868B] text-center">
                       {worktreeAvailable
-                        ? "当前 base_commit..HEAD 范围内没有可调序的补丁提交。"
-                        : "请先准备该条目的隔离 Worktree 以读取补丁提交。"}
+                        ? tr("当前 base_commit..HEAD 范围内没有可调序的补丁提交。")
+                        : tr("请先准备该条目的隔离 Worktree 以读取补丁提交。")}
                     </div>
                   ) : (
-                    <ol className="space-y-2" aria-label="补丁提交顺序列表">
+                    <ol className="space-y-2" aria-label={tr("补丁提交顺序列表")}>
                       {orderedCommits.map((commit, idx) => (
                         <li
                           key={commit.oid}
@@ -1109,7 +1109,7 @@ export function SeriesPrepModal({
                           <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
-                              aria-label={`上移补丁 ${commit.subject}`}
+                              aria-label={tr("上移补丁 {0}", commit.subject)}
                               disabled={idx === 0 || reorderMutation.isPending}
                               className="p-1.5 rounded-[6px] border border-black/[0.08] text-[#1D1D1F] hover:bg-[#F5F5F7] disabled:opacity-30 cursor-pointer"
                               onClick={() => moveCommit(idx, -1)}
@@ -1118,7 +1118,7 @@ export function SeriesPrepModal({
                             </button>
                             <button
                               type="button"
-                              aria-label={`下移补丁 ${commit.subject}`}
+                              aria-label={tr("下移补丁 {0}", commit.subject)}
                               disabled={
                                 idx === orderedCommits.length - 1 ||
                                 reorderMutation.isPending
@@ -1140,7 +1140,7 @@ export function SeriesPrepModal({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
-                      仅运行 Worktree 内的 <code className="font-mono-code">scripts/get_maintainer.pl</code> 并去重解析 To / Cc。
+                      {tr("仅运行 Worktree 内的")} <code className="font-mono-code">scripts/get_maintainer.pl</code> {tr("并去重解析 To / Cc。")}
                     </p>
                     <div className="flex items-center gap-2 shrink-0">
                       {maintainers?.available && (
@@ -1150,7 +1150,7 @@ export function SeriesPrepModal({
                           className="px-3 py-1.5 rounded-[8px] bg-[#F5F5F7] hover:bg-[#EAEAEF] text-[#1D1D1F] text-[12px] font-medium cursor-pointer disabled:opacity-40"
                           onClick={applyMaintainersToDraft}
                         >
-                          合并到 Cover Letter
+                          {tr("合并到 Cover Letter")}
                         </button>
                       )}
                       <button
@@ -1166,8 +1166,8 @@ export function SeriesPrepModal({
                         <Play className="w-3 h-3" />
                         <span>
                           {maintainersMutation.isPending
-                            ? "解析中…"
-                            : "运行 get_maintainer.pl"}
+                            ? tr("解析中…")
+                            : tr("运行 get_maintainer.pl")}
                         </span>
                       </button>
                     </div>
@@ -1175,7 +1175,7 @@ export function SeriesPrepModal({
 
                   {maintainers && !maintainers.available && (
                     <div className="rounded-[9px] bg-[#F5F5F7] border border-black/[0.06] p-4 text-[12.5px] text-[#6E6E73]">
-                      不可用：{maintainers.reason ?? "仓库未包含 scripts/get_maintainer.pl"}
+                      {tr("不可用：")}{maintainers.reason ?? tr("仓库未包含 scripts/get_maintainer.pl")}
                     </div>
                   )}
 
@@ -1186,7 +1186,7 @@ export function SeriesPrepModal({
                           To ({maintainers.to.length})
                         </h3>
                         {maintainers.to.length === 0 ? (
-                          <p className="text-[12px] text-[#86868B]">无 Maintainer 条目</p>
+                          <p className="text-[12px] text-[#86868B]">{tr("无 Maintainer 条目")}</p>
                         ) : (
                           <ul className="space-y-1.5 text-[12px]">
                             {maintainers.to.map((r) => (
@@ -1210,7 +1210,7 @@ export function SeriesPrepModal({
                           Cc ({maintainers.cc.length})
                         </h3>
                         {maintainers.cc.length === 0 ? (
-                          <p className="text-[12px] text-[#86868B]">无 Cc 条目</p>
+                          <p className="text-[12px] text-[#86868B]">{tr("无 Cc 条目")}</p>
                         ) : (
                           <ul className="space-y-1.5 text-[12px]">
                             {maintainers.cc.map((r) => (
@@ -1237,7 +1237,7 @@ export function SeriesPrepModal({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
-                      仅运行 Worktree 内的 <code className="font-mono-code">scripts/checkpatch.pl --strict --no-tree</code>。
+                      {tr("仅运行 Worktree 内的")} <code className="font-mono-code">scripts/checkpatch.pl --strict --no-tree</code>。
                     </p>
                     <button
                       type="button"
@@ -1252,15 +1252,15 @@ export function SeriesPrepModal({
                       <Play className="w-3 h-3" />
                       <span>
                         {checkpatchMutation.isPending
-                          ? "检查中…"
-                          : "运行 checkpatch.pl"}
+                          ? tr("检查中…")
+                          : tr("运行 checkpatch.pl")}
                       </span>
                     </button>
                   </div>
 
                   {checkpatch && !checkpatch.available && (
                     <div className="rounded-[9px] bg-[#F5F5F7] border border-black/[0.06] p-4 text-[12.5px] text-[#6E6E73]">
-                      不可用：{checkpatch.reason ?? "仓库未包含 scripts/checkpatch.pl"}
+                      {tr("不可用：")}{checkpatch.reason ?? tr("仓库未包含 scripts/checkpatch.pl")}
                     </div>
                   )}
 
@@ -1268,7 +1268,7 @@ export function SeriesPrepModal({
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center gap-2 text-[12px]">
                         <span className="px-2 py-0.5 rounded bg-[#F5F5F7] text-[#1D1D1F]">
-                          已检 {checkpatch.patches_checked} 个补丁
+                          {tr("已检")} {checkpatch.patches_checked} {tr("个补丁")}
                         </span>
                         <span className="px-2 py-0.5 rounded bg-[#FFF1F0] text-[#CF222E]">
                           ERROR: {checkpatch.error_count}
@@ -1284,7 +1284,7 @@ export function SeriesPrepModal({
                       {checkpatch.diagnostics.length === 0 ? (
                         <div className="rounded-[9px] bg-[#F2FBF4] border border-[#34C759]/25 p-4 text-[12.5px] text-[#1A7F37] flex items-center gap-2">
                           <CheckCircle2 className="w-4 h-4" />
-                          <span>未发现 style 诊断问题。</span>
+                          <span>{tr("未发现 style 诊断问题。")}</span>
                         </div>
                       ) : (
                         <ul className="space-y-2">
@@ -1332,8 +1332,8 @@ export function SeriesPrepModal({
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
-                      生成不可变 <code className="font-mono-code">OutboundPayloadDto::MailingListSeries</code>{" "}
-                      快照与 SHA-256 摘要并写入 <code className="font-mono-code">audit_log</code>，通过后可进入 Gate 3 确认发信。
+                      {tr("生成不可变")} <code className="font-mono-code">OutboundPayloadDto::MailingListSeries</code>{" "}
+                      {tr("快照与 SHA-256 摘要并写入")} <code className="font-mono-code">audit_log</code>{tr("，通过后可进入 Gate 3 确认发信。")}
                     </p>
                     <div className="flex items-center gap-2 shrink-0">
                       <button
@@ -1354,10 +1354,10 @@ export function SeriesPrepModal({
                         <ShieldCheck className="w-3.5 h-3.5" />
                         <span>
                           {preflightMutation.isPending
-                            ? "预检中…"
+                            ? tr("预检中…")
                             : coverDirty
-                              ? "保存并运行预检 Dry-Run"
-                              : "运行预检 Dry-Run"}
+                              ? tr("保存并运行预检 Dry-Run")
+                              : tr("运行预检 Dry-Run")}
                         </span>
                       </button>
                       <button
@@ -1372,14 +1372,14 @@ export function SeriesPrepModal({
                         onClick={handleOpenSeriesSendConfirm}
                       >
                         <Send className="w-3.5 h-3.5" />
-                        <span>预检并发送系列</span>
+                        <span>{tr("预检并发送系列")}</span>
                       </button>
                     </div>
                   </div>
 
                   {coverDirty && isHydratedForItem && (
                     <div className="px-3.5 py-2 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/25 text-[12px] text-[#8A4B00]">
-                      检测到未保存的 Cover Letter 修改，点击运行预检时将先自动保存草稿，避免预览过期内容。
+                      {tr("检测到未保存的 Cover Letter 修改，点击运行预检时将先自动保存草稿，避免预览过期内容。")}
                     </div>
                   )}
 
@@ -1387,13 +1387,13 @@ export function SeriesPrepModal({
                     <div className="space-y-3">
                       <dl className="rounded-[9px] bg-white border border-black/[0.07] p-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-[12px]">
                         <div>
-                          <dt className="text-[#86868B]">预检结果</dt>
+                          <dt className="text-[#86868B]">{tr("预检结果")}</dt>
                           <dd
                             className={`font-semibold mt-0.5 ${
                               preflight.ok ? "text-[#1A7F37]" : "text-[#CF222E]"
                             }`}
                           >
-                            {preflight.ok ? "PASS（可进入人工确认）" : "BLOCKED（需修复错误）"}
+                            {preflight.ok ? tr("PASS（可进入人工确认）") : tr("BLOCKED（需修复错误）")}
                           </dd>
                         </div>
                         <div>
@@ -1413,7 +1413,7 @@ export function SeriesPrepModal({
                       {preflight.errors.length > 0 && (
                         <div className="rounded-[9px] bg-[#FFF1F0] border border-[#CF222E]/20 p-3.5 space-y-1.5">
                           <h3 className="text-[12px] font-semibold text-[#7C1D24]">
-                            错误 ({preflight.errors.length})
+                            {tr("错误 (")}{preflight.errors.length})
                           </h3>
                           {preflight.errors.map((err, idx) => (
                             <div
@@ -1430,7 +1430,7 @@ export function SeriesPrepModal({
                       {preflight.warnings.length > 0 && (
                         <div className="rounded-[9px] bg-[#FFF8EB] border border-[#FF9500]/25 p-3.5 space-y-1.5">
                           <h3 className="text-[12px] font-semibold text-[#8A4B00]">
-                            警告 ({preflight.warnings.length})
+                            {tr("警告 (")}{preflight.warnings.length})
                           </h3>
                           {preflight.warnings.map((warn, idx) => (
                             <div
@@ -1447,7 +1447,7 @@ export function SeriesPrepModal({
                       {preflight.payload.kind === "mailing_list_series" && (
                         <div className="rounded-[9px] bg-white border border-black/[0.07] p-3.5 space-y-2">
                           <h3 className="text-[12px] font-semibold text-[#1D1D1F]">
-                            只读系列载荷预览（{preflight.payload.patches.length} 个补丁）
+                            {tr("只读系列载荷预览（")}{preflight.payload.patches.length} {tr("个补丁）")}
                           </h3>
                           {preflight.payload.cover_letter && (
                             <pre className="p-2.5 rounded-[7px] bg-[#F7F7F9] font-mono-code text-[11.5px] leading-[1.5] text-[#1D1D1F] overflow-x-auto whitespace-pre-wrap">
@@ -1472,7 +1472,7 @@ export function SeriesPrepModal({
 
                   {lastDelivery && (
                     <div
-                      aria-label="本次系列发送结果"
+                      aria-label={tr("本次系列发送结果")}
                       className={`rounded-[9px] border p-3.5 space-y-2 text-[12px] ${
                         lastDelivery.status === "sent"
                           ? "border-[#34C759]/30 bg-[#F2FBF4]"
@@ -1481,8 +1481,8 @@ export function SeriesPrepModal({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-[#1D1D1F]">
-                          投递状态：{lastDelivery.status}（{lastDelivery.sent_count}/
-                          {lastDelivery.total_messages} 已发送 ·{" "}
+                          {tr("投递状态：")}{lastDelivery.status}（{lastDelivery.sent_count}/
+                          {lastDelivery.total_messages} {tr("已发送 ·")}{" "}
                           {lastDelivery.transport === "b4_send"
                             ? "b4 send"
                             : "git send-email"}
@@ -1500,8 +1500,8 @@ export function SeriesPrepModal({
                             <Play className="w-3 h-3" />
                             <span>
                               {resumingDeliveryId === lastDelivery.id
-                                ? "正在准备续发…"
-                                : "继续发送未成功补丁 (Resume)"}
+                                ? tr("正在准备续发…")
+                                : tr("继续发送未成功补丁 (Resume)")}
                             </span>
                           </button>
                         )}
@@ -1532,7 +1532,7 @@ export function SeriesPrepModal({
                   )}
 
                   <MailDeliveryHistory
-                    title="系列发信历史记录"
+                    title={tr("系列发信历史记录")}
                     deliveries={deliveries}
                     isLoading={deliveriesQuery.isLoading}
                     isError={deliveriesQuery.isError}
@@ -1560,8 +1560,8 @@ export function SeriesPrepModal({
           open={true}
           title={
             confirmSession.mode === "resume"
-              ? "确认继续发送未成功补丁 (Resume)"
-              : "确认发送补丁系列"
+              ? tr("确认继续发送未成功补丁 (Resume)")
+              : tr("确认发送补丁系列")
           }
           payload={confirmSession.payload}
           options={confirmSession.options}

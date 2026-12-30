@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   AgentReviewCommentDto,
   DiffFileDto,
@@ -327,14 +328,14 @@ export function buildDeterministicAiSuggestions(
       patchIndex: file.patch_index,
       messageId: file.message_id,
       severity: isFirst ? "high" : "note",
-      sourceLabel: isFirst ? "AI Shadow Review · Fixture" : "AI 边界建议 · Fixture",
+      sourceLabel: isFirst ? "AI Shadow Review · Fixture" : tr("AI 边界建议 · Fixture"),
       title: isFirst
-        ? "建议核验边界与空值处理路径"
-        : "建议确认该变更与周边文档/测试保持一致",
+        ? tr("建议核验边界与空值处理路径")
+        : tr("建议确认该变更与周边文档/测试保持一致"),
       evidence: `${file.display_path}:${target.lineNumber}  ${excerpt}`,
       detail: isFirst
-        ? "（M1 本地确定性示例数据）请确认该分支在边界输入、错误返回及并发调用下的安全性。"
-        : "（M1 本地确定性示例数据）该行处于本次改动入口，建议补充简短回归覆盖或说明。",
+        ? tr("（M1 本地确定性示例数据）请确认该分支在边界输入、错误返回及并发调用下的安全性。")
+        : tr("（M1 本地确定性示例数据）该行处于本次改动入口，建议补充简短回归覆盖或说明。"),
     });
   }
 

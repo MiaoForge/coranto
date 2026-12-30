@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { defaultIntervals, readIntervals, type RefreshIntervals } from "../utils/prRefresh";
 import { create } from "zustand";
 import type {
@@ -366,10 +367,10 @@ function persistCustomSavedViews(views: ReadonlyArray<SavedInboxView>): void {
 }
 
 export const WORKSPACE_TABS: ReadonlyArray<{ id: WorkspaceTab; label: string; keyHint: string }> = [
-  { id: "thread", label: "讨论", keyHint: "1" },
-  { id: "diff", label: "改动", keyHint: "2" },
-  { id: "reply", label: "回信", keyHint: "3" },
-  { id: "build", label: "构建", keyHint: "4" },
+  { id: "thread", get label() { return tr("讨论"); }, keyHint: "1" },
+  { id: "diff", get label() { return tr("改动"); }, keyHint: "2" },
+  { id: "reply", get label() { return tr("回信"); }, keyHint: "3" },
+  { id: "build", get label() { return tr("构建"); }, keyHint: "4" },
 ];
 
 let nextJumpNonce = 1;

@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { useEffect, useState } from "react";
 import { Cloud, CloudOff, LoaderCircle, Plus } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -123,17 +124,17 @@ function PageStatus({ repoId, scope, ready, enabled, localOnly }: {
         <span
           role="status"
           className="flex min-w-0 items-center gap-1.5 tabular-nums"
-          title={last ? `本次查询已加载 ${count.toLocaleString("zh-CN")} 条${last.cached ? "，最近一页来自缓存" : ""}` : undefined}
+          title={last ? tr("本次查询已加载 {0} 条{1}", count.toLocaleString(currentLocale()), last.cached ? tr("，最近一页来自缓存") : "") : undefined}
         >
           {ready && total !== undefined ? (
-            <>{loading ? <LoaderCircle aria-label="后台更新" size={14} className="animate-spin" />
+            <>{loading ? <LoaderCircle aria-label={tr("后台更新")} size={14} className="animate-spin" />
               : query.isError ? <CloudOff size={14} /> : <Cloud size={15} />}
-              GitHub · {total.toLocaleString("zh-CN")} 个 PR</>
+              GitHub · {total.toLocaleString(currentLocale())} {tr("个 PR")}</>
           ) : loading ? (
-            <><LoaderCircle size={14} className="animate-spin" />正在查询 GitHub…</>
+            <><LoaderCircle size={14} className="animate-spin" />{tr("正在查询 GitHub…")}</>
           ) : query.isError ? (
-            <><CloudOff size={14} />查询失败，显示本地结果</>
-          ) : "显示本地缓存"}
+            <><CloudOff size={14} />{tr("查询失败，显示本地结果")}</>
+          ) : tr("显示本地缓存")}
         </span>
         {query.isFetching ? (
           <button
@@ -141,7 +142,7 @@ function PageStatus({ repoId, scope, ready, enabled, localOnly }: {
             className={actionClass}
             onClick={() => void client.cancelQueries({ queryKey: key })}
           >
-            停止加载
+            {tr("停止加载")}
           </button>
         ) : (
           ready &&
@@ -154,7 +155,7 @@ function PageStatus({ repoId, scope, ready, enabled, localOnly }: {
                 else setTrail({ cursors: [...trail.cursors, next], count, total });
               }}
             >
-              {query.isError ? "重试" : query.data ? <><Plus size={13} />加载更多</> : "查询远端"}
+              {query.isError ? tr("重试") : query.data ? <><Plus size={13} />{tr("加载更多")}</> : tr("查询远端")}
             </button>
           )
         )}
@@ -164,11 +165,11 @@ function PageStatus({ repoId, scope, ready, enabled, localOnly }: {
       )}
       {remote.labels.length > 0 && (
         <div className="truncate" title={remote.labels.join(" · ")}>
-          标签 · {remote.labels.join(" · ")}
+          {tr("标签 ·")} {remote.labels.join(" · ")}
         </div>
       )}
-      {last?.limited && <div>搜索最多返回 1,000 条，请缩小范围</div>}
-      {localOnly && <div>按已缓存条目筛选和排序</div>}
+      {last?.limited && <div>{tr("搜索最多返回 1,000 条，请缩小范围")}</div>}
+      {localOnly && <div>{tr("按已缓存条目筛选和排序")}</div>}
     </div>
   );
 }

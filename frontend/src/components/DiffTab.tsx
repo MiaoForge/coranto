@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useAgentConversation } from "../store/useAgentConversation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -239,13 +240,13 @@ function rangeStatusBadge(status: RangeDiffEntryStatus): {
 } {
   switch (status) {
     case "equal":
-      return { symbol: "=", label: "未变", className: "text-[#6E6E73] bg-black/[0.04]" };
+      return { symbol: "=", label: tr("未变"), className: "text-[#6E6E73] bg-black/[0.04]" };
     case "modified":
-      return { symbol: "!", label: "有改动", className: "text-[#9A6700] bg-[#FF9500]/12" };
+      return { symbol: "!", label: tr("有改动"), className: "text-[#9A6700] bg-[#FF9500]/12" };
     case "removed":
-      return { symbol: "<", label: "已移除", className: "text-[#CF222E] bg-[#CF222E]/10" };
+      return { symbol: "<", label: tr("已移除"), className: "text-[#CF222E] bg-[#CF222E]/10" };
     case "added":
-      return { symbol: ">", label: "新增", className: "text-[#1A7F37] bg-[#34C759]/12" };
+      return { symbol: ">", label: tr("新增"), className: "text-[#1A7F37] bg-[#34C759]/12" };
   }
 }
 
@@ -353,7 +354,7 @@ function FileTreeBranch({
             <input
               type="checkbox"
               checked={node.file.viewed}
-              aria-label={`标记 ${node.file.display_path} 已阅`}
+              aria-label={tr("标记 {0} 已阅", node.file.display_path)}
               className="w-3.5 h-3.5 shrink-0 accent-[#0071E3] cursor-pointer"
               onChange={(e) => onToggleViewed(node.file.display_path, e.target.checked)}
             />
@@ -443,14 +444,14 @@ function RangeDiffView({
         <GitCompare className="w-4 h-4 text-[#6E6E73]" />
         {availableRevisions.length === 1 ? (
           <span className="min-w-0 break-all">
-            当前版本 <code className="font-mono-code">{defaultTo}</code>
+            {tr("当前版本")} <code className="font-mono-code">{defaultTo}</code>
           </span>
         ) : availableRevisions.length > 1 && (
           <>
             <label className="text-[#6E6E73]">
-              旧版本
+              {tr("旧版本")}
               <select
-                aria-label="range-diff 旧版本"
+                aria-label={tr("range-diff 旧版本")}
                 value={fromRevision}
                 onChange={(e) => setFromRevision(e.target.value)}
                 className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
@@ -464,9 +465,9 @@ function RangeDiffView({
             </label>
             <span className="text-[#86868B]">→</span>
             <label className="text-[#6E6E73]">
-              新版本
+              {tr("新版本")}
               <select
-                aria-label="range-diff 新版本"
+                aria-label={tr("range-diff 新版本")}
                 value={toRevision}
                 onChange={(e) => setToRevision(e.target.value)}
                 className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
@@ -484,7 +485,7 @@ function RangeDiffView({
 
       <details className="text-[11.5px] text-[#6E6E73]">
         <summary className="cursor-pointer hover:text-[#1D1D1F] select-none">
-          显式基线 / Commit 覆盖（Mailing List 可选）
+          {tr("显式基线 / Commit 覆盖（Mailing List 可选）")}
         </summary>
         <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
           <input
@@ -521,20 +522,20 @@ function RangeDiffView({
       {queryEnabled && fromRevision === toRevision && !fromBase && !fromHead && !toBase && !toHead && (
         <p className="text-[12px] text-[#606067]">
           {availableRevisions.length === 1
-            ? "目前仅有一个版本。可指定基线与提交进行比较，或等待新版本。"
-            : "新旧版本相同。请选择不同版本或指定基线与提交进行比较。"}
+            ? tr("目前仅有一个版本。可指定基线与提交进行比较，或等待新版本。")
+            : tr("新旧版本相同。请选择不同版本或指定基线与提交进行比较。")}
         </p>
       )}
 
       {!queryEnabled && (
         <div className="px-4 py-6 rounded-[8px] bg-white border border-black/[0.06] text-center text-[12.5px] text-[#6E6E73]">
-          需要至少一个可用版本才能计算 git range-diff。
+          {tr("需要至少一个可用版本才能计算 git range-diff。")}
         </div>
       )}
 
       {rangeQuery.isLoading && (
         <div className="px-4 py-6 text-center text-[12.5px] text-[#86868B]">
-          正在计算 git range-diff…
+          {tr("正在计算 git range-diff…")}
         </div>
       )}
 
@@ -550,14 +551,14 @@ function RangeDiffView({
       {rangeQuery.data && !rangeQuery.data.available && (
         <div
           role="status"
-          aria-label="range-diff 不可用"
+          aria-label={tr("range-diff 不可用")}
           className="px-4 py-4 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/25 text-[12.5px] text-[#8A4B00]"
         >
           <div className="font-medium">
             {formatUnavailableReason(rangeQuery.data.unavailable_reason)}
           </div>
           {rangeQuery.data.unavailable_reason === "local_repo_unset" ? (
-            <p className="mt-1">请在「设置 → 仓库接入」中填写本地 Git 仓库路径。</p>
+            <p className="mt-1">{tr("请在「设置 → 仓库接入」中填写本地 Git 仓库路径。")}</p>
           ) : rangeQuery.data.unavailable_message && (
             <p className="mt-1 text-[12px] opacity-90">
               {rangeQuery.data.unavailable_message}
@@ -570,7 +571,7 @@ function RangeDiffView({
         <div className="space-y-2">
           {rangeQuery.data.entries.length === 0 ? (
             <div className="px-4 py-5 rounded-[8px] bg-white border border-black/[0.06] text-center text-[12.5px] text-[#6E6E73]">
-              两个版本范围之间没有差异条目。
+              {tr("两个版本范围之间没有差异条目。")}
             </div>
           ) : (
             rangeQuery.data.entries.map((entry, idx) => {
@@ -750,7 +751,7 @@ export function DiffTab({
     },
     onError: (err) => {
       setEnsembleActionError(
-        err instanceof Error ? err.message : "聚合评审启动失败",
+        err instanceof Error ? err.message : tr("聚合评审启动失败"),
       );
     },
   });
@@ -765,7 +766,7 @@ export function DiffTab({
     },
     onError: (err) => {
       setEnsembleActionError(
-        err instanceof Error ? err.message : "取消聚合评审失败",
+        err instanceof Error ? err.message : tr("取消聚合评审失败"),
       );
     },
   });
@@ -779,7 +780,7 @@ export function DiffTab({
     onMutate: () => setEnsembleActionError(null),
     onError: (err) => {
       setEnsembleActionError(
-        err instanceof Error ? err.message : "记录采纳/退回决策失败",
+        err instanceof Error ? err.message : tr("记录采纳/退回决策失败"),
       );
     },
   });
@@ -922,7 +923,7 @@ export function DiffTab({
                   mutation,
                 });
           if (merged.skippedReason === "stale_revision") {
-            notifyWarning("草稿基于旧版本，请先在「回信」页迁移草稿后再同步行间评论。");
+            notifyWarning(tr("草稿基于旧版本，请先在「回信」页迁移草稿后再同步行间评论。"));
             return;
           }
           const saved = await apiClient.saveReplyDraft(itemId, merged.payload);
@@ -931,7 +932,7 @@ export function DiffTab({
           void queryClient.invalidateQueries({ queryKey: draftQueryKey });
         } catch (err) {
           notifyError(
-            err instanceof Error ? err.message : "同步行间评论草稿失败",
+            err instanceof Error ? err.message : tr("同步行间评论草稿失败"),
           );
         }
       });
@@ -1584,7 +1585,7 @@ export function DiffTab({
         if (!isCurrent()) {
           return;
         }
-        const msg = err instanceof Error ? err.message : "上下文展开请求失败";
+        const msg = err instanceof Error ? err.message : tr("上下文展开请求失败");
         setExpandedByHunk((prev) => {
           const existing: HunkExpandedContext = prev[ctxKey] ?? {
             topLines: [],
@@ -2009,7 +2010,7 @@ export function DiffTab({
         .catch((err: unknown) => {
           returnDraftToMargin(scopeKey, draft.id);
           persistPrDraftMutation({ kind: "delete", draftId: draft.id, previousDraft: draft });
-          notifyError(err instanceof Error ? err.message : "采纳建议失败");
+          notifyError(err instanceof Error ? err.message : tr("采纳建议失败"));
         });
     },
     [
@@ -2041,7 +2042,7 @@ export function DiffTab({
             void queryClient.invalidateQueries({ queryKey: suggestionsKey });
           })
           .catch((err: unknown) => {
-            notifyError(err instanceof Error ? err.message : "退回建议失败");
+            notifyError(err instanceof Error ? err.message : tr("退回建议失败"));
           });
       }
     },
@@ -2068,7 +2069,7 @@ export function DiffTab({
           void queryClient.invalidateQueries({ queryKey: suggestionsKey });
         })
         .catch((err: unknown) => {
-          notifyError(err instanceof Error ? err.message : "忽略建议失败");
+          notifyError(err instanceof Error ? err.message : tr("忽略建议失败"));
         });
     },
     [dismissSuggestion, notifyError, queryClient, scopeKey, suggestionsKey],
@@ -2147,7 +2148,7 @@ export function DiffTab({
               <button
                 type="button"
                 aria-expanded={!row.collapsed}
-                aria-label={`${row.collapsed ? "展开" : "折叠"} ${row.file.display_path}`}
+                aria-label={`${row.collapsed ? tr("展开") : tr("折叠")} ${row.file.display_path}`}
                 className="text-[#86868B] hover:text-[#1D1D1F] cursor-pointer"
                 onClick={() => handleToggleFileCollapse(row.fileIndex)}
               >
@@ -2165,7 +2166,7 @@ export function DiffTab({
               </span>
               {row.file.viewed && (
                 <span className="text-[10.5px] text-[#1A7F37] bg-[#34C759]/12 px-1.5 py-0.5 rounded-[4px] shrink-0">
-                  已阅
+                  {tr("已阅")}
                 </span>
               )}
             </div>
@@ -2178,13 +2179,13 @@ export function DiffTab({
                 <input
                   type="checkbox"
                   checked={row.file.viewed}
-                  aria-label={`${row.file.display_path} 已阅`}
+                  aria-label={tr("{0} 已阅", row.file.display_path)}
                   className="w-3.5 h-3.5 accent-[#0071E3] cursor-pointer"
                   onChange={(e) =>
                     onToggleViewed(revision, row.file.display_path, e.target.checked)
                   }
                 />
-                已阅
+                {tr("已阅")}
               </label>
             </div>
           </div>
@@ -2194,7 +2195,7 @@ export function DiffTab({
       case "binary_notice":
         return (
           <div className="px-4 py-2 bg-white text-[12px] text-[#6E6E73] italic">
-            二进制文件，无法显示文本 Diff。
+            {tr("二进制文件，无法显示文本 Diff。")}
           </div>
         );
 
@@ -2219,10 +2220,10 @@ export function DiffTab({
               <ChevronsDown className="w-3.5 h-3.5" />
             )}
             {row.loading
-              ? "正在加载上下文…"
+              ? tr("正在加载上下文…")
               : row.direction === "up"
-                ? `向上展开 ${row.maxLines} 行`
-                : `向下展开 ${row.maxLines} 行`}
+                ? tr("向上展开 {0} 行", row.maxLines)
+                : tr("向下展开 {0} 行", row.maxLines)}
           </button>
         );
 
@@ -2325,8 +2326,8 @@ export function DiffTab({
               {displayLineNo !== undefined && (
                 <button
                   type="button"
-                  aria-label={`在 ${row.filePath}:${displayLineNo} (${side}) 添加评论`}
-                  title="点击添加评论（Shift+Click 可选择多行范围）"
+                  aria-label={tr("在 {0}:{1} ({2}) 添加评论", row.filePath, displayLineNo, side)}
+                  title={tr("点击添加评论（Shift+Click 可选择多行范围）")}
                   className="w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                   onClick={(e) => {
                     e.stopPropagation();
@@ -2512,8 +2513,8 @@ export function DiffTab({
                 {left && leftLineNo !== undefined && (
                   <button
                     type="button"
-                    aria-label={`在 ${row.filePath}:${leftLineNo} (old) 添加评论`}
-                    title="点击添加评论（Shift+Click 可选择多行范围）"
+                    aria-label={tr("在 {0}:{1} (old) 添加评论", row.filePath, leftLineNo)}
+                    title={tr("点击添加评论（Shift+Click 可选择多行范围）")}
                     className="mt-[2px] justify-self-center w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -2602,8 +2603,8 @@ export function DiffTab({
                 {right && rightLineNo !== undefined && (
                   <button
                     type="button"
-                    aria-label={`在 ${row.filePath}:${rightLineNo} (new) 添加评论`}
-                    title="点击添加评论（Shift+Click 可选择多行范围）"
+                    aria-label={tr("在 {0}:{1} (new) 添加评论", row.filePath, rightLineNo)}
+                    title={tr("点击添加评论（Shift+Click 可选择多行范围）")}
                     className="mt-[2px] justify-self-center w-4 h-4 rounded-[4px] bg-[#0071E3] text-white flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity cursor-pointer"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -2652,10 +2653,10 @@ export function DiffTab({
             <button
               type="button"
               ref={treeButtonRef}
-              aria-label="收起或展开文件树"
+              aria-label={tr("收起或展开文件树")}
               className="p-1 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
               aria-expanded={treeVisible}
-              title={treeVisible ? "收起文件树" : "展开文件树"}
+              title={treeVisible ? tr("收起文件树") : tr("展开文件树")}
               onClick={() => {
                 if (compactTree) {
                   setTreeOverlay(!treeOverlay);
@@ -2666,7 +2667,7 @@ export function DiffTab({
               <PanelLeft className="w-3.5 h-3.5" />
             </button>
           )}
-          <div role="group" aria-label="Diff 视图模式" className="seg-track">
+          <div role="group" aria-label={tr("Diff 视图模式")} className="seg-track">
             {VIEW_MODES.map((m) => (
               <button
                 key={m.id}
@@ -2681,8 +2682,8 @@ export function DiffTab({
           </div>
           {files.length > 0 && (
             <div className="flex items-center gap-2 text-[11.5px] text-[#6E6E73]">
-              <span aria-label="已阅进度">
-                已阅 {viewedCount} / {files.length}
+              <span aria-label={tr("已阅进度")}>
+                {tr("已阅")} {viewedCount} / {files.length}
               </span>
               <div className="hidden xl:block w-16 h-1.5 rounded-full bg-black/[0.07] overflow-hidden">
                 <div
@@ -2695,9 +2696,9 @@ export function DiffTab({
           {diffViewMode !== "range-diff" && (
             <button
               type="button"
-              aria-label="自动换行"
+              aria-label={tr("自动换行")}
               aria-pressed={wrapLines}
-              title={wrapLines ? "关闭自动换行（启用横向滚动）" : "开启自动换行"}
+              title={wrapLines ? tr("关闭自动换行（启用横向滚动）") : tr("开启自动换行")}
               onClick={() => setWrapLines((prev) => !prev)}
               className={`inline-flex items-center gap-1 px-2 py-1 rounded-[6px] text-[12px] font-medium border transition-colors cursor-pointer ${
                 wrapLines
@@ -2706,7 +2707,7 @@ export function DiffTab({
               }`}
             >
               <WrapText className="w-3.5 h-3.5" />
-              <span>换行</span>
+              <span>{tr("换行")}</span>
             </button>
           )}
           {diffViewMode !== "range-diff" && marginCards.length > 0 && (
@@ -2714,7 +2715,7 @@ export function DiffTab({
               type="button"
               ref={railButtonRef}
               aria-expanded={railVisible}
-              title={railVisible ? "收起行间批注" : "定位并展开行间批注"}
+              title={railVisible ? tr("收起行间批注") : tr("定位并展开行间批注")}
               onClick={() => {
                 setTreeOverlay(false);
                 setRailOverride(!railVisible);
@@ -2727,7 +2728,7 @@ export function DiffTab({
               }}
               className="rounded-[6px] border border-black/10 px-2 py-1 text-[12px] text-[#424245] aria-expanded:bg-[#0071E3]/10 aria-expanded:text-[#0058B3] cursor-pointer"
             >
-              批注 {marginCards.length}
+              {tr("批注")} {marginCards.length}
             </button>
           )}
           <button
@@ -2741,7 +2742,7 @@ export function DiffTab({
             }`}
           >
             <Layers className="w-3.5 h-3.5" />
-            <span>聚合评审</span>
+            <span>{tr("聚合评审")}</span>
             {latestEnsembleClusterCount > 0 && (
               <span className="font-mono-code text-[10.5px] px-1 rounded-[4px] bg-[#0071E3]/12 text-[#0058B3]">
                 {latestEnsembleClusterCount}
@@ -2752,7 +2753,7 @@ export function DiffTab({
 
         {activeTarget && (
           <div
-            aria-label="当前导航目标"
+            aria-label={tr("当前导航目标")}
             title={activeTarget.label}
             className="ml-auto flex items-center gap-2 text-[12px] text-[#6E6E73] bg-white px-2.5 py-0.5 rounded-[6px] border border-black/[0.06] max-w-[45%]"
           >
@@ -2774,15 +2775,15 @@ export function DiffTab({
       {diffViewMode !== "range-diff" && activeJump && jumpResolution?.status === "matched" && (
         <div
           key={activeJump.nonce}
-          aria-label="代码定位高亮"
+          aria-label={tr("代码定位高亮")}
           className="px-4 py-2 hairline-b bg-[#0071E3]/[0.06] flex items-center justify-between gap-2 text-[12px]"
         >
           <span className="font-mono-code text-[#0058B3] [overflow-wrap:anywhere]">
-            已定位：{formatJumpLocation(activeJump.anchor)}
+            {tr("已定位：")}{formatJumpLocation(activeJump.anchor)}
           </span>
           <button
             type="button"
-            aria-label="清除定位高亮"
+            aria-label={tr("清除定位高亮")}
             className="text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
             onClick={onClearJump}
           >
@@ -2793,7 +2794,7 @@ export function DiffTab({
 
       {isLoading && (
         <div className="px-5 py-10 text-center text-[12.5px] text-[#86868B]">
-          正在加载 Diff…
+          {tr("正在加载 Diff…")}
         </div>
       )}
 
@@ -2818,7 +2819,7 @@ export function DiffTab({
           {overlayVisible && (
             <button
               type="button"
-              aria-label="返回代码"
+              aria-label={tr("返回代码")}
               className="absolute inset-0 z-10 bg-black/10"
               onClick={closeOverlay}
             />
@@ -2827,7 +2828,7 @@ export function DiffTab({
             <aside
               ref={treeRef}
               tabIndex={-1}
-              aria-label="改动文件树"
+              aria-label={tr("改动文件树")}
               style={{ width: treeWidth }}
               className={`max-w-[85%] shrink-0 border-r border-black/[0.06] bg-[#FAFAFC] p-1.5 overflow-y-auto ${compactTree ? "absolute inset-y-0 left-0 z-20 shadow-lg" : ""}`}
             >
@@ -2851,13 +2852,13 @@ export function DiffTab({
           {treeVisible && !compactTree && files.length > 0 && (
             <div
               role="separator"
-              aria-label="文件树宽度"
+              aria-label={tr("文件树宽度")}
               aria-orientation="vertical"
               aria-valuemin={224}
               aria-valuemax={maxTreeWidth}
               aria-valuenow={Math.round(treeWidth)}
               tabIndex={0}
-              title="拖动调整文件树宽度，双击恢复默认"
+              title={tr("拖动调整文件树宽度，双击恢复默认")}
               className="relative z-10 -mx-1 w-2 shrink-0 touch-none cursor-col-resize hover:bg-[#0071E3]/30 focus-visible:bg-[#0071E3]/40"
               onPointerDown={(event) => event.currentTarget.setPointerCapture(event.pointerId)}
               onPointerMove={(event) => {
@@ -2886,12 +2887,12 @@ export function DiffTab({
               ref={scrollParentRef}
               onScroll={trackVisibleJump}
               inert={overlayVisible}
-              aria-label="Diff 代码区"
+              aria-label={tr("Diff 代码区")}
               className="flex-1 min-w-0 overflow-auto bg-white"
             >
               {flattened.rows.length === 0 ? (
                 <div className="px-5 py-10 text-center text-[12.5px] text-[#6E6E73]">
-                  当前版本暂无可显示的 Diff 内容。
+                  {tr("当前版本暂无可显示的 Diff 内容。")}
                 </div>
               ) : useFallbackRender ? (
                 <div className="pb-[76px]">
@@ -2930,7 +2931,7 @@ export function DiffTab({
             {marginCards.length > 0 && (
               <>
                 <svg
-                  aria-label="批注连线"
+                  aria-label={tr("批注连线")}
                   style={{ display: railVisible && !compactRail ? undefined : "none" }}
                   className="pointer-events-none absolute inset-0 w-full h-full overflow-visible z-10"
                 >
@@ -2975,7 +2976,7 @@ export function DiffTab({
                 <aside
                   ref={marginRailRef}
                   tabIndex={-1}
-                  aria-label="行间讨论与 AI 建议"
+                  aria-label={tr("行间讨论与 AI 建议")}
                   aria-hidden={!railVisible}
                   style={{ width: railWidth }}
                   className={`max-w-[85%] shrink-0 border-l border-black/[0.06] bg-[#F7F7F9] overflow-y-auto ${compactRail || !railVisible ? "absolute inset-y-0 right-0 z-20" : "relative"} ${railVisible ? "" : "invisible"}`}
@@ -2985,7 +2986,7 @@ export function DiffTab({
                     style={{ minHeight: `${railMinHeight}px` }}
                   >
                     {railVisible && !hasVisibleCards && (
-                      <p className="p-4 text-[12px] text-[#606067]">当前代码区域暂无批注。滚动到带标记的行查看讨论。</p>
+                      <p className="p-4 text-[12px] text-[#606067]">{tr("当前代码区域暂无批注。滚动到带标记的行查看讨论。")}</p>
                     )}
                     {marginCards
                       .filter((card) => card.id in cardTops)

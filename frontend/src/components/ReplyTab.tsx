@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import {decisionLabels, githubSubmissionStatusBadge} from "../utils/githubReview";
 import { refreshReview } from "../utils/refreshReview";
 import { ReviewEditor } from "./ReviewEditor";
@@ -138,19 +139,19 @@ function formatLineLabel(c: DraftInlineCommentDto): string {
     c.end_line !== undefined && c.end_line > c.start_line
       ? `${c.file_path}:${c.start_line}-${c.end_line}`
       : `${c.file_path}:${c.start_line}`;
-  return `${range} (${c.diff_side === "RIGHT" ? "新侧" : "旧侧"})`;
+  return `${range} (${c.diff_side === "RIGHT" ? tr("新侧") : tr("旧侧")})`;
 }
 
 function formatDryRunNotice(result: DraftDryRunResponse): string {
-  const target = result.protocol === "github_pr" ? "GitHub 评论" : "邮件";
-  const auditNote = `校验快照（audit_log #${result.dry_run_audit_id}）已写入 SQLite`;
+  const target = result.protocol === "github_pr" ? tr("GitHub 评论") : tr("邮件");
+  const auditNote = tr("校验快照（audit_log #{0}）已写入 SQLite", result.dry_run_audit_id);
   if (!result.ok) {
-    return `只读演练（Dry-Run）：发现 ${result.errors.length} 项错误、${result.warnings.length} 项警告；${auditNote}，不会向外部发送任何${target}。`;
+    return tr("只读演练（Dry-Run）：发现 {0} 项错误、{1} 项警告；{2}，不会向外部发送任何{3}。", result.errors.length, result.warnings.length, auditNote, target);
   }
   if (result.warnings.length > 0) {
-    return `只读演练（Dry-Run）：通过校验但有 ${result.warnings.length} 项警告；${auditNote}，不会向外部发送任何${target}。`;
+    return tr("只读演练（Dry-Run）：通过校验但有 {0} 项警告；{1}，不会向外部发送任何{2}。", result.warnings.length, auditNote, target);
   }
-  return `只读演练（Dry-Run）：${auditNote}，不会向外部发送任何${target}。`;
+  return tr("只读演练（Dry-Run）：{0}，不会向外部发送任何{1}。", auditNote, target);
 }
 
 function findMessageById(
@@ -983,7 +984,7 @@ export function ReplyTab({
             return;
           }
           setSaveState("error");
-          setSaveError(err instanceof Error ? err.message : "草稿保存失败");
+          setSaveError(err instanceof Error ? err.message : tr("草稿保存失败"));
         }
       });
     },
@@ -1153,7 +1154,7 @@ export function ReplyTab({
         setSaveState("idle");
         skipNextAutosaveRef.current = true;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : "清空草稿失败";
+        const msg = err instanceof Error ? err.message : tr("清空草稿失败");
         if (!rollbackDraftDelete(item.id, gen, msg)) {
           return;
         }
@@ -1203,7 +1204,7 @@ export function ReplyTab({
           return;
         }
         setSaveState("error");
-        setSaveError(err instanceof Error ? err.message : "Dry-run 校验失败");
+        setSaveError(err instanceof Error ? err.message : tr("Dry-run 校验失败"));
       }
     });
   };
@@ -1258,7 +1259,7 @@ export function ReplyTab({
           dr.payload.head_sha.toLowerCase() !== activeRevision.toLowerCase()
         ) {
           setStaleHeadBanner(
-            `PR HEAD SHA 已变更：当前草稿针对 ${dr.payload.head_sha.slice(0, 12)}，最新 HEAD 为 ${activeRevision.slice(0, 12)}。请先迁移并核对草稿后再提交。`,
+            tr("PR HEAD SHA 已变更：当前草稿针对 {0}，最新 HEAD 为 {1}。请先迁移并核对草稿后再提交。", dr.payload.head_sha.slice(0, 12), activeRevision.slice(0, 12)),
           );
           return;
         }
@@ -1283,7 +1284,7 @@ export function ReplyTab({
         }
         setSaveState("error");
         setSaveError(
-          err instanceof Error ? err.message : "预检失败，无法进入发送确认",
+          err instanceof Error ? err.message : tr("预检失败，无法进入发送确认"),
         );
       } finally {
         if (confirmReqIdRef.current === reqId) {
@@ -1322,7 +1323,7 @@ export function ReplyTab({
       });
     } catch (err) {
       setSaveError(
-        err instanceof Error ? err.message : "准备续发预检失败，请稍后重试",
+        err instanceof Error ? err.message : tr("准备续发预检失败，请稍后重试"),
       );
     } finally {
       setResumingDeliveryId(null);
@@ -1335,12 +1336,12 @@ export function ReplyTab({
   }: OutboundConfirmExecutionInput): Promise<void> => {
     const session = confirmSession;
     if (!session) {
-      throw new Error("确认会话已失效，请重新预检");
+      throw new Error(tr("确认会话已失效，请重新预检"));
     }
 
     if (session.mode === "resume") {
       if (!session.resumeDeliveryId || !session.originalPayload) {
-        throw new Error("缺少原始载荷或投递记录 ID，无法续发");
+        throw new Error(tr("缺少原始载荷或投递记录 ID，无法续发"));
       }
       try {
         const res = await apiClient.resumeOutboundMail(
@@ -1372,7 +1373,7 @@ export function ReplyTab({
         setLastGithubOutcome(res);
         if (res.submission.status === "submitted") {
           void queryClient.invalidateQueries({queryKey: queryKeys.agentSuggestions(item.id)});
-          void refreshReview(queryClient,item).catch(() => setSaveError("评审已发送，讨论同步失败，请刷新核对。"));
+          void refreshReview(queryClient,item).catch(() => setSaveError(tr("评审已发送，讨论同步失败，请刷新核对。")));
           const fresh = await apiClient.getReplyDraft(item.id).catch(() => null);
           if (fresh?.submitted_review_id && fresh.draft && session.snapshotKey === JSON.stringify(latestPayloadRef.current)) {
             cancelPendingDraftSave(item.id);
@@ -1388,7 +1389,7 @@ export function ReplyTab({
         if (!res.head_freshness.is_fresh) {
           setStaleHeadBanner(
             res.head_freshness.warning ??
-              `PR HEAD SHA 已变更（提交目标 ${res.head_freshness.payload_head_sha.slice(0, 12)}）。请刷新并确认最新状态。`,
+              tr("PR HEAD SHA 已变更（提交目标 {0}）。请刷新并确认最新状态。", res.head_freshness.payload_head_sha.slice(0, 12)),
           );
         }
         setConfirmSession(null);
@@ -1418,7 +1419,7 @@ export function ReplyTab({
 
   const handleRecheckStaleHead = () => {
     setStaleHeadBanner(
-      "检测到 PR HEAD SHA 已更新。正在刷新最新 PR 详情与 Diff，请确认行内评论位置并重新预检。",
+      tr("检测到 PR HEAD SHA 已更新。正在刷新最新 PR 详情与 Diff，请确认行内评论位置并重新预检。"),
     );
     void queryClient.invalidateQueries({
       queryKey: queryKeys.itemDetail(item.id),
@@ -1531,7 +1532,7 @@ export function ReplyTab({
   if (!queueSettled || (draftQuery.isLoading && !hydrated)) {
     return (
       <div className="px-5 py-10 text-center text-[12.5px] text-[#86868B]">
-        正在加载草稿…
+        {tr("正在加载草稿…")}
       </div>
     );
   }
@@ -1544,12 +1545,12 @@ export function ReplyTab({
       >
         <div className="flex items-center gap-2 font-semibold">
           <AlertTriangle className="w-4 h-4" />
-          <span>读取已保存草稿失败，已阻止覆盖以保护历史记录</span>
+          <span>{tr("读取已保存草稿失败，已阻止覆盖以保护历史记录")}</span>
         </div>
         <p>
           {draftQuery.error instanceof Error
             ? draftQuery.error.message
-            : "未知网络或服务错误"}
+            : tr("未知网络或服务错误")}
         </p>
         <button
           type="button"
@@ -1557,7 +1558,7 @@ export function ReplyTab({
           onClick={() => void draftQuery.refetch()}
         >
           <RefreshCw className="w-3.5 h-3.5" />
-          重试
+          {tr("重试")}
         </button>
       </section>
     );
@@ -1580,7 +1581,7 @@ export function ReplyTab({
             onClick={handleRecheckStaleHead}
           >
             <RefreshCw className="w-3 h-3" />
-            刷新 HEAD
+            {tr("刷新 HEAD")}
           </button>
         </div>
       )}
@@ -1593,8 +1594,8 @@ export function ReplyTab({
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
             <span>
-              草稿基于旧版本 <code className="font-mono-code">{draftRevision}</code>，当前版本为{" "}
-              <code className="font-mono-code">{activeRevision}</code>；已暂停自动覆盖。
+              {tr("草稿基于旧版本")} <code className="font-mono-code">{draftRevision}</code>{tr("，当前版本为")}{" "}
+              <code className="font-mono-code">{activeRevision}</code>{tr("；已暂停自动覆盖。")}
             </span>
           </div>
           <button
@@ -1602,7 +1603,7 @@ export function ReplyTab({
             className="px-3 py-1 rounded-[6px] bg-[#1D1D1F] text-white text-[12px] font-medium hover:bg-[#0071E3] cursor-pointer shrink-0"
             onClick={handleMigrateStaleDraft}
           >
-            迁移并重置审核决定
+            {tr("迁移并重置审核决定")}
           </button>
         </div>
       )}
@@ -1612,7 +1613,7 @@ export function ReplyTab({
           <div className="flex flex-col min-w-0">
             <div className="px-5 py-2.5 bg-[#FAFAFB] hairline-b flex flex-wrap items-center justify-between gap-2 text-[12px]">
               <span className="font-medium text-[#1D1D1F]">
-                原位引述回信（72 列纯文本）
+                {tr("原位引述回信（72 列纯文本）")}
               </span>
               <div className="flex items-center gap-3">
                 {activeTarget && (
@@ -1621,7 +1622,7 @@ export function ReplyTab({
                     className="text-[11.5px] text-[#0071E3] hover:underline cursor-pointer"
                     onClick={handleResetToTopLevel}
                   >
-                    重置为顶层回复
+                    {tr("重置为顶层回复")}
                   </button>
                 )}
                 <button
@@ -1630,13 +1631,13 @@ export function ReplyTab({
                   onClick={() => handleRegenerateQuote()}
                 >
                   <RotateCcw className="w-3 h-3" />
-                  重新生成引用
+                  {tr("重新生成引用")}
                 </button>
                 <label className="flex items-center gap-1.5 text-[#6E6E73] cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={trimContext}
-                    aria-label="裁剪无关上下文"
+                    aria-label={tr("裁剪无关上下文")}
                     className="rounded border-black/20 accent-[#0071E3]"
                     onChange={(e) => {
                       const checked = e.target.checked;
@@ -1644,7 +1645,7 @@ export function ReplyTab({
                       handleRegenerateQuote(checked);
                     }}
                   />
-                  <span>裁剪无关上下文 [...]</span>
+                  <span>{tr("裁剪无关上下文 [...]")}</span>
                 </label>
               </div>
             </div>
@@ -1654,11 +1655,11 @@ export function ReplyTab({
                 htmlFor="ml-quote-block"
                 className="text-[11px] font-medium text-[#6E6E73]"
               >
-                原位引述区（可直接在 &gt; 引用行下编辑）
+                {tr("原位引述区（可直接在 > 引用行下编辑）")}
               </label>
               <textarea
                 id="ml-quote-block"
-                aria-label="引用区（可直接编辑）"
+                aria-label={tr("引用区（可直接编辑）")}
                 value={mlQuoteBlock}
                 onChange={(e) => {
                   mlQuoteTouchedRef.current = true;
@@ -1666,18 +1667,18 @@ export function ReplyTab({
                 }}
                 spellCheck={false}
                 rows={Math.min(14, Math.max(4, mlQuoteBlock.split("\n").length + 1))}
-                placeholder="> diff --git / 参与者引用内容（可在此直接删除无关行或原位回复）…"
+                placeholder={tr("> diff --git / 参与者引用内容（可在此直接删除无关行或原位回复）…")}
                 className="mail-preview w-full rounded-[8px] border border-black/[0.07] bg-white px-3 py-2 font-mono-code text-code text-[#4E5969] leading-[1.65] outline-none focus:border-[#0071E3] resize-y"
               />
             </div>
 
             <textarea
-              aria-label="Mailing List 72 列回信正文"
+              aria-label={tr("Mailing List 72 列回信正文")}
               value={mlManualBody}
               onChange={(e) => setMlManualBody(e.target.value)}
               spellCheck={false}
               rows={8}
-              placeholder="输入你的回复正文（发送与 Dry-Run 时按 72 列软换行，不会因切换 [...] 裁剪而丢失）…"
+              placeholder={tr("输入你的回复正文（发送与 Dry-Run 时按 72 列软换行，不会因切换 [...] 裁剪而丢失）…")}
               className="mail-preview flex-1 w-full px-5 py-4 font-mono-code text-code text-[#1D1D1F] leading-[1.7] outline-none resize-y min-h-[180px]"
             />
 
@@ -1686,27 +1687,27 @@ export function ReplyTab({
                 htmlFor="ml-closing-note"
                 className="text-[11.5px] font-medium text-[#6E6E73]"
               >
-                可选结语（独立持久化，自动 72 列换行并附于末尾）
+                {tr("可选结语（独立持久化，自动 72 列换行并附于末尾）")}
               </label>
               <textarea
                 id="ml-closing-note"
                 rows={2}
                 value={closingNote}
                 onChange={(e) => setClosingNote(e.target.value)}
-                placeholder="例如：Overall looks clean. Will verify on QEMU after feedback."
+                placeholder={tr("例如：Overall looks clean. Will verify on QEMU after feedback.")}
                 className="w-full rounded-[8px] border border-black/[0.08] bg-white focus:border-[#0071E3] px-3 py-2 text-[12.5px] text-[#1D1D1F] outline-none resize-none"
               />
             </div>
           </div>
 
           <aside
-            aria-label="邮件头与校验面板"
+            aria-label={tr("邮件头与校验面板")}
             className="bg-[#FAFAFB] border-t lg:border-t-0 lg:border-l border-black/[0.07] p-5 flex flex-col justify-between gap-5"
           >
             <div className="space-y-5">
               <div className="space-y-2">
                 <div className="text-[11.5px] font-medium text-[#86868B]">
-                  邮件头
+                  {tr("邮件头")}
                 </div>
                 <label className="block text-[11px] text-[#6E6E73]">
                   Subject
@@ -1770,7 +1771,7 @@ export function ReplyTab({
                   Trailers（Gate 2）
                 </div>
                 <input
-                  aria-label="Trailer 署名"
+                  aria-label={tr("Trailer 署名")}
                   type="text"
                   value={trailerIdentity}
                   placeholder="Name <email@example.org>"
@@ -1782,7 +1783,7 @@ export function ReplyTab({
                 />
                 {missingTrailerIdentity && (
                   <p role="alert" className="text-[11px] text-[#CF222E]">
-                    请填写署名身份（Name &lt;email&gt;），否则不会生成所选 Trailer。
+                    {tr("请填写署名身份（Name <email>），否则不会生成所选 Trailer。")}
                   </p>
                 )}
                 <label className="flex items-center gap-2 text-[12px] text-[#1D1D1F] cursor-pointer">
@@ -1807,13 +1808,13 @@ export function ReplyTab({
                   <input type="checkbox" disabled className="accent-[#0071E3]" />
                   <Lock className="w-3 h-3 shrink-0" />
                   <span className="font-mono-code">Signed-off-by:</span>
-                  <span className="font-sans text-[10.5px]">(规范锁定)</span>
+                  <span className="font-sans text-[10.5px]">{tr("(规范锁定)")}</span>
                 </label>
                 <label
                   title={
                     hasVerifiedBuild
-                      ? `已通过守护进程实测验证：${verifiedPassingBuild.recipe_name}`
-                      : "需要当前版本存在守护进程实测通过且工作树未被修改的构建记录后才可启用 Tested-by:"
+                      ? tr("已通过守护进程实测验证：{0}", verifiedPassingBuild.recipe_name)
+                      : tr("需要当前版本存在守护进程实测通过且工作树未被修改的构建记录后才可启用 Tested-by:")
                   }
                   className={`flex items-center gap-2 text-[12px] ${
                     hasVerifiedBuild
@@ -1832,13 +1833,13 @@ export function ReplyTab({
                   <span className="font-mono-code">Tested-by:</span>
                   <span className="font-sans text-[10.5px]">
                     {hasVerifiedBuild
-                      ? `(已验证 · ${verifiedPassingBuild.recipe_name})`
-                      : "(需本地验证记录)"}
+                      ? tr("(已验证 · {0})", verifiedPassingBuild.recipe_name)
+                      : tr("(需本地验证记录)")}
                   </span>
                 </label>
                 {includeTestedBy && !hasVerifiedBuild && (
                   <p role="alert" className="text-[11px] text-[#8A4B00]">
-                    当前版本暂无有效的守护进程验证记录，Tested-by: 不会写入草稿；请重新运行构建验证。
+                    {tr("当前版本暂无有效的守护进程验证记录，Tested-by: 不会写入草稿；请重新运行构建验证。")}
                   </p>
                 )}
               </div>
@@ -1846,16 +1847,16 @@ export function ReplyTab({
 
             <div className="space-y-2.5 pt-4 hairline-t">
               <div className="flex items-center justify-between text-[11.5px] text-[#6E6E73]">
-                <span aria-label="草稿保存状态">
+                <span aria-label={tr("草稿保存状态")}>
                   {saveState === "saving"
-                    ? "保存中…"
+                    ? tr("保存中…")
                     : saveState === "saved"
-                      ? "已保存到 SQLite"
+                      ? tr("已保存到 SQLite")
                       : saveState === "dirty"
-                        ? "未保存更改…"
+                        ? tr("未保存更改…")
                         : saveState === "error"
-                          ? "保存失败"
-                          : "尚未保存"}
+                          ? tr("保存失败")
+                          : tr("尚未保存")}
                 </span>
                 <button
                   type="button"
@@ -1863,7 +1864,7 @@ export function ReplyTab({
                   onClick={handleDeleteDraft}
                 >
                   <Trash2 className="w-3 h-3" />
-                  清空草稿
+                  {tr("清空草稿")}
                 </button>
               </div>
 
@@ -1874,7 +1875,7 @@ export function ReplyTab({
                 onClick={handleOpenSendConfirm}
               >
                 <Send className="w-4 h-4" />
-                {sendPreflightLoading ? "预检中…" : "预检并发送回信"}
+                {sendPreflightLoading ? tr("预检中…") : tr("预检并发送回信")}
               </button>
               <button
                 type="button"
@@ -1883,10 +1884,10 @@ export function ReplyTab({
                 onClick={handleRunDryRun}
               >
                 <ShieldCheck className="w-4 h-4" />
-                Dry-Run 校验与预览
+                {tr("Dry-Run 校验与预览")}
               </button>
               <p className="text-[10.5px] text-[#86868B] text-center">
-                发送前强制经过 Gate 3 人工确认与 SHA-256 单次授权
+                {tr("发送前强制经过 Gate 3 人工确认与 SHA-256 单次授权")}
               </p>
             </div>
           </aside>
@@ -1896,9 +1897,9 @@ export function ReplyTab({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="text-[13px] font-semibold text-[#1D1D1F]">
-                GitHub PR 批量 Review 草稿
+                {tr("GitHub PR 批量 Review 草稿")}
               </span>
-              <div role="group" aria-label="Review 决定" className="seg-track">
+              <div role="group" aria-label={tr("Review 决定")} className="seg-track">
                 {REVIEW_DECISIONS.map((d) => (
                   <button
                     key={d.id}
@@ -1914,19 +1915,19 @@ export function ReplyTab({
               </div>
               {selfReview ? (
                 <span className="text-ui-sm text-[#0058B3]">
-                  你是此 PR 的作者，只能选择 Comment 发表评论。
+                  {tr("你是此 PR 的作者，只能选择 Comment 发表评论。")}
                 </span>
               ) : viewer && prAuthorLogin ? (
-                <span className="text-ui-sm text-[#6E6E73]">以 @{viewer} 评审 @{prAuthorLogin} 的 PR</span>
+                <span className="text-ui-sm text-[#6E6E73]">{tr("以 @")}{viewer} {tr("评审 @")}{prAuthorLogin} {tr("的 PR")}</span>
               ) : prAuthorLogin && (
-                <span className="text-ui-sm text-[#6E6E73]">{identity.isLoading ? "正在核对 GitHub 身份…" : "未能确认 GitHub 身份，请检查账号与认证。"}</span>
+                <span className="text-ui-sm text-[#6E6E73]">{identity.isLoading ? tr("正在核对 GitHub 身份…") : tr("未能确认 GitHub 身份，请检查账号与认证。")}</span>
               )}
             </div>
 
             {activeTarget && (
               <div className="flex items-center gap-2 text-[11.5px] text-[#0058B3] bg-[#0071E3]/[0.06] px-2.5 py-1 rounded-[6px]">
                 <span>
-                  回复对象：
+                  {tr("回复对象：")}
                   {activeTarget.authorLogin
                     ? `@${activeTarget.authorLogin}`
                     : activeTarget.authorLabel}
@@ -1936,7 +1937,7 @@ export function ReplyTab({
                   className="text-[#6E6E73] hover:text-[#1D1D1F] cursor-pointer"
                   onClick={handleResetToTopLevel}
                 >
-                  清除
+                  {tr("清除")}
                 </button>
               </div>
             )}
@@ -1944,17 +1945,17 @@ export function ReplyTab({
 
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-ui font-semibold">评审总结</h3>
-              <span className="text-ui-meta text-[#62626B]">支持 Markdown</span>
+              <h3 className="text-ui font-semibold">{tr("评审总结")}</h3>
+              <span className="text-ui-meta text-[#62626B]">{tr("支持 Markdown")}</span>
             </div>
-            {sentAndEmpty && <p role="status" className="mb-2 text-ui-sm text-[#1A7F37]">上次评审已发送。填写新总结或添加行内评论即可开始下一次评审。</p>}
-            <ReviewEditor summary label="PR Review 总结" value={prSummary}
-              onChange={setPrSummary} placeholder="总结本次改动，说明你的建议或疑问…" />
+            {sentAndEmpty && <p role="status" className="mb-2 text-ui-sm text-[#1A7F37]">{tr("上次评审已发送。填写新总结或添加行内评论即可开始下一次评审。")}</p>}
+            <ReviewEditor summary label={tr("PR Review 总结")} value={prSummary}
+              onChange={setPrSummary} placeholder={tr("总结本次改动，说明你的建议或疑问…")} />
           </div>
 
           <div className="space-y-2">
             <h3 className="text-ui font-semibold">
-              行内评论（{prInlineComments.length} 条）
+              {tr("行内评论（")}{prInlineComments.length} {tr("条）")}
             </h3>
             {hasUncertainPrLocations && (
               <div
@@ -1963,13 +1964,13 @@ export function ReplyTab({
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
-                  有 {uncertainCount} 条行内评论在新版本 HEAD 中位置不确定或代码已变化；已保留评论正文，请核对行号、点击「确认位置无误」或删除后再执行 Dry-Run 校验。
+                  {tr("有")} {uncertainCount} {tr("条行内评论在新版本 HEAD 中位置不确定或代码已变化；已保留评论正文，请核对行号、点击「确认位置无误」或删除后再执行 Dry-Run 校验。")}
                 </span>
               </div>
             )}
             {prInlineComments.length === 0 ? (
               <div className="rounded-[8px] border border-dashed border-black/[0.12] px-4 py-3 text-[12px] text-[#606067]">
-                暂无行内评论。在「改动」中点击行号旁的「+」添加评论，或采纳 AI 建议。
+                {tr("暂无行内评论。在「改动」中点击行号旁的「+」添加评论，或采纳 AI 建议。")}
               </div>
             ) : (
               <ul className="space-y-2">
@@ -2001,12 +2002,12 @@ export function ReplyTab({
                           </span>
                           {uncertain && (
                             <span className="px-1.5 py-0.5 rounded-[4px] bg-[#FF9500]/15 text-[#8A4B00] font-medium shrink-0">
-                              位置待确认
+                              {tr("位置待确认")}
                             </span>
                           )}
                           {!uncertain && relocated && (
                             <span className="px-1.5 py-0.5 rounded-[4px] bg-[#0071E3]/10 text-[#0058B3] font-medium shrink-0">
-                              已重映射
+                              {tr("已重映射")}
                             </span>
                           )}
                           {c.thread_id && (
@@ -2024,20 +2025,20 @@ export function ReplyTab({
                           {uncertain && (
                             <button
                               type="button"
-                              aria-label={`确认位置无误 ${formatLineLabel(c)}`}
+                              aria-label={tr("确认位置无误 {0}", formatLineLabel(c))}
                               className="text-[#0071E3] hover:underline cursor-pointer"
                               onClick={() => handleConfirmPrInlineLocation(cid)}
                             >
-                              确认位置无误
+                              {tr("确认位置无误")}
                             </button>
                           )}
                           <button
                             type="button"
-                            aria-label={`移除行内评论 ${formatLineLabel(c)}`}
+                            aria-label={tr("移除行内评论 {0}", formatLineLabel(c))}
                             className="text-[#CF222E] hover:underline cursor-pointer"
                             onClick={() => handleDeletePrInlineComment(cid)}
                           >
-                            删除
+                            {tr("删除")}
                           </button>
                         </div>
                       </div>
@@ -2045,11 +2046,11 @@ export function ReplyTab({
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#8A4B00] bg-[#FFF8EB] rounded-[6px] px-2.5 py-1.5">
                           <span>{uncertain.message}</span>
                           <label className="inline-flex items-center gap-1 shrink-0">
-                            <span>新行号</span>
+                            <span>{tr("新行号")}</span>
                             <input
                               type="number"
                               min={1}
-                              aria-label={`调整行号 ${formatLineLabel(c)}`}
+                              aria-label={tr("调整行号 {0}", formatLineLabel(c))}
                               defaultValue={c.start_line}
                               onBlur={(e) => {
                                 const parsed = Number.parseInt(e.target.value, 10);
@@ -2068,10 +2069,10 @@ export function ReplyTab({
                         </div>
                       )}
                       <ReviewEditor
-                        label={`行内评论 ${formatLineLabel(c)}`}
+                        label={tr("行内评论 {0}", formatLineLabel(c))}
                         value={c.body}
                         onChange={(body) => handleUpdatePrInlineBody(cid, body)}
-                        placeholder="针对这段代码发表评论…"
+                        placeholder={tr("针对这段代码发表评论…")}
                       />
                     </li>
                   );
@@ -2082,16 +2083,16 @@ export function ReplyTab({
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-3 hairline-t">
             <div className="flex items-center gap-3 text-[11.5px] text-[#6E6E73]">
-              <span aria-label="草稿保存状态">
-                {sentAndEmpty ? "暂无新草稿" : saveState === "saving"
-                  ? "保存中…"
+              <span aria-label={tr("草稿保存状态")}>
+                {sentAndEmpty ? tr("暂无新草稿") : saveState === "saving"
+                  ? tr("保存中…")
                   : saveState === "saved"
-                    ? "已保存到 SQLite"
+                    ? tr("已保存到 SQLite")
                     : saveState === "dirty"
-                      ? "未保存更改…"
+                      ? tr("未保存更改…")
                       : saveState === "error"
-                        ? "保存失败"
-                        : "尚未保存"}
+                        ? tr("保存失败")
+                        : tr("尚未保存")}
               </span>
               <button
                 type="button"
@@ -2100,7 +2101,7 @@ export function ReplyTab({
                 onClick={handleDeleteDraft}
               >
                 <Trash2 className="w-3 h-3" />
-                清空草稿
+                {tr("清空草稿")}
               </button>
             </div>
 
@@ -2112,7 +2113,7 @@ export function ReplyTab({
                 onClick={handleRunDryRun}
               >
                 <ShieldCheck className="w-4 h-4" />
-                Dry-Run 校验与预览
+                {tr("Dry-Run 校验与预览")}
               </button>
               <button
                 type="button"
@@ -2125,7 +2126,7 @@ export function ReplyTab({
                 onClick={handleOpenSendConfirm}
               >
                 <Send className="w-4 h-4" />
-                {sendPreflightLoading ? "预检中…" : "预检并提交 Review"}
+                {sendPreflightLoading ? tr("预检中…") : tr("预检并提交 Review")}
               </button>
             </div>
           </div>
@@ -2143,7 +2144,7 @@ export function ReplyTab({
 
       {visibleDryRun && (
         <section
-          aria-label="Dry-Run 校验预览"
+          aria-label={tr("Dry-Run 校验预览")}
           className="w-full rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]"
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2158,7 +2159,7 @@ export function ReplyTab({
                   visibleDryRun.ok ? "text-[#1A7F37]" : "text-[#CF222E]"
                 }
               >
-                {visibleDryRun.ok ? "校验通过（只读演练）" : "校验未通过"}
+                {visibleDryRun.ok ? tr("校验通过（只读演练）") : tr("校验未通过")}
               </span>
             </div>
             <div className="flex flex-wrap items-center gap-3 font-mono-code text-[11px] text-[#6E6E73]">
@@ -2196,15 +2197,15 @@ export function ReplyTab({
             <div className="space-y-3">
               <GithubReviewPreview payload={visibleDryRun.payload} />
               <details>
-                <summary className="cursor-pointer text-ui-sm text-[#62626B]">查看原始 JSON</summary>
-                <pre aria-label="完整只读预览" className="mt-2 overflow-x-auto font-mono-code text-code">
+                <summary className="cursor-pointer text-ui-sm text-[#62626B]">{tr("查看原始 JSON")}</summary>
+                <pre aria-label={tr("完整只读预览")} className="mt-2 overflow-x-auto font-mono-code text-code">
                   {visibleDryRun.preview_text}
                 </pre>
               </details>
             </div>
           ) : (
             <pre
-              aria-label="完整只读预览"
+              aria-label={tr("完整只读预览")}
               className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] px-4 py-3 font-mono-code text-code leading-[1.6] text-[#1D1D1F] overflow-x-auto whitespace-pre"
             >
               {visibleDryRun.preview_text}
@@ -2215,7 +2216,7 @@ export function ReplyTab({
 
       {isML && lastMailOutcome && (
         <section
-          aria-label="最近一次发信结果"
+          aria-label={tr("最近一次发信结果")}
           className={`w-full rounded-[12px] border p-4 space-y-2.5 text-[12px] ${
             lastMailOutcome.delivery.status === "sent"
               ? "border-[#34C759]/30 bg-[#F2FBF4]"
@@ -2230,9 +2231,9 @@ export function ReplyTab({
                 <AlertTriangle className="w-4 h-4 text-[#9A5B00]" />
               )}
               <span>
-                投递状态：{lastMailOutcome.delivery.status}（
+                {tr("投递状态：")}{lastMailOutcome.delivery.status}（
                 {lastMailOutcome.delivery.sent_count}/
-                {lastMailOutcome.delivery.total_messages} 已发送 ·{" "}
+                {lastMailOutcome.delivery.total_messages} {tr("已发送 ·")}{" "}
                 {lastMailOutcome.delivery.transport === "b4_send"
                   ? "b4 send"
                   : "git send-email"}
@@ -2271,7 +2272,7 @@ export function ReplyTab({
 
       {!isML && lastGithubOutcome && (
         <section
-          aria-label="最近一次 GitHub Review 提交结果"
+          aria-label={tr("最近一次 GitHub Review 提交结果")}
           className={`w-full rounded-[12px] border p-4 space-y-1.5 text-[12px] ${
             lastGithubOutcome.submission.status === "submitted"
               ? "border-[#34C759]/30 bg-[#F2FBF4]"
@@ -2286,7 +2287,7 @@ export function ReplyTab({
                 <AlertTriangle className="w-4 h-4 text-[#9A5B00]" />
               )}
               <span>
-                GitHub Review 已处理：{lastGithubOutcome.submission.repo_slug} #
+                {tr("GitHub Review 已处理：")}{lastGithubOutcome.submission.repo_slug} #
                 {lastGithubOutcome.submission.pr_number} ·{" "}
                 {githubSubmissionStatusBadge(lastGithubOutcome.submission.status).label}（
                 {decisionLabels[lastGithubOutcome.submission.decision]}）
@@ -2300,7 +2301,7 @@ export function ReplyTab({
                   rel="noreferrer noopener"
                   className="inline-flex items-center gap-1 text-[#0071E3] hover:underline"
                 >
-                  <span>打开 GitHub Review</span>
+                  <span>{tr("打开 GitHub Review")}</span>
                   <ExternalLink className="w-3 h-3" />
                 </a>
               )}
@@ -2350,10 +2351,10 @@ export function ReplyTab({
           open={true}
           title={
             visibleConfirmSession.mode === "resume"
-              ? "确认继续发送未成功补丁 (Resume)"
+              ? tr("确认继续发送未成功补丁 (Resume)")
               : isML
-                ? "确认发送 Mailing List 回信"
-                : "确认提交 GitHub PR Review"
+                ? tr("确认发送 Mailing List 回信")
+                : tr("确认提交 GitHub PR Review")
           }
           payload={visibleConfirmSession.payload}
           options={visibleConfirmSession.options}

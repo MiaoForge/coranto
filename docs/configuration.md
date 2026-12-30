@@ -10,6 +10,17 @@ to see the exact options built into your binary.
 > from the UI is not yet wired—set those via the CLI flags or environment
 > variables below.
 
+## Interface language
+
+Open **Settings → General → Interface language** (设置 → 常规 → 界面语言) to choose
+English, Japanese, Simplified Chinese (default), or Traditional Chinese for Taiwan
+or Hong Kong. The change takes effect immediately. Each browser profile or desktop
+webview stores its own preference locally. If storage is unavailable, the choice
+lasts until reload.
+
+Coranto leaves PR content, email, code, drafts, and raw daemon and tool output in
+their original language.
+
 ## `corantod` CLI Flags & Environment Variables
 
 ### Network & Authentication

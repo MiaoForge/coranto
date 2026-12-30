@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type { QueryClient } from "@tanstack/react-query";
 import type { InboxItemSummaryDto } from "../generated";
 import { queryKeys } from "../api/ws";
@@ -16,5 +17,5 @@ export async function refreshReview(
       queryKeys.inbox,
     ].map((queryKey) => client.invalidateQueries({ queryKey })),
   );
-  if (result.status === "failed") throw new Error("同步失败");
+  if (result.status === "failed") throw new Error(tr("同步失败"));
 }

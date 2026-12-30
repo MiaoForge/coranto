@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
@@ -88,27 +89,27 @@ function runStatusMeta(status: EnsembleRunStatus): {
   switch (status) {
     case "running":
       return {
-        label: "运行中",
+        label: tr("运行中"),
         className: "bg-[#0071E3]/10 text-[#0058B3] border-[#0071E3]/25",
       };
     case "completed":
       return {
-        label: "已完成",
+        label: tr("已完成"),
         className: "bg-[#34C759]/12 text-[#1A7F37] border-[#34C759]/25",
       };
     case "partial":
       return {
-        label: "部分完成",
+        label: tr("部分完成"),
         className: "bg-[#FF9500]/12 text-[#8A4B00] border-[#FF9500]/30",
       };
     case "failed":
       return {
-        label: "失败",
+        label: tr("失败"),
         className: "bg-[#FFF3F2] text-[#CF222E] border-[#CF222E]/25",
       };
     case "cancelled":
       return {
-        label: "已取消",
+        label: tr("已取消"),
         className: "bg-black/[0.05] text-[#6E6E73] border-black/[0.10]",
       };
   }
@@ -121,22 +122,22 @@ function providerStatusMeta(status: EnsembleProviderStatus): {
   switch (status) {
     case "completed":
       return {
-        label: "已完成",
+        label: tr("已完成"),
         className: "bg-[#F1FBF4] text-[#1A7F37] border-[#34C759]/25",
       };
     case "timed_out":
       return {
-        label: "超时",
+        label: tr("超时"),
         className: "bg-[#FFF8EB] text-[#8A4B00] border-[#FF9500]/30",
       };
     case "failed":
       return {
-        label: "失败",
+        label: tr("失败"),
         className: "bg-[#FFF3F2] text-[#CF222E] border-[#CF222E]/25",
       };
     case "cancelled":
       return {
-        label: "已取消",
+        label: tr("已取消"),
         className: "bg-[#F5F5F7] text-[#6E6E73] border-black/[0.10]",
       };
   }
@@ -149,27 +150,27 @@ function stanceMeta(stance: EnsembleStance): {
   switch (stance) {
     case "defect":
       return {
-        label: "存在缺陷 (Defect)",
+        label: tr("存在缺陷 (Defect)"),
         className: "bg-[#FFF3F2] text-[#9A1B24] border-[#CF222E]/25",
       };
     case "intentional":
       return {
-        label: "有意设计 (Intentional)",
+        label: tr("有意设计 (Intentional)"),
         className: "bg-[#F0F7FF] text-[#0058B3] border-[#0071E3]/25",
       };
     case "safe":
       return {
-        label: "安全无害 (Safe)",
+        label: tr("安全无害 (Safe)"),
         className: "bg-[#F1FBF4] text-[#1A7F37] border-[#34C759]/25",
       };
     case "needs_human_verification":
       return {
-        label: "需人工核实",
+        label: tr("需人工核实"),
         className: "bg-[#FFF8EB] text-[#8A4B00] border-[#FF9500]/30",
       };
     case "style_suggestion":
       return {
-        label: "风格建议",
+        label: tr("风格建议"),
         className: "bg-[#F5F5F7] text-[#6E6E73] border-black/[0.10]",
       };
   }
@@ -296,7 +297,7 @@ function ProviderOutcomeChip({
       </span>
       {outcome.status === "completed" && (
         <span className="font-mono-code opacity-75 tabular-nums">
-          · {outcome.finding_count} 条
+          · {outcome.finding_count} {tr("条")}
         </span>
       )}
     </span>
@@ -468,7 +469,7 @@ export function EnsemblePanel({
       }
     } catch (err) {
       setLocalDecisionError(
-        err instanceof Error ? err.message : "记录采纳/退回决策失败",
+        err instanceof Error ? err.message : tr("记录采纳/退回决策失败"),
       );
     } finally {
       setPendingDecisionKeys((prev) => {
@@ -564,12 +565,12 @@ export function EnsemblePanel({
             {isAdopted ? (
               <>
                 <RotateCcw className="w-3 h-3" />
-                撤回采纳
+                {tr("撤回采纳")}
               </>
             ) : (
               <>
                 <Check className="w-3 h-3" />
-                采纳此立场
+                {tr("采纳此立场")}
               </>
             )}
           </button>
@@ -599,14 +600,14 @@ export function EnsemblePanel({
 
   return (
     <section
-      aria-label="多 Agent 聚合评审"
+      aria-label={tr("多 Agent 聚合评审")}
       className="border-t border-black/[0.07] bg-[#FAFAFC]"
     >
       <div className="px-4 py-3 hairline-b bg-white flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <Layers className="w-4 h-4 text-[#0071E3]" />
           <h3 className="text-[13px] font-semibold text-[#1D1D1F]">
-            多 Agent 聚合评审 (Ensemble)
+            {tr("多 Agent 聚合评审 (Ensemble)")}
           </h3>
           {latestRun && (
             <span
@@ -617,14 +618,13 @@ export function EnsemblePanel({
           )}
           {result && (
             <span className="text-[11.5px] text-[#6E6E73]">
-              共识 {result.consensus_count} · 分歧 {result.disagreement_count} ·
-              单方 {result.single_provider_count}
+              {tr("共识")} {result.consensus_count} {tr("· 分歧")} {result.disagreement_count} {tr("· 单方")} {result.single_provider_count}
             </span>
           )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1" role="group" aria-label="选择聚合 Agent">
+          <div className="flex items-center gap-1" role="group" aria-label={tr("选择聚合 Agent")}>
             {KNOWN_PROVIDERS.map((provider) => {
               const active = selectedProviders.includes(provider.id);
               return (
@@ -653,7 +653,7 @@ export function EnsemblePanel({
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-[7px] text-[12px] font-medium bg-[#FFF3F2] text-[#CF222E] border border-[#CF222E]/25 hover:bg-[#FFE5E3] cursor-pointer"
             >
               <Square className="w-3 h-3" />
-              取消运行
+              {tr("取消运行")}
             </button>
           ) : (
             onStartRun && (
@@ -664,7 +664,7 @@ export function EnsemblePanel({
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-3 h-3" />
-                运行聚合评审
+                {tr("运行聚合评审")}
               </button>
             )
           )}
@@ -683,13 +683,13 @@ export function EnsemblePanel({
 
         {isLoading && (
           <div className="py-6 text-center text-[12.5px] text-[#86868B]">
-            正在加载聚合评审记录…
+            {tr("正在加载聚合评审记录…")}
           </div>
         )}
 
         {!isLoading && !latestRun && !errorMessage && (
           <div className="py-6 text-center text-[12.5px] text-[#6E6E73]">
-            尚无聚合评审结果。选择 Agent 后点击「运行聚合评审」发起并发扇出与空间聚类。
+            {tr("尚无聚合评审结果。选择 Agent 后点击「运行聚合评审」发起并发扇出与空间聚类。")}
           </div>
         )}
 
@@ -698,30 +698,30 @@ export function EnsemblePanel({
             {result.diff_truncation?.truncated && (
               <div
                 role="status"
-                aria-label="部分 Diff 提示"
+                aria-label={tr("部分 Diff 提示")}
                 className="px-3.5 py-2.5 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/35 text-[12px] text-[#8A4B00] flex items-start gap-2"
               >
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <div className="space-y-1">
                   <div>
-                    <span className="font-semibold">部分 Diff 审查（未覆盖全部改动）：</span>
-                    本次提示仅包含{" "}
+                    <span className="font-semibold">{tr("部分 Diff 审查（未覆盖全部改动）：")}</span>
+                    {tr("本次提示仅包含")}{" "}
                     <span className="font-mono-code tabular-nums">
-                      {result.diff_truncation.included_bytes.toLocaleString()}
+                      {result.diff_truncation.included_bytes.toLocaleString(currentLocale())}
                     </span>{" "}
                     /{" "}
                     <span className="font-mono-code tabular-nums">
-                      {result.diff_truncation.total_bytes.toLocaleString()}
+                      {result.diff_truncation.total_bytes.toLocaleString(currentLocale())}
                     </span>{" "}
-                    字节，已省略{" "}
+                    {tr("字节，已省略")}{" "}
                     <span className="font-mono-code tabular-nums">
                       {result.diff_truncation.omitted_file_count}
                     </span>{" "}
-                    个文件或其中的部分 hunk；未包含的改动未经本次聚合评审检查。
+                    {tr("个文件或其中的部分 hunk；未包含的改动未经本次聚合评审检查。")}
                   </div>
                   {(result.diff_truncation.omitted_files?.length ?? 0) > 0 && (
                     <div className="text-[11.5px] font-mono-code break-all opacity-90">
-                      省略文件：{(result.diff_truncation.omitted_files ?? []).join(", ")}
+                      {tr("省略文件：")}{(result.diff_truncation.omitted_files ?? []).join(", ")}
                       {result.diff_truncation.omitted_file_count >
                         (result.diff_truncation.omitted_files?.length ?? 0) && (
                         <span>
@@ -741,20 +741,20 @@ export function EnsemblePanel({
             {result.partial_degradation && (
               <div
                 role="status"
-                aria-label="部分降级提示"
+                aria-label={tr("部分降级提示")}
                 className="px-3.5 py-2.5 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/30 text-[12px] text-[#8A4B00] flex items-start gap-2"
               >
                 <Clock className="w-4 h-4 shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-semibold">部分 Provider 降级：</span>
+                  <span className="font-semibold">{tr("部分 Provider 降级：")}</span>
                   {latestRun.error_message ??
-                    "部分 Agent 超时、失败或被取消；已保留其余完成 Provider 的聚类结果。"}
+                    tr("部分 Agent 超时、失败或被取消；已保留其余完成 Provider 的聚类结果。")}
                 </div>
               </div>
             )}
 
             <div
-              aria-label="Provider 执行状态"
+              aria-label={tr("Provider 执行状态")}
               className="flex flex-wrap items-center gap-2"
             >
               {result.provider_outcomes.map((outcome) => (
@@ -765,7 +765,7 @@ export function EnsemblePanel({
             {consensusClusters.length > 0 && (
               <div className="space-y-2.5">
                 <h4 className="text-[11.5px] font-semibold text-[#6E6E73] uppercase tracking-[0.03em]">
-                  高置信共识 ({consensusClusters.length})
+                  {tr("高置信共识 (")}{consensusClusters.length})
                 </h4>
                 {consensusClusters.map((cluster) => {
                   const suggestionId = ensembleSuggestionId(
@@ -863,12 +863,12 @@ export function EnsemblePanel({
                           {isAdopted ? (
                             <>
                               <RotateCcw className="w-3 h-3" />
-                              撤回采纳
+                              {tr("撤回采纳")}
                             </>
                           ) : (
                             <>
                               <Check className="w-3 h-3" />
-                              采纳到草稿
+                              {tr("采纳到草稿")}
                             </>
                           )}
                         </button>
@@ -880,12 +880,12 @@ export function EnsemblePanel({
                           {isDismissed ? (
                             <>
                               <RotateCcw className="w-3 h-3" />
-                              恢复显示
+                              {tr("恢复显示")}
                             </>
                           ) : (
                             <>
                               <X className="w-3 h-3" />
-                              忽略
+                              {tr("忽略")}
                             </>
                           )}
                         </button>
@@ -899,7 +899,7 @@ export function EnsemblePanel({
             {disagreementClusters.length > 0 && (
               <div className="space-y-2.5">
                 <h4 className="text-[11.5px] font-semibold text-[#8A4B00] uppercase tracking-[0.03em]">
-                  有效分歧 ({disagreementClusters.length})
+                  {tr("有效分歧 (")}{disagreementClusters.length})
                 </h4>
                 {disagreementClusters.map((cluster) => {
                   const isExpanded = expandedDisagreements.has(cluster.cluster_id);
@@ -955,8 +955,8 @@ export function EnsemblePanel({
                           <ChevronRight className="w-3.5 h-3.5" />
                         )}
                         {isExpanded
-                          ? "收起立场对比"
-                          : `展开 ${cluster.opposing_stances.length} 组立场对比`}
+                          ? tr("收起立场对比")
+                          : tr("展开 {0} 组立场对比", cluster.opposing_stances.length)}
                       </button>
 
                       {isExpanded && (
@@ -975,7 +975,7 @@ export function EnsemblePanel({
             {singleClusters.length > 0 && (
               <div className="space-y-2">
                 <h4 className="text-[11.5px] font-semibold text-[#6E6E73] uppercase tracking-[0.03em]">
-                  单方建议 ({singleClusters.length})
+                  {tr("单方建议 (")}{singleClusters.length})
                 </h4>
                 {singleClusters.map((cluster) => {
                   const suggestionId = ensembleSuggestionId(
@@ -1000,7 +1000,7 @@ export function EnsemblePanel({
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-black/[0.05] text-[#4E5969] text-[10.5px] font-medium">
                             <ShieldAlert className="w-3 h-3" />
-                            单方建议
+                            {tr("单方建议")}
                           </span>
                           <span
                             className={`px-1.5 py-0.5 rounded-[4px] text-[10.5px] font-semibold ${sev.className}`}
@@ -1038,14 +1038,14 @@ export function EnsemblePanel({
                               : "bg-[#F5F5F7] text-[#1D1D1F] hover:bg-[#E8E8ED]"
                           }`}
                         >
-                          {isAdopted ? "撤回采纳" : "采纳"}
+                          {isAdopted ? tr("撤回采纳") : tr("采纳")}
                         </button>
                         <button
                           type="button"
                           onClick={() => toggleDismiss(cluster.cluster_id)}
                           className="text-[11px] text-[#86868B] hover:text-[#1D1D1F] cursor-pointer"
                         >
-                          {isDismissed ? "恢复" : "忽略"}
+                          {isDismissed ? tr("恢复") : tr("忽略")}
                         </button>
                       </div>
                     </article>
@@ -1068,7 +1068,7 @@ export function EnsemblePanel({
                     ) : (
                       <ChevronRight className="w-3.5 h-3.5" />
                     )}
-                    已降权低信噪风格建议（{noiseClusters.length} 条，默认折叠）
+                    {tr("已降权低信噪风格建议（")}{noiseClusters.length} {tr("条，默认折叠）")}
                   </span>
                   <span className="px-1.5 py-0.5 rounded-[4px] bg-black/[0.06] text-[10.5px]">
                     Low-signal
@@ -1103,7 +1103,7 @@ export function EnsemblePanel({
 
             {result.clusters.length === 0 && (
               <div className="py-4 text-center text-[12.5px] text-[#6E6E73]">
-                本次聚合评审未发现需关注的问题聚类。
+                {tr("本次聚合评审未发现需关注的问题聚类。")}
               </div>
             )}
           </>

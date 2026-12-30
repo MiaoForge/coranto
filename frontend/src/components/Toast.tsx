@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useEffect, useState } from "react";
 import {
   AlertCircle,
@@ -131,7 +132,7 @@ function ToastCard({ toast, onDismiss }: ToastCardProps) {
       </div>
       <button
         type="button"
-        aria-label="关闭通知"
+        aria-label={tr("关闭通知")}
         onClick={() => onDismiss(toast.id)}
         className={`shrink-0 -mr-1 -mt-0.5 p-1 rounded-[6px] transition-colors cursor-pointer ${styles.closeColor}`}
       >

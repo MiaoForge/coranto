@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
@@ -35,19 +36,19 @@ export function CachedPrPreview({ item, revision, error, retry }: {
     <main className="canvas-sheet relative flex min-w-0 flex-1 flex-col overflow-hidden">
       <header className="hairline-b flex flex-wrap items-center gap-3 px-5 py-3 text-ui-sm">
         <div className="seg-track">
-          <button className={`seg-btn ${!showDiff ? "active" : ""}`} aria-pressed={!showDiff} onClick={() => setTab("thread")}>讨论</button>
-          <button className={`seg-btn ${showDiff ? "active" : ""}`} aria-pressed={showDiff} onClick={() => setTab("diff")}>改动</button>
+          <button className={`seg-btn ${!showDiff ? "active" : ""}`} aria-pressed={!showDiff} onClick={() => setTab("thread")}>{tr("讨论")}</button>
+          <button className={`seg-btn ${showDiff ? "active" : ""}`} aria-pressed={showDiff} onClick={() => setTab("diff")}>{tr("改动")}</button>
         </div>
-        <span className="text-slate-500">本地快照 · {revision.slice(0, 10)} · 只读</span>
+        <span className="text-slate-500">{tr("本地快照 ·")} {revision.slice(0, 10)} {tr("· 只读")}</span>
         <span role="status" className="ml-auto text-slate-500" title={error?.message}>
-          {error ? "更新失败，已保留本地快照" : "正在后台更新…"}
+          {error ? tr("更新失败，已保留本地快照") : tr("正在后台更新…")}
         </span>
-        {error && <button className="text-blue-600" onClick={retry}>重试更新</button>}
+        {error && <button className="text-blue-600" onClick={retry}>{tr("重试更新")}</button>}
       </header>
       <div key={showDiff ? "diff" : "thread"} className="min-h-0 flex-1 overflow-auto">
         <div className="mx-auto max-w-6xl space-y-3 px-6 py-5">
           <h2 className="text-lg font-semibold">{item.title}</h2>
-          {current.isLoading && <p>正在读取本地快照…</p>}
+          {current.isLoading && <p>{tr("正在读取本地快照…")}</p>}
           {current.isError && <p>{current.error.message}</p>}
           {showDiff ? diff.data?.files.map(file => (
             <details key={file.display_path} className="overflow-hidden rounded-lg border border-black/10">
@@ -63,7 +64,7 @@ export function CachedPrPreview({ item, revision, error, retry }: {
           )) : discussion.data?.messages.map(message => (
             <article key={message.id} className="rounded-lg border border-black/10 px-4 py-3">
               <div className="mb-2 text-xs font-medium text-slate-500">
-                {message.author_name} · {new Date(message.sent_at * 1000).toLocaleString("zh-CN")}
+                {message.author_name} · {new Date(message.sent_at * 1000).toLocaleString(currentLocale())}
                 {message.file_path && <span className="ml-2 font-mono">{message.file_path}</span>}
               </div>
               <p className="whitespace-pre-wrap break-words text-ui-sm">{message.body}</p>

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { useState, type FormEvent } from "react";
 import { Lock } from "lucide-react";
 import { BrandAppIcon } from "./BrandMark";
@@ -15,7 +16,7 @@ export function AuthGate({ onSignIn }: AuthGateProps) {
     e.preventDefault();
     const trimmed = secret.trim();
     if (!trimmed) {
-      setError("请输入启动令牌（bootstrap secret）");
+      setError(tr("请输入启动令牌（bootstrap secret）"));
       return;
     }
     setSubmitting(true);
@@ -24,7 +25,7 @@ export function AuthGate({ onSignIn }: AuthGateProps) {
       await onSignIn(trimmed);
       setSecret("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "会话验证失败");
+      setError(err instanceof Error ? err.message : tr("会话验证失败"));
     } finally {
       setSubmitting(false);
     }
@@ -43,10 +44,10 @@ export function AuthGate({ onSignIn }: AuthGateProps) {
           />
           <div>
             <h2 className="text-[15px] font-semibold text-[#1D1D1F]">
-              连接本地 corantod
+              {tr("连接本地 corantod")}
             </h2>
             <p className="text-[11.5px] text-[#6E6E73]">
-              会话凭证仅存放在 HttpOnly Cookie 与内存中
+              {tr("会话凭证仅存放在 HttpOnly Cookie 与内存中")}
             </p>
           </div>
         </div>
@@ -65,7 +66,7 @@ export function AuthGate({ onSignIn }: AuthGateProps) {
             autoComplete="off"
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
-            placeholder="粘贴 corantod 启动时生成的令牌"
+            placeholder={tr("粘贴 corantod 启动时生成的令牌")}
             className="w-full h-[36px] pl-9 pr-3 rounded-[8px] bg-white border border-black/[0.10] text-[13px] font-mono-code text-[#1D1D1F] outline-none focus:border-[#0071E3]"
           />
         </div>
@@ -81,7 +82,7 @@ export function AuthGate({ onSignIn }: AuthGateProps) {
           disabled={submitting}
           className="mt-5 w-full h-[36px] rounded-[8px] bg-[#1D1D1F] hover:bg-[#323236] text-white text-[13px] font-medium transition-colors cursor-pointer disabled:opacity-60"
         >
-          {submitting ? "正在建立会话…" : "登录工作台"}
+          {submitting ? tr("正在建立会话…") : tr("登录工作台")}
         </button>
       </form>
     </div>

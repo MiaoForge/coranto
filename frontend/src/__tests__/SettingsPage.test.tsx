@@ -1,6 +1,7 @@
+import { readLocale, setLocale } from "../i18n";
 import { createMemoryStorage } from "./memoryStorage";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -231,6 +232,40 @@ describe("SettingsPage and navigation entry points", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("switches interface language immediately and stores the selection locally", async () => {
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    const user = userEvent.setup();
+    installAppFetchMock();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "常规" }));
+    const picker = screen.getByLabelText("界面语言");
+    try {
+      for (const [locale, title, refresh] of [
+        ["en", "General", "Auto-refresh"],
+        ["ja", "一般", "自動更新"],
+        ["zh-TW", "一般", "自動重新整理"],
+        ["zh-HK", "常規", "自動重新整理"],
+        ["zh-CN", "常规", "自动刷新"],
+      ] as const) {
+        await user.selectOptions(picker, locale);
+        expect(document.documentElement.lang).toBe(locale);
+        expect(readLocale()).toBe(locale);
+        expect(screen.getByRole("button", { name: title })).toBeVisible();
+        expect(screen.getByRole("switch", { name: refresh })).toBeChecked();
+      }
+      await user.selectOptions(picker, "en");
+      await user.click(screen.getByRole("button", { name: "Back to workspace" }));
+      const tabs = screen.getByRole("navigation", { name: "Workspace tabs" });
+      expect(within(tabs).getAllByRole("button").map(button => button.textContent))
+        .toEqual(["Discussion", "Changes", "Reply", "Build"]);
+      expect(await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeVisible();
+    } finally {
+      act(() => setLocale("zh-CN"));
+    }
   });
 
   it("persists automatic PR refresh options and restores defaults", async () => {
