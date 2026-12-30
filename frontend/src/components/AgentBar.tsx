@@ -306,14 +306,19 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     const available = details.getBoundingClientRect().top - header - 8;
     if (overflow > 0 && available > 0) pane.scrollTop += Math.min(overflow, available);
   }
+  const [reading, setReading] = useState(false);
   const followOutput = useRef(true);
+  function followTail(follow: boolean) {
+    followOutput.current = follow;
+    setReading(!follow);
+  }
   useLayoutEffect(() => {
-    followOutput.current = true;
+    followTail(true);
   }, [leaf?.run_id, sheetOpen, panel]);
   useLayoutEffect(() => {
     const el = sheet.current;
     if (el && followOutput.current) el.scrollTop = panel === "chat" ? el.scrollHeight : 0;
-  }, [leaf?.run_id, leaf?.response, leaf?.status, sheetOpen, panel]);
+  }, [leaf?.run_id, leaf?.response, leaf?.timeline, leaf?.activity, leaf?.status, sheetOpen, panel]);
   const currentProgress = runs.some(r => r.run_id === liveProgress?.runId && !isRunActive(r))
     ? null : liveProgress;
 
@@ -613,7 +618,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
           ref={sheet}
           onScroll={e => {
             const el = e.currentTarget;
-            followOutput.current = el.scrollHeight - el.clientHeight - el.scrollTop < 40;
+            followTail(el.scrollHeight - el.clientHeight - el.scrollTop < 40);
           }}
           aria-label="Coding Agent 建议与构建观察"
           className="agent-transcript raycast-glass discussion-composer animate-pop w-full max-w-[824px] mb-2.5 rounded-[16px] min-h-0 overflow-y-auto overscroll-contain"
@@ -651,6 +656,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               )}
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
+              {reading && panel === "chat" && <button type="button" className="text-ui-sm text-[#0062C4]" onClick={() => {
+                followTail(true);
+                if (sheet.current) sheet.current.scrollTop = sheet.current.scrollHeight;
+              }}>跳至最新</button>}
               <button type="button" className="text-ui-sm text-[#0062C4] px-1" onClick={() => setPanel(panel === "chat" ? "history" : "chat")}>{panel === "chat" ? "历史会话" : "返回会话"}</button>
               <button type="button" className="text-ui-sm text-[#0062C4] px-1 disabled:opacity-40" disabled={Boolean(activeRun || startRunMutation.isPending)} onClick={() => switchSession()}>新会话</button>
               <button
@@ -815,7 +824,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
             </div>}
             {panel === "chat" && !leaf && !activeRun && !errorMessage && runs.length > 0 && <p className="p-3 text-ui-sm text-[#62626B]">新会话 · 输入 /help 查看指令</p>}
             {panel === "chat" && leaf && (
-              <AgentHistory builds={buildRuns} openLog={(id) => {
+              <AgentHistory reading={reading} pause={() => followTail(false)} builds={buildRuns} openLog={(id) => {
                   collapse();
                   useUiStore.getState().jumpToBuildStep(id, 0);
                 }} comments={comments} runs={turns} follow={switchSession} disabled={Boolean(prompt || activeRun || startRunMutation.isPending)}

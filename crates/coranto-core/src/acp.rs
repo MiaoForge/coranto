@@ -139,6 +139,9 @@ pub enum AcpSessionEvent {
         is_thought: bool,
     },
     ToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        kind: Option<String>,
         session_id: String,
         tool_call_id: String,
         title: String,

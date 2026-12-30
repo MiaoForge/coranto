@@ -78,11 +78,12 @@ pub use logging::{
     LogFormat, LogLevel, LogListResponse,
 };
 pub use mcp::{
-    AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice, AgentProvidersResponse,
-    AgentReviewCommentDto, AgentReviewSeverity, AgentReviewSide, AgentRunDto, AgentRunStatus,
-    AgentSuggestionDecision, AgentSuggestionStatus, AgentSuggestionsResponse, StartAgentRunRequest,
-    TranslateDraftRequest, TranslateDraftResponse, TranslateTargetKind,
-    UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse, AGENT_BUILD_NOTE_SOURCE,
+    AgentActionDto, AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice,
+    AgentProvidersResponse, AgentReviewCommentDto, AgentReviewSeverity, AgentReviewSide,
+    AgentRunDto, AgentRunStatus, AgentSuggestionDecision, AgentSuggestionStatus,
+    AgentSuggestionsResponse, StartAgentRunRequest, TranslateDraftRequest, TranslateDraftResponse,
+    TranslateTargetKind, UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse,
+    AGENT_BUILD_NOTE_SOURCE,
 };
 pub use onboarding::{
     DiscoveredMailingListDto, DiscoveredMailingListsResponse, GithubAuthAccountDto,

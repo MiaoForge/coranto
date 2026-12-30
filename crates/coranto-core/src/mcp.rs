@@ -214,6 +214,17 @@ pub struct StartAgentRunRequest {
     pub revision: Option<String>,
 }
 
+/// Safe display data in first-observed order. Provider identifiers stay in memory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AgentActionDto {
+    pub kind: String,
+    pub tool: String,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u32>,
+    pub diagnostic: Option<String>,
+}
+
 /// Snapshot of a managed Coding Agent run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AgentRunDto {
@@ -241,6 +252,12 @@ pub struct AgentRunDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub activity: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeline: Option<Vec<AgentActionDto>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeline_truncated: Option<bool>,
     // Bounded public agent response. Never includes reasoning or tool events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
