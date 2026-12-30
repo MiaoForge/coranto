@@ -1,3 +1,4 @@
+import { version as appVersion } from "../../package.json";
 import { readLocale, setLocale } from "../i18n";
 import { createMemoryStorage } from "./memoryStorage";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -554,6 +555,7 @@ describe("SettingsPage and navigation entry points", () => {
     // System category shows read-only daemon info.
     await user.click(within(nav).getByRole("button", { name: "守护进程与环境" }));
     expect(await screen.findByText("corantod 0.1.0")).toBeInTheDocument();
+    expect(screen.getByText(`v${appVersion}`)).toBeInTheDocument();
     expect(screen.getByText("127.0.0.1:3737")).toBeInTheDocument();
     expect(screen.getByText("已连接")).toBeInTheDocument();
 
