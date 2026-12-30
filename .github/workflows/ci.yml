@@ -131,7 +131,14 @@ jobs:
           shared-key: rust-workspace
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install native sandbox and loopback probe tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap netcat-openbsd clang
+
       - name: Format check, Clippy & Cargo workspace tests
+        env:
+          CORANTO_REQUIRE_NATIVE_SANDBOX: "1"
         run: |
           set -euo pipefail
           cargo fmt --all -- --check

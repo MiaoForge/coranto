@@ -874,7 +874,7 @@ struct SandboxLifetimeGuard {
     _temp_dir: Arc<TempDir>,
 }
 
-/// Bridges `coranto-sandbox` (`bwrap` or Landlock) into `coranto-acp::SandboxWrapper`
+/// Bridges `coranto-sandbox` (Seatbelt, `bwrap` or Landlock) into `coranto-acp::SandboxWrapper`
 /// while moving the allocated temp directory and RO credential mask file into
 /// `SandboxedCommand::guard` so they stay alive until the child process group is reaped.
 pub(crate) struct CorantoSandboxWrapper {
@@ -940,9 +940,10 @@ impl CorantoSandboxWrapper {
             SandboxBackendKind::Bwrap => AcpSandboxBackend::Bubblewrap,
             SandboxBackendKind::Landlock => AcpSandboxBackend::Landlock,
             SandboxBackendKind::Unavailable => {
-                let reason = probe.diagnostics.unavailable_reason.unwrap_or_else(|| {
-                    "no Linux write confinement backend (bwrap or Landlock) is available".to_owned()
-                });
+                let reason = probe
+                    .diagnostics
+                    .unavailable_reason
+                    .unwrap_or_else(|| "no supported OS sandbox is available".to_owned());
                 return Err(EnsembleProviderError::Unavailable(format!(
                     "sandbox unavailable: {reason}"
                 )));

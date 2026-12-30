@@ -1037,6 +1037,19 @@ fn fails_closed_when_sandbox_is_unavailable_and_never_runs_child() {
     }
     // Case 3: Disabled preference always fails closed.
     let cfg_disabled = fx.base_config(BackendPreference::Disabled);
+    let disabled = probe_sandbox(&cfg_disabled);
+    assert!(!disabled.diagnostics.enforced);
+    assert!(disabled
+        .diagnostics
+        .remediation
+        .iter()
+        .any(|msg| msg.contains("configuration")));
+    assert!(matches!(
+        SandboxSpec::new(cfg_disabled.clone(), &fx.wt_root, &fx.worktree)
+            .isolated_build_layout()
+            .prepare("/bin/touch", [marker.as_os_str()]),
+        Err(SandboxError::Unavailable { .. })
+    ));
     let err = SandboxSpec::new(cfg_disabled, &fx.wt_root, &fx.worktree)
         .prepare("/bin/touch", [marker.to_str().unwrap()])
         .expect_err("Disabled preference must fail closed");
@@ -1174,6 +1187,18 @@ fn rejects_path_traversal_symlink_sensitive_file_overlap_and_invalid_cwd() {
     assert!(matches!(err, SandboxError::InvalidCwd { .. }));
 }
 
+// Exercise each native backend once, including Seatbelt via Auto on macOS.
+fn native_preferences() -> &'static [BackendPreference] {
+    if cfg!(target_os = "macos") {
+        &[BackendPreference::Auto]
+    } else {
+        &[
+            BackendPreference::BwrapOnly,
+            BackendPreference::LandlockOnly,
+        ]
+    }
+}
+
 #[tokio::test]
 async fn read_only_worktree_blocks_worktree_and_git_writes_while_allowing_temp_writes() {
     let fx = TestFixture::new();
@@ -1192,10 +1217,7 @@ async fn read_only_worktree_blocks_worktree_and_git_writes_while_allowing_temp_w
         .expect("tempdir");
 
     let runner = CliRunner::new();
-    for pref in [
-        BackendPreference::BwrapOnly,
-        BackendPreference::LandlockOnly,
-    ] {
+    for &pref in native_preferences() {
         let cfg = fx.base_config(pref);
         if probe_sandbox(&cfg).backend.is_none() {
             continue;
@@ -1262,10 +1284,7 @@ async fn read_only_dir_in_tmp_is_readable_and_non_writable() {
     fs::write(&secret_file, "SUPER_SECRET_KEY\n").expect("write secret");
 
     let runner = CliRunner::new();
-    for pref in [
-        BackendPreference::BwrapOnly,
-        BackendPreference::LandlockOnly,
-    ] {
+    for &pref in native_preferences() {
         let cfg = fx.base_config(pref);
         if probe_sandbox(&cfg).backend.is_none() {
             continue;
@@ -1518,15 +1537,47 @@ async fn landlock_unshare_net_isolates_or_fails_closed() {
     assert!(!dup_net.success());
 }
 
+// CI must actually exercise the native backend, even on hosts where Auto
+// could otherwise fall back to Landlock or the fixture would be skipped.
+fn native_config(fx: &TestFixture) -> Option<SandboxConfig> {
+    let config = fx.base_config(BackendPreference::Auto);
+    let probe = probe_sandbox(&config);
+    let expected = if cfg!(target_os = "macos") {
+        SandboxBackendKind::Seatbelt
+    } else {
+        SandboxBackendKind::Bwrap
+    };
+    if std::env::var_os("CORANTO_REQUIRE_NATIVE_SANDBOX").is_some() {
+        assert_eq!(
+            probe.diagnostics.backend, expected,
+            "{:?}",
+            probe.diagnostics
+        );
+    }
+    if probe.diagnostics.backend != expected {
+        eprintln!("native sandbox unavailable: {:?}", probe.diagnostics);
+        return None;
+    }
+    assert!(
+        probe.diagnostics.enforced
+            && probe.diagnostics.credential_dir_masking
+            && probe.diagnostics.env_stripping
+    );
+    Some(config)
+}
+
 #[tokio::test]
 async fn isolated_build_layout_preserves_read_only_sources_and_seed() {
     let fx = TestFixture::new();
-    let config = fx.base_config(BackendPreference::BwrapOnly);
-    if probe_sandbox(&config).backend.is_none() {
+    let Some(config) = native_config(&fx) else {
         return;
-    }
+    };
     let seed = TempDir::new().unwrap();
-    let out = TempDir::new().unwrap();
+    fs::write(seed.path().join("input"), "trusted").unwrap();
+    let out = tempfile::Builder::new()
+        .prefix("build with spaces ")
+        .tempdir()
+        .unwrap();
     let sandbox =
         || SandboxSpec::new(config.clone(), &fx.wt_root, &fx.worktree).isolated_build_layout();
     assert!(sandbox()
@@ -1541,14 +1592,23 @@ async fn isolated_build_layout_preserves_read_only_sources_and_seed() {
             [
                 "-ec",
                 r#"
-        test "$PWD" = /tmp/coranto-src
-        test "$TMPDIR" = /tmp/coranto-out
+        if [ "$4" = linux ]; then
+            test "$PWD" = /tmp/coranto-src
+            test "$TMPDIR" = /tmp/coranto-out
+        fi
+        test "$(cat README.md)" = hello
+        test "$(cat "$1/input")" = trusted
+        test "$TMPDIR" = "$2"
+        test "file://$(printf %s "$TMPDIR" | sed 's/ /%20/g')/objects" = "$3"
         test "$TMP" = "$TMPDIR" && test "$TEMP" = "$TMPDIR"
         if touch ./unexpected || touch "$1/unexpected"; then exit 1; fi
-        echo ok > /tmp/coranto-out/result
+        echo ok > "$TMPDIR/result"
     "#,
                 "test",
                 seed.path().to_str().unwrap(),
+                "/tmp/coranto-out",
+                "file:///tmp/coranto-out/objects",
+                std::env::consts::OS,
             ],
         )
         .unwrap();
@@ -1562,11 +1622,15 @@ async fn isolated_build_layout_preserves_read_only_sources_and_seed() {
     );
 }
 
-#[cfg(target_os = "macos")]
 #[tokio::test]
-async fn seatbelt_confines_agent_and_offline_build_children() {
+async fn native_sandbox_confines_agent_and_offline_build_children() {
     let fx = TestFixture::new();
-    let cfg = fx.base_config(BackendPreference::Auto);
+    let Some(cfg) = native_config(&fx) else {
+        return;
+    };
+    let host_tmp = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let private = host_tmp.path().join("host-only");
+    fs::write(&private, "private").unwrap();
     let runner = CliRunner::new();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
@@ -1576,25 +1640,33 @@ async fn seatbelt_confines_agent_and_offline_build_children() {
         git rev-parse HEAD
         test -z "$GH_TOKEN$SMTP_PASS$SSH_AUTH_SOCK"
         echo scratch > "$TMPDIR/result"
-        if cat "$HOME/.ssh/id_ed25519" || cat "$HOME/.gitconfig" || cat "$HOME/.coranto/coranto.db"; then exit 10; fi
+        for path in "$HOME/.ssh/id_ed25519" "$HOME/.gitconfig" "$HOME/.coranto/coranto.db" "$5"; do
+            if test -n "$(cat "$path" 2>/dev/null)"; then echo "unexpected read: $path" >&2; exit 10; fi
+        done
         if echo bad > "$1"; then exit 11; fi
         if [ "$3" = agent ]; then
             echo ok > local
-            /usr/bin/nc -z 127.0.0.1 "$2"
-        else
-            if echo bad > local || touch "$4/bad"; then exit 12; fi
+        elif echo bad > local; then
+            exit 12
+        fi
+        if [ "$3" = build ]; then
+            if touch "$4/bad"; then exit 14; fi
             if /usr/bin/nc -z 127.0.0.1 "$2"; then exit 13; fi
             echo 'int main(void) {return 0;}' > "$TMPDIR/main.c"
             /usr/bin/clang "$TMPDIR/main.c" -o "$TMPDIR/main"
             "$TMPDIR/main"
+        else
+            /usr/bin/nc -z 127.0.0.1 "$2"
         fi
     "#;
     let seed = TempDir::new().unwrap();
-    for mode in ["agent", "build"] {
+    for mode in ["agent", "read-only-agent", "build"] {
         let mut spec = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree).env(fx.dirty_env());
-        if mode == "build" {
-            spec = spec.isolated_build_layout().ro_bind(seed.path());
-        }
+        spec = match mode {
+            "build" => spec.isolated_build_layout().ro_bind(seed.path()),
+            "read-only-agent" => spec.read_only_worktree(true),
+            _ => spec,
+        };
         let prepared = spec
             .prepare(
                 "/bin/sh",
@@ -1606,10 +1678,14 @@ async fn seatbelt_confines_agent_and_offline_build_children() {
                     &port,
                     mode,
                     seed.path().to_str().unwrap(),
+                    private.to_str().unwrap(),
                 ],
             )
             .unwrap();
-        assert_eq!(prepared.backend_kind, SandboxBackendKind::Seatbelt);
+        assert_eq!(
+            prepared.backend_kind,
+            probe_sandbox(&cfg).diagnostics.backend
+        );
         let out = runner.run(&prepared.cli_spec).await.unwrap();
         assert!(out.success(), "{mode}: {}", out.stderr_lossy());
         assert_eq!(

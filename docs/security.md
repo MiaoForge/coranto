@@ -48,8 +48,10 @@ layers of protection:
 > with its own model provider over the network using its own local login.
 > Managed CMake/LLVM verification uses read-only sources and a writable output
 > directory with networking disabled. On macOS, Seatbelt denies reads of known
-> credential files and Coranto state but allows general file reads. It does not
-> provide Linux mount or PID namespaces.
+> credential files, Coranto state and unrelated files under `/tmp`. Explicitly
+> supplied inputs, the worktree and the scratch directory remain accessible.
+> Other files are generally readable. Seatbelt does not provide Linux mount
+> or PID namespaces.
 
 ## The Four Outbound & Agent Safeguards
 

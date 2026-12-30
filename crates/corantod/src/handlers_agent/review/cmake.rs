@@ -228,13 +228,7 @@ pub(crate) fn environment(seed: Option<&Path>) -> BTreeMap<String, String> {
                     } else {
                         ""
                     };
-                    let url = s
-                        .to_string_lossy()
-                        .replace('%', "%25")
-                        .replace(' ', "%20")
-                        .replace('|', "%7C")
-                        .replace('#', "%23")
-                        .replace('?', "%3F");
+                    let url = coranto_sandbox::cache_url_path(s);
                     format!("file://{url}{layout}|read-only")
                 },
             ),
