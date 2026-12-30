@@ -1,3 +1,4 @@
+import { GithubAvatar, GithubAvatarImage } from "./GithubAvatar";
 import { tr, currentLocale, useLocale, languages, setLocale, isLocale } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1044,15 +1045,7 @@ export function SettingsPage({
                       className="px-4 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div
-                          className={`w-8 h-8 rounded-full flex items-center justify-center text-[12.5px] font-semibold shrink-0 ${
-                            acct.active
-                              ? "bg-[#EFF6FF] text-[#0071E3] ring-1 ring-[#0071E3]/20"
-                              : "bg-[#F1F3F6] text-[#4B5563]"
-                          }`}
-                        >
-                          {acct.username.slice(0, 1).toUpperCase()}
-                        </div>
+                        <GithubAvatar name={acct.username} account={acct} />
                         <div className="min-w-0 space-y-0.5">
                           <div className="text-ui font-medium text-[#111827] truncate">
                             {acct.username}
@@ -1236,9 +1229,14 @@ export function SettingsPage({
                           className="px-4 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 text-[12.5px]"
                         >
                           <div className="flex items-center gap-3 min-w-0 flex-1">
-                            <div className="shrink-0 w-9 h-9 rounded-[9px] bg-[#F1F3F6] text-[#374151] flex items-center justify-center">
+                            <div className="relative shrink-0 w-9 h-9 rounded-[9px] bg-[#F1F3F6] text-[#374151] flex items-center justify-center">
                               {repo.protocol === "github_pr" ? (
-                                <FolderGit2 className="w-[18px] h-[18px]" />
+                                <>
+                                  <FolderGit2 className="w-[18px] h-[18px]" />
+                                  {/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo.slug) && (
+                                    <GithubAvatarImage name={repo.slug.slice(0, repo.slug.indexOf("/"))} persist />
+                                  )}
+                                </>
                               ) : (
                                 <Mail className="w-[18px] h-[18px]" />
                               )}
