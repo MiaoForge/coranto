@@ -531,6 +531,22 @@ pub fn parse_session_update(params: Option<&Value>) -> Option<AcpSessionEvent> {
         .and_then(Value::as_str)?;
 
     match kind {
+        // Only negotiated per-call usage is additive. Context size and session
+        // snapshots in usage_update may repeat or include background work.
+        "token_usage" => {
+            let counts: coranto_core::usage::TokenCounts =
+                serde_json::from_value(update.get("usage")?.clone()).ok()?;
+            let model = update
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 160 && !s.contains(char::is_control))
+                .map(str::to_owned);
+            counts.valid().then_some(AcpSessionEvent::TokenUsage {
+                session_id,
+                model,
+                counts,
+            })
+        }
         "agent_message_chunk" | "text_chunk" => {
             let text = extract_update_text(update)?;
             Some(AcpSessionEvent::TextChunk {
@@ -687,4 +703,15 @@ fn streamed_git_error_and_separate_terminal_exit() {
             ..
         })
     ));
+}
+
+#[test]
+fn token_usage_distinguishes_call_deltas_from_context_snapshots() {
+    let parse =
+        |update: Value| parse_session_update(Some(&json!({"sessionId":"s","update":update})));
+    assert!(parse(json!({"sessionUpdate":"usage_update","used":350,"size":450,"cumulativeUsage":{"totalTokens":350}})).is_none());
+    assert!(parse(json!({"sessionUpdate":"token_usage","usage":{"totalTokens":350,"inputTokens":300,"cachedReadTokens":301}})).is_none());
+    assert!(
+        matches!(parse(json!({"sessionUpdate":"token_usage","model":"A","usage":{"totalTokens":350,"inputTokens":300,"cachedReadTokens":201,"outputTokens":50,"thoughtTokens":20}})),Some(AcpSessionEvent::TokenUsage{counts,..}) if counts.total_tokens==350 && counts.cached_write_tokens.is_none())
+    );
 }

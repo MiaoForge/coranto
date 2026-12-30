@@ -526,7 +526,13 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         ))
     });
     let ensemble_mcp = Arc::new(crate::ensemble_acp::EnsembleMcpRegistry::new());
+    if let Some(home) = sandbox_config.coranto_home.as_deref() {
+        if let Err(error) = crate::usage::migrate_sessions(db.pool(), home).await {
+            tracing::warn!(%error,"Could not migrate native sessions");
+        }
+    }
     let (mcp_server, agent_coordinator) = build_mcp_components(
+        sandbox_config.coranto_home.clone(),
         db.clone(),
         events.clone(),
         Some(agent_transport_factory),
@@ -843,6 +849,7 @@ pub fn build_router(state: AppState) -> Router {
             "/items/:item_id/agent/translate",
             post(translate_draft_handler),
         )
+        .route("/agent/usage", post(crate::usage::report))
         .route("/agent/providers", get(list_agent_providers_handler))
         .route("/agent/runs/:run_id/stop", post(stop_agent_run_handler))
         .route(

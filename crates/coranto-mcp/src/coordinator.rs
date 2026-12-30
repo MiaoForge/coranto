@@ -488,6 +488,7 @@ impl AgentSessionCoordinator {
             error: None,
             started_at: input.started_at,
             completed_at: None,
+            token_usage: None,
         };
 
         let binding = McpSessionBinding {
@@ -686,7 +687,7 @@ impl AgentSessionCoordinator {
                         &state_map, &run_id, observer.as_deref(),
                         "thinking".into(), "Analyzing…".into(), None, &mut TurnActivity::default(),
                     );
-                    event_task = Some(spawn_turn_events(event_rx, state_for_events, run_id_for_events, observer_for_events));
+                    event_task = Some(spawn_turn_events(event_rx, session_id.clone(), state_for_events, run_id_for_events, observer_for_events));
                     let mut prompt_text = compose_agent_prompt_with_contexts(
                         &input.item_id,
                         &input.revision,
@@ -981,6 +982,7 @@ fn append_response(response: &mut String, text: &str, separator: bool) {
 
 fn spawn_turn_events(
     mut event_rx: Option<tokio::sync::mpsc::Receiver<AcpSessionEvent>>,
+    active_session: String,
     state_for_events: Arc<Mutex<CoordinatorState>>,
     run_id_for_events: String,
     observer_for_events: Option<Arc<dyn AgentRunObserver>>,
@@ -999,6 +1001,27 @@ fn spawn_turn_events(
                 let activity = &mut turn.labels;
                 let mut chunk = None;
                 let (stage, msg) = match ev {
+                    AcpSessionEvent::TokenUsage {
+                        model,
+                        counts,
+                        session_id,
+                    } => {
+                        if session_id != active_session {
+                            continue;
+                        }
+                        let mut guard = state_for_events.lock().unwrap_or_else(|p| p.into_inner());
+                        if let Some(entry) = guard.runs.get_mut(&run_id_for_events) {
+                            let samples = entry.dto.token_usage.get_or_insert_with(Vec::new);
+                            if samples.len() < 4096 {
+                                samples.push(coranto_core::usage::TokenSample {
+                                    model,
+                                    counts,
+                                    at: now_unix_secs(),
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     AcpSessionEvent::Status { state, message, .. } => {
                         (state, message.unwrap_or_default())
                     }

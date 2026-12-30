@@ -132,6 +132,11 @@ pub enum AcpPermissionDecision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum AcpSessionEvent {
+    TokenUsage {
+        session_id: String,
+        model: Option<String>,
+        counts: crate::usage::TokenCounts,
+    },
     TextChunk {
         session_id: String,
         text: String,

@@ -199,13 +199,14 @@ impl McpEventSink for SqliteMcpEventSink {
 
 /// WebSocket broadcaster wired into [`coranto_mcp::AgentSessionCoordinator`].
 pub struct BusAgentRunObserver {
+    home: Option<PathBuf>,
     db: Database,
     events: EventBus,
 }
 
 impl BusAgentRunObserver {
-    pub fn new(db: Database, events: EventBus) -> Self {
-        Self { db, events }
+    pub fn new(db: Database, events: EventBus, home: Option<PathBuf>) -> Self {
+        Self { db, events, home }
     }
 }
 
@@ -230,7 +231,22 @@ impl AgentRunObserver for BusAgentRunObserver {
         Box::pin(async move {
             let mut snapshot = run.clone();
             snapshot.worktree_path = None;
-            let payload = serialize_redacted_json(&snapshot).and_then(|json| {
+            let archived = crate::usage::archive(
+                self.home.as_deref(),
+                native,
+                run.started_at,
+                snapshot.token_usage.as_deref().unwrap_or_default(),
+            )
+            .await;
+            let native = archived.as_ref().map(|(s, _)| s).or(native);
+            let payload = serialize_redacted_json(&snapshot).and_then(|mut json| {
+                if let Some((_, samples)) = &archived {
+                    if !samples.is_empty() {
+                        let mut value: Value = serde_json::from_str(&json)?;
+                        value["token_usage"] = Value::Array(samples.clone());
+                        json = serde_json::to_string(&value)?;
+                    }
+                }
                 let cursor = native.map(serde_json::to_string).transpose()?;
                 Ok((json, cursor))
             });
@@ -244,6 +260,8 @@ impl AgentRunObserver for BusAgentRunObserver {
                         .execute(self.db.pool()).await;
                     if let Err(error) = result {
                         tracing::warn!(%error, "Failed to save agent history");
+                    } else if let (Some(home), Some((stored, _))) = (&self.home, &archived) {
+                        stored.remove_staging(home);
                     }
                 }
                 Err(error) => tracing::warn!(%error, "Failed to serialize agent history"),
@@ -1102,7 +1120,8 @@ pub async fn start_agent_run_handler(
         .await
         .map_err(|e| HttpError::internal("agent_history", e.to_string()))?
         .flatten()
-        .and_then(|v| serde_json::from_str(&v).ok())
+        .and_then(|v| serde_json::from_str::<coranto_mcp::NativeSession>(&v).ok())
+        .map(|s| s.with_home(state.sandbox_config.coranto_home.clone()))
     } else {
         None
     };
@@ -1473,6 +1492,7 @@ pub async fn mcp_rpc_handler(
 
 /// Builds the paired SQLite/WS MCP server and session coordinator.
 pub fn build_mcp_components(
+    home: Option<PathBuf>,
     db: Database,
     events: EventBus,
     transport_factory: Option<Arc<dyn coranto_mcp::AgentTransportFactory>>,
@@ -1486,7 +1506,7 @@ pub fn build_mcp_components(
         events.clone(),
         ensemble_mcp,
     ));
-    let observer = Arc::new(BusAgentRunObserver::new(db, events));
+    let observer = Arc::new(BusAgentRunObserver::new(db, events, home));
     let mcp_server = Arc::new(coranto_mcp::McpServer::new(sink));
     let coordinator = Arc::new(coranto_mcp::AgentSessionCoordinator::new(
         transport_factory,

@@ -4,8 +4,9 @@ import type { AgentContextAttachment } from "./AgentContextAttachment";
 import type { AgentModelSelection } from "./AgentModelSelection";
 import type { AgentProviderChoice } from "./AgentProviderChoice";
 import type { AgentRunStatus } from "./AgentRunStatus";
+import type { TokenSample } from "./TokenSample";
 
 /**
  * Snapshot of a managed Coding Agent run.
  */
-export type AgentRunDto = { model_selection?: AgentModelSelection, review_steps?: Array<string>, session_mode?: string, parent_run_id?: string, run_id: string, session_id: string, item_id: string, revision: string, provider: AgentProviderChoice, contexts: Array<AgentContextAttachment>, prompt: string, status: AgentRunStatus, stage: string, progress_message: string, activity?: Array<string>, timeline?: Array<AgentActionDto>, timeline_truncated?: boolean, response?: string, worktree_path?: string, error?: string, started_at: number, completed_at?: number, };
+export type AgentRunDto = { model_selection?: AgentModelSelection, review_steps?: Array<string>, session_mode?: string, parent_run_id?: string, run_id: string, session_id: string, item_id: string, revision: string, provider: AgentProviderChoice, contexts: Array<AgentContextAttachment>, prompt: string, status: AgentRunStatus, stage: string, progress_message: string, activity?: Array<string>, timeline?: Array<AgentActionDto>, timeline_truncated?: boolean, response?: string, worktree_path?: string, error?: string, started_at: number, completed_at?: number, token_usage?: Array<TokenSample>, };
