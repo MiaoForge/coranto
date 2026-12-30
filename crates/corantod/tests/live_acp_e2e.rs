@@ -327,6 +327,7 @@ async fn default_daemon_agent_run_fails_closed_for_unconfigured_missing_and_unsa
     seed_item(&h1, ItemRole::ToReview, Some(&wt_path), "v1").await;
     let (origin1, cookie1, csrf1) = auth(&h1).await;
     let body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::GenericAcp,
@@ -546,6 +547,7 @@ for line in sys.stdin:
     let (origin, cookie, csrf) = auth(&handle).await;
 
     let body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review locking".to_owned(),
         provider: AgentProviderChoice::GenericAcp,

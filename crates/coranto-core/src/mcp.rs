@@ -45,9 +45,25 @@ impl AgentProviderChoice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AgentModelDto {
+    pub id: String,
+    pub name: String,
+    pub efforts: Vec<String>,
+    pub default_effort: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AgentModelSelection {
+    pub model: String,
+    pub reasoning_effort: String,
+}
+
 /// Response payload for `GET /api/v1/agent/providers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AgentProvidersResponse {
+    #[serde(default)]
+    pub codex_models: Vec<AgentModelDto>,
     pub providers: Vec<crate::acp::ProviderStatusDto>,
 }
 
@@ -204,6 +220,9 @@ pub struct AgentBuildNoteDto {
 pub struct StartAgentRunRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub model_selection: Option<AgentModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub parent_run_id: Option<String>,
     pub prompt: String,
     pub provider: AgentProviderChoice,
@@ -228,6 +247,9 @@ pub struct AgentActionDto {
 /// Snapshot of a managed Coding Agent run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AgentRunDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_selection: Option<AgentModelSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub review_steps: Option<Vec<String>>,

@@ -940,6 +940,17 @@ pub async fn start_agent_run_handler(
 ) -> Result<(StatusCode, Json<AgentRunDto>), HttpError> {
     require_mutation_auth(&state, &headers)?;
 
+    if let Some(selection) = &req.model_selection {
+        if req.provider != AgentProviderChoice::Codex
+            || !crate::agent_models::supports(&crate::agent_models::catalog().await, selection)
+        {
+            return Err(HttpError::bad_request(
+                "invalid_model_selection",
+                "Model or reasoning effort unavailable. Refresh the provider list.",
+            ));
+        }
+    }
+
     if req.provider == AgentProviderChoice::Ensemble {
         return Err(HttpError::bad_request(
             "invalid_provider",
@@ -1076,7 +1087,11 @@ pub async fn start_agent_run_handler(
     let session_token = generate_random_hex_token()
         .map_err(|err| HttpError::internal("token_error", err.to_string()))?;
 
-    let native = if let Some(parent) = history.last() {
+    // Returning to CLI defaults must not revive an explicit choice from a native session.
+    let native = if let Some(parent) = history
+        .last()
+        .filter(|p| req.model_selection.is_some() || p.model_selection.is_none())
+    {
         sqlx::query_scalar::<_, Option<String>>(
             "SELECT native_session FROM agent_runs WHERE run_id=? AND item_id=? AND revision=?",
         )
@@ -1096,6 +1111,7 @@ pub async fn start_agent_run_handler(
         .agent_coordinator
         .start_with_history(
             StartAgentSessionInput {
+                model_selection: req.model_selection,
                 run_id,
                 session_id: format!("sess-{}", &session_suffix[..16]),
                 session_token,
@@ -1143,7 +1159,10 @@ pub async fn list_agent_providers_handler(
         ..DiscoveryConfig::default()
     };
     let providers = discover_providers(&cfg).await;
-    Ok(Json(AgentProvidersResponse { providers }))
+    Ok(Json(AgentProvidersResponse {
+        providers,
+        codex_models: crate::agent_models::catalog().await,
+    }))
 }
 
 /// `POST /api/v1/agent/runs/:run_id/stop`

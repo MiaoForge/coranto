@@ -273,6 +273,7 @@ async fn agent_mcp_end_to_end_persists_audit_streams_ws_and_handles_reversible_d
     let run = handle
         .agent_coordinator()
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-e2e-1".to_owned(),
             session_id: "sess-e2e-1".to_owned(),
             session_token: session_token.to_owned(),
@@ -649,6 +650,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
         setup_daemon(Some(mock_factory), false).await;
     let chat_addr = chat_handle.addr();
     let chat_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Summarize this patch series".to_owned(),
         provider: AgentProviderChoice::Codex,
@@ -724,6 +726,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
     let addr = handle.addr();
 
     let start_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::GenericAcp,
@@ -757,6 +760,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
 
     // Bogus revision returns 404 revision_not_found.
     let bogus_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Codex,
@@ -831,6 +835,7 @@ async fn agent_runs_work_without_prepared_worktree_validate_revision_and_transla
     let (_dir2, handle2, origin2, cookie2, csrf2, _wt2) =
         setup_daemon(Some(unavail_factory), true).await;
     let codex_start_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Codex,
@@ -976,6 +981,7 @@ async fn agent_runs_reject_worktree_revision_mismatch_for_ml_and_pr() {
     tx.commit().await.expect("commit");
 
     let ml_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Codex,
@@ -1004,6 +1010,7 @@ async fn agent_runs_reject_worktree_revision_mismatch_for_ml_and_pr() {
         .is_empty());
 
     let pr_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review PR".to_owned(),
         provider: AgentProviderChoice::Codex,
@@ -1054,6 +1061,7 @@ async fn stdio_http_bridge_forwards_emit_review_comment_to_loopback_mcp_rpc() {
     handle
         .agent_coordinator()
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-bridge-1".to_owned(),
             session_id: "sess-bridge-1".to_owned(),
             session_token: session_token.to_owned(),
@@ -1514,6 +1522,7 @@ async fn single_agent_run_rejects_ensemble_provider_and_mounts_bounded_contexts(
 
     // Reject `provider: "ensemble"` on single-agent endpoint with HTTP 400.
     let ens_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Review".to_owned(),
         provider: AgentProviderChoice::Ensemble,
@@ -1543,6 +1552,7 @@ async fn single_agent_run_rejects_ensemble_provider_and_mounts_bounded_contexts(
         .expect("write sample.rs");
 
     let run_body = serde_json::to_string(&StartAgentRunRequest {
+        model_selection: None,
         parent_run_id: None,
         prompt: "Check mounted contexts".to_owned(),
         provider: AgentProviderChoice::Codex,

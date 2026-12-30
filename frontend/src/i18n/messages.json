@@ -617,6 +617,72 @@
     "zh-TW": "開啟翻譯輔助",
     "zh-HK": "打開翻譯輔助"
   },
+  "当前改动": {
+    "en": "Current diff",
+    "ja": "現在の差分",
+    "zh-TW": "目前變更",
+    "zh-HK": "目前改動"
+  },
+  "工作树日志": {
+    "en": "Worktree logs",
+    "ja": "作業ツリーのログ",
+    "zh-TW": "工作樹日誌",
+    "zh-HK": "工作樹日誌"
+  },
+  "版本间差异": {
+    "en": "Version diff",
+    "ja": "バージョン間の差分",
+    "zh-TW": "版本間差異",
+    "zh-HK": "版本間差異"
+  },
+  "仓库符号索引": {
+    "en": "Repo symbol index",
+    "ja": "リポジトリのシンボル索引",
+    "zh-TW": "儲存庫符號索引",
+    "zh-HK": "儲存庫符號索引"
+  },
+  "模型": {
+    "en": "Models",
+    "ja": "モデル",
+    "zh-TW": "模型",
+    "zh-HK": "模型"
+  },
+  "推理强度": {
+    "en": "Reasoning",
+    "ja": "推論の強度",
+    "zh-TW": "推理強度",
+    "zh-HK": "推理強度"
+  },
+  "搜索模型…": {
+    "en": "Search models…",
+    "ja": "モデルを検索…",
+    "zh-TW": "搜尋模型…",
+    "zh-HK": "搜尋模型…"
+  },
+  "没有匹配的模型": {
+    "en": "No matching models",
+    "ja": "該当するモデルがありません",
+    "zh-TW": "找不到符合的模型",
+    "zh-HK": "找不到相符的模型"
+  },
+  "跟随 CLI 默认设置": {
+    "en": "CLI defaults",
+    "ja": "CLI の既定値",
+    "zh-TW": "使用 CLI 預設值",
+    "zh-HK": "使用 CLI 預設值"
+  },
+  "搜索 Agent…": {
+    "en": "Search agents…",
+    "ja": "エージェントを検索…",
+    "zh-TW": "搜尋 Agent…",
+    "zh-HK": "搜尋 Agent…"
+  },
+  "没有匹配的 Agent": {
+    "en": "No matching agents",
+    "ja": "該当するエージェントがありません",
+    "zh-TW": "找不到符合的 Agent",
+    "zh-HK": "找不到相符的 Agent"
+  },
   "选择 Coding Agent Provider": {
     "en": "Select coding agent provider",
     "ja": "エージェントのプロバイダーを選択",

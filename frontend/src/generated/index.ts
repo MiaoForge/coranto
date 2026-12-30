@@ -4,6 +4,8 @@ export type { AcpSessionEvent } from "./AcpSessionEvent";
 export type { AgentBuildNoteDto } from "./AgentBuildNoteDto";
 export type { AgentContextAttachment } from "./AgentContextAttachment";
 export type { AgentProviderChoice } from "./AgentProviderChoice";
+export type { AgentModelDto } from "./AgentModelDto";
+export type { AgentModelSelection } from "./AgentModelSelection";
 export type { AgentProvidersResponse } from "./AgentProvidersResponse";
 export type { AgentReviewCommentDto } from "./AgentReviewCommentDto";
 export type { AgentReviewSeverity } from "./AgentReviewSeverity";

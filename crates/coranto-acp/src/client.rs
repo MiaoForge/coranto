@@ -470,6 +470,35 @@ impl AcpClient {
         Ok(res)
     }
 
+    /// Apply model first because changing it can reset the allowed effort levels.
+    pub async fn configure_model(
+        &self,
+        session_id: &str,
+        choice: &coranto_core::AgentModelSelection,
+    ) -> Result<(), AcpError> {
+        for (key, value) in [
+            ("model", &choice.model),
+            ("reasoning_effort", &choice.reasoning_effort),
+        ] {
+            let result: Value = self
+                .send_request(
+                    methods::SESSION_SET_CONFIG_OPTION,
+                    json!({"sessionId": session_id, "configId": key, "value": value}),
+                    self.config.request_timeout,
+                )
+                .await?;
+            let confirmed = result["configOptions"].as_array().is_some_and(|options| {
+                options.iter().any(|option| {
+                    option["id"] == key && option["currentValue"].as_str() == Some(value.as_str())
+                })
+            });
+            if !confirmed {
+                return Err(AcpError::Protocol(format!("Agent did not confirm {key}")));
+            }
+        }
+        Ok(())
+    }
+
     /// Prefer non-replaying resume. Older agents only implement session/load.
     pub async fn restore_session(
         &self,

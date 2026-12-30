@@ -162,6 +162,7 @@ pub struct PreparedReview {
 
 /// Input parameters for starting a managed Coding Agent session.
 pub struct StartAgentSessionInput {
+    pub model_selection: Option<coranto_core::AgentModelSelection>,
     pub run_id: String,
     pub session_id: String,
     pub session_token: String,
@@ -462,6 +463,7 @@ impl AgentSessionCoordinator {
         let cancel = CancellationToken::new();
         let is_review = review.is_some();
         let dto = AgentRunDto {
+            model_selection: input.model_selection.clone(),
             review_steps: is_review.then(Vec::new),
             session_mode: None,
             parent_run_id: history.last().map(|r| r.run_id.clone()),
@@ -670,6 +672,10 @@ impl AgentSessionCoordinator {
                             (session.session_id, mode, &request)
                         }
                     };
+                    // A restored session may still carry the preceding turn's settings.
+                    if let Some(choice) = &input.model_selection {
+                        connected.client.configure_model(&session_id, choice).await?;
+                    }
                     provider_id = Some(session_id.clone());
                     if let Some(entry) = state_map.lock().unwrap_or_else(|p| p.into_inner()).runs.get_mut(&run_id) {
                         entry.dto.session_mode = Some(mode.to_owned());

@@ -1,3 +1,5 @@
+import { AgentProviderPicker } from "./AgentProviderPicker";
+import { CONTEXT_OPTIONS, providerDisplayName, providerStatusBadge } from "../utils/agentProviders";
 import { tr, currentLocale } from "../i18n";
 import { SubmittedComment } from "./SubmittedComment";
 import { useAgentConversation } from "../store/useAgentConversation";
@@ -30,6 +32,7 @@ import type {
   VerificationRunDto,
   AgentContextAttachment,
   AgentProviderChoice,
+  AgentModelSelection,
   AgentReviewCommentDto,
   AgentRunDto,
   AgentSuggestionDecision,
@@ -60,88 +63,7 @@ interface AgentBarProps {
   protocol: ProtocolKind;
 }
 
-const CONTEXT_OPTIONS: ReadonlyArray<{
-  id: AgentContextAttachment;
-  label: string;
-}> = [
-  { id: "current_diff", label: "Current Diff" },
-  { id: "worktree_logs", label: "Worktree logs" },
-  { id: "inter_version_diff", label: "v2→v3 diff" },
-  { id: "repo_symbol_index", label: "Repo symbol index" },
-];
-
 const SESSION_COMMANDS = ["/new", "/resume", "/history", "/help"];
-
-const PROVIDER_OPTIONS: ReadonlyArray<{
-  id: AgentProviderChoice;
-  label: string;
-}> = [
-  { id: "codex", label: "Codex" },
-  { id: "omp", label: "OMP" },
-  { id: "agy", label: "AGY" },
-  { id: "generic_acp", label: "Generic ACP" },
-  { id: "ensemble", label: "Ensemble" },
-];
-
-function providerStatusBadge(status: ProviderStatusDto | undefined): {
-  suffix: string;
-  label: string;
-  dotClass: string;
-  title?: string;
-} | null {
-  if (!status) {
-    return null;
-  }
-  const detail = status.detail ?? status.auth_hint ?? undefined;
-  if (!status.installed) {
-    const isUnconfigured =
-      status.kind === "generic_acp" &&
-      (status.executable.length === 0 ||
-        (status.detail?.includes("not configured") ?? false));
-    return {
-      suffix: isUnconfigured ? tr(" (未配置)") : tr(" (未安装)"),
-      label: isUnconfigured ? tr("未配置") : tr("未安装"),
-      dotClass: "bg-[#86868B]",
-      title: detail,
-    };
-  }
-  if (!status.acp_capable) {
-    return {
-      suffix: tr(" (不可用)"),
-      label: tr("ACP 不可用"),
-      dotClass: "bg-[#CF222E]",
-      title: detail,
-    };
-  }
-  if (status.kind === "omp" && status.auth_state === "unknown") {
-    return {
-      suffix: tr(" (登录状态未知)"),
-      label: tr("登录状态未知"),
-      dotClass: "bg-[#86868B]",
-      title: detail,
-    };
-  }
-  if (status.auth_state === "unauthenticated") {
-    return {
-      suffix: tr(" (未登录)"),
-      label: tr("未登录"),
-      dotClass: "bg-[#FF9500]",
-      title: detail,
-    };
-  }
-  return {
-    suffix: "",
-    label: status.kind === "codex" ? (status.auth_state === "authenticated" ? tr("CLI 已登录") : tr("登录状态未知")) : status.version ? tr("就绪 · {0}", status.version) : tr("就绪"),
-    dotClass: "bg-[#34C759]",
-    title: detail,
-  };
-}
-
-function providerDisplayName(provider: AgentProviderChoice): string {
-  return (
-    PROVIDER_OPTIONS.find((opt) => opt.id === provider)?.label ?? provider
-  );
-}
 
 function severityLabel(severity: AgentReviewCommentDto["severity"]): string {
   switch (severity) {
@@ -202,6 +124,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
 
   const [collapsed, setCollapsed] = useState(Boolean(modeSwitch));
   const [prompt, setPrompt] = useState("");
+  const [chosenModel, setModel] = useState<AgentModelSelection | null>();
   const [chosenProvider, setProvider] = useState<AgentProviderChoice>("codex");
   const [chosenContexts, setContexts] = useState<AgentContextAttachment[]>();
   const [ctxMenuOpen, setCtxMenuOpen] = useState(false);
@@ -271,6 +194,8 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const sheet = useRef<HTMLElement>(null);
   const shell = useRef<HTMLDivElement>(null);
   const provider = leaf?.provider ?? chosenProvider;
+  const modelSelection = provider === "codex"
+    ? (chosenModel === undefined ? leaf?.model_selection : chosenModel ?? undefined) : undefined;
   const contexts: AgentContextAttachment[] = chosenContexts ?? leaf?.contexts ?? ["current_diff"];
   const selectedProviderStatus = providerStatusById.get(provider);
   const selectedStatusBadge = providerStatusBadge(selectedProviderStatus);
@@ -288,6 +213,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     }
     selectRun(run?.run_id ?? null);
     setProvider(run?.provider ?? provider);
+    setModel(run ? undefined : modelSelection);
     setContexts(run?.contexts ?? ["current_diff"]);
     setSheetOpen(true);
     setPanel("chat");
@@ -328,6 +254,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       apiClient.startAgentRun(itemId, {
         prompt: trimmedPrompt,
         parent_run_id: parent?.run_id,
+        model_selection: modelSelection,
         provider,
         contexts,
         revision,
@@ -553,43 +480,23 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
 
       {conversationToggle}
 
-      <div className="relative shrink-0 ml-auto rounded-full bg-black/[0.045] [&>select]:[field-sizing:content]">
-        <select
-          aria-label={tr("选择 Coding Agent Provider")}
-          value={provider}
-          onChange={(e) => {
-            const val = e.target.value;
-            if (
-              val === "codex" ||
-              val === "omp" ||
-              val === "agy" ||
-              val === "generic_acp" ||
-              val === "ensemble"
-            ) {
-              selectRun(null);
-              setContexts(contexts);
-              setProvider(val);
-            }
-          }}
-          className="text-[12.5px] font-medium text-[#424245] hover:text-[#1D1D1F] bg-transparent hover:bg-black/[0.04] rounded-full pl-2.5 pr-6 py-1.5 outline-none cursor-pointer transition-colors appearance-none"
-        >
-          {PROVIDER_OPTIONS.map((opt) => {
-            const status = providerStatusById.get(opt.id);
-            const badge = providerStatusBadge(status);
-            return (
-              <option
-                key={opt.id}
-                value={opt.id}
-                title={badge?.title ?? opt.label}
-              >
-                {opt.label}
-                {badge?.suffix ?? ""}
-              </option>
-            );
-          })}
-        </select>
-        <ChevronDown className="w-3.5 h-3.5 text-[#86868B] pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
-      </div>
+      <AgentProviderPicker
+        provider={provider}
+        statuses={providerStatusById}
+        models={providersQuery.data?.codex_models ?? []}
+        selection={modelSelection}
+        onModel={setModel}
+        contexts={contexts}
+        onToggleContext={handleToggleContext}
+        onOpen={() => setCtxMenuOpen(false)}
+        onSelect={next => {
+          if (next === provider) return;
+          selectRun(null);
+          setContexts(contexts);
+          setModel(undefined);
+          setProvider(next);
+        }}
+      />
 
       <button type="button" aria-label={tr("收起")} title={tr("收起")}
         className="rounded-full p-1.5 text-[#62626B] hover:bg-black/5"
@@ -816,7 +723,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                     </span>
                     <span className="shrink-0 text-right text-[#666672]">
                       {selected && <span className="mr-2 text-[#0062C4]">{tr("当前")}</span>}
-                      {providerDisplayName(run.provider)} · {chain.length} {tr("轮")}
+                      {run.model_selection?.model ?? providerDisplayName(run.provider)} · {chain.length} {tr("轮")}
                       <time className="mt-1 block text-xs">{new Date(run.started_at * 1000).toLocaleString(currentLocale())}</time>
                     </span>
                   </button>
@@ -833,6 +740,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                   selectRun(run.parent_run_id ?? null);
                   setPrompt(run.prompt);
                   setProvider(run.provider);
+                  setModel(run.model_selection ?? null);
                   setContexts(run.contexts);
                   setCollapsed(false);
                   setErrorMessage(null);
@@ -1054,7 +962,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         </div>
       )}
       {!minimized && (
-        <section data-agent-prompt aria-label={tr("Agent 指令")} className="raycast-glass discussion-composer w-full shrink-0 rounded-[18px] px-3 py-2">
+        <section data-agent-prompt aria-label={tr("Agent 指令")} className="relative raycast-glass discussion-composer w-full shrink-0 rounded-[18px] px-3 py-2">
           {collapsed ? (
             <div className="flex items-center gap-3 text-ui-sm">
               {modeSwitch}
