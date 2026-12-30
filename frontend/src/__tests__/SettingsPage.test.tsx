@@ -234,6 +234,41 @@ describe("SettingsPage and navigation entry points", () => {
     vi.unstubAllGlobals();
   });
 
+  it("uses the GitHub owner for a connected repository icon", async () => {
+    installAppFetchMock();
+    const user = userEvent.setup();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "仓库接入" }));
+    const icon = await within(screen.getByRole("main")).findByAltText("");
+    expect(icon).toHaveAttribute("src", "https://avatars.githubusercontent.com/torvalds?s=64");
+  });
+
+  it("loads public GitHub avatars but keeps enterprise logins private", async () => {
+    installAppFetchMock();
+    vi.spyOn(apiClient, "getGithubAuthStatus").mockResolvedValue({
+      gh_available: true,
+      accounts: [
+        { host: "github.com", username: "Ada", active: true, scopes: [] },
+        { host: "example.org", username: "Internal", active: false, scopes: [] },
+      ],
+    });
+    const user = userEvent.setup();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "账号与认证" }));
+    const main = screen.getByRole("main");
+    await within(main).findByText("Internal");
+    const avatar = await within(main).findByAltText("");
+    expect(avatar).toHaveAttribute("src", "https://avatars.githubusercontent.com/ada?s=64");
+    expect(within(main).getByText("I")).toBeVisible();
+    fireEvent.error(avatar);
+    expect(within(main).queryByAltText("")).toBeNull();
+    expect(within(main).getByText("A")).toBeVisible();
+  });
+
   it("switches interface language immediately and stores the selection locally", async () => {
     vi.stubGlobal("localStorage", createMemoryStorage());
     const user = userEvent.setup();
