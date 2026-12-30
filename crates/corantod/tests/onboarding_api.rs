@@ -827,3 +827,88 @@ exit 1
 
     daemon.shutdown().await.expect("shutdown");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn home_relative_repo_paths_are_resolved_for_inspect_create_and_edit() {
+    // Isolate HOME from the other tests running in the same process.
+    const CHILD: &str = "CORANTO_TEST_HOME_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().expect("temporary home");
+        init_temp_git_repo(&home.path().join("my repo"));
+        let status = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "home_relative_repo_paths_are_resolved_for_inspect_create_and_edit",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .status()
+            .expect("run isolated test");
+        assert!(status.success());
+        return;
+    }
+    let home = std::env::home_dir().expect("isolated home");
+    let temp = tempfile::tempdir().expect("isolated state");
+    let (daemon, origin, cookie, csrf) =
+        start_test_daemon(temp.path(), temp.path().join("no-gh")).await;
+    let auth = [
+        ("Origin", origin.as_str()),
+        ("Cookie", &cookie),
+        ("X-Coranto-Csrf", &csrf),
+    ];
+    let path = "/api/v1/onboarding/inspect-local-repo";
+    let inspect = send_http(
+        daemon.addr(),
+        "POST",
+        path,
+        &auth,
+        Some(r#"{"local_git_path":"~/my repo"}"#),
+    )
+    .await;
+    assert_eq!(inspect.status, 200, "{}", inspect.body);
+    let info: InspectLocalRepoResponse = serde_json::from_str(&inspect.body).expect("inspection");
+    assert_eq!(
+        Path::new(&info.local_path),
+        home.join("my repo").canonicalize().expect("repo")
+    );
+    let traversal = send_http(
+        daemon.addr(),
+        "POST",
+        path,
+        &auth,
+        Some(r#"{"local_git_path":"~/../outside"}"#),
+    )
+    .await;
+    assert_eq!(traversal.status, 400);
+    let body = serde_json::json!({
+        "slug": "example/demo",
+        "display_name": "Demo",
+        "protocol": "github_pr",
+        "local_git_path": "~/my repo",
+    });
+    let created = send_http(
+        daemon.addr(),
+        "POST",
+        "/api/v1/repos",
+        &auth,
+        Some(&body.to_string()),
+    )
+    .await;
+    let repo: RepositoryDto = serde_json::from_str(&created.body).expect("repo");
+    assert_eq!(
+        repo.local_git_path.as_deref(),
+        home.join("my repo").to_str()
+    );
+    let edited = send_http(
+        daemon.addr(),
+        "PATCH",
+        &format!("/api/v1/repos/{}", repo.id),
+        &auth,
+        Some(r#"{"local_git_path":"~"}"#),
+    )
+    .await;
+    let repo: RepositoryDto = serde_json::from_str(&edited.body).expect("edited repo");
+    assert_eq!(repo.local_git_path.as_deref(), home.to_str());
+    daemon.shutdown().await.expect("shutdown");
+}

@@ -238,6 +238,27 @@ pub(crate) fn validate_local_git_path(raw: Option<String>) -> Result<Option<Stri
             "local_git_path must be a local filesystem path, not a URL or credential-bearing remote",
         ));
     }
+    // Resolve the daemon user's home before inspection or persistence. A path
+    // component match leaves literal names like "~project" untouched.
+    if let Ok(rest) = std::path::Path::new(trimmed).strip_prefix("~") {
+        let mut home = std::env::home_dir()
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| {
+                HttpError::bad_request(
+                    "invalid_local_git_path",
+                    "cannot resolve home directory; use an absolute path",
+                )
+            })?;
+        if !rest.as_os_str().is_empty() {
+            home.push(rest);
+        }
+        return home.into_os_string().into_string().map(Some).map_err(|_| {
+            HttpError::bad_request(
+                "invalid_local_git_path",
+                "home directory must be valid UTF-8",
+            )
+        });
+    }
     Ok(Some(trimmed.to_owned()))
 }
 
