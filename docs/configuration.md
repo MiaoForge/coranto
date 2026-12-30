@@ -97,6 +97,25 @@ All persistent files live on the machine running `corantod`:
   directory instead of a managed clone, Coranto does not rewrite its branches
   and removing the repository from Settings does not delete your local files.
 
+## GitHub PR cache
+
+The inbox reads PR rows directly from SQLite. Remote browsing updates these rows
+in the background. The first page and the automatic refresh scheduler share a
+per-query lock. The scheduler uses the original fetch time for its next deadline,
+so a cache hit never extends the refresh interval. Manual sync forces a new first page.
+
+| Cached data | Reuse and retention |
+| --- | --- |
+| Repository labels | Reuse the complete catalog for 24 hours. Keep it on refresh failure. |
+| First page per filter | Reuse for 5 minutes. A shorter automatic interval still takes effect. |
+| Subsequent pages | Reuse for 30 minutes. Load additional pages on demand. |
+| Page counts and cursors | Show cached values for up to 24 hours during refresh. Keep the newest 256 entries per repository. |
+
+Page writes prune old pagination metadata independently of labels, PR records,
+discussion history, diffs and drafts. The browser requests local snapshots with
+`?local=true` on the labels and PR page endpoints. These reads never invoke `gh`.
+Changes to local counts can therefore appear without fetching the label catalog again.
+
 ## Automatic GitHub PR refresh
 
 Open **Settings → General → GitHub PR automatic refresh** (设置 → 常规 → GitHub PR

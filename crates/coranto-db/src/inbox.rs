@@ -46,6 +46,7 @@ pub struct InboxQueryParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboxItemRow {
     pub detail_pending: Option<bool>,
+    pub cached_revision: Option<String>,
     pub id: String,
     pub repo_id: String,
     pub repo_slug: String,
@@ -745,7 +746,9 @@ pub async fn query_inbox(
            i.id, i.repo_id, r.slug AS repo_slug, r.display_name AS repo_display_name, \
            i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email, \
            i.latest_revision, i.status, i.triage_state, i.snooze_until, \
-           lc.detail_pending, lc.checks_state AS list_checks, pr.ci_summary, \
+           lc.detail_pending, lc.checks_state AS list_checks, pr.ci_summary,
+           CASE WHEN lc.detail_pending=1 THEN (SELECT d.head_sha FROM pr_diffs d
+             WHERE d.item_id=i.id ORDER BY d.updated_at DESC, d.rowid DESC LIMIT 1) END AS cached_revision, \
            pr.pr_number AS pr_number, \
            pr.is_draft AS pr_is_draft, \
            COALESCE(pr.mergeable, pr.mergeable_state) AS pr_mergeable, \
@@ -856,6 +859,8 @@ pub async fn get_inbox_item_summary_tx(
           i.protocol, i.external_id, i.role, i.title, i.author_name, i.author_email,
           i.latest_revision, i.status, i.triage_state, i.snooze_until,
           lc.detail_pending, lc.checks_state AS list_checks, pr.ci_summary,
+           CASE WHEN lc.detail_pending=1 THEN (SELECT d.head_sha FROM pr_diffs d
+             WHERE d.item_id=i.id ORDER BY d.updated_at DESC, d.rowid DESC LIMIT 1) END AS cached_revision,
           pr.pr_number AS pr_number,
           pr.is_draft AS pr_is_draft,
           COALESCE(pr.mergeable, pr.mergeable_state) AS pr_mergeable,
@@ -1284,6 +1289,7 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
 
     Ok(InboxItemRow {
         detail_pending,
+        cached_revision: row.try_get("cached_revision")?,
         id: row.try_get("id")?,
         repo_id: row.try_get("repo_id")?,
         repo_slug: row.try_get("repo_slug")?,

@@ -726,6 +726,16 @@ export class CorantoApiClient {
     return this.requestJson("POST", `/repos/${encodeURIComponent(id)}/pr-refresh`, decodePrRefresh, request, { signal });
   }
 
+  cachedPrPage(id: string, request: PrPageRequest, signal: AbortSignal): Promise<PrPageResponse | null> {
+    return this.requestJson("POST", `/repos/${encodeURIComponent(id)}/pr-page?local=true`,
+      value => value === null ? null : decodePrPage(value), request, { signal });
+  }
+
+  cachedPrLabels(id: string, signal: AbortSignal): Promise<PrLabelDto[]> {
+    return this.requestJson("GET", `/repos/${encodeURIComponent(id)}/labels?local=true`,
+      decodePrLabels, undefined, { signal });
+  }
+
   loadPrPage(id:string, request:PrPageRequest, signal:AbortSignal):Promise<PrPageResponse> {
     return this.requestJson("POST","/repos/"+encodeURIComponent(id)+"/pr-page",decodePrPage,request,{signal});
   }

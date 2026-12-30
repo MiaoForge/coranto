@@ -237,17 +237,17 @@ impl RefreshJob<'_> {
             ..
         } = due;
         if full {
-            sync.run_github_auto_discovery(
-                db,
-                &self.client,
-                self.cancel.clone(),
-                self.repo,
-                None,
-                &mut seen,
-            )
-            .await?;
+            clock.inbox = sync
+                .run_github_auto_discovery(
+                    db,
+                    &self.client,
+                    self.cancel.clone(),
+                    self.repo,
+                    None,
+                    &mut seen,
+                )
+                .await?;
             clock.reconciled = now;
-            clock.inbox = now;
             clock.personal = now;
         } else {
             if personal {
@@ -271,19 +271,19 @@ impl RefreshJob<'_> {
                 clock.personal = now;
             }
             if inbox {
-                sync.load_page(
-                    db,
-                    &self.client,
-                    self.repo,
-                    PrPageRequest {
-                        refresh: true,
-                        ..Default::default()
-                    },
-                    self.cancel.clone(),
-                    &mut seen,
-                )
-                .await?;
-                clock.inbox = now;
+                // A cache hit must not postpone revalidation by another interval.
+                clock.inbox = sync
+                    .load_page(
+                        db,
+                        &self.client,
+                        self.repo,
+                        PrPageRequest::default(),
+                        i64::from(req.inbox_seconds).min(super::PAGE_TTL),
+                        self.cancel.clone(),
+                        &mut seen,
+                    )
+                    .await?
+                    .fetched_at;
             }
         }
         if full || personal || inbox {

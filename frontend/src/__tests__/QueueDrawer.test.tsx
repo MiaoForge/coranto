@@ -203,6 +203,8 @@ describe("QueueDrawer rich PR inbox UX", () => {
       artifact_bytes: 100_000_000, worktree_bytes: 400_000_000, metadata_bytes: 500_000, worktree_count: i + 1,
       measured_at: 1000, partial: false,
     })));
+    vi.spyOn(apiClient,"cachedPrPage").mockResolvedValue(null);
+    vi.spyOn(apiClient,"cachedPrLabels").mockResolvedValue([]);
     vi.spyOn(apiClient,"loadPrPage").mockResolvedValue({count:20,next:"next",total:35,cached:false,limited:false});
     vi.spyOn(apiClient,"prLabels").mockResolvedValue([{name:"clang:frontend",color:"3388dd",local_count:7}]);
   });
@@ -446,6 +448,25 @@ describe("QueueDrawer rich PR inbox UX", () => {
     expect(orderQueueItems(items, "active", "involved").map(item => item.id)).toEqual([
       "pr-authored-draft", "pr-review", "second", "ml-watched",
     ]);
+  });
+
+  it("prewarms SQLite and shows stale labels and totals while GitHub is pending", async () => {
+    const user = userEvent.setup();
+    vi.mocked(apiClient.cachedPrLabels).mockResolvedValue([{ name: "offline", color: "c0ffee", local_count: 9 }]);
+    vi.mocked(apiClient.cachedPrPage).mockResolvedValue({count: 20, next: "more", total: 420, cached: true, limited: false});
+    vi.mocked(apiClient.loadPrPage).mockImplementation(() => new Promise(() => {}));
+    vi.mocked(apiClient.prLabels).mockImplementation(() => new Promise(() => {}));
+    useUiStore.setState({ selectedRepoId: "repo-coranto", selectedView: "all" });
+    render(<Harness />);
+    expect(await screen.findByText(/GitHub · 420 个 PR/)).toBeVisible();
+    expect(apiClient.cachedPrLabels).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByLabelText("筛选"));
+    expect(apiClient.prLabels).not.toHaveBeenCalled();
+    await user.click(screen.getByLabelText("标签筛选"));
+    await user.type(screen.getByLabelText("搜索标签"), "off");
+    expect(screen.getByRole("button", {name:/offline 9/})).toBeVisible();
+    expect(screen.queryByText("正在同步标签…")).toBeNull();
+    expect(apiClient.prLabels).toHaveBeenCalledTimes(1);
   });
 
   it("searches cached labels locally and applies only checked names", async () => {

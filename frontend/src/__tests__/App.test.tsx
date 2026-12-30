@@ -178,6 +178,7 @@ function installFetchMock(options?: {
   createSessionStatus?: number;
   hasMoreFirstPage?: boolean;
   lazyPr?: boolean;
+  cachedRevision?: string;
   syncFailed?: boolean;
   emptyInbox?: boolean;
 }) {
@@ -283,7 +284,7 @@ function installFetchMock(options?: {
 
       if (options?.lazyPr) {
         return jsonResponse({
-          items: [{ ...SAMPLE_ITEMS[2], detail_pending: !opened }],
+          items: [{ ...SAMPLE_ITEMS[2], detail_pending: !opened, cached_revision: opened ? undefined : options.cachedRevision }],
           total: 1, limit: 50, offset, has_more: false,
         });
       }
@@ -738,6 +739,22 @@ describe("Coranto frontend shell (M1.5a)", () => {
     textarea.remove();
     select.remove();
     editable.remove();
+  });
+
+  it("keeps an old snapshot readable after a failed update and retries explicitly", async () => {
+    const user = userEvent.setup();
+    const { mock } = installFetchMock({lazyPr: true, cachedRevision: "old-head"});
+    const open = vi.spyOn(apiClient, "openItem").mockRejectedValueOnce(new Error("offline"));
+    renderApp();
+    await user.click(await screen.findByText(SAMPLE_ITEMS[2]!.title));
+    expect(await screen.findByText("更新失败，已保留本地快照")).toBeVisible();
+    expect(screen.getByText(/old-head · 只读/)).toBeVisible();
+    expect(screen.queryByRole("button", {name:"回信"})).toBeNull();
+    await user.click(screen.getByRole("button", {name:"改动"}));
+    await waitFor(() => expect(mock.mock.calls.some(([url]) => String(url).includes("diff?revision=old-head"))).toBe(true));
+    await user.click(screen.getByRole("button", { name: "重试更新" }));
+    expect(await screen.findByRole("button", {name:"回信"})).toBeVisible();
+    expect(open).toHaveBeenCalledTimes(2);
   });
 
   it("opens a listed PR only on selection and waits for the snapshot before requesting Diff", async () => {

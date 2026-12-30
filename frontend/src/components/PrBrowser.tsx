@@ -1,9 +1,6 @@
 import { useEffect, useState } from "react";
 import { Cloud, CloudOff, LoaderCircle, Plus } from "lucide-react";
-import {
-  useInfiniteQuery,
-  useQueryClient,
-} from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import { useUiStore } from "../store/uiStore";
@@ -27,10 +24,9 @@ export function PrBrowser({ repoId, busy }: { repoId: string; busy: boolean }) {
   const text = useDebounced(raw);
   const labels = useDebounced(filters.labels);
   const parsed = parseSearchQualifiers(text);
-  const client = useQueryClient();
   const sync = useRepoSync((s) => s.recent[repoId]);
   const remote: PrPageRequest = {
-    labels: [...new Set([...parsed.labels, ...labels])],
+    labels: [...new Set([...parsed.labels, ...labels])].sort(),
     author: parsed.authors[0]?.replace(/^@/, "") || null,
     draft:
       parsed.isDraft ||
@@ -59,31 +55,66 @@ export function PrBrowser({ repoId, busy }: { repoId: string; busy: boolean }) {
       remote.checks ||
       remote.draft !== null
     );
-  const key = ["pr-pages", repoId, remote, sync?.synced_at];
   const ready = text === raw && labels === filters.labels;
-  const query = useInfiniteQuery({
-    queryKey: key,
-    initialPageParam: "",
-    staleTime: 300000,
+  const localOnly = sort === "diff_size" || sort === "readiness" || sort === "attention"
+    || sort === "smallest" || sort === "title" || parsed.path || filters.conflict !== "any" || parsed.isConflict;
+  if (busy && !scoped) return null;
+  return (
+    <PageStatus
+      key={JSON.stringify([repoId, remote, sync?.synced_at])}
+      repoId={repoId}
+      scope={remote}
+      ready={ready}
+      enabled={scoped || sync?.status !== "cancelled"}
+      localOnly={!!localOnly}
+    />
+  );
+}
+
+// Advancing a cursor imports rows into SQLite. Reopening a view only needs
+// the head page, never a replay of all previously visited cursors.
+function PageStatus({ repoId, scope, ready, enabled, localOnly }: {
+  repoId: string;
+  scope: PrPageRequest;
+  ready: boolean;
+  enabled: boolean;
+  localOnly: boolean;
+}) {
+  const client = useQueryClient();
+  const [trail, setTrail] = useState<{ cursors: string[]; count: number; total?: number }>({
+    cursors: [], count: 0,
+  });
+  const remote = { ...scope, cursor: trail.cursors.at(-1) ?? null };
+  const key = ["pr-pages", repoId, remote];
+  const local = useQuery({
+    queryKey: [...queryKeys.localPages(repoId), remote],
+    queryFn: ({ signal }) => apiClient.cachedPrPage(repoId, remote, signal),
+    enabled: ready,
     retry: false,
-    enabled: ready && (scoped || (!busy && sync?.status !== "cancelled")),
-    queryFn: async ({ pageParam, signal }) => {
-      const page = await apiClient.loadPrPage(
-        repoId,
-        { ...remote, cursor: pageParam || null },
-        signal,
-      );
-      if (!signal.aborted)
-        await client.invalidateQueries({ queryKey: queryKeys.inbox });
+    staleTime: 60_000,
+  });
+  const query = useQuery({
+    queryKey: key,
+    staleTime: remote.cursor ? 30 * 60_000 : 5 * 60_000,
+    retry: false,
+    enabled: ready && enabled,
+    queryFn: async ({ signal }) => {
+      const page = await apiClient.loadPrPage(repoId, remote, signal);
+      if (!signal.aborted && !page.cached) {
+        await Promise.all([
+          client.invalidateQueries({ queryKey: queryKeys.inbox }),
+          client.invalidateQueries({ queryKey: queryKeys.localLabels(repoId) }),
+          client.invalidateQueries({ queryKey: queryKeys.localPages(repoId) }),
+        ]);
+      }
       return page;
     },
-    getNextPageParam: (last, _pages, _last, used) =>
-      last.next && !used.includes(last.next) ? last.next : undefined,
   });
-  const pages = query.data?.pages ?? [];
-  const last = pages.at(-1);
-  const count = pages.reduce((sum, p) => sum + p.count, 0);
-  if (busy && !scoped) return null;
+  const last = local.data && local.dataUpdatedAt > query.dataUpdatedAt ? local.data : query.data;
+  const total = last?.total ?? trail.total;
+  const count = trail.count + (last?.count ?? 0);
+  const next = last?.next;
+  const canAdvance = next && !trail.cursors.includes(next);
   const loading = !ready || query.isFetching;
   const actionClass = "inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-white/65 px-2.5 font-medium text-[#0058B3] transition-colors hover:bg-white focus-visible:ring-2 focus-visible:ring-blue-500";
   return (
@@ -94,12 +125,14 @@ export function PrBrowser({ repoId, busy }: { repoId: string; busy: boolean }) {
           className="flex min-w-0 items-center gap-1.5 tabular-nums"
           title={last ? `本次查询已加载 ${count.toLocaleString("zh-CN")} 条${last.cached ? "，最近一页来自缓存" : ""}` : undefined}
         >
-          {loading ? (
+          {ready && total !== undefined ? (
+            <>{loading ? <LoaderCircle aria-label="后台更新" size={14} className="animate-spin" />
+              : query.isError ? <CloudOff size={14} /> : <Cloud size={15} />}
+              GitHub · {total.toLocaleString("zh-CN")} 个 PR</>
+          ) : loading ? (
             <><LoaderCircle size={14} className="animate-spin" />正在查询 GitHub…</>
           ) : query.isError ? (
             <><CloudOff size={14} />查询失败，显示本地结果</>
-          ) : last ? (
-            <><Cloud size={15} />GitHub · {last.total.toLocaleString("zh-CN")} 个 PR</>
           ) : "显示本地缓存"}
         </span>
         {query.isFetching ? (
@@ -112,17 +145,16 @@ export function PrBrowser({ repoId, busy }: { repoId: string; busy: boolean }) {
           </button>
         ) : (
           ready &&
-          (query.hasNextPage || !last || query.isError) && (
+          (canAdvance || !query.data || query.isError) && (
             <button
               type="button"
               className={actionClass}
-              onClick={() =>
-                void (query.hasNextPage
-                  ? query.fetchNextPage()
-                  : query.refetch())
-              }
+              onClick={() => {
+                if (query.isError || !query.data || !canAdvance) void query.refetch();
+                else setTrail({ cursors: [...trail.cursors, next], count, total });
+              }}
             >
-              {query.isError ? "重试" : last ? <><Plus size={13} />加载更多</> : "查询远端"}
+              {query.isError ? "重试" : query.data ? <><Plus size={13} />加载更多</> : "查询远端"}
             </button>
           )
         )}
@@ -136,14 +168,7 @@ export function PrBrowser({ repoId, busy }: { repoId: string; busy: boolean }) {
         </div>
       )}
       {last?.limited && <div>搜索最多返回 1,000 条，请缩小范围</div>}
-      {(sort === "diff_size" ||
-        sort === "readiness" ||
-        sort === "attention" ||
-        sort === "smallest" ||
-        sort === "title" ||
-        parsed.path ||
-        filters.conflict !== "any" ||
-        parsed.isConflict) && <div>按已缓存条目筛选和排序</div>}
+      {localOnly && <div>按已缓存条目筛选和排序</div>}
     </div>
   );
 }

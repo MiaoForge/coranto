@@ -1,3 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
+import { apiClient } from "../api/client";
+import { queryKeys } from "../api/ws";
 import { QueueDivider, useQueueHeights } from "./QueueDivider";
 import { StorageBar } from "./StorageBar";
 import { PrBrowser } from "./PrBrowser";
@@ -222,6 +225,15 @@ export function QueueDrawer({
   const selectedRepoId = useUiStore((s) => s.selectedRepoId);
   const repoScope = selectedRepoId ? repos.find(r=>r.id===selectedRepoId) : repos.length===1 ? repos[0] : undefined;
   const githubId = repoScope?.protocol==="github_pr"?repoScope.id:undefined;
+  // Prewarm only SQLite. Browsing a queue never downloads the GitHub label catalog.
+  const localLabels = useQuery({
+    queryKey: queryKeys.localLabels(githubId ?? ""),
+    enabled: !!githubId,
+    queryFn: ({ signal }) => apiClient.cachedPrLabels(githubId ?? "", signal),
+    staleTime: 60_000,
+    gcTime: 24 * 60 * 60_000,
+    retry: false,
+  });
   const selectedItemId = useUiStore((s) => s.selectedItemId);
   const drawerCollapsed = useUiStore((s) => s.drawerCollapsed);
   const searchQuery = useUiStore((s) => s.searchQuery);
@@ -941,6 +953,7 @@ export function QueueDrawer({
             <QueueFiltersMenu
               key={githubId ?? "all"}
               repoId={githubId}
+              localLabels={localLabels.data}
               pageSize={pageSize}
               onPageSizeChange={onPageSizeChange}
             />
@@ -1015,7 +1028,7 @@ export function QueueDrawer({
           </div>
         )}
 
-        {!isLoading && !errorMessage && personal && items.length > 0 && sections.map((section, index) => {
+        {!isLoading && personal && items.length > 0 && sections.map((section, index) => {
           const Icon = section.id === "authored" ? GitPullRequest
             : section.id === "to_review" ? UserRoundCheck : MessagesSquare;
           const tone = section.id === "authored" ? "text-violet-700"
@@ -1057,7 +1070,7 @@ export function QueueDrawer({
           );
         })}
         {!isLoading &&
-          !errorMessage && !personal &&
+          !personal &&
           sections.map((section) => (
             <div key={section.id}>
               {section.label && (sections.length > 1 || section.id !== "watching" || section.items.some(item => item.protocol !== "github_pr")) && (

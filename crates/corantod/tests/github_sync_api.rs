@@ -126,7 +126,7 @@ case "$*" in
   *CorantoSearch*review-requested:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
   *CorantoSearch*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}}}'; exit 0 ;;
   *CorantoOpenPrs*cursor=second*) echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},{"number":10,"title":"My authored PR","state":"OPEN","isDraft":true,"author":{"login":"me-user","name":"Me"},"updatedAt":"2026-12-29T01:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/mine","headRefOid":"h10","baseRefOid":"b10","mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED","labels":{"nodes":[{"name":"backend"},{"name":"wip"}]},"reviewRequests":{"nodes":[]},"additions":88,"deletions":12,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null},"totalCount":3}}}}'; exit 0 ;;
-  *CorantoOpenPrs*) echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"second"},"totalCount":3}}}}'; exit 0 ;;
+  *CorantoOpenPrs*) echo first >> '__LOG__.pages'; echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"second"},"totalCount":3}}}}'; exit 0 ;;
 esac
 if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
   echo "diff --git a/file.rs b/file.rs"
@@ -240,6 +240,13 @@ esac
     );
     // Concurrent lookups and later search terms share a single paginated catalog.
     let url = format!("/api/v1/repos/{}/labels", repo.id);
+    let local = format!("{url}?local=true");
+    let (_, body, _) = send_http(addr, "GET", &local, &auth, None).await;
+    let observed: Vec<coranto_core::inbox::PrLabelDto> = serde_json::from_str(&body).unwrap();
+    assert!(observed
+        .iter()
+        .any(|l| l.name == "bug" && l.local_count == 1));
+    assert!(!dir.path().join("fetch.log.labels").exists());
     let search = format!("{url}?term=BUG");
     let (all, filtered) = tokio::join!(
         send_http(addr, "GET", &url, &auth, None),
@@ -254,6 +261,17 @@ esac
     let found: Vec<coranto_core::inbox::PrLabelDto> = serde_json::from_str(&filtered.1).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].name, "bug");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("fetch.log.labels")).unwrap(),
+        "first\nsecond\n"
+    );
+    // An expired catalog remains readable without a CLI request, even after restart.
+    sqlx::query("UPDATE pr_pages SET fetched_at=0 WHERE scope LIKE 'labels:%'")
+        .execute(handle.db().pool())
+        .await
+        .unwrap();
+    let (_, body, _) = send_http(addr, "GET", &local, &auth, None).await;
+    assert!(body.contains("absent"));
     assert_eq!(
         std::fs::read_to_string(dir.path().join("fetch.log.labels")).unwrap(),
         "first\nsecond\n"
@@ -284,6 +302,17 @@ esac
             );
         }
     }
+    let page_url = format!("/api/v1/repos/{}/pr-page", repo.id);
+    let local_page = format!("{page_url}?local=true");
+    let (_, missing, _) = send_http(
+        addr,
+        "POST",
+        &local_page,
+        &mut_auth,
+        Some(r#"{"cursor":"second"}"#),
+    )
+    .await;
+    assert_eq!(missing, "null");
     // The second remote page must not be fetched until explicitly requested.
     for (cursor, cached, count) in [
         (None, true, 2),
@@ -311,6 +340,57 @@ esac
             }
         );
     }
+    // Age only the historical page. Reading it locally never extends its TTL.
+    let age_history = "UPDATE pr_pages SET fetched_at=unixepoch()-? WHERE scope NOT LIKE 'labels:%' AND json_extract(result,'$.next') IS NULL";
+    sqlx::query(age_history)
+        .bind(600)
+        .execute(handle.db().pool())
+        .await
+        .unwrap();
+    let second = Some(r#"{"cursor":"second"}"#);
+    let (_, body, _) = send_http(addr, "POST", &page_url, &mut_auth, second).await;
+    assert!(
+        serde_json::from_str::<coranto_core::inbox::PrPageResponse>(&body)
+            .unwrap()
+            .cached
+    );
+    sqlx::query(age_history)
+        .bind(3600)
+        .execute(handle.db().pool())
+        .await
+        .unwrap();
+    let (_, body, _) = send_http(addr, "POST", &local_page, &mut_auth, second).await;
+    assert!(
+        serde_json::from_str::<coranto_core::inbox::PrPageResponse>(&body)
+            .unwrap()
+            .cached
+    );
+    let (_, body, _) = send_http(addr, "POST", &page_url, &mut_auth, second).await;
+    assert!(
+        !serde_json::from_str::<coranto_core::inbox::PrPageResponse>(&body)
+            .unwrap()
+            .cached
+    );
+    // Bound cursor metadata without evicting the expired fallback catalog.
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<260)
+        INSERT INTO pr_pages(repo_id,scope,result,fetched_at) SELECT ?, 'old-'||i, '{}', unixepoch()-200 FROM n")
+        .bind(&repo.id).execute(handle.db().pool()).await.unwrap();
+    let (status, _, _) = send_http(
+        addr,
+        "POST",
+        &page_url,
+        &mut_auth,
+        Some(r#"{"cursor":"second","refresh":true}"#),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let rows: (i64, i64) =
+        sqlx::query_as("SELECT count(*),sum(scope LIKE 'labels:%') FROM pr_pages WHERE repo_id=?")
+            .bind(&repo.id)
+            .fetch_one(handle.db().pool())
+            .await
+            .unwrap();
+    assert_eq!(rows, (257, 1));
     let (_, body, _) = send_http(addr, "GET", "/api/v1/inbox?view=all&limit=2", &auth, None).await;
     let first: InboxListResponse = serde_json::from_str(&body).unwrap();
     assert_eq!(first.total, 3);
@@ -470,7 +550,12 @@ esac
         assert!(!result.failed, "{body}");
         assert!(result.last_success.is_some());
         assert_eq!(result.remaining, Some(4321));
-        assert_eq!(result.spent, 6);
+        // The page loaded by manual sync is still fresh for both windows.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("fetch.log.pages")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(result.spent, 5);
     }
     assert_eq!(
         std::fs::read_to_string(&fetch_log).unwrap().lines().count(),
@@ -618,6 +703,7 @@ esac
         .unwrap();
     assert_eq!(updated.detail_pending, Some(true));
     assert_eq!(updated.latest_revision, "new-head");
+    assert_eq!(updated.cached_revision.as_deref(), Some("h10"));
     assert_eq!(
         handle
             .db()
@@ -702,6 +788,7 @@ esac
         .unwrap()
         .unwrap();
     assert_eq!(refreshed.latest_revision, "tip-3");
+    assert!(refreshed.cached_revision.is_none());
     assert_eq!(refreshed.detail_pending, Some(false));
     assert!(handle
         .db()
