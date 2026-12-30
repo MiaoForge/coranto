@@ -14,6 +14,9 @@ const EXEC: &str = "/usr/bin/sandbox-exec";
 const BASE: &str = r#"(version 1)
 (deny default)
 (allow file-read* file-map-executable process-exec process-fork sysctl-read)
+; Match Bubblewrap's private /tmp. Validated inputs and scratch are
+; granted below, before masking Coranto state and credentials.
+(deny file-read* file-map-executable (subpath "/private/tmp"))
 (allow signal (target same-sandbox))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-write* (literal "/dev/null") (subpath (param "OUT")))
@@ -111,6 +114,12 @@ impl Invocation<'_> {
         let mut profile = policy(self.offline);
         parameter(&mut spec, "OUT", &paths.temp_dir);
         parameter(&mut spec, "WT", &paths.worktree_dir);
+        for (i, path) in self.read_only_dirs.iter().enumerate() {
+            parameter(&mut spec, &format!("RO{i}"), path);
+            profile.push_str(&format!(
+                "(allow file-read* file-map-executable (subpath (param \"RO{i}\")))\n"
+            ));
+        }
         for (i, path) in self.sensitive.coranto_homes.iter().enumerate() {
             parameter(&mut spec, &format!("STATE{i}"), path);
             profile.push_str(&format!(
@@ -139,8 +148,7 @@ impl Invocation<'_> {
         } else {
             profile.push_str("(deny file-write* (subpath (param \"WT\")))\n");
         }
-        for (i, path) in self.read_only_dirs.iter().enumerate() {
-            parameter(&mut spec, &format!("RO{i}"), path);
+        for i in 0..self.read_only_dirs.len() {
             profile.push_str(&format!("(deny file-write* (subpath (param \"RO{i}\")))\n"));
         }
         // Report masked paths as absent so Git can skip optional global configuration.
@@ -162,9 +170,16 @@ impl Invocation<'_> {
             if self.build_layout {
                 if let Some(value) = s.to_str() {
                     if let Some(suffix) = value.strip_prefix("file:///tmp/coranto-out/") {
-                        return format!("file://{}/{suffix}", paths.temp_dir.display()).into();
+                        return format!(
+                            "file://{}/{suffix}",
+                            crate::cache_url_path(&paths.temp_dir)
+                        )
+                        .into();
                     }
                     if let Ok(rel) = Path::new(value).strip_prefix("/tmp/coranto-out") {
+                        if rel.as_os_str().is_empty() {
+                            return paths.temp_dir.as_os_str().to_owned();
+                        }
                         return paths.temp_dir.join(rel).into_os_string();
                     }
                 }

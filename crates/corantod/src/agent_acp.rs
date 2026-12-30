@@ -92,7 +92,7 @@ fn missing_provider_message(driver: &dyn ProviderDriver) -> String {
 
 /// Default production [`AgentTransportFactory`] launching local coding agents
 /// (`codex`, `omp`, `agy`, `generic_acp`) strictly inside `coranto-sandbox`
-/// (`bwrap` or Landlock) with `LiveExecutionGate` and Gate 1 permission
+/// (Seatbelt, `bwrap` or Landlock) with `LiveExecutionGate` and Gate 1 permission
 /// interception.
 ///
 /// - Individual coding-agent runs (`read_only == false`) grant in-worktree
@@ -182,9 +182,10 @@ impl SandboxedAcpTransportFactory {
                 McpError::SandboxUnavailable(format!("sandbox probe task failed: {err}"))
             })?;
         if probe.diagnostics.backend == SandboxBackendKind::Unavailable {
-            let reason = probe.diagnostics.unavailable_reason.unwrap_or_else(|| {
-                "no Linux write confinement backend (bwrap or Landlock) is available".to_owned()
-            });
+            let reason = probe
+                .diagnostics
+                .unavailable_reason
+                .unwrap_or_else(|| "no supported OS sandbox is available".to_owned());
             return Err(McpError::SandboxUnavailable(format!(
                 "sandbox unavailable: {reason}"
             )));

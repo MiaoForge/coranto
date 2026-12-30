@@ -404,7 +404,7 @@ impl std::fmt::Debug for SandboxedCommand {
     }
 }
 
-/// Hook implemented by `M2.3` (`bwrap` / Landlock sandbox crate) to confine
+/// Hook implemented by `M2.3` (OS sandbox crate) to confine
 /// every live provider process to the detached worktree and temp directories.
 pub trait SandboxWrapper: Send + Sync {
     /// Returns proof metadata attested by this sandbox implementation.
@@ -506,7 +506,7 @@ impl LiveExecutionGate {
             }
             None => {
                 missing.push("sandbox_wrapper".to_owned());
-                reasons.push("OS sandbox wrapper (bwrap or Landlock) is required".to_owned());
+                reasons.push("OS sandbox wrapper is required".to_owned());
             }
         }
 

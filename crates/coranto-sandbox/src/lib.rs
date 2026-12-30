@@ -22,6 +22,16 @@ pub use paths::{
     SensitivePathRoots, SensitivePaths, ValidatedSandboxPaths,
 };
 
+/// Escape file URL delimiters and ccache's option separator for local cache paths.
+pub fn cache_url_path(path: &std::path::Path) -> String {
+    path.to_string_lossy()
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('|', "%7C")
+        .replace('#', "%23")
+        .replace('?', "%3F")
+}
+
 /// Controls how [`probe_sandbox`] selects an OS confinement backend.
 ///
 /// No variant ever permits unsandboxed execution.
@@ -130,10 +140,7 @@ impl SandboxProbe {
                     .diagnostics
                     .unavailable_reason
                     .clone()
-                    .unwrap_or_else(|| {
-                        "no Linux write confinement backend (bwrap or Landlock) is available"
-                            .to_owned()
-                    }),
+                    .unwrap_or_else(|| "no supported OS sandbox is available".to_owned()),
                 diagnostics: Box::new(self.diagnostics.clone()),
             }),
         }
@@ -245,8 +252,9 @@ pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
         BackendPreference::Disabled => {
             let reason =
                 "sandbox execution is disabled by configuration; failing closed".to_owned();
-            remediation
-                .push("Enable `bwrap` or Landlock confinement before launching agents.".to_owned());
+            remediation.push(
+                "Enable OS sandboxing in the configuration before launching agents.".to_owned(),
+            );
             (None, SandboxBackendKind::Unavailable, false, Some(reason))
         }
         BackendPreference::BwrapOnly => {
