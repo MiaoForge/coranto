@@ -1,6 +1,6 @@
 import { SubmittedComment } from "./SubmittedComment";
 import { useAgentConversation } from "../store/useAgentConversation";
-import { ExternalLink } from "lucide-react";
+import { ChartColumn, ExternalLink } from "lucide-react";
 import { AdoptSuggestionButton } from "./AdoptSuggestionButton";
 import { agentPhase, conversation } from "../utils/agentConversation";
 import { AgentHistory } from "./AgentHistory";
@@ -551,6 +551,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       </button>
 
       {conversationToggle}
+      <button type="button" aria-label="Agent 用量" title="订阅额度与 Token 用量"
+        className="shrink-0 rounded-full p-1.5 text-[#62626B] hover:bg-black/5"
+        onClick={() => useUiStore.getState().openSettings("usage")}>
+        <ChartColumn size={15}/>
+      </button>
 
       <div className="relative shrink-0 ml-auto rounded-full bg-black/[0.045] [&>select]:[field-sizing:content]">
         <select

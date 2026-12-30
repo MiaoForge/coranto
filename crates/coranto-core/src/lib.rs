@@ -15,6 +15,7 @@ pub mod outbound;
 pub mod reply;
 pub mod sandbox;
 pub mod series;
+pub mod usage;
 pub mod utf8;
 pub mod worktree;
 pub mod ws;
