@@ -243,6 +243,7 @@ describe("SettingsPage and navigation entry points", () => {
     await user.click(screen.getByRole("button", { name: "常规" }));
     const toggle = screen.getByRole("switch", { name: "自动刷新" });
     expect(toggle).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "高级频率设置" }));
     expect(screen.getByLabelText("当前 PR · CI 运行中")).toHaveValue("30");
     await user.selectOptions(screen.getByLabelText("当前 PR · CI 运行中"), "60");
     await user.click(toggle);
@@ -262,15 +263,15 @@ describe("SettingsPage and navigation entry points", () => {
     await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
     await user.click(screen.getByRole("button", { name: "设置" }));
     await user.click(screen.getByRole("button", { name: "常规" }));
-    const ui = screen.getByLabelText("界面字号");
-    const code = screen.getByLabelText("代码字号");
+    const uiGroup = screen.getByRole("group", { name: "界面字号" });
+    const codeGroup = screen.getByRole("group", { name: "代码字号" });
     const root = document.documentElement.style;
-    expect(ui).toHaveValue("14");
-    expect(code).toHaveValue("13");
+    expect(within(uiGroup).getByRole("button", { name: "14" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(codeGroup).getByRole("button", { name: "13" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByLabelText("界面字体")).toHaveValue("inter");
     expect(screen.getByLabelText("代码与 Diff 字体")).toHaveValue("jetbrains-mono");
-    await user.selectOptions(ui, "15");
-    await user.selectOptions(code, "11");
+    await user.click(within(uiGroup).getByRole("button", { name: "15" }));
+    await user.click(within(codeGroup).getByRole("button", { name: "11" }));
     expect(root.getPropertyValue("--ui-font-size")).toBe("15px");
     expect(root.getPropertyValue("--code-font-size")).toBe("11px");
     await user.click(screen.getByRole("switch", { name: "紧凑队列列表" }));
@@ -367,15 +368,17 @@ describe("SettingsPage and navigation entry points", () => {
       .mockResolvedValue({repo_id: repo.id, status: "succeeded", synced_at: 123, items_touched: 0, records_processed: 0});
     renderWithQuery(<App />);
     await user.click(await screen.findByRole("button", {name:"配置仓库与订阅"}));
-    await user.type(screen.getByLabelText("仓库标识"), "https://github.com/team/playground.git");
-    expect(screen.getByRole("checkbox", {name:"由 Coranto 自动克隆并同步主线"})).toBeChecked();
-    await user.click(screen.getByRole("button", {name:"添加仓库"}));
+    await user.click(screen.getByRole("button", {name:"接入仓库"}));
+    const dialog = screen.getByRole("dialog", {name:"接入新仓库"});
+    await user.type(within(dialog).getByLabelText("仓库标识"), "https://github.com/team/playground.git");
+    expect(within(dialog).getByRole("switch", {name:"由 Coranto 自动克隆并同步主线"})).toBeChecked();
+    await user.click(within(dialog).getByRole("button", {name:"添加仓库"}));
     expect(await screen.findByText("同步失败")).toBeInTheDocument();
     expect(apiClient.createRepo).toHaveBeenCalledWith(expect.objectContaining({
       slug:repo.slug, display_name:repo.display_name, managed:true, local_git_path:undefined,
     }));
     expect(sync).toHaveBeenCalledWith(repo.id);
-    expect(screen.getByLabelText("仓库标识")).toHaveValue("");
+    expect(screen.queryByRole("dialog", {name:"接入新仓库"})).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", {name:"返回工作台"}));
     await user.click(await screen.findByRole("button", {name:"重试同步"}));
     expect(await screen.findByText("当前视图暂无 PR")).toBeInTheDocument();
@@ -419,16 +422,26 @@ describe("SettingsPage and navigation entry points", () => {
 
     const nav = screen.getByRole("navigation", { name: "设置导航" });
 
+    // Open ConnectRepoModal and verify Escape closes only the modal.
+    await user.click(screen.getByRole("button", { name: "接入仓库" }));
+    expect(screen.getByRole("dialog", { name: "接入新仓库" })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "接入新仓库" })).not.toBeInTheDocument();
+    expect(screen.getByRole("main", { name: "设置页面" })).toBeInTheDocument();
+
     // Repositories validation error -> persistent toast.
-    await user.click(screen.getByRole("button", { name: "添加仓库" }));
+    await user.click(screen.getByRole("button", { name: "接入仓库" }));
+    const dialog = screen.getByRole("dialog", { name: "接入新仓库" });
+    await user.click(within(dialog).getByRole("button", { name: "添加仓库" }));
     expect(within(screen.getByTestId("toast-stack")).getByRole("alert")).toHaveTextContent(
       "请填写仓库标识和显示名称",
     );
 
     // Repositories CRUD & sync actions.
-    await user.type(screen.getByLabelText("仓库标识"), "llvm/llvm-project");
-    await user.type(screen.getByLabelText("显示名称"), "LLVM");
-    await user.click(screen.getByRole("button", { name: "添加仓库" }));
+    await user.type(within(dialog).getByLabelText("仓库标识"), "llvm/llvm-project");
+    await user.click(within(dialog).getByRole("button", { name: /更多选项/ }));
+    await user.type(within(dialog).getByLabelText("显示名称"), "LLVM");
+    await user.click(within(dialog).getByRole("button", { name: "添加仓库" }));
     await waitFor(() => {
       expect(onCreateRepo).toHaveBeenCalledWith({
         slug: "llvm/llvm-project",
@@ -445,8 +458,7 @@ describe("SettingsPage and navigation entry points", () => {
     expect(onSyncRepo).toHaveBeenCalledWith("repo-linux");
     expect(onDeleteRepo).toHaveBeenCalledWith("repo-linux");
 
-    expect(screen.getByLabelText("仓库标识")).toHaveValue("");
-    expect(screen.getByLabelText("显示名称")).toHaveValue("");
+    expect(screen.queryByRole("dialog", { name: "接入新仓库" })).not.toBeInTheDocument();
     // Subscriptions category.
     await user.click(within(nav).getByRole("button", { name: "订阅规则" }));
     await user.click(screen.getByRole("button", { name: "已启用" }));
@@ -635,23 +647,28 @@ describe("SettingsPage and navigation entry points", () => {
       />,
     );
 
-    // 1. GitHub search-to-prefill.
-    await user.type(screen.getByLabelText("搜索 GitHub 仓库"), "llvm");
-    await user.click(screen.getByRole("button", { name: "搜索 GitHub" }));
-    const results = await screen.findByLabelText("GitHub 搜索结果");
+    // 1. GitHub search-to-prefill inside ConnectRepoModal.
+    await user.click(screen.getByRole("button", { name: "接入仓库" }));
+    const dialog = screen.getByRole("dialog", { name: "接入新仓库" });
+    await user.type(within(dialog).getByLabelText("搜索 GitHub 仓库"), "llvm");
+    await user.click(within(dialog).getByRole("button", { name: "搜索 GitHub" }));
+    const results = await within(dialog).findByLabelText("GitHub 搜索结果");
     await user.click(within(results).getByText("llvm/llvm-project"));
 
-    const slugInput = screen.getByLabelText("仓库标识");
-    const nameInput = screen.getByLabelText("显示名称");
+    expect(within(dialog).getByLabelText("仓库标识")).toHaveValue("llvm/llvm-project");
+
+    // 2. Switch to Local / Mailing List tab for upstream inspection + confirmation card.
+    await user.click(within(dialog).getByRole("button", { name: "本地路径 / 邮件列表" }));
+    const slugInput = within(dialog).getByLabelText("仓库标识");
+    const nameInput = within(dialog).getByLabelText("显示名称");
     expect(slugInput).toHaveValue("llvm/llvm-project");
     expect(nameInput).toHaveValue("llvm-project");
 
-    // 2. Local Git checkout upstream inspection + confirmation card.
-    const pathInput = screen.getByLabelText(/本地 Git 路径/);
+    const pathInput = within(dialog).getByLabelText(/本地 Git 路径/);
     await user.type(pathInput, "/src/linux-fork");
-    await user.click(screen.getByRole("button", { name: "检测上游" }));
+    await user.click(within(dialog).getByRole("button", { name: "检测上游" }));
 
-    const inspectCard = await screen.findByLabelText("本地仓库检测结果");
+    const inspectCard = await within(dialog).findByLabelText("本地仓库检测结果");
     expect(within(inspectCard).getByText("alice/linux")).toBeInTheDocument();
     expect(within(inspectCard).getByText("torvalds/linux")).toBeInTheDocument();
 
@@ -661,7 +678,7 @@ describe("SettingsPage and navigation entry points", () => {
     expect(slugInput).toHaveValue("torvalds/linux");
     expect(nameInput).toHaveValue("linux");
 
-    await user.click(screen.getByRole("button", { name: "添加仓库" }));
+    await user.click(within(dialog).getByRole("button", { name: "添加仓库" }));
     await waitFor(() => {
       expect(onCreateRepo).toHaveBeenCalledWith({
         slug: "torvalds/linux",
@@ -672,7 +689,7 @@ describe("SettingsPage and navigation entry points", () => {
       });
     });
 
-    expect(screen.getByLabelText("搜索 GitHub 仓库")).toHaveValue("");
+    expect(screen.queryByRole("dialog", { name: "接入新仓库" })).not.toBeInTheDocument();
     // 3. Opt-in discovered mailing lists in Subscriptions.
     const nav = screen.getByRole("navigation", { name: "设置导航" });
     await user.click(within(nav).getByRole("button", { name: "订阅规则" }));
