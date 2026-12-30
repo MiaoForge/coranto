@@ -156,6 +156,12 @@ body,
   border-color: rgba(0, 113, 227, 0.3);
 }
 
+/* Mirror the space used by the rails, excluding the two outer p-2 gutters.
+   The spacer shrinks first so narrow windows keep both header controls. */
+.workspace-rail-spacer {
+  flex: 0 1 max(0px, 100vw - 100% - 1rem);
+}
+
 .seg-track {
   background: rgba(118, 118, 128, 0.09);
   padding: 2px;

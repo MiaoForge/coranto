@@ -5,7 +5,7 @@ import type {
 } from "../generated";
 import type { QueueTriageFilter } from "../store/uiStore";
 
-export type QueueSortField = "updated" | "created" | "oldest" | "smallest" | "diff_size" | "title";
+export type QueueSortField = "readiness" | "attention" | "updated" | "created" | "oldest" | "smallest" | "diff_size" | "title";
 export type QueueDraftFilter = "any" | "draft" | "ready";
 export type QueueConflictFilter = "any" | "conflict" | "clean";
 export type QueueChecksFilter = "any" | "passing" | "failing" | "running";
@@ -20,7 +20,7 @@ export interface QueueFilterState {
   conflict: QueueConflictFilter;
   checks: QueueChecksFilter;
   review: QueueReviewFilter;
-  label: string;
+  labels: string[];
 }
 
 export const DEFAULT_QUEUE_FILTERS: QueueFilterState = {
@@ -28,7 +28,7 @@ export const DEFAULT_QUEUE_FILTERS: QueueFilterState = {
   conflict: "any",
   checks: "any",
   review: "any",
-  label: "",
+  labels: [],
 };
 
 export interface SavedInboxView {
@@ -250,7 +250,7 @@ export function countActiveFilters(filters: QueueFilterState): number {
   if (filters.review !== "any") {
     count += 1;
   }
-  if (filters.label.trim().length > 0) {
+  if (filters.labels.length > 0) {
     count += 1;
   }
   return count;
@@ -335,7 +335,7 @@ export function filterAndSortInboxItems(
   sortField: QueueSortField,
 ): InboxItemSummaryDto[] {
   const parsed = typeof searchQuery === "string" ? parseSearchQualifiers(searchQuery) : searchQuery;
-  const labelFilter = filters.label.trim().toLowerCase();
+
 
   const filtered = items.filter((item) => {
     const isPr = item.protocol === "github_pr";
@@ -400,16 +400,15 @@ export function filterAndSortInboxItems(
     if (filters.review !== "any" && (!isPr || reviewStatus !== filters.review)) {
       return false;
     }
-    if (
-      labelFilter.length > 0 &&
-      (!isPr || !labelsLower.some((l) => l.includes(labelFilter)))
-    ) {
+    if (!filters.labels.every(name => isPr && labelsLower.includes(name.toLowerCase()))) {
       return false;
     }
 
     return true;
   });
 
+  // Priority sorts arrive ranked by the daemon before pagination.
+  if (sortField === "attention" || sortField === "readiness") return filtered;
   if (sortField === "updated") {
     return [...filtered].sort(
       (a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id),
@@ -442,8 +441,11 @@ export interface QueueSection {
 export function buildQueueSections(
   items: ReadonlyArray<InboxItemSummaryDto>,
   triageFilter: QueueTriageFilter,
+  view: InboxView = "all",
+  sort: QueueSortField = "updated",
 ): QueueSection[] {
-  if (triageFilter !== "active") {
+  const personal = view === "involved";
+  if (!personal && triageFilter !== "active") {
     const label =
       triageFilter === "archived"
         ? "已归档"
@@ -453,6 +455,10 @@ export function buildQueueSections(
     return items.length > 0 ? [{ id: triageFilter, label, items: [...items] }] : [];
   }
 
+  if (!personal && (sort === "attention" || sort === "readiness")) {
+    return items.length ? [{ id: "ranked", label: "", items: [...items] }] : [];
+  }
+
   const toReview: InboxItemSummaryDto[] = [];
   const authored: InboxItemSummaryDto[] = [];
   const watching: InboxItemSummaryDto[] = [];
@@ -460,11 +466,19 @@ export function buildQueueSections(
   for (const item of items) {
     if (item.role === "authored") {
       authored.push(item);
-    } else if (item.role === "watching") {
+    } else if (item.role === "watching" && !(personal && item.review_requested_for_me)) {
       watching.push(item);
     } else {
       toReview.push(item);
     }
+  }
+
+  if (personal) {
+    return [
+      { id: "authored", label: "我创建的", items: authored },
+      { id: "to_review", label: "请求我评审", items: toReview },
+      { id: "watching", label: "我参与的", items: watching },
+    ];
   }
 
   const sections: QueueSection[] = [];
@@ -475,7 +489,7 @@ export function buildQueueSections(
     sections.push({ id: "authored", label: "我提交的", items: authored });
   }
   if (watching.length > 0) {
-    const label = watching.every((item) => item.protocol === "github_pr") ? "其他 PR" : "关注";
+    const label = watching.every((item) => item.protocol === "github_pr") ? "仓库 PR" : "关注";
     sections.push({ id: "watching", label, items: watching });
   }
   return sections;
