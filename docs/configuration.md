@@ -104,9 +104,11 @@ All persistent files live on the machine running `corantod`:
   baseline caches (`cmake-v1/`) persist per project, reuse `ccache` across
   generations (including cross-generation read-only cache reuse on `ccache`
   4.14+), and are mounted read-only during PR and trial-merge runs.
-- **Local checkouts are never modified:** If you attach an existing local Git
-  directory instead of a managed clone, Coranto does not rewrite its branches
-  and removing the repository from Settings does not delete your local files.
+- **Attached Git repositories:** When you prepare a PR worktree or request a
+  review, Coranto checks for the synchronized head and base commits. It fetches
+  missing objects from the configured GitHub project without updating branches,
+  tags, the index, your working files or `FETCH_HEAD`. Removing the repository
+  from Settings does not delete your local files.
 
 ## GitHub PR cache
 

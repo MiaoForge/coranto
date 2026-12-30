@@ -169,12 +169,26 @@ async fn seeded_review_items(
     String,
     String,
 ) {
+    seeded_review_items_with_git(tmp, "git".into()).await
+}
+
+async fn seeded_review_items_with_git(
+    tmp: &tempfile::TempDir,
+    git_bin: std::path::PathBuf,
+) -> (
+    DaemonHandle,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    String,
+    String,
+) {
     let repo_dir = tmp.path().join("repo");
     let wt_root = tmp.path().join("wt");
     let db_path = tmp.path().join("coranto.db");
     let (base_sha, pr_sha) = init_test_repo(&repo_dir);
 
     let handle = start_server(DaemonConfig {
+        git_bin,
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
         db_path: Some(db_path),
         worktree_root: Some(wt_root.clone()),
@@ -400,6 +414,66 @@ async fn run_local_review(
     );
 
     run
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn review_fetches_missing_attached_pr_objects_without_moving_user_refs() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let remote = tmp.path().join("upstream");
+    let mock = tmp.path().join("git-offline");
+    fs::write(
+        &mock,
+        r#"#!/bin/sh
+export GIT_ALLOW_PROTOCOL=file
+root=$(dirname "$0")
+exec git -c "url.file://$root/upstream.insteadOf=https://github.com/org/project.git" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    let (handle, repo, _, _, _) = seeded_review_items_with_git(&tmp, mock).await;
+    git(&repo, &["clone", ".", remote.to_str().unwrap()]);
+    git(&remote, &["config", "user.name", "Fixture"]);
+    git(&remote, &["config", "user.email", "fixture@example.org"]);
+    git(&remote, &["config", "commit.gpgsign", "false"]);
+    git(&remote, &["switch", "-c", "topic"]);
+    git(&remote, &["commit", "--allow-empty", "-m", "new PR"]);
+    let head = git(&remote, &["rev-parse", "HEAD"]);
+    git(&remote, &["update-ref", "refs/pull/42/head", &head]);
+    git(&remote, &["switch", "main"]);
+    git(&remote, &["commit", "--allow-empty", "-m", "new base"]);
+    let base = git(&remote, &["rev-parse", "HEAD"]);
+    let db = handle.db();
+    let mut item = db.get_item("item-pr").await.unwrap().unwrap();
+    item.latest_revision = head.clone();
+    let mut pr = db.get_pr_record("item-pr").await.unwrap().unwrap();
+    pr.head_sha = head.clone();
+    pr.base_sha = base.clone();
+    let mut tx = db.begin().await.unwrap();
+    upsert_item_tx(&mut tx, &item).await.unwrap();
+    upsert_pr_record_tx(&mut tx, &pr).await.unwrap();
+    tx.commit().await.unwrap();
+
+    fs::write(repo.join("app.c"), "local changes").unwrap();
+    let refs = git(&repo, &["show-ref", "--head"]);
+    let fetch_head = repo.join(".git/FETCH_HEAD");
+    fs::write(&fetch_head, "keep me").unwrap();
+    run_local_review(&handle, "item-pr", "帮我 Review 这个 PR", &head).await;
+    let wt = db.get_worktree_by_item("item-pr").await.unwrap().unwrap();
+    assert_eq!(git(Path::new(&wt.path), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&repo, &["cat-file", "-t", &base]), "commit");
+    // No network access is required once both pinned commits are local.
+    fs::rename(&remote, tmp.path().join("offline")).unwrap();
+    run_local_review(&handle, "item-pr", "帮我 Review 这个 PR", &head).await;
+    assert_eq!(git(&repo, &["show-ref", "--head"]), refs);
+    assert_eq!(fs::read_to_string(&fetch_head).unwrap(), "keep me");
+    assert_eq!(
+        fs::read_to_string(repo.join("app.c")).unwrap(),
+        "local changes"
+    );
+    handle.shutdown().await.unwrap();
 }
 
 #[tokio::test]

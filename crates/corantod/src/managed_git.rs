@@ -92,6 +92,17 @@ impl<'a> ManagedGit<'a> {
         let Some(path) = managed_path(repo) else {
             return Ok(None);
         };
+        Self::at(repo, path, runner, git, timeout, cancel).map(Some)
+    }
+
+    fn at(
+        repo: &RepositoryRecord,
+        path: PathBuf,
+        runner: &'a CliRunner,
+        git: &Path,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<Self, ManagedError> {
         let slug = GithubRepoSlug::parse(&repo.slug).map_err(|_| ManagedError::Invalid)?;
         let spec = CliSpec::new(git)
             .args([
@@ -112,13 +123,13 @@ impl<'a> ManagedGit<'a> {
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .timeout(timeout.max(Duration::from_secs(300)));
-        Ok(Some(Self {
+        Ok(Self {
             runner,
             spec,
             url: format!("https://github.com/{slug}.git"),
             path,
             cancel,
-        }))
+        })
     }
 
     async fn run(
@@ -128,6 +139,14 @@ impl<'a> ManagedGit<'a> {
         operation: &'static str,
     ) -> Result<String, ManagedError> {
         let spec = self.spec.clone().cwd(cwd).args(args.iter().copied());
+        self.run_spec(spec, operation).await
+    }
+
+    async fn run_spec(
+        &self,
+        spec: CliSpec,
+        operation: &'static str,
+    ) -> Result<String, ManagedError> {
         // Do not forward credential helper diagnostics or remote output to the UI.
         self.runner
             .run_checked_with_cancel(&spec, self.cancel.child_token())
@@ -147,6 +166,81 @@ impl<'a> ManagedGit<'a> {
                 ),
                 _ => ManagedError::Git(operation, "无法执行 Git，请检查本地环境".into()),
             })
+    }
+
+    // Fetch only the pinned objects requested by a synced PR, never a ref or
+    // remote supplied by the browser. An attached checkout owns its refs and
+    // FETCH_HEAD, so do not apply remote tracking mappings or run maintenance.
+    pub(crate) async fn ensure_attached(
+        state: &'a crate::server::AppState,
+        repo: &RepositoryRecord,
+        pr: &coranto_db::PrRecord,
+        cancel: CancellationToken,
+    ) -> Result<(), ManagedError> {
+        if !is_valid_commit_sha_40(&pr.head_sha) || pr.pr_number <= 0 {
+            return Ok(());
+        }
+        let path = repo
+            .local_git_path
+            .as_deref()
+            .ok_or(ManagedError::Invalid)?;
+        let store = Self::at(
+            repo,
+            PathBuf::from(path.trim()),
+            &state.cli_runner,
+            &state.git_bin,
+            state.cli_timeout,
+            cancel,
+        )?;
+        let mut pins = vec![pr.head_sha.as_str()];
+        if is_valid_commit_sha_40(&pr.base_sha) && pr.base_sha != pr.head_sha {
+            pins.push(&pr.base_sha);
+        }
+        let missing = store.missing_commits(&pins).await?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec![
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-prune",
+            "--no-auto-maintenance",
+            "--no-write-commit-graph",
+            "--refmap=",
+            &store.url,
+        ];
+        args.extend(missing);
+        store
+            .run(&store.path, &args, "获取 PR 提交和目标快照")
+            .await?;
+        if !store.missing_commits(&pins).await?.is_empty() {
+            return Err(ManagedError::Stale);
+        }
+        Ok(())
+    }
+
+    async fn missing_commits<'b>(&self, pins: &[&'b str]) -> Result<Vec<&'b str>, ManagedError> {
+        let spec = self
+            .spec
+            .clone()
+            .cwd(&self.path)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .args(["cat-file", "--batch-check=%(objecttype)"])
+            .stdin_bytes(format!("{}\n", pins.join("\n")).into_bytes());
+        let output = self.run_spec(spec, "检查本地 PR 提交").await?;
+        let mut lines = output.lines();
+        let mut missing = Vec::new();
+        for &sha in pins {
+            match lines.next() {
+                Some("commit") => (),
+                Some(line) if line.strip_suffix(" missing") == Some(sha) => missing.push(sha),
+                _ => return Err(ManagedError::Stale),
+            }
+        }
+        Ok(missing)
     }
 
     async fn check_store(&self) -> Result<(), ManagedError> {

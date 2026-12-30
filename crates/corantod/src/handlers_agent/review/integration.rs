@@ -115,6 +115,12 @@ impl Review {
                 "目标分支",
             )
         } else {
+            // A reused worktree may predate a newer synchronized base.
+            if !self.create {
+                ManagedGit::ensure_attached(state, &repo, &pr, cancel.child_token())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             (pr.base_sha, "同步快照")
         };
         if !is_valid_commit_sha_40(&base) {
