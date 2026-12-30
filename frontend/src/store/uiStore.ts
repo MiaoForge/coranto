@@ -518,7 +518,7 @@ export const useUiStore = create<UiState>((set) => ({
   selectedItemId: null,
   activePatchIndex: 0,
   pendingExplicitNav: null,
-  activeTab: "diff",
+  activeTab: "thread",
   discussionViewMode: "tree",
   diffViewMode: "unified",
   lastCodeViewMode: "unified",
@@ -603,6 +603,7 @@ export const useUiStore = create<UiState>((set) => ({
         ? state
         : {
             selectedItemId: itemId,
+            activeTab: itemId === null ? state.activeTab : "thread",
             activePatchIndex: 0,
             pendingExplicitNav: null,
             pendingCodeJump: null,

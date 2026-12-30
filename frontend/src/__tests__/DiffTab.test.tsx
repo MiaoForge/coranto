@@ -233,7 +233,7 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
       triageFilter: "active",
       showArchived: false,
       selectedRepoId: null,
-      selectedItemId: null,
+      selectedItemId: PR_ITEM.id,
       activePatchIndex: 0,
       pendingExplicitNav: null,
       activeTab: "diff",

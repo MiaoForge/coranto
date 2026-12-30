@@ -304,7 +304,7 @@ describe("SettingsPage and navigation entry points", () => {
       fireEvent.keyDown(window, { key });
     }
     expect(useUiStore.getState().selectedItemId).toBe("item-1");
-    expect(useUiStore.getState().activeTab).toBe("diff");
+    expect(useUiStore.getState().activeTab).toBe("thread");
     expect(useUiStore.getState().drawerCollapsed).toBe(false);
 
     // 3. Cmd+K works from Settings, Esc closes palette first, second Esc returns to workspace.

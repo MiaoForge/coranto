@@ -454,7 +454,8 @@ export function App() {
   );
 
   useEffect(() => {
-    if (inboxQuery.isLoading) return;
+    // A queue waiting for authentication has no data yet. Preserve the current selection.
+    if (inboxQuery.isPending) return;
     if (orderedItems.length === 0) {
       if (selectedItemId !== null) {
         setSelectedItemId(null);
@@ -468,7 +469,7 @@ export function App() {
         setSelectedItemId(first.detail_pending !== undefined ? null : first.id);
       }
     }
-  }, [orderedItems, selectedItemId, setSelectedItemId, inboxQuery.isLoading]);
+  }, [orderedItems, selectedItemId, setSelectedItemId, inboxQuery.isPending]);
 
   const selectedItem = useMemo(
     () => orderedItems.find((i) => i.id === selectedItemId) ?? null,

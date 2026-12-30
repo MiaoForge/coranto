@@ -809,7 +809,7 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
       triageFilter: "active",
       showArchived: false,
       selectedRepoId: null,
-      selectedItemId: null,
+      selectedItemId: PR_ITEM.id,
       activePatchIndex: 0,
       pendingExplicitNav: null,
       activeTab: "diff",
@@ -1414,6 +1414,7 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
       updatedAt: 10,
     });
 
+    useUiStore.setState({ selectedItemId: ML_ITEM.id });
     renderApp();
     const rail = await screen.findByLabelText("行间讨论与 AI 建议");
     expect(screen.queryByText("STALE_V1_DRAFT_SHOULD_NOT_SHOW")).not.toBeInTheDocument();
