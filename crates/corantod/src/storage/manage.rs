@@ -127,9 +127,7 @@ async fn clean(
     action: Cleanup,
     save: bool,
 ) -> Result<(), HttpError> {
-    let root = managed_git::managed_path(repo)
-        .and_then(|p| p.parent().map(Path::to_owned))
-        .ok_or_else(|| blocked("仅支持托管仓库"))?;
+    let root = managed_git::cache_root(repo).ok_or_else(|| blocked("仅支持托管仓库"))?;
     let guard = state
         .storage
         .1
@@ -305,8 +303,8 @@ pub(crate) async fn details(
 ) -> Result<Json<StorageDetailsDto>, HttpError> {
     require_session(&state, &headers)?;
     let repo = repository(&state, &id).await?;
-    let root = managed_git::managed_path(&repo).and_then(|p| p.parent().map(Path::to_owned));
-    let managed = root.is_some();
+    let root = managed_git::cache_root(&repo);
+    let managed = managed_git::managed_path(&repo).is_some();
     let mut trees = vec![];
     for row in state
         .db
@@ -519,7 +517,7 @@ async fn probe(
                 .args(args)
                 .cwd(&root)
                 .timeout(Duration::from_secs(180));
-            for (k, v) in cmake::environment(Some(&seed)) {
+            for (k, v) in cmake::environment(std::slice::from_ref(&seed)) {
                 spec = spec.env(k, v)
             }
             let sandbox = coranto_sandbox::SandboxSpec::new(

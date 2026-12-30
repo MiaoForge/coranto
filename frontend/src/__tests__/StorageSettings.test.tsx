@@ -57,3 +57,19 @@ it("limits only approved outputs and keeps cache reads separate from compile hit
   await user.click(screen.getByRole("button",{name:"确认应用上限"}));
   await waitFor(()=>expect(change).toHaveBeenCalledWith("r",{action:"artifacts",limit_mb:4096,snapshots:["current"]}));
 });
+
+it("allows an attached LLVM repository to manage shared caches without granting checkout cleanup", async () => {
+  vi.spyOn(apiClient, "storageDetails").mockResolvedValue({
+    artifact_limit_mb: 0, compilations: [], limit_mb: 0, managed: false, busy: false,
+    trees: [], caches: [{ key: "cmake/abc", bytes: 1000, modified_at: 100 }],
+  });
+  render(<QueryClientProvider client={new QueryClient()}>
+    <StorageSettings repos={[{
+      id: "r", slug: "llvm/llvm-project", display_name: "LLVM", protocol: "github_pr",
+      local_git_path: "/src/llvm", created_at: 10, updated_at: 10,
+    }]}/>
+  </QueryClientProvider>);
+  expect(await screen.findByText(/每 24 小时检查上游 main.*每周保留最新一份，历史缓存保留 30 天/)).toBeVisible();
+  expect(screen.getByRole("spinbutton", {name: /缓存上限/})).toBeEnabled();
+  expect(screen.queryByRole("spinbutton", {name: /产物上限/})).toBeNull();
+});

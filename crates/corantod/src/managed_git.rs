@@ -41,6 +41,21 @@ pub(crate) fn managed_path(repo: &RepositoryRecord) -> Option<PathBuf> {
     .then_some(path)
 }
 
+// Cache ownership never grants permission to modify an attached Git checkout.
+pub(crate) fn cache_root(repo: &RepositoryRecord) -> Option<PathBuf> {
+    if managed_path(repo).is_none()
+        && !(repo.protocol == ProtocolKind::GithubPr
+            && repo.slug.eq_ignore_ascii_case("llvm/llvm-project")
+            && repo
+                .local_git_path
+                .as_deref()
+                .is_some_and(|p| !p.is_empty()))
+    {
+        return None;
+    }
+    path_for(&repo.id)?.parent().map(Path::to_owned)
+}
+
 pub(crate) fn mainline(path: &Path) -> Option<String> {
     let head = path.join("HEAD");
     if !fs::symlink_metadata(path).ok()?.is_dir() || !fs::symlink_metadata(&head).ok()?.is_file() {

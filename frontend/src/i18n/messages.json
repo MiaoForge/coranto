@@ -7895,12 +7895,6 @@
     "zh-TW": "展開全部 {0} 項",
     "zh-HK": "展開全部 {0} 項"
   },
-  "只有托管仓库支持缓存管理与工作树移除。": {
-    "en": "Cache management and worktree removal require a managed repository.",
-    "ja": "キャッシュ管理と作業ツリー削除は管理対象のリポジトリでのみ可能です。",
-    "zh-TW": "只有託管儲存庫支援快取管理與工作樹移除。",
-    "zh-HK": "只有託管儲存庫支持緩存管理與工作樹移除。"
-  },
   "命中": {
     "en": "Hits",
     "ja": "ヒット",
@@ -8914,5 +8908,17 @@
     "ja": "変更はすぐに反映され、この端末に保存されます。",
     "zh-TW": "選擇介面語言，立即生效並儲存在此裝置上。",
     "zh-HK": "選擇介面語言，立即生效並保存在此設備上。"
+  },
+  "此仓库不支持共享缓存管理。仅托管仓库支持移除工作树。": {
+    "en": "Shared cache management is unavailable for this repository. Only managed repositories support worktree removal.",
+    "ja": "このリポジトリでは共有キャッシュを管理できません。作業ツリーを削除できるのは管理対象のリポジトリだけです。",
+    "zh-TW": "此儲存庫不支援共用快取管理。只有託管儲存庫可移除工作樹。",
+    "zh-HK": "此儲存庫不支援共享緩存管理。只有託管儲存庫可移除工作樹。"
+  },
+  "每 24 小时检查上游 main，提交或编译配置变化时更新。每周保留最新一份，历史缓存保留 30 天。所有 LLVM 评审工作树按从新到旧的顺序只读复用。": {
+    "en": "Checks upstream main every 24 hours and refreshes on commit or build configuration changes. Keeps the latest snapshot per week for 30 days. LLVM review worktrees read caches newest first.",
+    "ja": "24 時間ごとに上流の main を確認し、コミットまたはビルド設定が変わると更新します。各週の最新のキャッシュを 30 日間保持し、LLVM レビュー用作業ツリーから新しい順に読み取り専用で参照します。",
+    "zh-TW": "每 24 小時檢查上游 main，提交或編譯設定變更時更新。每週保留最新一份，歷史快取保留 30 天。所有 LLVM 審查工作樹從新到舊以唯讀方式共用快取。",
+    "zh-HK": "每 24 小時檢查上游 main，提交或編譯設定變更時更新。每週保留最新一份，歷史緩存保留 30 天。所有 LLVM 評審工作樹從新到舊以唯讀方式共用緩存。"
   }
 }

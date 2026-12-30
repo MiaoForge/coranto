@@ -1,5 +1,6 @@
 //! CMake plans are data, never shell fragments. Only a successful build of
 //! the pinned target can publish objects. Branches see a read-only seed.
+pub(crate) mod warm;
 use super::*;
 use coranto_build::runner::{BuildWorkspace, ExecutionInputs};
 use coranto_core::BuildRecipeStepDto;
@@ -8,6 +9,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use tempfile::TempDir;
 
 const OUT: &str = "/tmp/coranto-out";
+const LLVM_TEST_TOOLS: &str = "FileCheck split-file not count llvm-config llvm-bcanalyzer llvm-dis";
 const BUILD: &str = "/tmp/coranto-out/build";
 // Managed plans use fixed tool paths, never a repository-provided PATH.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -31,6 +33,7 @@ const LLVM: &str = concat!(
     "-DLLVM_ENABLE_PROJECTS=clang ",
     "-DLLVM_TARGETS_TO_BUILD=X86 ",
     "-DLLVM_USE_LINKER=lld ",
+    "-DCLANG_ENABLE_CIR=OFF ",
     "-DCLANG_ENABLE_STATIC_ANALYZER=OFF ",
     "-DCLANG_ENABLE_ARCMT=OFF ",
     "-DLLVM_ENABLE_BINDINGS=OFF",
@@ -86,10 +89,13 @@ fn validate(plan: &CmakePlan, llvm: bool) -> Result<(), String> {
                         .all(|b| b.is_ascii_alphanumeric() || b"_.+-/".contains(&b)))
                 && coranto_guardrail::validate_relative_repo_path(s).is_ok()
                 && !s.starts_with('-')
-                && (!llvm || s.starts_with("clang/test/"))
+                && (!llvm || s.starts_with("clang/test/") || s.starts_with("llvm/test/"))
         })
     {
-        return Err("Expected relative clang/test/... paths for LLVM or CTest names".into());
+        return Err(
+            "Expected relative clang/test/... or llvm/test/... paths for LLVM or CTest names"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -183,7 +189,7 @@ fn previous(dir: &Path) -> Option<PathBuf> {
             {
                 return None;
             }
-            let m = entry.metadata().ok()?;
+            let m = fs::symlink_metadata(entry.path()).ok()?;
             if !m.is_dir() {
                 return None;
             }
@@ -200,7 +206,18 @@ pub(crate) fn mark_local(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn environment(seed: Option<&Path>) -> BTreeMap<String, String> {
+fn read_only_cache(path: &Path) -> String {
+    let layout =
+        if fs::symlink_metadata(path.join(".coranto-local-layout")).is_ok_and(|m| m.is_file()) {
+            "|layout=local"
+        } else {
+            ""
+        };
+    let url = coranto_sandbox::cache_url_path(path);
+    format!("file://{url}{layout}|read-only")
+}
+
+pub(crate) fn environment(seeds: &[PathBuf]) -> BTreeMap<String, String> {
     [
         (
             "PATH",
@@ -218,20 +235,15 @@ pub(crate) fn environment(seed: Option<&Path>) -> BTreeMap<String, String> {
         ("CCACHE_STATSLOG", format!("{OUT}/stats.log")),
         (
             "CCACHE_REMOTE_STORAGE",
-            seed.map_or_else(
-                || format!("file://{OUT}/objects"),
-                |s| {
-                    let layout = if fs::symlink_metadata(s.join(".coranto-local-layout"))
-                        .is_ok_and(|m| m.is_file())
-                    {
-                        "|layout=local"
-                    } else {
-                        ""
-                    };
-                    let url = coranto_sandbox::cache_url_path(s);
-                    format!("file://{url}{layout}|read-only")
-                },
-            ),
+            if seeds.is_empty() {
+                format!("file://{OUT}/objects")
+            } else {
+                seeds
+                    .iter()
+                    .map(|p| read_only_cache(p))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            },
         ),
     ]
     .into_iter()
@@ -261,7 +273,7 @@ impl Stage<'_> {
             name: coranto_guardrail::redact_string_secrets(&format!("{} · {action}", self.label)),
             program: program.into(),
             args,
-            env: environment(self.workspace.seed.as_deref()),
+            env: environment(&self.workspace.seeds),
             timeout_secs: 7200,
             continue_on_error: false,
         };
@@ -401,20 +413,17 @@ impl Review {
         let llvm = repo.slug.eq_ignore_ascii_case("llvm/llvm-project");
         validate(&plan, llvm)?;
         if llvm {
-            plan.targets.extend(words(
-                "FileCheck split-file not count llvm-config llvm-bcanalyzer llvm-dis",
-            ))
+            plan.targets.extend(words(LLVM_TEST_TOOLS));
         }
         plan.targets.sort();
         plan.targets.dedup();
-        let git = crate::managed_git::managed_path(&repo).ok_or("Managed repositories only")?;
         let _cache_use = self.state.storage.1.read().await;
-        let dir = git
-            .parent()
-            .ok_or("Missing managed directory")?
-            .join("cmake-v1");
-        crate::secret_file::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
-        let seed = dir.join(key(base, llvm, &plan.targets)?);
+        let dir = warm::directory(&repo)?;
+        let seed = if llvm {
+            warm::for_review(&self.state, &repo, &dir, cancel, progress).await?
+        } else {
+            dir.join(key(base, llvm, &plan.targets)?)
+        };
         let scratch = || {
             tempfile::Builder::new()
                 .prefix("build-")
@@ -425,7 +434,7 @@ impl Review {
             "Target {base}, HEAD {}, merge-tree {tree}. {TOOLS}/cmake {:?}, {TOOLS}/ninja targets {:?}. Shared storage hits count lookups, not compilation units.",
             self.revision, configure(llvm), plan.targets
         );
-        let stage = |label: String, source: PathBuf, out: &TempDir, seed: Option<PathBuf>| Stage {
+        let stage = |label: String, source: PathBuf, out: &TempDir, seeds: Vec<PathBuf>| Stage {
             review: self,
             progress,
             cancel,
@@ -433,61 +442,62 @@ impl Review {
             workspace: BuildWorkspace {
                 source,
                 output: out.path().into(),
-                seed,
+                seeds,
             },
         };
-        let label = format!("基线 {}", &base[..12]);
-        let lock = self.state.build_tasks.prewarm_lock(&seed);
-        let publisher = match lock.try_lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                progress("review_test", format!("{label} · 等待其他评审完成预编译"));
-                tokio::select! {
-                    _=cancel.cancelled()=>return Err("已取消等待预编译".into()),
-                    guard=lock.lock()=>guard,
+        if !llvm {
+            let label = format!("基线 {}", &base[..12]);
+            let lock = self.state.build_tasks.prewarm_lock(&seed);
+            let publisher = match lock.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => {
+                    progress("review_test", format!("{label} · 等待其他评审完成预编译"));
+                    tokio::select! {
+                        _=cancel.cancelled()=>return Err("已取消等待预编译".into()),
+                        guard=lock.lock()=>guard,
+                    }
                 }
-            }
-        };
-        if !seed.try_exists().map_err(err)? {
-            progress("review_test", format!("{label} · 准备预编译"));
-            let checkout = self.checkout(base, cancel).await?;
-            let out = scratch()?;
-            let fallback = if supports_local_layout(&self.state, cancel).await {
-                previous(&dir)
-            } else {
-                None
             };
-            let inherited = fallback.is_some();
-            let objects = out.path().join(if inherited { "local" } else { "objects" });
-            fs::create_dir(&objects).map_err(err)?;
-            if inherited {
-                progress("review_cache", format!("{label} · 尝试复用上一代基线对象"));
-            }
-            let baseline = stage(label, checkout.path().join("source"), &out, fallback);
-            summary.push_str(&format!("\n{}", baseline.build(&plan, llvm).await?));
-            if !fs::symlink_metadata(&objects).map_err(err)?.is_dir()
-                || fs::read_dir(&objects).map_err(err)?.next().is_none()
-            {
-                return Err("基线未生成可共享缓存".into());
-            }
-            if inherited {
-                mark_local(&objects).map_err(err)?;
-            }
-            // Concurrent publishers race only at the atomic rename of a nonempty directory.
-            if let Err(e) = fs::rename(&objects, &seed) {
-                if !seed.is_dir() {
-                    return Err(err(e));
+            if !seed.try_exists().map_err(err)? {
+                progress("review_test", format!("{label} · 准备预编译"));
+                let checkout = self.checkout(base, cancel).await?;
+                let out = scratch()?;
+                let fallback = if supports_local_layout(&self.state, cancel).await {
+                    previous(&dir)
+                } else {
+                    None
+                };
+                let inherited = fallback.is_some();
+                let objects = out.path().join(if inherited { "local" } else { "objects" });
+                fs::create_dir(&objects).map_err(err)?;
+                if inherited {
+                    progress("review_cache", format!("{label} · 尝试复用上一代基线对象"));
                 }
+                let baseline = stage(
+                    label,
+                    checkout.path().join("source"),
+                    &out,
+                    fallback.into_iter().collect(),
+                );
+                summary.push_str(&format!("\n{}", baseline.build(&plan, llvm).await?));
+                warm::publish(&objects, &seed, inherited)?;
+            } else {
+                let hit = format!("{label} · 已复用预编译缓存");
+                progress("review_cache", hit.clone());
+                summary.push_str(&format!("\n{hit}"));
             }
+            if !fs::symlink_metadata(&seed).map_err(err)?.is_dir() {
+                return Err("无效的缓存目录".into());
+            }
+            drop(publisher);
         } else {
-            let hit = format!("{label} · 已复用预编译缓存");
-            progress("review_cache", hit.clone());
-            summary.push_str(&format!("\n{hit}"));
+            summary.push_str("\nUsing the read-only LLVM main compiler cache. See actual cache statistics below.");
         }
-        if !fs::symlink_metadata(&seed).map_err(err)?.is_dir() {
-            return Err("无效的缓存目录".into());
-        }
-        drop(publisher);
+        let seeds = if llvm {
+            warm::review_seeds(&dir, seed)
+        } else {
+            vec![seed]
+        };
         // HEAD and integration must both run even when one fails.
         let mut passed = true;
         for merged in [false, true] {
@@ -507,7 +517,7 @@ impl Review {
                 .as_ref()
                 .map_or_else(|| self.path.clone(), |c| c.path().join("source"));
             let out = scratch()?;
-            let current = stage(label, source, &out, Some(seed.clone()));
+            let current = stage(label, source, &out, seeds.clone());
             let result = match current.build(&plan, llvm).await {
                 Ok(cache) => {
                     summary.push_str(&format!("\n{cache}"));
@@ -546,10 +556,14 @@ mod tests {
         let seed = d.path().join("f".repeat(64));
         fs::create_dir(&seed).unwrap();
         assert_eq!(previous(d.path()).as_ref(), Some(&seed));
-        assert!(!environment(Some(&seed))["CCACHE_REMOTE_STORAGE"].contains("layout=local"));
+        assert!(
+            !environment(std::slice::from_ref(&seed))["CCACHE_REMOTE_STORAGE"]
+                .contains("layout=local")
+        );
         mark_local(&seed).unwrap();
         assert!(
-            environment(Some(&seed))["CCACHE_REMOTE_STORAGE"].ends_with("|layout=local|read-only")
+            environment(std::slice::from_ref(&seed))["CCACHE_REMOTE_STORAGE"]
+                .ends_with("|layout=local|read-only")
         );
     }
     #[test]
@@ -574,7 +588,10 @@ mod tests {
             tests: words("clang/test/Parser/example.cpp"),
         };
         assert!(validate(&p, true).is_ok());
+        p.tests = words("llvm/test/Analysis/CostModel/X86/div-rem-i64.ll");
+        assert!(validate(&p, true).is_ok());
         for bad in [
+            "llvm/test/../../outside",
             "../outside",
             "clang/test/../../a",
             "-h",
@@ -600,7 +617,7 @@ mod tests {
         assert!(parsed.contains("命中 13 · 未命中 4"));
         assert!(stats("").contains("无可用"));
         assert!(
-            environment(Some(Path::new("/seed")))["CCACHE_REMOTE_STORAGE"].ends_with("|read-only")
+            environment(&[PathBuf::from("/seed")])["CCACHE_REMOTE_STORAGE"].ends_with("|read-only")
         );
         assert!(configure(true).contains(&"-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON".to_string()));
         assert!(configure(true).contains(&format!("-DCMAKE_MAKE_PROGRAM={TOOLS}/ninja")));

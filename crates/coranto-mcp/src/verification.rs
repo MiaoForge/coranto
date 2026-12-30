@@ -44,7 +44,7 @@ impl Verification {
             "inputSchema":{"type":"object","additionalProperties":false,"required":["name","program","args"],"properties":{
                 "name":{"type":"string","maxLength":100},"program":{"type":"string"},"args":{"type":"array","items":{"type":"string"}},"stdin":{"type":"string","description":"Optional reproducer text for a relative build binary","maxLength":16384},"timeout_secs":{"type":"integer","minimum":1,"maximum":7200}
             }}},
-            {"name":"verify_cmake","description":"Offline managed CMake review. Warm the target branch compiler cache, then build and test PR HEAD and the merge tree separately. For LLVM select clang targets and clang/test/... lit paths. Other projects run CTest with tests=[] for all tests. Poll wait_verification until complete.",
+            {"name":"verify_cmake","description":"Offline managed CMake review. Warm the target branch compiler cache, then build and test PR HEAD and the merge tree separately. For LLVM select the required build targets and focused clang/test/... or llvm/test/... lit paths. Prioritize tests modified by the PR. Other projects run CTest with tests=[] for all tests. Poll wait_verification until complete.",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["targets","tests"],"properties":{
                 "targets":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},
                 "tests":{"type":"array","items":{"type":"string"},"maxItems":32}
