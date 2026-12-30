@@ -914,6 +914,14 @@ fn tauri_conf_bundles_sidecars_and_avoids_duplicate_frontend_dist() {
         .collect();
     assert!(bins.contains(&"binaries/corantod"));
     assert!(bins.contains(&"binaries/coranto-mcp-stdio"));
+    let mac_conf: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(manifest_dir.join("tauri.macos.conf.json")).expect("macOS conf"),
+    )
+    .expect("macOS json");
+    assert_eq!(mac_conf["bundle"]["targets"], serde_json::json!(["app"]));
+    assert_eq!(mac_conf["bundle"]["macOS"]["signingIdentity"], "-");
+    assert!(mac_conf["bundle"].get("externalBin").is_none());
+    assert!(!bins.contains(&"binaries/coranto-landlock-exec"));
     let linux_bins: Vec<&str> = linux_conf["bundle"]["externalBin"]
         .as_array()
         .expect("linux externalBin")

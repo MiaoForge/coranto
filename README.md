@@ -31,7 +31,8 @@ and turn the failure into a review comment. Nothing is pushed to the target bran
 
 ## Quick start
 
-Build from source on Linux with Git, a stable Rust toolchain (1.88 or newer), Node.js
+On macOS, install the Xcode Command Line Tools with `xcode-select --install`.
+Build from source on Linux or macOS with Git, stable Rust (1.88 or newer), Node.js
 22 or newer, and pnpm 10. For GitHub reviews, install the GitHub CLI and run
 `gh auth status` on the machine that will run Coranto. Use `gh auth login` if needed.
 
@@ -40,13 +41,15 @@ git clone https://github.com/MiaoForge/coranto.git
 cd coranto
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build
+if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
 cargo build --release --locked --workspace
 ./target/release/corantod --static-dir frontend/dist
 ```
 
 Open **[127.0.0.1:3737](http://127.0.0.1:3737)**. The daemon serves the UI and API
 on the same port. The workspace build includes the helpers for agent sessions and
-Linux sandboxing. The interface is currently in Simplified Chinese.
+Linux sandboxing. On macOS, see the [build notes](docs/deployment.md#macos).
+The interface is currently in Simplified Chinese.
 You can read diffs and draft reviews without an AI provider.
 
 ## Your first review
@@ -109,8 +112,9 @@ codex-acp --version
 ```
 
 You can also use `omp`, `agy`, or another ACP adapter via `--generic-acp-bin`.
-Agent sessions and sandboxed builds require Linux with Bubblewrap (`bwrap`) or
-Landlock. Some builds, including managed CMake verification, require Bubblewrap.
+On macOS, agent sessions and sandboxed builds use Seatbelt through `/usr/bin/sandbox-exec`. See the [macOS guide](docs/deployment.md#macos)
+for local desktop packaging and tool requirements. Linux uses Bubblewrap (`bwrap`)
+or Landlock. Managed CMake verification on Linux requires Bubblewrap.
 An agent running on your machine may still send code to its model provider.
 
 ## Where Coranto runs

@@ -7,6 +7,7 @@ use ts_rs::TS;
 pub enum SandboxBackendKind {
     Bwrap,
     Landlock,
+    Seatbelt,
     Unavailable,
 }
 
@@ -14,6 +15,7 @@ impl SandboxBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bwrap => "bwrap",
+            Self::Seatbelt => "seatbelt",
             Self::Landlock => "landlock",
             Self::Unavailable => "unavailable",
         }
@@ -21,12 +23,12 @@ impl SandboxBackendKind {
 
     /// Returns `true` when this backend enforces kernel-level write confinement.
     pub const fn is_enforced(self) -> bool {
-        matches!(self, Self::Bwrap | Self::Landlock)
+        matches!(self, Self::Bwrap | Self::Landlock | Self::Seatbelt)
     }
 }
 
 /// Structured preflight diagnostics describing sandbox readiness and
-/// actionable remediation steps when Linux confinement prerequisites are missing.
+/// actionable remediation steps when OS confinement prerequisites are missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct SandboxDiagnosticsDto {
     pub backend: SandboxBackendKind,

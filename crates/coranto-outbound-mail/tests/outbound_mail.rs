@@ -293,8 +293,9 @@ file_path=""
 for arg in "$@"; do
   file_path="$arg"
 done
-dir_mode=$(stat -c '%a' "$(dirname "$file_path")")
-file_mode=$(stat -c '%a' "$file_path")
+mode() {{ stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }}
+dir_mode=$(mode "$(dirname "$file_path")")
+file_mode=$(mode "$file_path")
 echo "$dir_mode $file_mode $file_path" > "{0}/meta-$n.txt"
 cp "$file_path" "{0}/msg-$n.eml"
 echo "Message sent ok ($n)"
@@ -693,7 +694,7 @@ async fn b4_send_binds_generated_series_handles_input_prompt_and_fails_closed_on
         fs::read_to_string(log_dir.join("cwd.txt"))
             .expect("cwd")
             .trim(),
-        wt_dir.to_string_lossy()
+        wt_dir.canonicalize().unwrap().to_string_lossy()
     );
     assert_eq!(
         fs::read_to_string(log_dir.join("args.txt")).expect("args"),
@@ -1308,7 +1309,8 @@ exec sleep 5
         OutboundMailConfig {
             git_bin: mock_git,
             b4_bin: PathBuf::from("/nonexistent-b4"),
-            timeout: Duration::from_millis(120),
+            // Allow the initial mock git config process to start on macOS.
+            timeout: Duration::from_secs(1),
         },
     );
     let store = ApprovalTokenStore::new(db.clone());

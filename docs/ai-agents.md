@@ -7,8 +7,8 @@ its own local login on the daemon host.
 
 > **Privacy & sandbox note:** Running a local coding agent still sends prompts
 > and code context to that provider's configured model backend. Locally,
-> Coranto confines agent execution to an isolated worktree using Linux `bwrap`
-> or Landlock and strips local credentials from the subprocess environment.
+> Coranto confines agent execution to an isolated worktree using macOS Seatbelt, Linux
+> Bubblewrap or Landlock and strips local credentials from the subprocess environment.
 > See [Security & Safeguards](security.md).
 
 ## Supported Local Providers
@@ -86,7 +86,7 @@ comments:
 1. Select the feedback items you want to address in the **Author Feedback
    Checklist**.
 2. Start an author iteration run inside the item's isolated worktree.
-3. Coranto enforces fail-closed OS sandboxing (`bwrap` or Landlock),
+3. Coranto enforces fail-closed OS sandboxing (Seatbelt, Bubblewrap or Landlock),
    intercepts ACP permission requests, and runs local verification commands
    before presenting the resulting diff for your review.
 4. Agents are blocked from adding `Signed-off-by:` trailers or unverified
@@ -94,12 +94,8 @@ comments:
 
 ## Requirements & Limitations
 
-- **Linux sandboxing required:** Agent sessions, author iteration, and
-  confined builds require Linux with Bubblewrap (`bwrap`) or Landlock
-  (`coranto-landlock-exec`). If neither backend is available, Coranto fails
-  closed and refuses to run the agent.
-- **Bubblewrap-only features:** Managed CMake/LLVM verification builds
-  (`verify_cmake`) require `bwrap` for network-isolated read-only source
-  mounts.
+- Agent sessions, author iteration and confined builds require a working sandbox.
+  Coranto uses [Seatbelt on macOS](deployment.md#macos) or Bubblewrap and Landlock
+  on Linux. Managed CMake verification requires Seatbelt or Bubblewrap.
 - **Optional feature:** You can inspect diffs, run manual builds in the
   worktree, and draft/publish reviews without installing any AI provider.

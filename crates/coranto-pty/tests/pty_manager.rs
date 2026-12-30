@@ -315,7 +315,7 @@ async fn close_kills_entire_process_group_including_sigterm_ignoring_child() {
 
     // Disable interactive job control so the background child stays in the PTY's process group.
     session
-        .write_input("set +m; sh -c 'trap \"\" TERM; sleep 60' &\necho \"CHILD\"\"_PID=$!\"\n")
+        .write_input("set +m; sh -c 'trap \"\" TERM; sleep 60' &\necho \"CHILD\"\"_PID=\"$!\n")
         .await
         .expect("write command");
 
@@ -346,10 +346,10 @@ async fn manager_shutdown_terminates_all_sessions_and_rejects_new_spawns() {
     let pgid1 = s1.process_group_id().expect("pgid1");
     let pgid2 = s2.process_group_id().expect("pgid2");
 
-    s1.write_input("set +m; sleep 60 &\necho \"READY1\"\"=$!\"\n")
+    s1.write_input("set +m; sleep 60 &\necho \"READY1\"\"=\"$!\n")
         .await
         .expect("write 1");
-    s2.write_input("set +m; sleep 60 &\necho \"READY2\"\"=$!\"\n")
+    s2.write_input("set +m; sleep 60 &\necho \"READY2\"\"=\"$!\n")
         .await
         .expect("write 2");
 
@@ -382,7 +382,7 @@ async fn dropping_session_without_close_terminates_process_group() {
     let pgid = session.process_group_id().expect("pgid");
 
     session
-        .write_input("set +m; sleep 60 &\necho \"DROP_OK\"\"=$!\"\n")
+        .write_input("set +m; sleep 60 &\necho \"DROP_OK\"\"=\"$!\n")
         .await
         .expect("write");
     let (_out, _pid) = read_until_numeric_marker(&mut rx, "DROP_OK=").await;

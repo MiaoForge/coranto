@@ -1207,8 +1207,8 @@ pub(crate) fn collect_pgids_for_session(
 
     if let Some(p) = session_pgid {
         push_unique(p);
-        #[cfg(target_os = "linux")]
-        for session_member_pgid in collect_linux_session_pgids(p) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for session_member_pgid in collect_session_pgids(p) {
             push_unique(session_member_pgid);
         }
     }
@@ -1218,8 +1218,34 @@ pub(crate) fn collect_pgids_for_session(
     pgids
 }
 
+// Job control puts background tasks in their own groups. Darwin has
+// no /proc, so enumerate PIDs and retain only groups in this PTY session.
+#[cfg(target_os = "macos")]
+fn collect_session_pgids(target_sid: i32) -> Vec<i32> {
+    // SAFETY: a null buffer requests the process count from libproc.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if count <= 0 {
+        return Vec::new();
+    }
+    let mut pids = vec![0i32; count as usize + 64];
+    let Ok(bytes) = i32::try_from(std::mem::size_of_val(pids.as_slice())) else {
+        return Vec::new();
+    };
+    // SAFETY: the buffer is writable for exactly bytes bytes.
+    let written = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+    pids.truncate(written.max(0) as usize);
+    pids.into_iter()
+        .filter_map(|pid| {
+            // SAFETY: these calls only query kernel process metadata. A PID
+            // that disappeared between enumeration and lookup is ignored.
+            let pgid = unsafe { libc::getpgid(pid) };
+            (pid > 0 && pgid > 0 && unsafe { libc::getsid(pid) } == target_sid).then_some(pgid)
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
-fn collect_linux_session_pgids(target_sid: i32) -> Vec<i32> {
+fn collect_session_pgids(target_sid: i32) -> Vec<i32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };

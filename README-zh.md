@@ -29,7 +29,8 @@ Coranto 把讨论、代码差异、测试日志和回信草稿放在同一个工
 
 ## 快速开始
 
-在 Linux 上从源码构建，需要 Git、Rust 稳定版（1.88 或更高版本）、Node.js 22 或更高版本
+macOS 请先运行 `xcode-select --install` 安装 Xcode 命令行工具。
+在 Linux 或 macOS 上从源码构建，需要 Git、Rust 稳定版（1.88 或更高版本）、Node.js 22 或更高版本
 以及 pnpm 10。评审 GitHub PR 时，请在运行 Coranto 的机器上安装 GitHub CLI，
 用 `gh auth status` 检查当前账号。尚未登录时运行 `gh auth login`。
 
@@ -38,6 +39,7 @@ git clone https://github.com/MiaoForge/coranto.git
 cd coranto
 pnpm --dir frontend install --frozen-lockfile
 pnpm --dir frontend build
+if [ "$(uname -s)" = Darwin ]; then export CARGO_PROFILE_RELEASE_STRIP=none; fi
 cargo build --release --locked --workspace
 ./target/release/corantod --static-dir frontend/dist
 ```
@@ -97,9 +99,10 @@ codex-acp --version
 ```
 
 也可以使用 `omp`、`agy`，或通过 `--generic-acp-bin` 指定其他 ACP 适配器。
-Agent 会话和沙箱构建需要 Linux 上的 Bubblewrap（`bwrap`）或 Landlock。
-部分构建（包括托管仓库的 CMake 验证）需要 Bubblewrap。即使 Agent 在本机运行，
-它仍可能将代码发送给模型服务商。
+macOS 上的 Agent 会话和隔离构建使用系统的 Seatbelt 沙箱。
+桌面应用打包和构建依赖见 [macOS 指南](docs/deployment.md#macos)。Linux 上使用
+Bubblewrap（`bwrap`）或 Landlock，托管仓库的 CMake 验证需要 Bubblewrap。
+即使 Agent 在本机运行，它仍可能将代码发送给模型服务商。
 
 ## 运行方式与数据位置
 

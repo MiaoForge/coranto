@@ -511,10 +511,10 @@ async fn probe(
         .ok_or_else(|| blocked("缓存已变化"))?
         .path;
     let temp = tempfile::tempdir().map_err(unavailable)?;
-    let run = |seed: &Path, program: &'static str, args: Vec<String>| {
+    let run = |seed: &Path, program: String, args: Vec<String>| {
         let (root, seed, out) = (root.clone(), seed.to_owned(), temp.path().to_owned());
         async move {
-            let mut spec = CliSpec::new(program)
+            let mut spec = CliSpec::new(program.clone())
                 .env_clear()
                 .args(args)
                 .cwd(&root)
@@ -540,7 +540,7 @@ async fn probe(
             Ok::<_, HttpError>(result.stdout_lossy().to_string())
         }
     };
-    run(&seed, "/usr/bin/cmake", cmake::configure(true)).await?;
+    run(&seed, cmake::tool("cmake"), cmake::configure(true)).await?;
     let mut rows = vec![];
     let next = tempfile::tempdir().map_err(unavailable)?;
     let mut phases = vec!["共享基线试编", "本地热缓存复编"];
@@ -558,7 +558,7 @@ async fn probe(
         if i > 0 {
             run(
                 &seed,
-                "/usr/bin/ninja",
+                cmake::tool("ninja"),
                 [
                     "-C",
                     "/tmp/coranto-out/build",
@@ -579,13 +579,18 @@ async fn probe(
         }
         run(
             &seed,
-            "/usr/bin/ninja",
+            cmake::tool("ninja"),
             ["-C", "/tmp/coranto-out/build", "-j2", "LLVMDemangle"]
                 .map(String::from)
                 .to_vec(),
         )
         .await?;
-        let log = run(&seed, "/usr/bin/ccache", vec!["--print-log-stats".into()]).await?;
+        let log = run(
+            &seed,
+            cmake::tool("ccache"),
+            vec!["--print-log-stats".into()],
+        )
+        .await?;
         let (hits, misses, reads) = cmake::counts(&log).ok_or_else(|| blocked("编译统计不可用"))?;
         rows.push(CompilationStatsDto {
             label: label.into(),

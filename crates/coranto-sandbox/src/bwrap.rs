@@ -19,36 +19,11 @@ pub struct BwrapProbe {
 /// Probes whether `bwrap_bin` exists and can create a basic read-only mount + PID namespace.
 #[cfg(target_os = "linux")]
 pub fn probe_bwrap(bwrap_bin: &Path) -> BwrapProbe {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use crate::run_bounded;
+    use std::process::Command;
+    use std::time::Duration;
 
     const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
-    fn run_bounded(mut cmd: Command, timeout: Duration) -> Result<std::process::Output, String> {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|err| format!("spawn failed: {err}"))?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    return child
-                        .wait_with_output()
-                        .map_err(|err| format!("wait_with_output failed: {err}"));
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(format!("timed out after {timeout:?}"));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => return Err(format!("try_wait failed: {err}")),
-            }
-        }
-    }
 
     let mut version_cmd = Command::new(bwrap_bin);
     version_cmd.arg("--version");

@@ -126,19 +126,6 @@ fn verify_worktree_dirs(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), 
         });
     }
 
-    // Require lexical containment before inspecting metadata so arbitrary
-    // external paths are rejected immediately.
-    if !path.starts_with(root) || path == root {
-        return Err(AcpError::ExecutionGateBlocked {
-            missing: vec!["worktree_isolation".to_owned()],
-            reason: format!(
-                "worktree path `{}` must be nested strictly inside root `{}`",
-                path.display(),
-                root.display()
-            ),
-        });
-    }
-
     // Reject symlinked root or symlinked path directly (use symlink_metadata).
     let root_meta =
         std::fs::symlink_metadata(root).map_err(|err| AcpError::ExecutionGateBlocked {
@@ -158,9 +145,18 @@ fn verify_worktree_dirs(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), 
         });
     }
 
+    let canon_root = std::fs::canonicalize(root).map_err(|err| AcpError::ExecutionGateBlocked {
+        missing: vec!["worktree_isolation".to_owned()],
+        reason: format!(
+            "failed to canonicalize worktree root `{}`: {err}",
+            root.display()
+        ),
+    })?;
+    // Accept canonical item paths under OS aliases such as /var -> /private/var.
     // Check every path component strictly beneath `root` for symlinks.
     let rel = path
         .strip_prefix(root)
+        .or_else(|_| path.strip_prefix(&canon_root))
         .map_err(|_| AcpError::ExecutionGateBlocked {
             missing: vec!["worktree_isolation".to_owned()],
             reason: format!(
@@ -209,13 +205,6 @@ fn verify_worktree_dirs(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), 
         }
     }
 
-    let canon_root = std::fs::canonicalize(root).map_err(|err| AcpError::ExecutionGateBlocked {
-        missing: vec!["worktree_isolation".to_owned()],
-        reason: format!(
-            "failed to canonicalize worktree root `{}`: {err}",
-            root.display()
-        ),
-    })?;
     let canon_path = std::fs::canonicalize(path).map_err(|err| AcpError::ExecutionGateBlocked {
         missing: vec!["worktree_isolation".to_owned()],
         reason: format!(
@@ -374,6 +363,7 @@ fn resolve_writable_root(
 pub enum SandboxBackend {
     Bubblewrap,
     Landlock,
+    Seatbelt,
 }
 
 /// Proof metadata describing the OS sandbox confinement enforced before spawn.

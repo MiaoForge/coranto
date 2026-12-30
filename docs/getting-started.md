@@ -7,14 +7,15 @@ local daemon, and connecting your first repository or mailing list.
 
 | Requirement | Needed For | Notes |
 | --- | --- | --- |
-| Linux | Sandboxed agents & builds | `bwrap` (Bubblewrap) or Linux Landlock is required for sandboxed execution |
+| Linux or macOS | Sandboxed agents & builds | Bubblewrap or Landlock on Linux, Seatbelt on macOS |
+| Xcode Command Line Tools | Building on macOS | See [macOS setup](deployment.md#macos) |
 | `git` | Worktrees, `range-diff`, managed clones, context expansion | Required for most workflows |
 | Rust >= 1.88 (`cargo`) | Building `corantod` and helper binaries | Workspace MSRV in `Cargo.toml` |
 | Node.js 22+ & `pnpm` 10 | Building the React frontend | `frontend/package.json` |
 | `gh` (authenticated) | GitHub PR sync, repo search, submitting PR reviews | Optional if you only use mailing lists |
 | `lei`, `b4`, `git send-email` | Mailing list sync, trailer updates, sending patches/replies | Optional if you only use GitHub PRs |
 | Local ACP CLI (`codex`, `omp`, `agy`, or custom) | Coding agent sessions, draft translation, Ensemble reviews | Optional; you can review and draft without AI |
-| GTK 3 / WebKit2GTK 4.1 + `cargo-tauri` | Building or running the Tauri v2 desktop app | Optional; see [Deployment & Access Modes](deployment.md) |
+| GTK 3 / WebKit2GTK 4.1 + `cargo-tauri` | Building or running the Linux desktop app | Optional; see [Deployment & Access Modes](deployment.md) |
 
 ### Verify GitHub CLI authentication (GitHub users)
 

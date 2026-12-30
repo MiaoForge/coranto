@@ -462,16 +462,19 @@ async fn shutdown_completes_when_child_ignores_stdin_and_channel_is_saturated() 
     let tmp = tempfile::tempdir().expect("tempdir");
     let wt = valid_worktree(tmp.path());
     let ready_fifo = tmp.path().join("ready-stdin-full.fifo");
-    let death_fifo = tmp.path().join("death-stdin-full.fifo");
+    let death_socket = tmp.path().join("death-stdin-full.fifo");
     let mut ready = ReadyPipe::create(&ready_fifo);
-    let mut death = create_death_pipe(&death_fifo);
+    let death = create_death_socket(&death_socket);
 
     let script = tmp.path().join("ignore-stdin.py");
     let body = format!(
         r#"#!/usr/bin/env python3
 import os, signal, subprocess, sys
 READY = {ready:?}
-death_fd = os.open({death:?}, os.O_WRONLY)
+import socket
+sock = socket.socket(socket.AF_UNIX)
+sock.connect({death:?})
+death_fd = sock.detach()
 subprocess.Popen(
     [
         sys.executable, "-c",
@@ -486,7 +489,7 @@ os.close(death_fd)
 signal.pause()
 "#,
         ready = ready_fifo.to_string_lossy(),
-        death = death_fifo.to_string_lossy(),
+        death = death_socket.to_string_lossy(),
     );
     std::fs::write(&script, body).expect("write script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -532,10 +535,12 @@ signal.pause()
     }
 
     let mut byte = [0u8; 1];
-    let n = tokio::time::timeout(Duration::from_secs(3), death.read(&mut byte))
-        .await
-        .expect("grandchild death pipe did not close")
-        .expect("read death pipe");
+    let n = tokio::time::timeout(Duration::from_secs(3), async {
+        death.accept().await?.0.read(&mut byte).await
+    })
+    .await
+    .expect("grandchild death socket did not close")
+    .expect("read death socket");
     assert_eq!(n, 0);
     assert!(wait_until_dead(grandchild_pid).await);
 }
@@ -644,17 +649,10 @@ impl ReadyPipe {
 }
 
 #[cfg(unix)]
-fn create_death_pipe(path: &Path) -> tokio::net::unix::pipe::Receiver {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo cstring");
-    // SAFETY: `c_path` is a valid NUL-terminated path in a temporary directory.
-    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
-    tokio::net::unix::pipe::OpenOptions::new()
-        .open_receiver(path)
-        .expect("open death fifo receiver")
+fn create_death_socket(path: &Path) -> tokio::net::UnixListener {
+    // A connected stream reports EOF even when the child exits before
+    // kqueue starts watching. An idle FIFO can miss that transition.
+    tokio::net::UnixListener::bind(path).expect("bind death socket")
 }
 
 #[cfg(unix)]
@@ -690,7 +688,7 @@ async fn wait_until_dead(pid: i32) -> bool {
 }
 
 #[cfg(unix)]
-fn write_fake_acp_server_script(dir: &Path, ready_fifo: &Path, death_fifo: &Path) -> PathBuf {
+fn write_fake_acp_server_script(dir: &Path, ready_fifo: &Path, death_socket: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let script_path = dir.join("fake-acp-server.py");
@@ -708,7 +706,10 @@ for bad in ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK", "GPG_AGENT_INFO", "SMTP
         sys.stderr.flush()
         sys.exit(99)
 
-death_fd = os.open(DEATH, os.O_WRONLY)
+import socket
+sock = socket.socket(socket.AF_UNIX)
+sock.connect(DEATH)
+death_fd = sock.detach()
 
 # Spawn a grandchild that ignores SIGTERM and holds death_fd open.
 grandchild = subprocess.Popen(
@@ -753,7 +754,7 @@ for line in sys.stdin:
         signal.pause()
 "#,
         ready = ready_fifo.to_string_lossy(),
-        death = death_fifo.to_string_lossy(),
+        death = death_socket.to_string_lossy(),
     );
 
     std::fs::write(&script_path, script).expect("write python server");
@@ -770,10 +771,10 @@ async fn shutdown_terminates_term_ignoring_grandchild_and_captures_stderr() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let wt = valid_worktree(tmp.path());
     let ready_fifo = tmp.path().join("ready.fifo");
-    let death_fifo = tmp.path().join("death.fifo");
+    let death_socket = tmp.path().join("death.fifo");
     let mut ready = ReadyPipe::create(&ready_fifo);
-    let mut death = create_death_pipe(&death_fifo);
-    let script = write_fake_acp_server_script(tmp.path(), &ready_fifo, &death_fifo);
+    let death = create_death_socket(&death_socket);
+    let script = write_fake_acp_server_script(tmp.path(), &ready_fifo, &death_socket);
 
     let driver = GenericAcpDriver::new("FakeSubprocess", "fake-acp");
     let req = ProviderLaunchRequest::new(wt.worktree_path()).with_executable_override(&script);
@@ -832,10 +833,12 @@ async fn shutdown_terminates_term_ignoring_grandchild_and_captures_stderr() {
 
     // Event-driven proof that the grandchild died (kernel closes death_fd on exit).
     let mut byte = [0u8; 1];
-    let n = tokio::time::timeout(Duration::from_secs(3), death.read(&mut byte))
-        .await
-        .expect("grandchild death pipe did not close")
-        .expect("read death pipe");
+    let n = tokio::time::timeout(Duration::from_secs(3), async {
+        death.accept().await?.0.read(&mut byte).await
+    })
+    .await
+    .expect("grandchild death socket did not close")
+    .expect("read death socket");
     assert_eq!(n, 0, "expected EOF when grandchild terminated");
     assert!(
         wait_until_dead(grandchild_pid).await,
@@ -851,10 +854,10 @@ async fn drop_terminates_term_ignoring_grandchild() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let wt = valid_worktree(tmp.path());
     let ready_fifo = tmp.path().join("ready-drop.fifo");
-    let death_fifo = tmp.path().join("death-drop.fifo");
+    let death_socket = tmp.path().join("death-drop.fifo");
     let mut ready = ReadyPipe::create(&ready_fifo);
-    let mut death = create_death_pipe(&death_fifo);
-    let script = write_fake_acp_server_script(tmp.path(), &ready_fifo, &death_fifo);
+    let death = create_death_socket(&death_socket);
+    let script = write_fake_acp_server_script(tmp.path(), &ready_fifo, &death_socket);
 
     let driver = GenericAcpDriver::new("FakeSubprocess", "fake-acp");
     let req = ProviderLaunchRequest::new(wt.worktree_path()).with_executable_override(&script);
@@ -877,10 +880,12 @@ async fn drop_terminates_term_ignoring_grandchild() {
     drop(client);
 
     let mut byte = [0u8; 1];
-    let n = tokio::time::timeout(Duration::from_secs(3), death.read(&mut byte))
-        .await
-        .expect("grandchild death pipe did not close after drop")
-        .expect("read death pipe");
+    let n = tokio::time::timeout(Duration::from_secs(3), async {
+        death.accept().await?.0.read(&mut byte).await
+    })
+    .await
+    .expect("grandchild death socket did not close after drop")
+    .expect("read death socket");
     assert_eq!(n, 0);
     assert!(
         wait_until_dead(grandchild_pid).await,

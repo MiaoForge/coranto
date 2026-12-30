@@ -3,4 +3,4 @@
 /**
  * Active OS confinement backend used to sandbox Coding Agent subprocesses.
  */
-export type SandboxBackendKind = "bwrap" | "landlock" | "unavailable";
+export type SandboxBackendKind = "bwrap" | "landlock" | "seatbelt" | "unavailable";
