@@ -28,7 +28,16 @@ conventions intact.
   - Filter by PR number (e.g., `#42`), `author:`, `path:`, `is:open`, labels,
     draft status, merge conflict status, CI checks, review state, or full-text
     keywords (indexed via SQLite FTS5).
-  - Sort by `updated`, `created`, `diff_size`, or `title`.
+  - For a single GitHub repository, open **Filters → Labels** to search the
+    label catalog locally. Select multiple labels to require all of them.
+    Counts reflect cached open PRs (including drafts) across the repository.
+    The daemon caches the catalog in SQLite for 24 hours and reuses the last
+    complete catalog if an update fails.
+  - Sort cached items by update time, creation time, change size, or title.
+    Merge readiness ranks PRs using local reviews, checks, conflicts and draft status.
+    It does not guarantee that GitHub allows merging. Attention prioritizes review requests,
+    then your own PRs with failing checks, conflicts or requested changes. Both rankings
+    apply before pagination and preserve the three sections in the personal inbox.
   - Save frequently used filter combinations as custom views alongside the
     built-in views.
 

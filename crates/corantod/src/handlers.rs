@@ -542,6 +542,7 @@ pub async fn list_inbox_handler(
     #[serde(default)]
     struct QueueFilters {
         labels: Vec<String>,
+        exact_labels: Vec<String>,
         authors: Vec<String>,
         repos: Vec<String>,
         checks: Vec<String>,
@@ -557,7 +558,11 @@ pub async fn list_inbox_handler(
         .transpose()
         .map_err(|_| HttpError::bad_request("invalid_filters", "无效的收件箱筛选条件"))?
         .unwrap_or_default();
-    if filters.labels.len() + filters.authors.len() + filters.repos.len() + filters.checks.len()
+    if filters.exact_labels.len()
+        + filters.labels.len()
+        + filters.authors.len()
+        + filters.repos.len()
+        + filters.checks.len()
         > 64
     {
         return Err(HttpError::bad_request("invalid_filters", "筛选条件过多"));
@@ -602,6 +607,7 @@ pub async fn list_inbox_handler(
                 path_item_ids_json,
                 path: query.path.filter(|p| !p.trim().is_empty()),
                 labels: filters.labels,
+                exact_labels: filters.exact_labels,
                 authors: filters.authors,
                 repos: filters.repos,
                 checks: filters.checks,
@@ -1906,13 +1912,36 @@ pub async fn labels_handler(
 ) -> Result<Json<Vec<coranto_core::inbox::PrLabelDto>>, HttpError> {
     require_session(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
-    let slug = coranto_github::GithubRepoSlug::parse(&repo.slug)
-        .map_err(|e| HttpError::bad_request("slug", e.to_string()))?;
-    let labels = state
+    if q.term.len() > 256 || q.term.chars().any(char::is_control) {
+        return Err(HttpError::bad_request("labels", "invalid label query"));
+    }
+    let mut labels = state
         .sync
-        .github(&state.cli_runner)
-        .labels(&slug, &q.term, state.shutdown.child_token())
+        .label_catalog(
+            &state.db,
+            &state.sync.github(&state.cli_runner),
+            &repo,
+            state.shutdown.child_token(),
+        )
         .await
         .map_err(|e| HttpError::bad_request("labels", e.to_string()))?;
+    let term = q.term.to_lowercase();
+    labels.retain(|label| label.name.to_lowercase().contains(&term));
+    let counts = sqlx::query_as::<_, (String, i64)>(
+        "SELECT label.value, COUNT(DISTINCT i.id) FROM items i
+         JOIN pr_records pr ON pr.item_id=i.id JOIN json_each(pr.labels_json) label
+         WHERE i.repo_id=? AND i.status IN ('open','draft') AND label.type='text'
+         GROUP BY label.value",
+    )
+    .bind(&repo.id)
+    .fetch_all(state.db.pool())
+    .await
+    .map_err(|e| map_db_error(e.into()))?
+    .into_iter()
+    .collect::<std::collections::HashMap<_, _>>();
+    for label in &mut labels {
+        label.local_count = counts.get(&label.name).copied().unwrap_or_default() as u32;
+    }
+    labels.sort_by_key(|label| std::cmp::Reverse(label.local_count));
     Ok(Json(labels))
 }

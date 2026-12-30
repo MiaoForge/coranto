@@ -1029,6 +1029,55 @@ impl SyncManager {
         )
     }
 
+    /// Cache the entire catalog, independent of search terms and short-lived PR cursors.
+    pub(crate) async fn label_catalog(
+        &self,
+        db: &Database,
+        client: &GhClient,
+        repo: &RepositoryRecord,
+        shutdown: CancellationToken,
+    ) -> Result<Vec<coranto_core::inbox::PrLabelDto>, GithubError> {
+        let slug = GithubRepoSlug::parse(&repo.slug)?;
+        let key = format!("labels:v1:{}", repo.slug);
+        let lock = self.detail_lock(&format!("labels:{}", repo.id));
+        let _permit = lock.lock().await;
+        let now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+        let cached = sqlx::query_as::<_, (String, i64)>(
+            "SELECT result, fetched_at FROM pr_pages WHERE repo_id=? AND scope=?",
+        )
+        .bind(&repo.id)
+        .bind(&key)
+        .fetch_optional(db.pool())
+        .await
+        .map_err(coranto_db::DbError::from)?
+        .and_then(|(raw, fetched)| {
+            serde_json::from_str::<Vec<coranto_core::inbox::PrLabelDto>>(&raw)
+                .ok()
+                .map(|rows| (rows, fetched))
+        });
+        if let Some((rows, fetched)) = &cached {
+            if *fetched > now - 86400 {
+                return Ok(rows.clone());
+            }
+        }
+        let labels = match client.labels(&slug, shutdown).await {
+            Ok(labels) => labels,
+            Err(e @ GithubError::Cancelled(_)) => return Err(e),
+            Err(e) => return cached.map(|(rows, _)| rows).ok_or(e),
+        };
+        sqlx::query(
+            "INSERT OR REPLACE INTO pr_pages(repo_id,scope,result,fetched_at) VALUES(?,?,?,?)",
+        )
+        .bind(&repo.id)
+        .bind(key)
+        .bind(serde_json::to_string(&labels)?)
+        .bind(now)
+        .execute(db.pool())
+        .await
+        .map_err(coranto_db::DbError::from)?;
+        Ok(labels)
+    }
+
     pub(crate) async fn load_page(
         &self,
         db: &Database,
@@ -1093,12 +1142,14 @@ impl SyncManager {
                 processed_prs,
             )
             .await?;
-        sqlx::query("DELETE FROM pr_pages WHERE repo_id=? AND fetched_at<=?")
-            .bind(&repo.id)
-            .bind(now - 300)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "DELETE FROM pr_pages WHERE repo_id=? AND scope NOT LIKE 'labels:%' AND fetched_at<=?",
+        )
+        .bind(&repo.id)
+        .bind(now - 300)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         sqlx::query(
             "INSERT OR REPLACE INTO pr_pages(repo_id,scope,result,fetched_at) VALUES(?,?,?,?)",
         )

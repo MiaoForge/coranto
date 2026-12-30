@@ -11,7 +11,7 @@ import type {
   PinnedRepoTileDto,
   RepositoryDto,
 } from "../generated";
-import { useUiStore } from "../store/uiStore";
+import { orderQueueItems, useUiStore } from "../store/uiStore";
 import {
   DEFAULT_QUEUE_FILTERS,
   filterAndSortInboxItems,
@@ -204,14 +204,20 @@ describe("QueueDrawer rich PR inbox UX", () => {
       measured_at: 1000, partial: false,
     })));
     vi.spyOn(apiClient,"loadPrPage").mockResolvedValue({count:20,next:"next",total:35,cached:false,limited:false});
-    vi.spyOn(apiClient,"prLabels").mockResolvedValue([{name:"clang:frontend",color:"3388dd"}]);
+    vi.spyOn(apiClient,"prLabels").mockResolvedValue([{name:"clang:frontend",color:"3388dd",local_count:7}]);
   });
 
   it("scopes the storage estimate and dismisses details without moving the queue", async () => {
     const user = userEvent.setup();
     render(<Harness />);
     const bar = await screen.findByRole("button", { name: /项目存储 · 全部仓库 · 3.5 GB/ });
+    expect(bar).toHaveAttribute("aria-expanded", "false");
     await user.click(bar);
+    const details = screen.getByRole("dialog", { name: "存储明细" });
+    expect(bar).toHaveAttribute("aria-controls", details.id);
+    expect(bar).toHaveAttribute("aria-expanded", "true");
+    await user.tab();
+    expect(within(details).getByRole("button", { name: "管理存储" })).toHaveFocus();
     expect(screen.getByLabelText("存储明细")).toHaveTextContent("3 个");
     expect(screen.getByLabelText("存储明细")).toHaveTextContent("构建产物");
     expect(screen.getByLabelText("存储明细")).toHaveTextContent("200 MB");
@@ -285,6 +291,24 @@ describe("QueueDrawer rich PR inbox UX", () => {
     expect(mlRow).not.toHaveTextContent("冲突");
   });
 
+  it("only labels repository PRs when there are multiple sections", () => {
+    const watching: InboxItemSummaryDto = {
+      ...ITEMS[0]!, id: "watched-pr", role: "watching", review_requested_for_me: false,
+    };
+    const client = new QueryClient();
+    const drawer = (items: InboxItemSummaryDto[]) => (
+      <QueryClientProvider client={client}>
+        <QueueDrawer tiles={TILES} repos={REPOS} items={items} total={items.length}
+          isLoading={false} isSyncing={false} errorMessage={null} onTriage={vi.fn()} onRefresh={vi.fn()} />
+      </QueryClientProvider>
+    );
+    const view = render(drawer([watching]));
+    expect(within(screen.getByRole("listbox")).getByRole("option")).toHaveTextContent(watching.title);
+    expect(screen.queryByText(/其他 PR|仓库 PR/)).toBeNull();
+    view.rerender(drawer([ITEMS[1]!, watching]));
+    expect(screen.getByText("仓库 PR")).toBeVisible();
+  });
+
   it("filters with search qualifiers (label:, is:draft, checks:failing)", async () => {
     const user = userEvent.setup();
     render(<Harness />);
@@ -300,12 +324,32 @@ describe("QueueDrawer rich PR inbox UX", () => {
     expect(within(listbox).getAllByRole("option")).toHaveLength(3);
   });
 
+  it("navigates priority sorts and preserves daemon order across roles", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    const trigger = screen.getByLabelText("排序");
+    await user.click(trigger);
+    expect(screen.getByRole("menuitemradio", { checked: true })).toHaveFocus();
+    await user.keyboard("{ArrowUp}{Enter}");
+    expect(useUiStore.getState().queueSort).toBe("attention");
+    expect(trigger).toHaveFocus();
+    await user.click(trigger);
+    await user.keyboard("{Home}");
+    expect(screen.getByRole("menuitemradio", { name: "合并就绪度" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(trigger).toHaveFocus();
+    const ranked = [...ITEMS].reverse();
+    expect(orderQueueItems(ranked, "active", "all", "readiness")).toEqual(ranked);
+  });
+
   it("supports sorting, filter popover with active count badge, and clear-all", async () => {
     const user = userEvent.setup();
     render(<Harness />);
 
     // Sort by title
-    await user.selectOptions(screen.getByLabelText("排序"), "title");
+    await user.click(screen.getByLabelText("排序"));
+    await user.click(screen.getByRole("menuitemradio", { name: "标题" }));
     expect(useUiStore.getState().queueSort).toBe("title");
 
     // Open filter popover and apply 2 filters
@@ -352,15 +396,87 @@ describe("QueueDrawer rich PR inbox UX", () => {
     expect(useUiStore.getState().savedViews).toHaveLength(0);
   });
 
-  it("keeps one personal list in server order with relationship badges",()=>{
-    useUiStore.setState({selectedView:"involved"});
-    render(<Harness/>);
-    const list=within(screen.getByRole("listbox",{name:"补丁与 PR 队列"}));
-    const rows=list.getAllByRole("option");
+  it("groups personal rows in keyboard order and lets each section collapse independently", async () => {
+    const user = userEvent.setup();
+    useUiStore.setState({ selectedView: "involved" });
+    render(<Harness />);
+    const queue = within(screen.getByRole("region", { name: "补丁与 PR 队列" }));
+    const groups = queue.getAllByRole("listbox");
+    expect(groups.map(group => group.getAttribute("aria-label"))).toEqual([
+      "我创建的", "请求我评审", "我参与的",
+    ]);
+    const rows = queue.getAllByRole("option");
     expect(rows).toHaveLength(3);
-    expect(within(rows[0]!).getByText("待我评审")).toBeVisible();
-    expect(within(rows[1]!).getByText("我参与的")).toBeVisible();
-    expect(within(rows[2]!).getByText("我提交的")).toBeVisible();
+    expect(rows[0]).toHaveTextContent(ITEMS[1]!.title);
+    expect(rows[1]).toHaveTextContent(ITEMS[0]!.title);
+    expect(rows[2]).toHaveTextContent(ITEMS[2]!.title);
+    const toggle = queue.getByRole("button", { name: /我创建的/ });
+    await user.click(toggle);
+    expect(groups[0]).not.toBeVisible();
+    expect(groups[1]).toBeVisible();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(groups[0]).toBeVisible();
+  });
+
+  it("resizes adjacent personal groups, remembers the split and restores equal heights", async () => {
+    const user = userEvent.setup();
+    useUiStore.setState({ selectedView: "involved" });
+    const view = render(<Harness />);
+    const first = () => screen.getByRole("separator", { name: /调整「我创建的」/ });
+    first().focus();
+    await user.keyboard("{ArrowDown}");
+    expect(first()).toHaveAttribute("aria-valuenow", "55");
+    view.unmount();
+    render(<Harness />);
+    expect(first()).toHaveAttribute("aria-valuenow", "55");
+    await user.dblClick(first());
+    expect(first()).toHaveAttribute("aria-valuenow", "50");
+    await user.click(screen.getByRole("button", { name: /请求我评审/ }));
+    expect(first()).toHaveAccessibleName("调整「我创建的」与「我参与的」高度");
+  });
+
+  it("prioritizes ownership over requests and preserves the order within each group", () => {
+    const items = [
+      ITEMS[2]!,
+      { ...ITEMS[0]!, role: "watching" as const },
+      { ...ITEMS[1]!, review_requested_for_me: true },
+      { ...ITEMS[0]!, id: "second" },
+    ];
+    expect(orderQueueItems(items, "active", "involved").map(item => item.id)).toEqual([
+      "pr-authored-draft", "pr-review", "second", "ml-watched",
+    ]);
+  });
+
+  it("searches cached labels locally and applies only checked names", async () => {
+    const user = userEvent.setup();
+    vi.mocked(apiClient.prLabels).mockResolvedValue([
+      { name: "backend", color: "123abc", local_count: 7 },
+      { name: "enhancement", color: "abc123", local_count: 3 },
+    ]);
+    useUiStore.setState({ selectedRepoId: "repo-coranto", selectedView: "involved" });
+    render(<Harness />);
+    await user.click(screen.getByLabelText("筛选"));
+    await user.click(screen.getByLabelText("标签筛选"));
+    const search = screen.getByLabelText("搜索标签");
+    await user.type(search, "BACK");
+    expect(useUiStore.getState().queueFilters.labels).toEqual([]);
+    const menu = within(screen.getByRole("dialog", { name: "选择标签" }));
+    expect(menu.queryByText("enhancement")).toBeNull();
+    expect(menu.getByText("7")).toBeVisible();
+    await user.click(menu.getByText("backend"));
+    await user.clear(search);
+    await user.click(menu.getByText("enhancement"));
+    expect(useUiStore.getState().queueFilters.labels).toEqual(["backend", "enhancement"]);
+    expect(screen.getAllByRole("option").filter(o => o.getAttribute("aria-selected") !== null)).toHaveLength(1);
+    await user.click(menu.getByLabelText("关闭标签列表"));
+    await user.click(screen.getByLabelText("筛选"));
+    await user.click(screen.getByLabelText("筛选"));
+    await user.click(screen.getByLabelText("标签筛选"));
+    expect(apiClient.prLabels).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: /backend 7/ })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByText("清空已选 (2)"));
+    expect(useUiStore.getState().queueFilters.labels).toEqual([]);
   });
 
   it("loads a remote cursor only on demand and resets after changing filters",async()=>{
@@ -373,8 +489,11 @@ describe("QueueDrawer rich PR inbox UX", () => {
     await user.click(screen.getByLabelText("标签筛选"));
     await user.click(await screen.findByText("clang:frontend"));
     await user.keyboard("{Escape}");
-    await user.selectOptions(screen.getByLabelText("排序"),"oldest");
-    await screen.findByText(/已取 20/);
+    await user.click(screen.getByLabelText("排序"));
+    await user.click(screen.getByRole("menuitemradio", { name: "最早创建" }));
+    const status = await screen.findByTitle("本次查询已加载 20 条");
+    expect(status).toHaveTextContent("GitHub · 35 个 PR");
+    expect(status).not.toHaveTextContent("缓存");
     expect(apiClient.loadPrPage).toHaveBeenLastCalledWith("repo-coranto",expect.objectContaining({cursor:null,sort:"oldest",labels:["clang:frontend"]}),expect.anything());
   });
 

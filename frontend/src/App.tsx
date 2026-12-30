@@ -404,7 +404,8 @@ export function App() {
     prNumber: parsedSearch.prNumber,
     limit: pageSize,
     filters: JSON.stringify({
-      labels: [...parsedSearch.labels, queueFilters.label.trim()].filter(Boolean),
+      labels: parsedSearch.labels,
+      exact_labels: queueFilters.labels,
       authors: parsedSearch.authors.slice(1),
       repos: parsedSearch.repos,
       draft: parsedSearch.isDraft || (queueFilters.draft === "any" ? undefined : queueFilters.draft === "draft"),
@@ -432,9 +433,9 @@ export function App() {
     () => {
       if (conflictingFilters) return [];
       const items = inboxQuery.data?.items ?? [];
-      return selectedView === "involved" ? items : orderQueueItems(items, triageFilter);
+      return orderQueueItems(items, triageFilter, selectedView, queueSort);
     },
-    [conflictingFilters, inboxQuery.data?.items, triageFilter, selectedView],
+    [conflictingFilters, inboxQuery.data?.items, triageFilter, selectedView, queueSort],
   );
   const itemIds = useMemo(() => orderedItems.map((i) => i.id), [orderedItems]);
   const totalCount = conflictingFilters ? 0 : inboxQuery.data?.total ?? 0;

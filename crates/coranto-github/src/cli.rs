@@ -53,9 +53,9 @@ const LISTING_FRAGMENT: &str = r#"fragment Listing on PullRequest {
   files(first: 100) { nodes { path } pageInfo { hasNextPage endCursor } }
 }"#;
 
-const LABELS_QUERY: &str = r#"query CorantoLabels($owner: String!, $name: String!, $term: String!) {
+const LABELS_QUERY: &str = r#"query CorantoLabels($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    labels(first: 100, query: $term, orderBy: {field: NAME, direction: ASC}) { nodes { name color } }
+    labels(first: 100, after: $cursor, orderBy: {field: NAME, direction: ASC}) { nodes { name color } pageInfo { hasNextPage endCursor } }
   }
 }"#;
 
@@ -597,26 +597,39 @@ impl GhClient {
     pub async fn labels(
         &self,
         repo: &GithubRepoSlug,
-        term: &str,
         cancel: CancellationToken,
     ) -> Result<Vec<PrLabelDto>, GithubError> {
-        if term.len() > 256 || term.chars().any(char::is_control) {
-            return Err(GithubError::InvalidInput("invalid label query".into()));
+        let mut labels = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..self.config.max_pages {
+            let mut vars = vec![
+                GqlVar::Str("owner", repo.owner()),
+                GqlVar::Str("name", repo.repo()),
+            ];
+            if let Some(value) = &cursor {
+                vars.push(GqlVar::Str("cursor", value));
+            }
+            let data = self
+                .run_graphql_query(LABELS_QUERY, &vars, cancel.clone())
+                .await?;
+            let page: RawConnection<PrLabelDto> =
+                serde_json::from_value(data["repository"]["labels"].clone())?;
+            labels.extend(page.nodes.into_iter().flatten());
+            if !page.page_info.has_next_page {
+                return Ok(labels);
+            }
+            cursor = Some(
+                page.page_info
+                    .end_cursor
+                    .filter(|c| !c.is_empty() && seen.insert(c.clone()))
+                    .ok_or_else(|| GithubError::ParseFailed("invalid label cursor".into()))?,
+            );
         }
-        let data = self
-            .run_graphql_query(
-                LABELS_QUERY,
-                &[
-                    GqlVar::Str("owner", repo.owner()),
-                    GqlVar::Str("name", repo.repo()),
-                    GqlVar::Str("term", term),
-                ],
-                cancel,
-            )
-            .await?;
-        Ok(serde_json::from_value(
-            data["repository"]["labels"]["nodes"].clone(),
-        )?)
+        Err(GithubError::PaginationLimitExceeded {
+            resource: "labels",
+            max_pages: self.config.max_pages,
+        })
     }
 
     pub async fn personal_pr_page(
@@ -2295,7 +2308,7 @@ mod tests {
                 LOOKUP_PR_QUERY,
                 &["owner", "name", "number"],
             ),
-            ("CorantoLabels", LABELS_QUERY, &["owner", "name", "term"]),
+            ("CorantoLabels", LABELS_QUERY, &["owner", "name", "cursor"]),
             ("CorantoPrCore", PR_CORE_QUERY, &["owner", "name", "number"]),
             (
                 "CorantoPrSnapshot",

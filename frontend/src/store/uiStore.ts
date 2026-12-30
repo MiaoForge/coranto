@@ -255,8 +255,10 @@ export interface PendingBuildStepJump {
 export function orderQueueItems(
   items: ReadonlyArray<InboxItemSummaryDto>,
   triageFilter: QueueTriageFilter,
+  view: InboxView = "all",
+  sort: QueueSortField = "updated",
 ): InboxItemSummaryDto[] {
-  return buildQueueSections(items, triageFilter).flatMap((section) => section.items);
+  return buildQueueSections(items, triageFilter, view, sort).flatMap((section) => section.items);
 }
 
 const SAVED_VIEWS_STORAGE_KEY = "coranto.savedInboxViews.v1";
@@ -291,6 +293,7 @@ function loadCustomSavedViews(): SavedInboxView[] {
         continue;
       }
       const sortField: QueueSortField =
+        entry.sortField === "readiness" || entry.sortField === "attention" ||
         entry.sortField === "created" || entry.sortField === "oldest" || entry.sortField === "smallest" ||
         entry.sortField === "diff_size" ||
         entry.sortField === "title"
@@ -326,7 +329,9 @@ function loadCustomSavedViews(): SavedInboxView[] {
           rawFilters.review === "approved"
             ? rawFilters.review
             : "any",
-        label: typeof rawFilters.label === "string" ? rawFilters.label : "",
+        labels: Array.isArray(rawFilters.labels)
+          ? rawFilters.labels.filter((v): v is string => typeof v === "string" && !!v.trim()).slice(0, 10)
+          : typeof rawFilters.label === "string" && rawFilters.label.trim() ? [rawFilters.label.trim()] : [],
       };
       valid.push({
         id: entry.id,

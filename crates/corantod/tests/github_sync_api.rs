@@ -107,6 +107,14 @@ async fn auto_discovers_github_pr_queues_without_manual_subscriptions_and_suppor
 
     let script = r#"#!/bin/sh
 case "$*" in
+  *CorantoLabels*cursor=next*)
+    echo second >> '__LOG__.labels'
+    echo '{"data":{"repository":{"labels":{"nodes":[{"name":"bug","color":"ff0000"}],"pageInfo":{"hasNextPage":false}}}}}'
+    exit 0 ;;
+  *CorantoLabels*)
+    echo first >> '__LOG__.labels'
+    echo '{"data":{"repository":{"labels":{"nodes":[{"name":"absent","color":"000000"}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}}}}'
+    exit 0 ;;
   *CorantoActivity*rateLimit*--include*)
     printf 'HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4321\r\n\r\n'
     echo '{"data":{"rateLimit":{"remaining":4321,"limit":5000,"resetAt":"2099-01-01T01:00:00Z","cost":2},"repository":{"pullRequest":{"headRefOid":"h20","baseRefOid":"b20","state":"OPEN","updatedAt":"2026-12-29T02:00:00Z","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}}'
@@ -230,6 +238,52 @@ esac
             .count(),
         1
     );
+    // Concurrent lookups and later search terms share a single paginated catalog.
+    let url = format!("/api/v1/repos/{}/labels", repo.id);
+    let search = format!("{url}?term=BUG");
+    let (all, filtered) = tokio::join!(
+        send_http(addr, "GET", &url, &auth, None),
+        send_http(addr, "GET", &search, &auth, None),
+    );
+    assert_eq!(all.0, 200, "{}", all.1);
+    let rows: Vec<coranto_core::inbox::PrLabelDto> = serde_json::from_str(&all.1).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "bug");
+    assert_eq!(rows[0].local_count, 1);
+    assert_eq!(rows[1].local_count, 0);
+    let found: Vec<coranto_core::inbox::PrLabelDto> = serde_json::from_str(&filtered.1).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name, "bug");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("fetch.log.labels")).unwrap(),
+        "first\nsecond\n"
+    );
+    for (name, expected) in [("BUG", 1), ("bu", 0)] {
+        let path =
+            format!("/api/v1/inbox?view=all&filters=%7B%22exact_labels%22%3A%5B%22{name}%22%5D%7D");
+        let (_, body, _) = send_http(addr, "GET", &path, &auth, None).await;
+        assert_eq!(
+            serde_json::from_str::<InboxListResponse>(&body)
+                .unwrap()
+                .total,
+            expected
+        );
+    }
+    // Rank before pagination. #40 passes CI, #20 requests our review and
+    // #10 is our conflicting draft with requested changes.
+    for (sort, expected) in [("readiness", [40, 20, 10]), ("attention", [20, 10, 40])] {
+        for (offset, number) in expected.into_iter().enumerate() {
+            let url = format!("/api/v1/inbox?view=all&limit=1&offset={offset}&filters=%7B%22sort%22%3A%22{sort}%22%7D");
+            let (status, body, _) = send_http(addr, "GET", &url, &auth, None).await;
+            assert_eq!(status, 200, "{body}");
+            let result: InboxListResponse = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                result.items[0].pr_number,
+                Some(number),
+                "{sort} offset {offset}"
+            );
+        }
+    }
     // The second remote page must not be fetched until explicitly requested.
     for (cursor, cached, count) in [
         (None, true, 2),

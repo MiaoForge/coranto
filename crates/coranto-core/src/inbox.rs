@@ -808,6 +808,9 @@ pub struct PrPageResponse {
 pub struct PrLabelDto {
     pub name: String,
     pub color: String,
+    // Cached open and draft PRs in this repository with this exact label.
+    #[serde(default)]
+    pub local_count: u32,
 }
 
 /// Estimated logical bytes attributable to a connected project, excluding external clones.

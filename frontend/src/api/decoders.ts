@@ -350,7 +350,7 @@ export function decodePrLabels(value: unknown) {
   if (!Array.isArray(value)) throw new Error("Expected labels");
   return value.map((row:unknown) => {
     const obj = asRecord(row,"PrLabel");
-    return { name:reqString(obj,"name","PrLabel"), color:reqString(obj,"color","PrLabel") };
+    return { name:reqString(obj,"name","PrLabel"), color:reqString(obj,"color","PrLabel"), local_count:optNumber(obj,"local_count","PrLabel") ?? 0 };
   });
 }
 

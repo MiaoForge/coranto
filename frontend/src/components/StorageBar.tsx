@@ -1,7 +1,7 @@
 import { useUiStore } from "../store/uiStore";
 import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronUp, HardDrive, LoaderCircle, RefreshCw } from "lucide-react";
+import { HardDrive, LoaderCircle, RefreshCw } from "lucide-react";
 import { apiClient } from "../api/client";
 import type { ProjectStorageDto, RepositoryDto } from "../generated";
 
@@ -27,9 +27,9 @@ function proportion(bytes: number, total: number) {
   return percent < 0.1 ? "<0.1%" : percent.toFixed(1) + "%";
 }
 
-function Meter({ rows, expanded }: { rows: ProjectStorageDto[]; expanded?: boolean }) {
+function Meter({ rows }: { rows: ProjectStorageDto[] }) {
   return (
-    <span className={`flex min-w-0 gap-px overflow-hidden rounded-full bg-black/5 ${expanded ? "h-2.5 w-full" : "h-1.5 flex-1"}`}>
+    <span className="flex h-2.5 w-full gap-px overflow-hidden rounded-full bg-black/5">
       {groups.map(([key, label, color]) => {
         const bytes = rows.reduce((sum, row) => sum + row[key], 0);
         return bytes > 0 && (
@@ -86,16 +86,29 @@ export function StorageBar({ repos, scope }: { repos: readonly RepositoryDto[]; 
   const time = rows[0] && new Date(rows[0].measured_at * 1000).toLocaleTimeString("zh-CN");
   const unavailable = !rows.length && !usage.isFetching;
   return (
-    <div ref={root} className="relative mx-2 mb-3 mt-1 flex shrink-0 justify-center text-[#27364D] tabular-nums">
+    <div ref={root} className="relative flex shrink-0 text-[#27364D] tabular-nums">
+      <button type="button" ref={button} disabled={usage.isFetching && !rows.length}
+        aria-label={unavailable ? "重试存储统计" : `项目存储 · ${name} · ${rows.length ? formatSize(total) : "统计中"}`}
+        title={unavailable ? "重试存储统计" : "项目存储 · " + name} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? panel : undefined}
+        onClick={() => unavailable ? void usage.refetch() : setOpen(!open)}
+        className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-white/85 px-2.5 text-[12px] font-medium shadow-[0_1px_5px_#24324b14,0_0_0_1px_#24324b0d] backdrop-blur-xl transition-colors hover:bg-white hover:text-[#0058B3] aria-expanded:bg-[#E5F1FF] aria-expanded:text-[#0058B3] focus-visible:ring-2 focus-visible:ring-blue-500">
+        {rows.length ? (
+          <><HardDrive size={14} />{formatSize(total)}</>
+        ) : unavailable ? (
+          <><RefreshCw size={14} />重试</>
+        ) : (
+          <LoaderCircle size={14} className="animate-spin" />
+        )}
+      </button>
       {open && rows.length > 0 && (
-        <section id={panel} aria-label="存储明细"
-          className="absolute bottom-full z-30 mb-2 max-h-[65vh] w-full overflow-y-auto rounded-2xl border border-white/90 bg-white/[.98] p-4 text-ui-sm shadow-[0_8px_32px_#23345425,0_0_0_1px_#2334540d] backdrop-blur-xl">
+        <section id={panel} role="dialog" aria-label="存储明细"
+          className="absolute left-0 bottom-full z-30 mb-2 max-h-[65vh] w-[min(310px,calc(100vw-76px))] overflow-y-auto rounded-2xl border border-white/90 bg-white/[.98] p-4 text-ui-sm shadow-[0_8px_32px_#23345425,0_0_0_1px_#2334540d] backdrop-blur-xl">
           <div className="flex items-center justify-between gap-2 text-ui-meta text-[#55647A]">
             <span className="truncate" title={name}>{name}</span>
             <span className="shrink-0">估算占用</span>
           </div>
           <div className="mb-3 mt-1 text-[24px] font-semibold leading-tight tracking-tight">{formatSize(total)}</div>
-          <Meter rows={rows} expanded />
+          <Meter rows={rows} />
           <dl className="my-3 space-y-2">
             {groups.map(([key, label, color]) => (
               <div key={key} className="grid grid-cols-[1fr_auto_minmax(5.4em,auto)] items-center gap-2">
@@ -116,19 +129,6 @@ export function StorageBar({ repos, scope }: { repos: readonly RepositoryDto[]; 
           <button type="button" className="mt-2 w-full rounded-lg bg-blue-50 py-1.5 font-medium text-blue-700 hover:bg-blue-100" onClick={() => { setOpen(false); openSettings("storage"); }}>管理存储</button>
         </section>
       )}
-      <button type="button" ref={button} disabled={usage.isFetching && !rows.length}
-        aria-label={unavailable ? "重试存储统计" : `项目存储 · ${name} · ${rows.length ? formatSize(total) : "统计中"}`}
-        aria-expanded={open} aria-controls={open ? panel : undefined}
-        onClick={() => unavailable ? void usage.refetch() : setOpen(!open)}
-        className="flex h-9 w-full max-w-[242px] items-center gap-2.5 rounded-full border border-white/75 bg-white/70 px-3.5 text-ui-sm font-medium shadow-[0_2px_10px_#24324b12,0_0_0_1px_#24324b0a] backdrop-blur-xl transition-colors hover:bg-white/95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
-        <HardDrive size={15} className="shrink-0 text-[#586A82]"/>
-        {rows.length ? <>
-          <span>{formatSize(total)}</span>
-          <Meter rows={rows}/>
-          <ChevronUp size={14} className={open ? "rotate-180" : ""}/>
-        </> : unavailable ? <>统计失败，点击重试<RefreshCw className="ml-auto" size={14}/></>
-          : <>正在统计存储<LoaderCircle size={14} className="ml-auto animate-spin"/></>}
-      </button>
     </div>
   );
 }

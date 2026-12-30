@@ -281,8 +281,8 @@ export function MainCanvas({
 
   return (
     <main className="canvas-sheet relative flex-1 flex flex-col h-full min-w-0 overflow-hidden">
-      <header className="h-[52px] px-5 hairline-b flex items-center justify-between gap-3 shrink-0 bg-white/95 backdrop-blur-md">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <header className="h-[52px] hairline-b flex items-center shrink-0 bg-white/95 backdrop-blur-md">
+        <div className="@container flex min-w-0 flex-[1_0_2.75rem] items-center gap-2.5 pl-5">
           <button
             type="button"
             className="p-1.5 -ml-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04] transition-colors cursor-pointer"
@@ -293,7 +293,7 @@ export function MainCanvas({
             <PanelLeft className="w-4 h-4" />
           </button>
 
-          <div className="flex items-center gap-1.5 text-ui min-w-0">
+          <div className="hidden @[7rem]:flex items-center gap-1.5 text-ui min-w-0">
             {!selectedItem && (
               <BrandMark className="w-4 h-4 shrink-0" />
             )}
@@ -302,8 +302,8 @@ export function MainCanvas({
             </span>
             {selectedItem && (
               <>
-                <span className="text-[#C7C7CC]">/</span>
-                <span className="text-[#6E6E73] truncate font-mono-code text-[12px]">
+                <span className="hidden @[16rem]:inline text-[#C7C7CC]">/</span>
+                <span className="hidden @[16rem]:inline text-[#6E6E73] truncate font-mono-code text-[12px]">
                   {selectedItem.external_id} ·{" "}
                   {(activeRevision ?? selectedItem.latest_revision).slice(0, 10)}
                 </span>
@@ -312,7 +312,7 @@ export function MainCanvas({
           </div>
         </div>
 
-        <nav className="seg-track shrink-0" aria-label="主工作区标签">
+        <nav className="seg-track mx-3 shrink-0" aria-label="主工作区标签">
           {WORKSPACE_TABS.map((tab) => (
             <button
               key={tab.id}
@@ -331,10 +331,11 @@ export function MainCanvas({
           ))}
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div aria-hidden="true" className="workspace-rail-spacer" />
+        <div className="flex min-w-0 flex-[1_0_2.75rem] items-center justify-end pr-5">
           <button
             type="button"
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60"
+            className="flex shrink-0 items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60"
             disabled={isSyncing}
             title="手动同步当前仓库或队列"
             onClick={onRefresh}
