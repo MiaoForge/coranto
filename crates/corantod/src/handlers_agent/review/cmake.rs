@@ -9,15 +9,21 @@ use tempfile::TempDir;
 
 const OUT: &str = "/tmp/coranto-out";
 const BUILD: &str = "/tmp/coranto-out/build";
-const COMMON: &str = concat!(
-    "-G Ninja ",
-    "-DCMAKE_MAKE_PROGRAM=/usr/bin/ninja ",
-    "-DCMAKE_C_COMPILER=/usr/bin/clang ",
-    "-DCMAKE_CXX_COMPILER=/usr/bin/clang++ ",
-    "-DCMAKE_C_COMPILER_LAUNCHER=/usr/bin/ccache ",
-    "-DCMAKE_CXX_COMPILER_LAUNCHER=/usr/bin/ccache ",
-    "-DCMAKE_BUILD_TYPE=Release",
-);
+// Managed plans use fixed tool paths, never a repository-provided PATH.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const TOOLS: &str = "/opt/homebrew/bin";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+const TOOLS: &str = "/usr/local/bin";
+#[cfg(not(target_os = "macos"))]
+const TOOLS: &str = "/usr/bin";
+
+pub(crate) fn tool(name: &str) -> String {
+    if matches!(name, "clang" | "clang++") {
+        format!("/usr/bin/{name}")
+    } else {
+        format!("{TOOLS}/{name}")
+    }
+}
 // LLVM's precompiled headers otherwise cause ccache to bypass almost
 // every C++ compilation. Keep normal dependency and timestamp validation.
 const LLVM: &str = concat!(
@@ -40,7 +46,16 @@ pub(crate) fn configure(llvm: bool) -> Vec<String> {
         "-B".into(),
         BUILD.into(),
     ];
-    args.extend(words(COMMON));
+    args.extend([
+        "-G".into(),
+        "Ninja".into(),
+        format!("-DCMAKE_MAKE_PROGRAM={TOOLS}/ninja"),
+        "-DCMAKE_C_COMPILER=/usr/bin/clang".into(),
+        "-DCMAKE_CXX_COMPILER=/usr/bin/clang++".into(),
+        format!("-DCMAKE_C_COMPILER_LAUNCHER={TOOLS}/ccache"),
+        format!("-DCMAKE_CXX_COMPILER_LAUNCHER={TOOLS}/ccache"),
+        "-DCMAKE_BUILD_TYPE=Release".into(),
+    ]);
     if llvm {
         args.extend(words(LLVM));
         args.extend([
@@ -93,7 +108,7 @@ fn key(base: &str, llvm: bool, targets: &[String]) -> Result<String, String> {
         "ccache",
         if llvm { "ld.lld" } else { "ctest" },
     ] {
-        let meta = fs::metadata(format!("/usr/bin/{bin}")).map_err(|e| format!("{bin}: {e}"))?;
+        let meta = fs::metadata(tool(bin)).map_err(|e| format!("{bin}: {e}"))?;
         stamp.push_str(&format!(
             " {bin} {} {:?}",
             meta.len(),
@@ -137,7 +152,7 @@ fn stats(log: &str) -> String {
 // read-only file backend. This includes both freshly compiled objects and
 // hits fetched from the preceding generation, without copying its cold data.
 pub(crate) async fn supports_local_layout(state: &AppState, cancel: &CancellationToken) -> bool {
-    let spec = coranto_cli::CliSpec::new("/usr/bin/ccache")
+    let spec = coranto_cli::CliSpec::new(tool("ccache"))
         .env_clear()
         .arg("--version")
         .timeout(std::time::Duration::from_secs(3));
@@ -187,7 +202,14 @@ pub(crate) fn mark_local(dir: &Path) -> std::io::Result<()> {
 
 pub(crate) fn environment(seed: Option<&Path>) -> BTreeMap<String, String> {
     [
-        ("PATH", "/usr/bin:/bin".into()),
+        (
+            "PATH",
+            if cfg!(target_os = "macos") {
+                format!("{TOOLS}:/usr/bin:/bin")
+            } else {
+                "/usr/bin:/bin".into()
+            },
+        ),
         ("HOME", OUT.into()),
         ("LANG", "C.UTF-8".into()),
         ("CCACHE_CONFIGPATH", "/dev/null".into()),
@@ -294,20 +316,20 @@ impl Stage<'_> {
         Ok(text)
     }
     async fn build(&self, plan: &CmakePlan, llvm: bool) -> Result<String, String> {
-        self.execute("配置", "/usr/bin/cmake", configure(llvm))
+        self.execute("配置", &tool("cmake"), configure(llvm))
             .await?;
         let jobs = std::thread::available_parallelism().map_or(2, |n| n.get().min(24));
         let mut args = vec!["-C".into(), BUILD.into(), format!("-j{jobs}")];
         args.extend(plan.targets.clone());
         self.execute(
             &format!("编译 {}", plan.targets.join(" ")),
-            "/usr/bin/ninja",
+            &tool("ninja"),
             args,
         )
         .await?;
         let detail = stats(
             &self
-                .execute("统计缓存", "/usr/bin/ccache", words("--print-log-stats"))
+                .execute("统计缓存", &tool("ccache"), words("--print-log-stats"))
                 .await?,
         );
         let summary = format!("{} · {detail}", self.label);
@@ -315,11 +337,12 @@ impl Stage<'_> {
         Ok(summary)
     }
     async fn test(&self, plan: &CmakePlan, llvm: bool) -> Result<String, String> {
+        let ctest = tool("ctest");
         let (program, mut args) = if llvm {
             ("/tmp/coranto-out/build/bin/llvm-lit", words("-sv -j4"))
         } else {
             (
-                "/usr/bin/ctest",
+                ctest.as_str(),
                 words("--test-dir /tmp/coranto-out/build --output-on-failure --no-tests=error"),
             )
         };
@@ -405,7 +428,7 @@ impl Review {
                 .map_err(err)
         };
         let mut summary = format!(
-            "Target {base}, HEAD {}, merge-tree {tree}. /usr/bin/cmake {:?}, /usr/bin/ninja targets {:?}. Shared storage hits count lookups, not compilation units.",
+            "Target {base}, HEAD {}, merge-tree {tree}. {TOOLS}/cmake {:?}, {TOOLS}/ninja targets {:?}. Shared storage hits count lookups, not compilation units.",
             self.revision, configure(llvm), plan.targets
         );
         let stage = |label: String, source: PathBuf, out: &TempDir, seed: Option<PathBuf>| Stage {
@@ -586,6 +609,6 @@ mod tests {
             environment(Some(Path::new("/seed")))["CCACHE_REMOTE_STORAGE"].ends_with("|read-only")
         );
         assert!(configure(true).contains(&"-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON".to_string()));
-        assert!(configure(true).contains(&"-DCMAKE_MAKE_PROGRAM=/usr/bin/ninja".to_string()));
+        assert!(configure(true).contains(&format!("-DCMAKE_MAKE_PROGRAM={TOOLS}/ninja")));
     }
 }

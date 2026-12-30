@@ -1019,9 +1019,10 @@ pub async fn start_agent_run_handler(
                 .ok_or_else(|| {
                     HttpError::not_found("repository_not_found", "未找到仓库".to_owned())
                 })?;
-            let planned = state
-                .worktrees
-                .planned_path(&repo.slug, &item.id)
+            // The lease acquired after checkout uses a canonical path, even
+            // when the configured root is under an OS alias such as /var.
+            let planned = coranto_worktree::path::ensure_worktree_root(state.worktrees.root())
+                .and_then(|root| coranto_worktree::build_worktree_path(&root, &repo.slug, &item.id))
                 .map_err(|e| HttpError::bad_request("worktree_path", e.to_string()))?;
             (
                 planned,

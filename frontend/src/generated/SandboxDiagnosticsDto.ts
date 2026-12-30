@@ -3,6 +3,6 @@ import type { SandboxBackendKind } from "./SandboxBackendKind";
 
 /**
  * Structured preflight diagnostics describing sandbox readiness and
- * actionable remediation steps when Linux confinement prerequisites are missing.
+ * actionable remediation steps when OS confinement prerequisites are missing.
  */
 export type SandboxDiagnosticsDto = { backend: SandboxBackendKind, enforced: boolean, credential_dir_masking: boolean, env_stripping: boolean, bwrap_path?: string, bwrap_version?: string, bwrap_error?: string, landlock_abi?: number, landlock_error?: string, unavailable_reason?: string, notes: Array<string>, remediation: Array<string>, };

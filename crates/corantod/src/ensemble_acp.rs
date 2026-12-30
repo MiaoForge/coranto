@@ -936,6 +936,7 @@ impl CorantoSandboxWrapper {
                 EnsembleProviderError::Unavailable(format!("sandbox probe task failed: {err}"))
             })?;
         let backend = match probe.diagnostics.backend {
+            SandboxBackendKind::Seatbelt => AcpSandboxBackend::Seatbelt,
             SandboxBackendKind::Bwrap => AcpSandboxBackend::Bubblewrap,
             SandboxBackendKind::Landlock => AcpSandboxBackend::Landlock,
             SandboxBackendKind::Unavailable => {
@@ -2207,6 +2208,12 @@ mod tests {
                     wrapped.args
                 );
             }
+            AcpSandboxBackend::Seatbelt => {
+                assert_eq!(wrapped.program, "/usr/bin/sandbox-exec");
+                assert!(wrapped.args.iter().any(|a| a
+                    .to_string_lossy()
+                    .contains(r#"(deny file-write* (subpath (param "WT")))"#)));
+            }
             AcpSandboxBackend::Landlock => {
                 assert!(
                     wrapped.args.iter().any(|a| a == "--ro-worktree"),
@@ -2391,7 +2398,7 @@ mod tests {
         db.close().await;
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sandbox_wrapper_deduplicates_and_caches_bwrap_probes() {
         use std::os::unix::fs::PermissionsExt;

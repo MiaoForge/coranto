@@ -1015,24 +1015,26 @@ fn fails_closed_when_sandbox_is_unavailable_and_never_runs_child() {
     }
     assert!(!marker.exists());
 
-    // Case 2: Auto with BOTH bwrap and landlock helper broken.
-    let mut cfg_both = fx.base_config(BackendPreference::Auto);
-    cfg_both.bwrap_bin = PathBuf::from("/nonexistent/missing-bwrap");
-    cfg_both.landlock_exec_bin = Some(PathBuf::from("/nonexistent/missing-landlock-exec"));
-    let err = SandboxSpec::new(cfg_both, &fx.wt_root, &fx.worktree)
-        .prepare("/bin/touch", [marker.to_str().unwrap()])
-        .expect_err("must fail closed when both backends are unavailable");
-    match err {
-        SandboxError::Unavailable { diagnostics, .. } => {
-            assert_eq!(diagnostics.backend, SandboxBackendKind::Unavailable);
-            assert!(!diagnostics.enforced);
-            assert!(diagnostics.bwrap_error.is_some());
-            assert!(diagnostics.landlock_error.is_some());
+    // Only Linux Auto relies on these two helpers.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cfg_both = fx.base_config(BackendPreference::Auto);
+        cfg_both.bwrap_bin = PathBuf::from("/nonexistent/missing-bwrap");
+        cfg_both.landlock_exec_bin = Some(PathBuf::from("/nonexistent/missing-landlock-exec"));
+        let err = SandboxSpec::new(cfg_both, &fx.wt_root, &fx.worktree)
+            .prepare("/bin/touch", [marker.to_str().unwrap()])
+            .expect_err("must fail closed when both backends are unavailable");
+        match err {
+            SandboxError::Unavailable { diagnostics, .. } => {
+                assert_eq!(diagnostics.backend, SandboxBackendKind::Unavailable);
+                assert!(!diagnostics.enforced);
+                assert!(diagnostics.bwrap_error.is_some());
+                assert!(diagnostics.landlock_error.is_some());
+            }
+            other => panic!("expected SandboxError::Unavailable, got {other:?}"),
         }
-        other => panic!("expected SandboxError::Unavailable, got {other:?}"),
+        assert!(!marker.exists());
     }
-    assert!(!marker.exists());
-
     // Case 3: Disabled preference always fails closed.
     let cfg_disabled = fx.base_config(BackendPreference::Disabled);
     let err = SandboxSpec::new(cfg_disabled, &fx.wt_root, &fx.worktree)
@@ -1422,7 +1424,7 @@ async fn landlock_unshare_net_isolates_or_fails_closed() {
 
     // Even if a helper succeeds on plain `--probe`, refusing `--probe --unshare-net`
     // must fail closed with Unavailable rather than silently ignoring `unshare_net: true`.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::PermissionsExt;
         let fake_helper = fx
@@ -1558,4 +1560,69 @@ async fn isolated_build_layout_preserves_read_only_sources_and_seed() {
         fs::read_to_string(out.path().join("result")).unwrap(),
         "ok\n"
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_confines_agent_and_offline_build_children() {
+    let fx = TestFixture::new();
+    let cfg = fx.base_config(BackendPreference::Auto);
+    let runner = CliRunner::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let script = r#"
+        set -e
+        /bin/pwd
+        git rev-parse HEAD
+        test -z "$GH_TOKEN$SMTP_PASS$SSH_AUTH_SOCK"
+        echo scratch > "$TMPDIR/result"
+        if cat "$HOME/.ssh/id_ed25519" || cat "$HOME/.gitconfig" || cat "$HOME/.coranto/coranto.db"; then exit 10; fi
+        if echo bad > "$1"; then exit 11; fi
+        if [ "$3" = agent ]; then
+            echo ok > local
+            /usr/bin/nc -z 127.0.0.1 "$2"
+        else
+            if echo bad > local || touch "$4/bad"; then exit 12; fi
+            if /usr/bin/nc -z 127.0.0.1 "$2"; then exit 13; fi
+            echo 'int main(void) {return 0;}' > "$TMPDIR/main.c"
+            /usr/bin/clang "$TMPDIR/main.c" -o "$TMPDIR/main"
+            "$TMPDIR/main"
+        fi
+    "#;
+    let seed = TempDir::new().unwrap();
+    for mode in ["agent", "build"] {
+        let mut spec = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree).env(fx.dirty_env());
+        if mode == "build" {
+            spec = spec.isolated_build_layout().ro_bind(seed.path());
+        }
+        let prepared = spec
+            .prepare(
+                "/bin/sh",
+                [
+                    "-c",
+                    script,
+                    "sh",
+                    fx.outside_file.to_str().unwrap(),
+                    &port,
+                    mode,
+                    seed.path().to_str().unwrap(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(prepared.backend_kind, SandboxBackendKind::Seatbelt);
+        let out = runner.run(&prepared.cli_spec).await.unwrap();
+        assert!(out.success(), "{mode}: {}", out.stderr_lossy());
+        assert_eq!(
+            fs::read_to_string(prepared.paths.temp_dir.join("result")).unwrap(),
+            "scratch\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.worktree.join("local")).unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&fx.outside_file).unwrap(),
+            "original-outside-content"
+        );
+    }
 }

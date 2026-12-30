@@ -12,6 +12,8 @@ pub mod bwrap;
 pub mod env;
 pub mod landlock;
 pub mod paths;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 
 pub use env::{is_sensitive_env_key, SanitizedEnv, STRIPPED_ENV_KEYS, STRIPPED_ENV_PREFIXES};
 pub use paths::{
@@ -25,7 +27,7 @@ pub use paths::{
 /// No variant ever permits unsandboxed execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackendPreference {
-    /// Prefer `bwrap` (mount/PID/IPC isolation + credential directory masking),
+    /// Use Seatbelt on macOS. On Linux prefer `bwrap` (mount/PID/IPC isolation + credential directory masking),
     /// then fall back to kernel `landlock` write confinement. Fail closed if neither works.
     #[default]
     Auto,
@@ -68,6 +70,8 @@ impl Default for SandboxConfig {
 /// Selected, verified sandbox backend ready to wrap [`CliSpec`] commands.
 #[derive(Debug, Clone)]
 pub enum SandboxBackend {
+    #[cfg(target_os = "macos")]
+    Seatbelt,
     Bwrap {
         bwrap_bin: PathBuf,
         version: Option<String>,
@@ -81,6 +85,8 @@ pub enum SandboxBackend {
 impl SandboxBackend {
     pub fn kind(&self) -> SandboxBackendKind {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::Seatbelt => SandboxBackendKind::Seatbelt,
             Self::Bwrap { .. } => SandboxBackendKind::Bwrap,
             Self::Landlock { .. } => SandboxBackendKind::Landlock,
         }
@@ -171,7 +177,7 @@ fn probe_cache() -> &'static Mutex<HashMap<ProbeCacheKey, SandboxProbe>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Probes available Linux confinement backends, reusing cached results for
+/// Probes available OS confinement backends, reusing cached results for
 /// identical `(preference, bwrap_bin, landlock_exec_bin, unshare_net)` configs
 /// so callers avoid redundant blocking subprocess probes.
 ///
@@ -194,12 +200,16 @@ pub fn probe_sandbox_cached(config: &SandboxConfig) -> SandboxProbe {
     cache.entry(key).or_insert_with(|| probed.clone()).clone()
 }
 
-/// Probes available Linux confinement backends according to `config`.
+/// Probes available OS confinement backends according to `config`.
 ///
 /// This function never silently falls back to unsandboxed execution; when no
 /// backend is usable, `backend` is `None` and `diagnostics.backend` is
 /// [`SandboxBackendKind::Unavailable`] with concrete remediation hints.
 pub fn probe_sandbox(config: &SandboxConfig) -> SandboxProbe {
+    #[cfg(target_os = "macos")]
+    if config.preference == BackendPreference::Auto {
+        return seatbelt::probe(config.unshare_net);
+    }
     let bwrap_probe = if matches!(
         config.preference,
         BackendPreference::Auto | BackendPreference::BwrapOnly
@@ -478,7 +488,9 @@ impl SandboxSpec {
         self.build_layout = true;
         self.read_only_worktree = true;
         self.config.unshare_net = true;
-        self.config.preference = BackendPreference::BwrapOnly;
+        if !cfg!(target_os = "macos") && self.config.preference != BackendPreference::Disabled {
+            self.config.preference = BackendPreference::BwrapOnly;
+        }
         self.precomputed_probe = None;
         self
     }
@@ -566,44 +578,61 @@ impl SandboxSpec {
         // Python forkserver and similar tools create AF_UNIX sockets under
         // TMPDIR. The host cache path alone can exceed sockaddr_un.sun_path.
         // This alias binds the same validated scratch directory inside bwrap.
-        sanitized_env.enforce_invariants(if self.build_layout {
-            std::path::Path::new("/tmp/coranto-out")
-        } else {
-            &temp_path
-        });
+        sanitized_env.enforce_invariants(
+            if self.build_layout && matches!(backend, SandboxBackend::Bwrap { .. }) {
+                std::path::Path::new("/tmp/coranto-out")
+            } else {
+                &temp_path
+            },
+        );
 
         let program_os = program.into();
         let args_os: Vec<OsString> = args.into_iter().map(Into::into).collect();
 
+        let sensitive = discover_sensitive_paths_with_roots(roots);
+        let mut extra_ro_binds = Vec::new();
+        for dir in &self.ro_binds {
+            let canon = fs::canonicalize(dir).map_err(|err| SandboxError::InvalidCwd {
+                path: dir.clone(),
+                reason: format!("failed to canonicalize read-only bind directory: {err}"),
+            })?;
+            if !canon.is_dir() {
+                return Err(SandboxError::InvalidCwd {
+                    path: canon,
+                    reason: "read-only bind target must be a directory".to_owned(),
+                });
+            }
+            let overlaps_sensitive = sensitive
+                .dirs
+                .iter()
+                .chain(sensitive.coranto_homes.iter())
+                .any(|s| canon.starts_with(s) || s.starts_with(&canon))
+                || sensitive.files.iter().any(|f| f.starts_with(&canon));
+            if overlaps_sensitive {
+                return Err(SandboxError::InvalidCwd {
+                    path: canon,
+                    reason: "read-only bind overlaps sensitive credential path".to_owned(),
+                });
+            }
+            extra_ro_binds.push(canon);
+        }
+
         let (cli_spec, owned_mask_file) = match &backend {
-            SandboxBackend::Bwrap { bwrap_bin, .. } => {
-                let sensitive = discover_sensitive_paths_with_roots(roots);
-                let mut extra_ro_binds = Vec::new();
-                for dir in &self.ro_binds {
-                    let canon = fs::canonicalize(dir).map_err(|err| SandboxError::InvalidCwd {
-                        path: dir.clone(),
-                        reason: format!("failed to canonicalize read-only bind directory: {err}"),
-                    })?;
-                    if !canon.is_dir() {
-                        return Err(SandboxError::InvalidCwd {
-                            path: canon,
-                            reason: "read-only bind target must be a directory".to_owned(),
-                        });
-                    }
-                    let overlaps_sensitive = sensitive
-                        .dirs
-                        .iter()
-                        .chain(sensitive.coranto_homes.iter())
-                        .any(|s| canon.starts_with(s) || s.starts_with(&canon))
-                        || sensitive.files.iter().any(|f| f.starts_with(&canon));
-                    if overlaps_sensitive {
-                        return Err(SandboxError::InvalidCwd {
-                            path: canon,
-                            reason: "read-only bind overlaps sensitive credential path".to_owned(),
-                        });
-                    }
-                    extra_ro_binds.push(canon);
+            #[cfg(target_os = "macos")]
+            SandboxBackend::Seatbelt => {
+                canon_read_only_dirs.extend(extra_ro_binds);
+                let spec = seatbelt::Invocation {
+                    paths: &validated,
+                    sensitive: &sensitive,
+                    read_only_dirs: &canon_read_only_dirs,
+                    read_only: self.read_only_worktree,
+                    offline: self.config.unshare_net,
+                    build_layout: self.build_layout,
                 }
+                .prepare(&sanitized_env, program_os, args_os);
+                (spec, None)
+            }
+            SandboxBackend::Bwrap { bwrap_bin, .. } => {
                 let mask_file = if sensitive.files.is_empty() {
                     None
                 } else {
@@ -751,4 +780,35 @@ fn create_empty_ro_mask_file(
         fs::set_permissions(file.path(), perms)?;
     }
     Ok(file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn run_bounded(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    use std::{process::Stdio, time::Instant};
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| format!("spawn failed: {err}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|err| format!("wait_with_output failed: {err}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timed out after {timeout:?}"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(err) => return Err(format!("try_wait failed: {err}")),
+        }
+    }
 }

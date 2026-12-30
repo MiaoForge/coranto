@@ -748,7 +748,7 @@ impl BuildOrchestrator {
         };
 
         let mut task_orch = self.clone();
-        if provenance == VerificationSource::AgentMcpNote {
+        if !cfg!(target_os = "macos") && provenance == VerificationSource::AgentMcpNote {
             task_orch.sandbox_config.preference = coranto_sandbox::BackendPreference::BwrapOnly;
         }
         if automatic {

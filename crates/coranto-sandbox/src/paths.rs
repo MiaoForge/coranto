@@ -319,7 +319,11 @@ pub fn validate_temp_dir_with_roots(
         reason: format!("failed to canonicalize temp directory: {err}"),
     })?;
 
-    if canon == Path::new("/") || canon == Path::new("/tmp") || canon == Path::new("/var/tmp") {
+    if canon == Path::new("/")
+        || ["/tmp", "/var/tmp"]
+            .iter()
+            .any(|p| fs::canonicalize(p).is_ok_and(|root| root == canon))
+    {
         return Err(SandboxError::InvalidTempDir {
             path: temp_dir.to_path_buf(),
             reason:

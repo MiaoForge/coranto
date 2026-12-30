@@ -118,8 +118,10 @@ pub fn derive_state_dir(db_path: &std::path::Path) -> Option<PathBuf> {
         std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
     };
     if resolved == std::path::Path::new("/")
-        || resolved == std::path::Path::new("/tmp")
-        || resolved == std::path::Path::new("/var/tmp")
+        || ["/tmp", "/var/tmp"].iter().any(|p| {
+            resolved == std::path::Path::new(p)
+                || std::fs::canonicalize(p).is_ok_and(|dir| dir == resolved)
+        })
     {
         return None;
     }
