@@ -347,6 +347,7 @@ export function App() {
             message: event.payload.message,
           });
         } else if (event.type === "agent_run_completed") {
+          void queryClient.invalidateQueries({queryKey:["agent-usage","coranto","tokens"]});
           clearAgentLiveProgress(event.payload.item_id, event.payload.run_id);
           const failed = event.payload.status === "failed";
           pushToast({

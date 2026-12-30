@@ -57,9 +57,45 @@ Open linked verification logs for build evidence. Raw arguments, terminal stream
 and private thoughts are excluded. Scroll up to pause following, then select
 **Jump to latest (跳至最新)** to resume. Older turns retain their original labels.
 
-Completed turns are stored in SQLite per item and revision. Follow-up messages
-resume the provider's session when supported, or replay bounded conversation
-history otherwise.
+The daemon keeps completed turns in `~/.coranto/coranto.db` by item and revision.
+For Codex and OMP it also saves private JSONL snapshots under
+`~/.coranto/agents/<provider>/sessions/`. With a custom database location the
+daemon uses its configured state directory. Treat these files as private conversation
+history. They can contain source code and tool output.
+
+A follow-up restores a copy into a fresh sandbox for the same provider and working
+directory. The original snapshot remains available to other branches of the conversation.
+Coranto falls back to bounded conversation replay if native resume is unavailable.
+On startup it imports remaining temporary sessions referenced by this database.
+It does not import unrelated CLI conversations, login files or configuration.
+
+## AI usage
+
+Open **Settings → AI usage**, click the chart in the composer or type `/usage`.
+The environment is the connected daemon, including when using an SSH tunnel.
+
+- **Limits** — choose Codex, Antigravity or both and click **Check limits**. This
+  runs the signed-in CLI on the daemon host and can contact the provider. Refresh
+  manually after switching accounts. Windows are separate, and readings older than
+  five minutes or past their reset need a refresh. Codex shows a shortened account
+  fingerprint when available. Antigravity can omit account identity. Pi and OMP
+  have no supported subscription probe.
+- **Tokens** reads Coranto single-agent runs from SQLite. The daemon uses the
+  isolated Codex or OMP ledger when it covers all per-call ACP counters, including
+  anonymous calls. Otherwise it keeps the ACP counters. It excludes earlier turns, repeated
+  events, context occupancy and cumulative updates. Neither view scans local tool
+  history or includes calls from other applications.
+- Select the last 24 hours or 7, 30 or 90 local calendar days. Select a model to see
+  sessions or group by day. Input includes cache reads and writes. Output includes reasoning.
+- **Cost** uses the same observations. It prefers reported amounts and otherwise
+  estimates standard API costs for known models using a bundled subset of T3 Code’s
+  LiteLLM rate snapshot from December 2026. Speed, context tiers and cache TTL are
+  unavailable. Select a model to override USD rates per million tokens in this browser.
+  Reset restores the default. Missing prices are excluded and an asterisk marks partial
+  amounts. Estimates and savings do not indicate the amount charged for a subscription.
+
+The view includes up to 10,000 observations. Snapshot processing is bounded to
+256 MiB per turn. Missing counters and interrupted runs can leave gaps.
 
 ## Multi-Agent Ensemble Reviews
 

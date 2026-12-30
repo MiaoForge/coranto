@@ -1,4 +1,376 @@
 {
+  "每百万 Token 费用": {
+    "en": "Per 1M tokens",
+    "ja": "100万トークンあたり",
+    "zh-TW": "每百萬 Token 費用",
+    "zh-HK": "每百萬 Token 費用"
+  },
+  "费用构成": {
+    "en": "Cost by type",
+    "ja": "費用の内訳",
+    "zh-TW": "費用構成",
+    "zh-HK": "費用分佈"
+  },
+  "Token 构成": {
+    "en": "Tokens by type",
+    "ja": "トークンの内訳",
+    "zh-TW": "Token 構成",
+    "zh-HK": "Token 分佈"
+  },
+  "点击模型设置单价。": {
+    "en": "Select a model to set rates.",
+    "ja": "モデルを選択して単価を設定します。",
+    "zh-TW": "點選模型設定單價。",
+    "zh-HK": "按模型設定單價。"
+  },
+  "每周额度": {
+    "en": "Weekly",
+    "ja": "週間上限",
+    "zh-TW": "每週額度",
+    "zh-HK": "每週額度"
+  },
+  "每月额度": {
+    "en": "Monthly",
+    "ja": "月間上限",
+    "zh-TW": "每月額度",
+    "zh-HK": "每月額度"
+  },
+  "5 小时": {
+    "en": "5 hours",
+    "ja": "5時間",
+    "zh-TW": "5 小時",
+    "zh-HK": "5 小時"
+  },
+  "工具上报": {
+    "en": "Reported",
+    "ja": "ツール報告額",
+    "zh-TW": "工具回報",
+    "zh-HK": "工具回報"
+  },
+  "AI 用量": {
+    "en": "AI usage",
+    "ja": "AI 使用量",
+    "zh-TW": "AI 用量",
+    "zh-HK": "AI 用量"
+  },
+  "查看订阅额度、Token 用量与费用估算。": {
+    "en": "Check subscription limits, tokens and estimated cost.",
+    "ja": "利用枠、トークン数、推定費用を確認できます。",
+    "zh-TW": "檢視訂閱額度、Token 用量與費用估算。",
+    "zh-HK": "查看訂閲額度、Token 用量與費用估算。"
+  },
+  "额度": {
+    "en": "Limits",
+    "ja": "利用枠",
+    "zh-TW": "額度",
+    "zh-HK": "額度"
+  },
+  "费用": {
+    "en": "Cost",
+    "ja": "費用",
+    "zh-TW": "費用",
+    "zh-HK": "費用"
+  },
+  "API 估算": {
+    "en": "API estimate",
+    "ja": "API 換算",
+    "zh-TW": "API 估算",
+    "zh-HK": "API 估算"
+  },
+  "上次读数已过期": {
+    "en": "Stale reading",
+    "ja": "前回の値は期限切れです",
+    "zh-TW": "上次讀數已過期",
+    "zh-HK": "上次讀數已過期"
+  },
+  "仅统计已结束且上报用量的单 Agent 会话。": {
+    "en": "Only completed single-agent runs reporting usage are included.",
+    "ja": "使用量を報告した完了済みの単一エージェントのみ集計します。",
+    "zh-TW": "僅統計已結束且上報用量的單 Agent 會話。",
+    "zh-HK": "僅統計已結束且上報用量的單 Agent 會話。"
+  },
+  "全部提供方": {
+    "en": "All providers",
+    "ja": "全プロバイダー",
+    "zh-TW": "全部提供方",
+    "zh-HK": "全部提供方"
+  },
+  "全部本机工具": {
+    "en": "All local tools",
+    "ja": "すべてのローカルツール",
+    "zh-TW": "全部本機工具",
+    "zh-HK": "全部本機工具"
+  },
+  "其他输出": {
+    "en": "Other output",
+    "ja": "その他の出力",
+    "zh-TW": "其他輸出",
+    "zh-HK": "其他輸出"
+  },
+  "剩余": {
+    "en": "left",
+    "ja": "残り",
+    "zh-TW": "剩餘",
+    "zh-HK": "剩餘"
+  },
+  "占比": {
+    "en": "Share",
+    "ja": "割合",
+    "zh-TW": "佔比",
+    "zh-HK": "佔比"
+  },
+  "尚未查询": {
+    "en": "Not checked yet",
+    "ja": "未取得",
+    "zh-TW": "尚未查詢",
+    "zh-HK": "尚未查詢"
+  },
+  "展开模型设置单价。": {
+    "en": "Expand a model to set its rates.",
+    "ja": "モデルを展開して単価を設定してください。",
+    "zh-TW": "展開模型設定單價。",
+    "zh-HK": "展開模型設置單價。"
+  },
+  "按工具报告或标准单价估算，不代表订阅账单。": {
+    "en": "Based on reported costs or standard rates. Subscription bills may differ.",
+    "ja": "ツールの報告額または標準単価による推定で、請求額とは異なります。",
+    "zh-TW": "按工具報告或標準單價估算，不代表訂閱賬單。",
+    "zh-HK": "按工具報告或標準單價估算，不代表訂閲賬單。"
+  },
+  "推理": {
+    "en": "Reasoning",
+    "ja": "推論",
+    "zh-TW": "推理",
+    "zh-HK": "推理"
+  },
+  "无法读取用量，请重试。": {
+    "en": "Could not read usage. Try again.",
+    "ja": "使用量を取得できません。再試行してください。",
+    "zh-TW": "無法讀取用量，請重試。",
+    "zh-HK": "無法讀取用量，請重試。"
+  },
+  "日期": {
+    "en": "Day",
+    "ja": "日付",
+    "zh-TW": "日期",
+    "zh-HK": "日期"
+  },
+  "普通输入": {
+    "en": "Uncached input",
+    "ja": "通常入力",
+    "zh-TW": "普通輸入",
+    "zh-HK": "普通輸入"
+  },
+  "未定价": {
+    "en": "Unpriced",
+    "ja": "価格不明",
+    "zh-TW": "未定價",
+    "zh-HK": "未定價"
+  },
+  "未知模型": {
+    "en": "Unknown model",
+    "ja": "不明なモデル",
+    "zh-TW": "未知模型",
+    "zh-HK": "未知模型"
+  },
+  "查询将使用本机 CLI 联系提供方。": {
+    "en": "Checking limits contacts providers via local CLIs.",
+    "ja": "ローカル CLI 経由でプロバイダーに問い合わせます。",
+    "zh-TW": "查詢將使用本機 CLI 聯絡提供方。",
+    "zh-HK": "查詢將使用本機 CLI 聯繫提供方。"
+  },
+  "查询额度": {
+    "en": "Check limits",
+    "ja": "利用枠を確認",
+    "zh-TW": "查詢額度",
+    "zh-HK": "查詢額度"
+  },
+  "此工具未提供订阅额度。": {
+    "en": "This tool does not report limits.",
+    "ja": "このツールは利用枠を提供していません。",
+    "zh-TW": "此工具未提供訂閱額度。",
+    "zh-HK": "此工具未提供訂閲額度。"
+  },
+  "此时段没有用量记录。": {
+    "en": "No usage in this period.",
+    "ja": "この期間の使用記録はありません。",
+    "zh-TW": "此時段沒有用量記錄。",
+    "zh-HK": "此時段沒有用量記錄。"
+  },
+  "每百万 Token 单价": {
+    "en": "Rates per million tokens",
+    "ja": "100万トークンあたりの単価",
+    "zh-TW": "每百萬 Token 單價",
+    "zh-HK": "每百萬 Token 單價"
+  },
+  "用量明细": {
+    "en": "Breakdown",
+    "ja": "内訳",
+    "zh-TW": "用量明細",
+    "zh-HK": "用量明細"
+  },
+  "用量来源": {
+    "en": "Usage source",
+    "ja": "使用量の取得元",
+    "zh-TW": "用量來源",
+    "zh-HK": "用量來源"
+  },
+  "用量趋势": {
+    "en": "Usage trend",
+    "ja": "使用量の推移",
+    "zh-TW": "用量趨勢",
+    "zh-HK": "用量趨勢"
+  },
+  "筛选提供方": {
+    "en": "Filter providers",
+    "ja": "プロバイダーを絞り込む",
+    "zh-TW": "篩選提供方",
+    "zh-HK": "篩選提供方"
+  },
+  "缓存写入": {
+    "en": "Cache write",
+    "ja": "キャッシュ書き込み",
+    "zh-TW": "快取寫入",
+    "zh-HK": "緩存寫入"
+  },
+  "缓存节省": {
+    "en": "Cache savings",
+    "ja": "キャッシュ節約額",
+    "zh-TW": "快取節省",
+    "zh-HK": "緩存節省"
+  },
+  "缓存读取": {
+    "en": "Cache read",
+    "ja": "キャッシュ読み込み",
+    "zh-TW": "快取讀取",
+    "zh-HK": "緩存讀取"
+  },
+  "缓存读取占比": {
+    "en": "Cached input share",
+    "ja": "キャッシュ比率",
+    "zh-TW": "快取讀取佔比",
+    "zh-HK": "緩存讀取佔比"
+  },
+  "请刷新": {
+    "en": "Refresh needed",
+    "ja": "更新してください",
+    "zh-TW": "請重新整理",
+    "zh-HK": "請刷新"
+  },
+  "读取会话": {
+    "en": "Read sessions",
+    "ja": "セッションを読む",
+    "zh-TW": "讀取會話",
+    "zh-HK": "讀取會話"
+  },
+  "读取本地历史": {
+    "en": "Read local history",
+    "ja": "ローカル履歴を読む",
+    "zh-TW": "讀取本地歷史",
+    "zh-HK": "讀取本地歷史"
+  },
+  "读取本机工具历史，包含 Coranto 以外的会话。": {
+    "en": "Local history includes sessions outside Coranto.",
+    "ja": "ローカル履歴には Coranto 以外のセッションも含まれます。",
+    "zh-TW": "讀取本機工具歷史，包含 Coranto 以外的會話。",
+    "zh-HK": "讀取本機工具歷史，包含 Coranto 以外的會話。"
+  },
+  "费用未计入的记录": {
+    "en": "Records excluded from cost",
+    "ja": "費用に含まれない記録",
+    "zh-TW": "費用未計入的記錄",
+    "zh-HK": "費用未計入的記錄"
+  },
+  "输入": {
+    "en": "Input",
+    "ja": "入力",
+    "zh-TW": "輸入",
+    "zh-HK": "輸入"
+  },
+  "输出": {
+    "en": "Output",
+    "ja": "出力",
+    "zh-TW": "輸出",
+    "zh-HK": "輸出"
+  },
+  "部分来源未读取或记录不完整，可能包含旧数据。": {
+    "en": "Some sources are missing, incomplete or stale.",
+    "ja": "一部の記録は未取得、不完全、または古い可能性があります。",
+    "zh-TW": "部分來源未讀取或記錄不完整，可能包含舊資料。",
+    "zh-HK": "部分來源未讀取或記錄不完整，可能包含舊數據。"
+  },
+  "重置": {
+    "en": "Reset",
+    "ja": "リセット",
+    "zh-TW": "重置",
+    "zh-HK": "重置"
+  },
+  "额度不可用，请检查登录状态。": {
+    "en": "Limits unavailable. Check sign-in status.",
+    "ja": "利用枠を取得できません。ログイン状態を確認してください。",
+    "zh-TW": "額度不可用，請檢查登入狀態。",
+    "zh-HK": "額度不可用，請檢查登錄狀態。"
+  },
+  "24 小时": {
+    "en": "Past 24h",
+    "ja": "過去24時間",
+    "zh-TW": "24 小時",
+    "zh-HK": "24 小時"
+  },
+  "7 天": {
+    "en": "7 days",
+    "ja": "7日",
+    "zh-TW": "7 天",
+    "zh-HK": "7 天"
+  },
+  "30 天": {
+    "en": "30 days",
+    "ja": "30日",
+    "zh-TW": "30 天",
+    "zh-HK": "30 天"
+  },
+  "90 天": {
+    "en": "90 days",
+    "ja": "90日",
+    "zh-TW": "90 天",
+    "zh-HK": "90 天"
+  },
+  "切换模型与推理强度": {
+    "en": "Switch model and reasoning effort",
+    "ja": "モデルと推論の強度を変更",
+    "zh-TW": "切換模型與推理強度",
+    "zh-HK": "切換模型及推理強度"
+  },
+  "独立评审并运行验证": {
+    "en": "Review independently and run checks",
+    "ja": "独立したレビューと検証を実行",
+    "zh-TW": "獨立審查並執行驗證",
+    "zh-HK": "獨立評審並執行驗證"
+  },
+  "仅静态评审": {
+    "en": "Static review only",
+    "ja": "静的レビューのみ",
+    "zh-TW": "僅靜態審查",
+    "zh-HK": "只作靜態評審"
+  },
+  "查看可用指令": {
+    "en": "Show available commands",
+    "ja": "コマンド一覧を表示",
+    "zh-TW": "查看可用指令",
+    "zh-HK": "查看可用指令"
+  },
+  "可用指令": {
+    "en": "Available commands",
+    "ja": "利用可能なコマンド",
+    "zh-TW": "可用指令",
+    "zh-HK": "可用指令"
+  },
+  "输入消息，或键入 / 查看指令…": {
+    "en": "Message the agent or type / for commands…",
+    "ja": "メッセージを入力、または / でコマンドを表示…",
+    "zh-TW": "輸入訊息，或輸入 / 查看指令…",
+    "zh-HK": "輸入訊息，或輸入 / 查看指令…"
+  },
   "无法连接本地 corantod 守护进程": {
     "en": "Cannot connect to local corantod",
     "ja": "ローカルの corantod に接続できません",

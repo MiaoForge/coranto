@@ -1,4 +1,5 @@
 import type {
+  TokenSample, UsageReport,
   AgentBuildNoteDto,
   ProjectStorageDto, CompilationStatsDto,
   StorageDetailsDto,
@@ -1917,6 +1918,7 @@ export function decodeAgentRun(
     status: decodeAgentRunStatus(obj.status, `${label}.status`),
     stage: reqString(obj, "stage", label),
     progress_message: reqString(obj, "progress_message", label),
+    token_usage: obj.token_usage == null ? undefined : reqArray(obj.token_usage, `${label}.token_usage`, decodeSample),
     review_steps: optStringArray(obj, "review_steps", label),
     session_mode: optString(obj, "session_mode", label),
     parent_run_id: optString(obj, "parent_run_id", label),
@@ -3615,4 +3617,47 @@ export function decodeCompilations(value:unknown):CompilationStatsDto[] {
     return {label:reqString(o,"label",label),hits:reqNumber(o,"hits",label),misses:reqNumber(o,"misses",label),
       reads:reqNumber(o,"reads",label),measured_at:reqNumber(o,"measured_at",label)};
   });
+}
+
+function decodeSample(value: unknown, label: string): TokenSample {
+  const sample = asRecord(value, label);
+  const counts = asRecord(sample.counts, label);
+  return {
+    model: optString(sample, "model", label) ?? null,
+    at: reqNumber(sample, "at", label),
+    counts: {
+      totalTokens: reqNumber(counts, "totalTokens", label),
+      inputTokens: optNumber(counts, "inputTokens", label) ?? null,
+      outputTokens: optNumber(counts, "outputTokens", label) ?? null,
+      cachedReadTokens: optNumber(counts, "cachedReadTokens", label) ?? null,
+      cachedWriteTokens: optNumber(counts, "cachedWriteTokens", label) ?? null,
+      thoughtTokens: optNumber(counts, "thoughtTokens", label) ?? null,
+    },
+  };
+}
+
+export function decodeUsageReport(value: unknown): UsageReport {
+  const obj = asRecord(value, "usage");
+  return {
+    partial: reqBoolean(obj, "partial", "usage"),
+    checked_at: optNumber(obj, "checked_at", "usage") ?? null,
+    account: optString(obj, "account", "usage") ?? null,
+    windows: reqArray(obj.windows, "windows", (value, label) => {
+      const w = asRecord(value, label);
+      return {
+        label: reqString(w, "label", label),
+        remaining: reqNumber(w, "remaining", label),
+        resets_at: optNumber(w, "resets_at", label) ?? null,
+      };
+    }),
+    records: reqArray(obj.records, "records", (value, label) => {
+      const r = asRecord(value, label);
+      return {
+        session: reqString(r, "session", label),
+        provider: reqString(r, "provider", label),
+        reported_usd: optNumber(r, "reported_usd", label) ?? null,
+        sample: decodeSample(r.sample, label),
+      };
+    }),
+  };
 }

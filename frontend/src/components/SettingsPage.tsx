@@ -11,6 +11,7 @@ import {
   Download,
   FolderGit2,
   HardDrive,
+  ChartNoAxesCombined,
   Keyboard,
   Loader2,
   Mail,
@@ -52,6 +53,7 @@ import {
 import { logger } from "../utils/logger";
 import { refreshFields } from "../utils/prRefresh";
 import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
+import { UsageSettings } from "./UsageSettings";
 import { StorageSettings } from "./StorageSettings";
 import { ConnectRepoModal } from "./settings/ConnectRepoModal";
 import {
@@ -188,6 +190,15 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     get description() { return tr("配置 lei 查询、b4 mbox 与 GitHub PR 同步订阅。"); },
     get keywords() { return ["subscription", "lei", "b4", "mbox", "pr", tr("订阅"), tr("邮件列表")]; },
     Icon: Radio,
+  },
+  {
+    id: "usage",
+    group: "workspace",
+    get groupLabel() { return tr("工作区"); },
+    get label() { return tr("AI 用量"); },
+    get description() { return tr("查看订阅额度、Token 用量与费用估算。"); },
+    get keywords() { return ["usage", "limits", "tokens", "cost", tr("额度"), tr("费用")]; },
+    Icon: ChartNoAxesCombined,
   },
   {
     id: "storage",
@@ -672,7 +683,7 @@ export function SettingsPage({
       <div className="flex-1 overflow-y-auto px-6 py-7 lg:px-10 lg:py-8 bg-[#F8F9FB]">
         <div
           className={`w-full mx-auto space-y-6 ${
-            section === "logs" ? "max-w-[1040px]" : "max-w-[740px]"
+            section === "logs" || section === "usage" ? "max-w-[1040px]" : "max-w-[740px]"
           }`}
         >
           {section === "general" && (
@@ -1656,6 +1667,7 @@ export function SettingsPage({
             </section>
           )}
 
+          {section === "usage" && <UsageSettings />}
           {section === "storage" && <StorageSettings repos={repos} />}
 
           {section === "data" && (

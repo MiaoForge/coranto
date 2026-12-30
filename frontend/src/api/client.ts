@@ -101,6 +101,7 @@ import type {
 } from "../generated";
 import {
   decodeAgentProvidersResponse,
+  decodeUsageReport,
   decodeAgentRun,
   decodeAgentSuggestionsResponse,
   decodeAuthorIterationResult,
@@ -798,6 +799,10 @@ export class CorantoApiClient {
       `/subscriptions/${encodeURIComponent(subscriptionId)}/sync`,
       decodeSyncRunResult,
     );
+  }
+
+  agentUsage(source: string, scope: "tokens" | "limits") {
+    return this.requestJson("POST", "/agent/usage", decodeUsageReport, {source, scope});
   }
 
   listAgentProviders(): Promise<AgentProvidersResponse> {

@@ -236,7 +236,7 @@ export function MainCanvas({
   const commentDetail = selectedItem?.protocol === "github_pr" && detail?.item.id === selectedItem.id
     ? detail : null;
   const discussionWindow = activeTab === "thread" && Boolean(commentDetail);
-  const showComment = !!commentDetail && (inputMode?.itemId === commentDetail.item.id && inputMode.tab === activeTab
+  const showComment = !!commentDetail && (inputMode?.itemId === commentDetail.item.id && (inputMode.mode === "agent" || inputMode.tab === activeTab)
     ? inputMode.mode === "comment" : discussionWindow);
   const { floating, scrollArea, handle, position, avoidReply } = useDiscussionWindow(selectedItem?.id, {
     discussionWindow,
@@ -249,6 +249,7 @@ export function MainCanvas({
     // Pointer-down would also dismiss on a drag, selection or touch scroll.
     function onOutsideClick(event: MouseEvent) {
       if (!floating.current || event.composedPath().includes(floating.current)) return;
+      if (!showComment && event.target instanceof Element && event.target.closest("[data-workspace-tabs]")) return;
       if (showComment) commentEditor.current?.collapse();
       else agentEditor.current?.collapse();
     }
@@ -313,7 +314,7 @@ export function MainCanvas({
           </div>
         </div>
 
-        <nav className="seg-track mx-3 shrink-0" aria-label={tr("主工作区标签")}>
+        <nav data-workspace-tabs className="seg-track mx-3 shrink-0" aria-label={tr("主工作区标签")}>
           {WORKSPACE_TABS.map((tab) => (
             <button
               key={tab.id}

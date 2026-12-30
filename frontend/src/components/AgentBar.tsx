@@ -1,3 +1,6 @@
+import { useAgentCommands } from "./useAgentCommands";
+import { useAgentDraft } from "../store/useAgentDraft";
+import { UsageButton } from "./UsageSettings";
 import { AgentProviderPicker } from "./AgentProviderPicker";
 import { CONTEXT_OPTIONS, providerDisplayName, providerStatusBadge } from "../utils/agentProviders";
 import { tr, currentLocale } from "../i18n";
@@ -15,13 +18,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
   ChevronDown,
-  ChevronUp,
   Languages,
   Loader2,
   Plus,
   RotateCcw,
   ShieldAlert,
-  Sparkles,
   Square,
   X,
 } from "lucide-react";
@@ -32,7 +33,6 @@ import type {
   VerificationRunDto,
   AgentContextAttachment,
   AgentProviderChoice,
-  AgentModelSelection,
   AgentReviewCommentDto,
   AgentRunDto,
   AgentSuggestionDecision,
@@ -63,7 +63,6 @@ interface AgentBarProps {
   protocol: ProtocolKind;
 }
 
-const SESSION_COMMANDS = ["/new", "/resume", "/history", "/help"];
 
 function severityLabel(severity: AgentReviewCommentDto["severity"]): string {
   switch (severity) {
@@ -123,12 +122,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const clearAgentLiveProgress = useUiStore((s) => s.clearAgentLiveProgress);
 
   const [collapsed, setCollapsed] = useState(Boolean(modeSwitch));
-  const [prompt, setPrompt] = useState("");
-  const [chosenModel, setModel] = useState<AgentModelSelection | null>();
-  const [chosenProvider, setProvider] = useState<AgentProviderChoice>("codex");
-  const [chosenContexts, setContexts] = useState<AgentContextAttachment[]>();
+  const { prompt, setPrompt, clearSent, chosenProvider, setProvider, chosenContexts, setContexts,
+    chosenModel, setModel } = useAgentDraft(itemId, revision);
+  const picker = useRef<HTMLButtonElement>(null);
   const [ctxMenuOpen, setCtxMenuOpen] = useState(false);
-  const [sheetOpen, setSheetOpen] = useState(false);
+  const expanded = !minimized && !collapsed;
   const [translateOpen, setTranslateOpen] = useState(false);
   const [translateSource, setTranslateSource] = useState("");
   const [translateTarget, setTranslateTarget] = useState<TranslateTargetKind>(
@@ -204,6 +202,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const parents = new Set(runs.map(r => r.parent_run_id));
   const sessions = runs.filter(r => !parents.has(r.run_id));
 
+  function focusPrompt() {
+    shell.current?.querySelector<HTMLTextAreaElement>("[data-agent-prompt] textarea")?.focus({preventScroll:true});
+  }
+
   function switchSession(run?: AgentRunDto) {
     const { pendingCodeJump, clearPendingCodeJump } = useUiStore.getState();
     const anchor = pendingCodeJump?.anchor;
@@ -215,11 +217,12 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     setProvider(run?.provider ?? provider);
     setModel(run ? undefined : modelSelection);
     setContexts(run?.contexts ?? ["current_diff"]);
-    setSheetOpen(true);
     setPanel("chat");
+    setCtxMenuOpen(false);
+    setTranslateOpen(false);
     setCollapsed(false);
     setErrorMessage(null);
-    requestAnimationFrame(() => shell.current?.querySelector<HTMLElement>("[data-agent-prompt] textarea")?.focus({preventScroll:true}));
+    focusPrompt();
   }
   // Limit scrolling to the conversation pane. Keep the disclosure in view
   // even if the evidence is longer than the available height.
@@ -241,11 +244,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   }
   useLayoutEffect(() => {
     followTail(true);
-  }, [leaf?.run_id, sheetOpen, panel]);
+  }, [leaf?.run_id, expanded, panel]);
   useLayoutEffect(() => {
     const el = sheet.current;
-    if (el && followOutput.current) el.scrollTop = panel === "chat" ? el.scrollHeight : 0;
-  }, [leaf?.run_id, leaf?.response, leaf?.timeline, leaf?.activity, leaf?.status, sheetOpen, panel]);
+    if (el && followOutput.current) el.scrollTop = panel === "chat" && !translateOpen ? el.scrollHeight : 0;
+  }, [leaf?.run_id, leaf?.response, leaf?.timeline, leaf?.activity, leaf?.status, expanded, panel, translateOpen]);
   const currentProgress = runs.some(r => r.run_id === liveProgress?.runId && !isRunActive(r))
     ? null : liveProgress;
 
@@ -263,9 +266,8 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       setErrorMessage(null);
       selectRun(run.run_id);
       setPanel("chat");
-      setPrompt(value => value.trim() === run.prompt ? "" : value);
+      clearSent(run.prompt);
       setCtxMenuOpen(false);
-      setSheetOpen(true);
       // The first WebSocket stage can arrive before the HTTP response.
       if (useUiStore.getState().agentLiveProgress[itemId]?.runId !== run.run_id) setAgentLiveProgress(itemId, {
         runId: run.run_id,
@@ -278,7 +280,6 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     onError: (err) => {
       const msg = err instanceof Error ? err.message : tr("启动 Coding Agent 失败");
       setErrorMessage(msg);
-      setSheetOpen(true);
       notifyError(msg);
     },
   });
@@ -379,24 +380,36 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     setContexts(contexts.includes(ctx) ? contexts.filter(item => item !== ctx) : [...contexts, ctx]);
   };
 
-  const completions = prompt.startsWith("/") ? [...SESSION_COMMANDS, "/review", "/review --quick"].filter(cmd => cmd.startsWith(prompt)) : [];
+  function localCommand(cmd: string) {
+    setPrompt("");
+    setCtxMenuOpen(cmd === "/context");
+    if (cmd === "/context" || cmd === "/model") setPanel("chat");
+    setTranslateOpen(false);
+    if (cmd === "/usage") return useUiStore.getState().openSettings("usage");
+    if (cmd === "/new") switchSession();
+    else if (cmd === "/model") picker.current?.click();
+    else if (cmd !== "/context") setPanel(cmd === "/help" ? "help" : "history");
+    if (cmd !== "/model") focusPrompt();
+  }
+  const commands = useAgentCommands(prompt, cmd => {
+    // Selecting a review fills the composer. Only an explicit send starts a build.
+    if (cmd === "/review" || cmd === "/review --quick") {
+      setPrompt(cmd);
+      focusPrompt();
+    } else localCommand(cmd);
+  }, Boolean(activeRun || startRunMutation.isPending));
+  const trimmed = prompt.trim();
+  const canSubmit = trimmed.length > 0 && trimmed !== "/" && (commands.isLocal(trimmed)
+    ? trimmed !== "/new" || !(activeRun || startRunMutation.isPending)
+    : !startRunMutation.isPending && !activeRun && !suggestionsQuery.isPending);
   const handleSubmit = () => {
-    const trimmed = prompt.trim();
-    if (!trimmed || startRunMutation.isPending || activeRun || suggestionsQuery.isPending) {
-      return;
-    }
-    if (SESSION_COMMANDS.includes(trimmed)) {
-      setPrompt("");
-      if (trimmed === "/new") switchSession();
-      else {
-        setSheetOpen(true);
-        setPanel(trimmed === "/help" ? "help" : "history");
-      }
+    if (!canSubmit) return;
+    if (commands.isLocal(trimmed)) {
+      localCommand(trimmed);
       return;
     }
     if (provider === "codex" && selectedProviderStatus && !selectedProviderStatus.acp_capable) {
       setErrorMessage(tr("Codex 需要可用的 codex 和 codex-acp。请检查 PATH 并安装 @agentclientprotocol/codex-acp。"));
-      setSheetOpen(true);
       return;
     }
     startRunMutation.mutate(trimmed);
@@ -425,33 +438,20 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const openCount = comments.filter(c => c.status === "open").length;
 
   function collapse() {
-    setSheetOpen(false);
+    commands.reset(true);
     setCtxMenuOpen(false);
+    setTranslateOpen(false);
+    setPanel("chat");
     setCollapsed(true);
   }
-  useImperativeHandle(ref, () => ({
-    expand: () => setCollapsed(false),
-    collapse,
-  }));
+  function expand() {
+    setCollapsed(false);
+    setPanel("chat");
+    focusPrompt();
+  }
+  useImperativeHandle(ref, () => ({ expand, collapse }));
 
-  // Retain the prompt and live run controls when the PR editor owns the input area.
   if (minimized && !runningBanner) return null;
-  const conversationToggle = (totalItems > 0 || runs.length > 0) && (
-    <button
-      type="button"
-      aria-label={sheetOpen ? tr("收起 Agent 建议") : tr("展开 Agent 建议")}
-      className="flex items-center gap-1 px-2 py-1 rounded-full text-[11.5px] font-medium text-[#0058B3] bg-[#0071E3]/[0.09] hover:bg-[#0071E3]/[0.15] shrink-0 transition-colors cursor-pointer"
-      onClick={() => { setCollapsed(false); setSheetOpen((prev) => !prev); }}
-    >
-      <Sparkles className="w-3 h-3" />
-      <span>{runs.length ? (parent ? tr("继续会话") : tr("会话")) : totalItems}</span>
-      {sheetOpen ? (
-        <ChevronDown className="w-3 h-3" />
-      ) : (
-        <ChevronUp className="w-3 h-3" />
-      )}
-    </button>
-  );
   const controls = (
     <>
       <button
@@ -460,27 +460,15 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         aria-expanded={ctxMenuOpen}
         className="w-8 h-8 rounded-full flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] transition-colors shrink-0 cursor-pointer"
         title={tr("附加 Diff / Worktree 上下文")}
-        onClick={() => setCtxMenuOpen((prev) => !prev)}
+        onClick={() => { commands.reset(true); setCtxMenuOpen(prev => !prev); focusPrompt(); }}
       >
         <Plus className="w-4 h-4" />
       </button>
 
-      <button
-        type="button"
-        aria-label={tr("打开翻译辅助")}
-        className="w-7 h-7 rounded-full flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] transition-colors shrink-0 cursor-pointer"
-        title="Translate to 72-col English / PR Summary"
-        onClick={() => {
-          setSheetOpen(true);
-          setTranslateOpen(true);
-        }}
-      >
-        <Languages className="w-3.5 h-3.5" />
-      </button>
-
-      {conversationToggle}
-
+      <UsageButton provider={provider} />
       <AgentProviderPicker
+        triggerRef={picker}
+        focusPrompt={focusPrompt}
         provider={provider}
         statuses={providerStatusById}
         models={providersQuery.data?.codex_models ?? []}
@@ -488,7 +476,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         onModel={setModel}
         contexts={contexts}
         onToggleContext={handleToggleContext}
-        onOpen={() => setCtxMenuOpen(false)}
+        onOpen={() => { commands.reset(true); setCtxMenuOpen(false); }}
         onSelect={next => {
           if (next === provider) return;
           selectRun(null);
@@ -498,15 +486,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         }}
       />
 
-      <button type="button" aria-label={tr("收起")} title={tr("收起")}
-        className="rounded-full p-1.5 text-[#62626B] hover:bg-black/5"
-        onClick={collapse}>
-        <ChevronDown size={16} />
-      </button>
       <button
         type="button"
         aria-label={tr("发送给 Coding Agent")}
-        disabled={!prompt.trim() || startRunMutation.isPending || Boolean(activeRun) || suggestionsQuery.isPending}
+        disabled={!canSubmit}
         className="w-8 h-8 rounded-full bg-[#1D1D1F] hover:bg-[#0071E3] disabled:opacity-45 text-white flex items-center justify-center transition-colors shrink-0 active:scale-95 cursor-pointer"
         title={tr("发送给 Coding Agent")}
         onClick={handleSubmit}
@@ -519,9 +502,9 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     <div
       ref={shell}
       data-testid="agent-bar"
-      className="pointer-events-none flex min-h-0 max-h-[62vh] flex-col items-center [&>*]:pointer-events-auto [&>div]:shrink-0"
+      className={`pointer-events-none flex min-h-0 max-h-[62vh] flex-col items-center [&>*]:pointer-events-auto [&>div]:shrink-0 ${expanded ? "raycast-glass discussion-composer rounded-[18px]" : ""}`}
     >
-      {!minimized && sheetOpen && (
+      {expanded && (
         <section
           ref={sheet}
           onScroll={e => {
@@ -529,7 +512,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
             followTail(el.scrollHeight - el.clientHeight - el.scrollTop < 40);
           }}
           aria-label={tr("Coding Agent 建议与构建观察")}
-          className="agent-transcript raycast-glass discussion-composer animate-pop w-full max-w-[824px] mb-2.5 rounded-[16px] min-h-0 overflow-y-auto overscroll-contain"
+          className="agent-transcript w-full rounded-t-[18px] min-h-0 overflow-y-auto overscroll-contain"
         >
           <div className="sticky top-0 z-10 px-4 py-2.5 hairline-b flex items-center justify-between gap-2 text-[12px] bg-white">
             <div className="flex items-center gap-2 min-w-0">
@@ -541,9 +524,9 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 }`}
               />
               <span className="font-medium text-[#1D1D1F] truncate">
-                {providerDisplayName(provider)} {tr("· 本地 Coding Agent")}
+                {panel === "history" ? tr("历史会话") : panel === "help" ? tr("可用指令") : turns[0]?.prompt || providerDisplayName(provider)}
               </span>
-              {selectedStatusBadge && (
+              {!leaf && selectedStatusBadge && (
                 <span
                   title={selectedStatusBadge.title}
                   className="text-[11px] text-[#6E6E73] bg-black/[0.05] px-1.5 py-0.5 rounded-full truncate max-w-[200px]"
@@ -553,7 +536,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               )}
               {panel === "chat" && leaf && <span className="shrink-0 text-[#62626B] text-ui-sm" title={tr("优先恢复原生会话，无法恢复时带入最近八轮公开问答")}>{turns.length} {tr("轮")}</span>}
               {panel === "chat" && totalItems > 0 && (
-                <span className="text-[11px] text-[#6E6E73] bg-black/[0.05] px-1.5 py-0.5 rounded-full">
+                <span className="text-[11px] text-[#6E6E73] bg-black/[0.05] px-1.5 py-0.5 rounded-full truncate">
                   {[
                     openCount > 0 && tr("{0} 条待处理", openCount),
                     draftCount > 0 && tr("{0} 条草稿", draftCount),
@@ -567,26 +550,28 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               {reading && panel === "chat" && <button type="button" className="text-ui-sm text-[#0062C4]" onClick={() => {
                 followTail(true);
                 if (sheet.current) sheet.current.scrollTop = sheet.current.scrollHeight;
+                focusPrompt();
               }}>{tr("跳至最新")}</button>}
-              <button type="button" className="text-ui-sm text-[#0062C4] px-1" onClick={() => setPanel(panel === "chat" ? "history" : "chat")}>{panel === "chat" ? tr("历史会话") : tr("返回会话")}</button>
+              <button type="button" className="text-ui-sm text-[#0062C4] px-1" onClick={() => { setPanel(panel === "chat" ? "history" : "chat"); setTranslateOpen(false); focusPrompt(); }}>{panel === "chat" ? tr("历史会话") : tr("返回会话")}</button>
               <button type="button" className="text-ui-sm text-[#0062C4] px-1 disabled:opacity-40" disabled={Boolean(activeRun || startRunMutation.isPending)} onClick={() => switchSession()}>{tr("新会话")}</button>
               <button
                 type="button"
+                aria-label={tr("打开翻译辅助")}
+                title={tr("翻译辅助")}
                 className={`flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11.5px] font-medium transition-colors cursor-pointer ${
                   translateOpen
                     ? "bg-[#0071E3]/10 text-[#0058B3]"
                     : "text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04]"
                 }`}
-                onClick={() => setTranslateOpen((prev) => !prev)}
+                onClick={() => { followTail(true); setTranslateOpen(prev => !prev); }}
               >
                 <Languages className="w-3 h-3" />
-                <span>{tr("翻译辅助")}</span>
               </button>
               <button
                 type="button"
                 aria-label={tr("收起 Agent 面板")}
                 className="text-[#86868B] hover:text-[#1D1D1F] p-1 rounded-[5px] hover:bg-black/[0.04] transition-colors cursor-pointer"
-                onClick={() => setSheetOpen(false)}
+                onClick={collapse}
               >
                 <ChevronDown className="w-3.5 h-3.5" />
               </button>
@@ -703,7 +688,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
               </div>
             )}
 
-            {panel === "help" && <div className="space-y-2 p-3 text-ui-sm"><p>{tr("/review 独立评审当前版本，自动准备工作树并运行验证")}</p><p>{tr("/review --quick 仅静态评审")}</p><p>{tr("/new 新建会话")}</p><p>{tr("/resume 或 /history 切换历史会话")}</p><p>{tr("/help 查看可用指令")}</p><p>{tr("追问优先恢复同一版本的原生会话。旧版记录、历史分支或缓存失效时，最多带入最近八轮公开问答。新会话不带入之前的问答。")}</p></div>}
+            {panel === "help" && commands.help}
             {panel === "history" && <div className="divide-y divide-black/5">
               {!sessions.length && <p>{tr("此版本暂无会话")}</p>}
               {sessions.map(run => {
@@ -901,7 +886,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         <div
           role="region"
           aria-label={tr("附加给 Agent 的上下文")}
-          className="pointer-events-auto raycast-glass discussion-composer animate-pop w-full max-w-[680px] mb-2 rounded-[12px] px-3 py-2 flex flex-wrap items-center gap-1.5 text-[12px]"
+          className="w-full border-t border-black/[0.06] px-3 py-2 flex flex-wrap items-center gap-1.5 text-[12px]"
         >
           <span className="text-[#86868B] mr-1">{tr("附加给 Agent 的上下文：")}</span>
           {CONTEXT_OPTIONS.map((option) => {
@@ -911,7 +896,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 key={option.id}
                 type="button"
                 aria-pressed={selected}
-                onClick={() => handleToggleContext(option.id)}
+                onClick={() => { handleToggleContext(option.id); focusPrompt(); }}
                 className={`px-2.5 py-1 rounded-full transition-colors cursor-pointer ${
                   selected
                     ? "bg-[#0071E3]/[0.12] text-[#0058B3] font-medium"
@@ -951,36 +936,26 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         </div>
       )}
 
-      {!minimized && !collapsed && completions.length > 0 && (
-        <div className="raycast-glass discussion-composer mb-2 rounded-xl flex gap-2 p-2 text-ui-sm">
-          {completions.map(cmd =>
-            <button key={cmd} type="button" className="px-2 py-1 hover:bg-black/5 rounded-lg text-[#0062C4]" onClick={() => {
-              setPrompt(cmd);
-              shell.current?.querySelector<HTMLElement>("[data-agent-prompt] textarea")?.focus({preventScroll:true});
-            }}>{cmd}</button>
-          )}
-        </div>
-      )}
       {!minimized && (
-        <section data-agent-prompt aria-label={tr("Agent 指令")} className="relative raycast-glass discussion-composer w-full shrink-0 rounded-[18px] px-3 py-2">
+        <section data-agent-prompt aria-label={tr("Agent 指令")} className={`relative w-full shrink-0 px-3 py-2 ${collapsed ? "raycast-glass discussion-composer rounded-[18px]" : "border-t border-black/[0.08] rounded-b-[18px] bg-white"}`}>
+          {!collapsed && commands.menu}
           {collapsed ? (
             <div className="flex items-center gap-3 text-ui-sm">
               {modeSwitch}
               <button type="button" aria-label={tr("继续输入 Agent 指令")}
                 className="min-w-0 flex-1 truncate border-l border-black/10 pl-3 py-1.5 text-left text-ui text-[#62626B] hover:text-[#0071E3] cursor-text"
-                onClick={() => setCollapsed(false)}>
+                onClick={expand}>
                 {prompt || tr("输入 Coding Agent 指令…")}
               </button>
-              {conversationToggle}
             </div>
           ) : (
             <ReviewEditor
               label={tr("Coding Agent 指令输入")}
-              placeholder={parent ? tr("继续追问，或输入 /new 新建会话…") : tr("让 Coding Agent 检查补丁、复现测试或修改草稿…")}
+              placeholder={tr("输入消息，或键入 / 查看指令…")}
               autoFocus
               value={prompt}
-              onChange={setPrompt}
-              floating={{ modes: modeSwitch, actions: controls, onSubmit: handleSubmit }}
+              onChange={value => { commands.reset(); setPrompt(value); if (value.startsWith("/")) setCtxMenuOpen(false); }}
+              floating={{ modes: modeSwitch, actions: controls, commands, onSubmit: handleSubmit }}
             />
           )}
         </section>
