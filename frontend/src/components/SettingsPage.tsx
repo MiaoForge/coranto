@@ -1,5 +1,6 @@
 import { StorageSettings } from "./StorageSettings";
-import { HardDrive } from "lucide-react";
+import { UsageSettings } from "./UsageSettings";
+import { ChartColumn, HardDrive } from "lucide-react";
 import { useRepoSync } from "../store/repoSync";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -149,6 +150,11 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     description: "配置 lei 查询、b4 mbox 与 GitHub PR 同步订阅。",
     keywords: ["subscription", "lei", "b4", "mbox", "pr", "订阅", "邮件列表"],
     Icon: Radio,
+  },
+  {
+    id: "usage", group: "workspace", groupLabel: "工作区与同步", label: "Agent 用量",
+    description: "查看订阅额度、重置时间和各模型的 Token 用量。",
+    keywords: ["usage", "tokens", "limits", "额度", "订阅", "缓存"], Icon: ChartColumn,
   },
   {
     id: "storage", group: "workspace", groupLabel: "工作区与同步", label: "存储管理",
@@ -1873,6 +1879,7 @@ export function SettingsPage({
               </section>
             )}
 
+            {section === "usage" && <UsageSettings/>}
             {section === "storage" && <StorageSettings repos={repos}/>}
             {section === "data" && (
               <section className="p-5 rounded-[12px] bg-[#FAFAFC] border border-black/[0.06] space-y-4">

@@ -1491,7 +1491,9 @@ async fn single_agent_run_rejects_ensemble_provider_and_mounts_bounded_contexts(
             Result<coranto_mcp::ConnectedAcpClient, coranto_mcp::McpError>,
         > {
             let transport =
-                MockAcpTransport::new("sess-ctx").with_steps(vec![MockPromptStep::TextChunk {
+                MockAcpTransport::new("sess-ctx").with_steps(vec![
+                    MockPromptStep::RawLine(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-ctx","update":{"sessionUpdate":"token_usage","model":"A","usage":{"totalTokens":1200,"inputTokens":1000,"outputTokens":200,"cachedReadTokens":600}}}}).to_string()),
+                    MockPromptStep::TextChunk {
                     text: "done".to_owned(),
                     is_thought: false,
                 }]);
@@ -1594,6 +1596,44 @@ async fn single_agent_run_rejects_ensemble_provider_and_mounts_bounded_contexts(
     assert!(prompt_text.contains("no build/verification runs recorded"));
     assert!(prompt_text.contains("### Mounted context: repo_symbol_index"));
     assert!(prompt_text.contains("demo_symbol_marker"));
+    let payload = r#"{"source":"coranto","scope":"tokens"}"#;
+    let denied = send_http(
+        addr,
+        "POST",
+        "/api/v1/agent/usage",
+        &[("Origin", &origin), ("Cookie", &cookie)],
+        Some(payload),
+    )
+    .await;
+    assert_eq!(denied.status, 403);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = send_http(
+                addr,
+                "POST",
+                "/api/v1/agent/usage",
+                &[
+                    ("Origin", &origin),
+                    ("Cookie", &cookie),
+                    ("X-Coranto-Csrf", &csrf),
+                ],
+                Some(payload),
+            )
+            .await;
+            assert_eq!(result.status, 200, "{}", result.body);
+            let report: coranto_core::usage::UsageReport =
+                serde_json::from_str(&result.body).unwrap();
+            if let Some(row) = report.records.first() {
+                assert_eq!(row.sample.counts.total_tokens, 1200);
+                assert_eq!(row.sample.counts.cached_read_tokens, Some(600));
+                assert!(!result.body.contains("demo_symbol_marker"));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
     handle.shutdown().await.expect("shutdown");
 }

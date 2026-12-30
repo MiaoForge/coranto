@@ -833,6 +833,7 @@ pub fn build_router(state: AppState) -> Router {
             "/items/:item_id/agent/translate",
             post(translate_draft_handler),
         )
+        .route("/agent/usage", post(crate::usage::report))
         .route("/agent/providers", get(list_agent_providers_handler))
         .route("/agent/runs/:run_id/stop", post(stop_agent_run_handler))
         .route(

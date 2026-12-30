@@ -433,7 +433,10 @@ impl AcpClient {
                 name: client_name.to_owned(),
                 version: client_version.to_owned(),
             },
-            client_capabilities: BTreeMap::new(),
+            client_capabilities: BTreeMap::from([(
+                "session".into(),
+                serde_json::json!({"tokenUsage": {}}),
+            )]),
         };
         self.send_request(methods::INITIALIZE, params, self.config.request_timeout)
             .await
