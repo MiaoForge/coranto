@@ -1,5 +1,5 @@
-import { activityLabel } from "../utils/agentConversation";
-import { CircleCheck, CircleAlert, Loader2, CornerDownRight, Sparkles, Terminal } from "lucide-react";
+import { AgentTimeline } from "./AgentTimeline";
+import { CircleCheck, CircleAlert, Loader2, CornerDownRight, Sparkles } from "lucide-react";
 import type { AgentReviewCommentDto, AgentRunDto, VerificationRunDto } from "../generated";
 import { ReviewText } from "./ReviewText";
 
@@ -33,7 +33,9 @@ function ReviewProgress({run}: {run: AgentRunDto}) {
   );
 }
 
-export function AgentHistory({ comments, runs, disabled, restore, follow, builds, openLog }: {
+export function AgentHistory({ comments, runs, disabled, restore, follow, builds, openLog, reading, pause }: {
+  reading: boolean;
+  pause: () => void;
   builds: readonly VerificationRunDto[];
   openLog: (id: string) => void;
   comments: AgentReviewCommentDto[];
@@ -51,7 +53,7 @@ export function AgentHistory({ comments, runs, disabled, restore, follow, builds
             <span className="rounded-lg bg-[#18243A] p-1.5 text-white"><Sparkles size={14}/></span>
             <strong className="capitalize text-[#20212A]">{run.provider}</strong>
             <span className={run.status === "failed" ? "text-[#B42318]" : ""}>{labels[run.status]}</span>
-            {run.completed_at != null && <span>· {Math.max(0, run.completed_at - run.started_at)} 秒</span>}
+            {!run.activity?.length && run.completed_at != null && <span>· {Math.max(0, run.completed_at - run.started_at)} 秒</span>}
             {run.session_mode && (
               <span title={run.session_mode} className={run.session_mode === "history"
                 ? "rounded-md bg-amber-50 px-2 py-0.5 text-xs text-amber-800"
@@ -63,22 +65,7 @@ export function AgentHistory({ comments, runs, disabled, restore, follow, builds
             <time className="ml-auto text-xs">{new Date(run.started_at * 1000).toLocaleString("zh-CN")}</time>
           </header>
           <ReviewProgress run={run}/>
-          {run.activity?.length ? (
-            <details className="text-ui-sm text-[#5B6370]">
-              <summary className="cursor-pointer hover:text-[#0062C4]">
-                <Terminal size={14} className="inline mx-1"/>运行过程 · {run.activity.length} 个事件
-              </summary>
-              {builds.filter(build => build.source === "agent_mcp_note" &&
-                build.steps[0]?.step_id === `agent-check-${run.run_id}`).map(build =>
-                <button key={build.id} type="button" onClick={() => openLog(build.id)}
-                  className="block py-1 text-left text-[#0062C4] hover:underline">
-                  {build.recipe_name} · 查看日志
-                </button>)}
-              <ol className="ml-3 mt-2 border-l border-black/10 pl-4 space-y-1 font-mono-code">
-                {run.activity.map((event, i) => <li key={i} className={event.includes(" · failed") ? "text-amber-800" : undefined}>{activityLabel(event)}</li>)}
-              </ol>
-            </details>
-          ) : null}
+          <AgentTimeline run={run} builds={builds} openLog={openLog} reading={reading} pause={pause}/>
           <ReviewResponse run={run} comments={comments}/>
           {run.status === "completed" && (
             <>

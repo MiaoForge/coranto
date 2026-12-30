@@ -820,6 +820,24 @@ async fn coordinator_returns_public_response_without_thoughts_or_tool_text() {
                 command: Some("private".into()),
             },
             MockPromptStep::ToolCall {
+                tool_call_id: "two".into(),
+                title: "cargo".into(),
+                status: Some("pending".into()),
+                command: Some("cargo build private".into()),
+            },
+            MockPromptStep::ToolCall {
+                tool_call_id: "two".into(),
+                title: "".into(),
+                status: Some("failed".into()),
+                command: Some("cargo build private".into()),
+            },
+            MockPromptStep::ToolCall {
+                tool_call_id: "retry".into(),
+                title: "cargo".into(),
+                status: Some("completed".into()),
+                command: Some("cargo build private".into()),
+            },
+            MockPromptStep::ToolCall {
                 tool_call_id: "one".into(),
                 title: "".into(),
                 status: Some("completed".into()),
@@ -869,8 +887,24 @@ async fn coordinator_returns_public_response_without_thoughts_or_tool_text() {
     assert_eq!(run.status, AgentRunStatus::Completed);
     assert_eq!(
         run.activity,
-        Some(vec!["Read · completed".into(), "Analyzing…".into()])
+        Some(vec![
+            "Read · completed".into(),
+            "cargo · failed".into(),
+            "cargo · completed".into(),
+            "Analyzing…".into()
+        ])
     );
+    let saved = serde_json::to_string(&run).unwrap();
+    assert!(!saved.contains("private"));
+    let restored: coranto_core::AgentRunDto = serde_json::from_str(&saved).unwrap();
+    let actions = restored.timeline.unwrap();
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[0].kind, "read");
+    assert_eq!(actions[1].tool, "cargo build");
+    assert_eq!(actions[1].status, "failed");
+    assert!(actions[1].duration_ms.is_some());
+    assert_eq!(actions[2].status, "completed");
+    assert_eq!(actions[2].duration_ms, None);
     assert!(observer.progress.lock().unwrap().iter().any(|snapshot| {
         snapshot.session_mode.is_some()
             && snapshot.stage == "thinking"

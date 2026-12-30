@@ -8,8 +8,8 @@ use coranto_acp::{
     PermissionHandler, SessionNewParams, SessionPromptParams,
 };
 use coranto_core::{
-    AcpPermissionDecision, AcpSessionEvent, AgentContextAttachment, AgentProviderChoice,
-    AgentRunDto, AgentRunStatus,
+    AcpPermissionDecision, AcpSessionEvent, AgentActionDto, AgentContextAttachment,
+    AgentProviderChoice, AgentRunDto, AgentRunStatus,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -466,6 +466,8 @@ impl AgentSessionCoordinator {
             session_mode: None,
             parent_run_id: history.last().map(|r| r.run_id.clone()),
             activity: None,
+            timeline: None,
+            timeline_truncated: None,
             run_id: input.run_id.clone(),
             session_id: input.session_id.clone(),
             item_id: input.item_id.clone(),
@@ -676,7 +678,7 @@ impl AgentSessionCoordinator {
                     // Publish readiness now, including for restored sessions.
                     update_progress(
                         &state_map, &run_id, observer.as_deref(),
-                        "thinking".into(), "Analyzing…".into(), None, &[],
+                        "thinking".into(), "Analyzing…".into(), None, &TurnActivity::default(),
                     );
                     event_task = Some(spawn_turn_events(event_rx, state_for_events, run_id_for_events, observer_for_events));
                     let mut prompt_text = compose_agent_prompt_with_contexts(
@@ -985,14 +987,17 @@ fn spawn_turn_events(
         if let Some(mut rx) = event_rx.take() {
             let mut calls = HashMap::new();
             let mut diagnostics = HashMap::<String, GitActivity>::new();
-            let mut activity = Vec::new();
+            let mut turn = TurnActivity::default();
+            let mut started = HashMap::new();
             while let Some(ev) = rx.recv().await {
+                let activity = &mut turn.labels;
                 let mut chunk = None;
                 let (stage, msg) = match ev {
                     AcpSessionEvent::Status { state, message, .. } => {
                         (state, message.unwrap_or_default())
                     }
                     AcpSessionEvent::ToolCall {
+                        kind,
                         title,
                         status,
                         tool_call_id,
@@ -1005,9 +1010,39 @@ fn spawn_turn_events(
                         let name = safe_tool_name(&title)
                             .or_else(|| command.as_deref().and_then(safe_tool_name));
                         let prior = calls.get(&tool_call_id).copied();
-                        let name = name
-                            .or_else(|| prior.map(|(_, label)| label))
-                            .unwrap_or("Tool");
+                        let name = prior.map(|(_, label)| label).or(name).unwrap_or("Tool");
+                        let slot = prior.map_or(activity.len(), |(i, _)| i);
+                        if slot < 128 && !turn.actions.contains_key(&slot) {
+                            let category = match kind.as_deref() {
+                                Some(
+                                    "read" | "edit" | "execute" | "search" | "delete" | "move",
+                                ) => kind.as_deref().unwrap_or("other"),
+                                _ => match name {
+                                    "Read" | "cat" => "read",
+                                    "Edit" | "Write" | "apply_patch" => "edit",
+                                    "Search" | "rg" | "grep" => "search",
+                                    "Tool"
+                                    | "emit_review_comment"
+                                    | "report_build_result"
+                                    | "wait_verification" => "other",
+                                    _ => "execute",
+                                },
+                            };
+                            started.insert(slot, std::time::Instant::now());
+                            turn.actions.insert(
+                                slot,
+                                AgentActionDto {
+                                    kind: category.into(),
+                                    tool: name.into(),
+                                    status: "running".into(),
+                                    exit_code: None,
+                                    diagnostic: None,
+                                    duration_ms: None,
+                                },
+                            );
+                        } else if slot >= 128 {
+                            turn.truncated = true;
+                        }
                         let mut current = GitActivity::default();
                         let diagnostic = if name == "git"
                             && !tool_call_id.is_empty()
@@ -1024,6 +1059,40 @@ fn spawn_turn_events(
                                 failure_reason,
                                 exit_code,
                             );
+                        }
+                        if let Some(row) = turn.actions.get_mut(&slot) {
+                            row.exit_code = exit_code.or(row.exit_code);
+                            if let Some(op) = diagnostic.operation {
+                                row.tool = format!("git {op}");
+                            }
+                            if let Some(command) = command.as_deref().filter(|_| name == "cargo") {
+                                if let Some(op @ ("build" | "check" | "test" | "clippy")) = command
+                                    .strip_prefix("cargo ")
+                                    .and_then(|s| s.split_whitespace().next())
+                                {
+                                    row.tool = format!("cargo {op}");
+                                }
+                            }
+                            if let Some(end @ ("completed" | "failed" | "cancelled")) =
+                                status.as_deref()
+                            {
+                                row.status = end.into();
+                                if let Some(start) =
+                                    started.remove(&slot).filter(|_| prior.is_some())
+                                {
+                                    row.duration_ms =
+                                        u32::try_from(start.elapsed().as_millis()).ok();
+                                }
+                            }
+                            if row.status == "failed" {
+                                row.diagnostic = match name {
+                                    "git" => Some(diagnostic.message()),
+                                    "rg" | "grep" if row.exit_code == Some(1) => {
+                                        Some("未匹配或组合命令返回 1".into())
+                                    }
+                                    _ => None,
+                                };
+                            }
                         }
                         let message = match status.as_deref() {
                             Some("completed") => format!("{name} · completed"),
@@ -1079,7 +1148,7 @@ fn spawn_turn_events(
                         stage,
                         msg,
                         chunk.as_deref(),
-                        &activity,
+                        &turn,
                     );
                 }
             }
@@ -1199,6 +1268,9 @@ fn safe_tool_name(title: &str) -> Option<&'static str> {
         "cat",
         "ls",
         "sed",
+        "Edit",
+        "Write",
+        "apply_patch",
         "Read",
         "Search",
         "Shell",
@@ -1215,6 +1287,14 @@ fn safe_tool_name(title: &str) -> Option<&'static str> {
         })
 }
 
+#[derive(Default)]
+struct TurnActivity {
+    labels: Vec<String>,
+    // Legacy labels also include transient thinking/permission messages.
+    actions: std::collections::BTreeMap<usize, AgentActionDto>,
+    truncated: bool,
+}
+
 fn update_progress(
     state: &Arc<Mutex<CoordinatorState>>,
     run_id: &str,
@@ -1222,7 +1302,7 @@ fn update_progress(
     stage: String,
     message: String,
     chunk: Option<&str>,
-    activity: &[String],
+    turn: &TurnActivity,
 ) {
     let snapshot = {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1241,6 +1321,11 @@ fn update_progress(
             let separator = !response.is_empty() && entry.dto.stage != "streaming";
             append_response(response, text, separator);
         }
+        if !turn.actions.is_empty() {
+            entry.dto.timeline = Some(turn.actions.values().cloned().collect());
+            entry.dto.timeline_truncated = turn.truncated.then_some(true);
+        }
+        let activity = &turn.labels;
         if !activity.is_empty() && entry.dto.activity.as_deref() != Some(activity) {
             entry.dto.activity = Some(activity.to_vec());
         }
@@ -1301,6 +1386,16 @@ async fn finish_run(
         revoke_entry_token(entry);
         if is_terminal_status(entry.dto.status) {
             return;
+        }
+        for row in entry.dto.timeline.iter_mut().flatten() {
+            if row.status == "running" {
+                row.status = if status == AgentRunStatus::Cancelled {
+                    "cancelled"
+                } else {
+                    "unknown"
+                }
+                .into();
+            }
         }
         entry.dto.status = status;
         entry.dto.stage = status.as_str().to_owned();

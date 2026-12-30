@@ -8,6 +8,7 @@ export type { AgentProvidersResponse } from "./AgentProvidersResponse";
 export type { AgentReviewCommentDto } from "./AgentReviewCommentDto";
 export type { AgentReviewSeverity } from "./AgentReviewSeverity";
 export type { AgentReviewSide } from "./AgentReviewSide";
+export type { AgentActionDto } from "./AgentActionDto";
 export type { AgentRunDto } from "./AgentRunDto";
 export type { AgentRunStatus } from "./AgentRunStatus";
 export type { AgentSuggestionDecision } from "./AgentSuggestionDecision";

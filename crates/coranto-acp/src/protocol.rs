@@ -608,6 +608,10 @@ pub fn parse_session_update(params: Option<&Value>) -> Option<AcpSessionEvent> {
                 None
             };
             Some(AcpSessionEvent::ToolCall {
+                kind: update
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 failure_reason,
                 exit_code: code.and_then(|n| i32::try_from(n).ok()),
                 session_id,

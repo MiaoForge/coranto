@@ -45,10 +45,17 @@ before starting `corantod`.
    > Review this PR. Can you reproduce the bug on the target branch and show
    > which test covers the fix?
 3. Coranto prepares the isolated worktree, launches the agent inside the OS
-   sandbox, and streams its reasoning, tool steps, and build/test logs.
+   sandbox, and streams public replies, tool activity and build progress.
 4. Click any structured finding to jump to its `file:line` in **Changes**,
    ask follow-up questions, or click **Adopt to draft** (采纳到草稿) to turn a
    suggestion into an editable review comment.
+
+**Activity (运行过程)** opens during a run. Expand an action to inspect its safe
+operation name, elapsed time, exit code and classified diagnostic when available.
+Retries stay separate. The failed count remains visible when the turn folds.
+Open linked verification logs for build evidence. Raw arguments, terminal streams
+and private thoughts are excluded. Scroll up to pause following, then select
+**Jump to latest (跳至最新)** to resume. Older turns retain their original labels.
 
 Completed turns are stored in SQLite per item and revision. Follow-up messages
 resume the provider's session when supported, or replay bounded conversation
