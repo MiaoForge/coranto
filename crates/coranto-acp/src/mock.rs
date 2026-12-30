@@ -220,6 +220,15 @@ impl MockAcpTransport {
                             }
                         }
                     }
+                    methods::SESSION_SET_CONFIG_OPTION => {
+                        let params = &frame["params"];
+                        let resp = json!({"jsonrpc": JSONRPC_VERSION, "id": id, "result": {
+                            "configOptions": [{"id": params["configId"], "currentValue": params["value"]}]
+                        }});
+                        if write_json(&mut write_half, &resp).await.is_err() {
+                            return;
+                        }
+                    }
                     methods::SESSION_CANCEL => {
                         cancel_seen_clone.store(true, std::sync::atomic::Ordering::SeqCst);
                         cancelled_clone.notify_waiters();

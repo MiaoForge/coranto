@@ -3,7 +3,7 @@ import { GithubAvatar } from "./GithubAvatar";
 import { groupReviews } from "../utils/githubReview";
 import { GithubReviewGroup } from "./GithubReviewGroup";
 import { ReviewText } from "./ReviewText";
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, type ReactNode, useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -17,6 +17,8 @@ import {
   FileCode2,
   GitPullRequest,
   ListTree,
+  ListChecks,
+  X,
   MessageSquare,
   RefreshCw,
   Reply,
@@ -84,11 +86,13 @@ function formatDiffAnchorLabel(
     : `${filePath}:${startLine}`;
 }
 
+const llvmSummaryMarker = "<!--LLVM PR SUMMARY COMMENT-->";
+
 function firstSnippetLine(body: string): string {
   const line = body
     .split("\n")
     .map((l) => l.trim())
-    .find((l) => l.length > 0 && !l.startsWith(">"));
+    .find((l) => l.length > 0 && !l.startsWith(">") && l !== llvmSummaryMarker);
   return line ?? body.trim().slice(0, 80);
 }
 
@@ -166,6 +170,37 @@ function mergeDistinctTrailers(
   return out;
 }
 
+function ChecklistSurface({ modal, dismiss, children }: {
+  modal: boolean;
+  dismiss: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    if (!dialog) return;
+    const trigger = document.activeElement;
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else dialog.open = true;
+    return () => {
+      dialog.close?.();
+      if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
+    };
+  }, [modal]);
+
+  const surface = "rounded-[10px] bg-[#F7F7F9] border border-black/[0.06]";
+  if (!modal) return (
+    <section aria-label={tr("作者迭代清单")} className={surface + " overflow-hidden"}>{children}</section>
+  );
+  return (
+    <dialog ref={ref} aria-label={tr("作者迭代清单")} aria-modal="true"
+      onCancel={dismiss} onClick={event => { if (event.target === event.currentTarget) dismiss(); }}
+      className={surface + " m-auto w-[min(800px,92vw)] max-h-[80vh] overflow-y-auto overscroll-contain p-0 shadow-xl backdrop:bg-black/20 [&>div:first-child]:sticky [&>div:first-child]:top-0 [&>div:first-child]:z-10 [&>div:first-child]:bg-[#F7F7F9]"}>
+      {children}
+    </dialog>
+  );
+}
+
 export function DiscussionTab({
   protocol,
   itemId,
@@ -193,7 +228,7 @@ export function DiscussionTab({
   const setAuthorIterationResult = useUiStore((s) => s.setAuthorIterationResult);
   const setAuthorChangelogDraft = useUiStore((s) => s.setAuthorChangelogDraft);
   const notifySuccess = useUiStore((s) => s.notifySuccess);
-  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(new Set());
+  const [foldOverrides, setFoldOverrides] = useState(new Map<string, boolean>());
 
   const description = protocol === "github_pr"
     ? discussion?.messages.find((m) => m.id === `pr-body:${itemId}`)
@@ -202,6 +237,17 @@ export function DiscussionTab({
     const rows = discussion?.messages ?? [];
     return description ? rows.filter((m) => m !== description) : rows;
   }, [discussion?.messages, description]);
+
+  const collapsedIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const msg of messages) {
+      const summary = protocol === "github_pr"
+        && msg.author_login?.toLowerCase() === "llvmorg-github-actions"
+        && msg.body.trimStart().startsWith(llvmSummaryMarker);
+      if (foldOverrides.get(msg.id) ?? summary) ids.add(msg.id);
+    }
+    return ids;
+  }, [messages, protocol, foldOverrides]);
 
   const descendantCounts = useMemo(
     () =>
@@ -245,22 +291,13 @@ export function DiscussionTab({
   }, [viewMode, messages, collapsedIds, protocol, detail, direction]);
 
   const toggleCollapse = (id: string) => {
-    setCollapsedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-      } else {
-        next.add(id);
-      }
-      return next;
-    });
+    setFoldOverrides(prev => new Map(prev).set(id, !collapsedIds.has(id)));
   };
 
-  const expandAll = () => setCollapsedIds(new Set());
-  const collapseAll = () => {
-    setCollapsedIds(new Set(messages.map((m) => m.id)));
-  };
+  const expandAll = () => setFoldOverrides(new Map(messages.map(m => [m.id, false])));
+  const collapseAll = () => setFoldOverrides(new Map(messages.map(m => [m.id, true])));
 
+  const [checklistOpen, setChecklistOpen] = useState(false);
   const checklist =
     detail?.item.role === "authored" ? detail.author_checklist : undefined;
 
@@ -311,6 +348,7 @@ export function DiscussionTab({
     iterationSeqRef.current += 1;
     trailersSeqRef.current += 1;
     saveChangelogSeqRef.current += 1;
+    setChecklistOpen(false);
     setTrailerResult(null);
     setAuthorError(null);
     setChangelogSavedNotice(null);
@@ -610,11 +648,8 @@ export function DiscussionTab({
           )}
         </article>
       )}
-      {checklist && (
-        <section
-          aria-label={tr("作者迭代清单")}
-          className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] overflow-hidden"
-        >
+      {checklist && (protocol !== "github_pr" || checklistOpen) && (
+        <ChecklistSurface modal={protocol === "github_pr"} dismiss={() => setChecklistOpen(false)}>
           <div className="px-4 py-3 hairline-b flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-[#1D1D1F]" />
@@ -630,6 +665,12 @@ export function DiscussionTab({
               <ShieldCheck className="w-3.5 h-3.5 text-[#1A7F37]" />
               {tr("仅在本地修改，不会自动推送或发信")}
             </span>
+            {protocol === "github_pr" && (
+              <button type="button" aria-label={tr("关闭")} onClick={() => setChecklistOpen(false)}
+                className="rounded-md p-1 text-slate-500 hover:bg-black/5">
+                <X size={16} />
+              </button>
+            )}
           </div>
 
           {checklist.entries.length === 0 ? (
@@ -904,7 +945,7 @@ export function DiscussionTab({
               </div>
             )}
           </div>
-        </section>
+        </ChecklistSurface>
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -950,6 +991,13 @@ export function DiscussionTab({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {protocol === "github_pr" && checklist && (
+            <button type="button" aria-label={tr("作者迭代清单")} title={tr("作者迭代清单")}
+              aria-haspopup="dialog" onClick={() => setChecklistOpen(true)}
+              className="rounded-md p-1.5 text-[#6E6E73] hover:bg-black/[0.04] hover:text-[#1D1D1F] cursor-pointer">
+              <ListChecks size={16} />
+            </button>
+          )}
           <button
             type="button"
             className="px-2.5 py-1 rounded-[6px] text-[12px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"

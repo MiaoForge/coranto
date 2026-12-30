@@ -846,7 +846,9 @@ describe("Discussion tab (M1.5b)", () => {
     const root = screen.getByRole("article", { name: "PR 描述" });
     expect(root).not.toHaveTextContent(PR_ITEM.title);
     expect(root).toHaveTextContent("Updates src/mask.rs:10-12.");
-    expect(root.compareDocumentPosition(screen.getByLabelText("作者迭代清单")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByRole("dialog", {name: "作者迭代清单"})).toBeNull();
+    expect(screen.queryByText("ci/llvm-check")).toBeNull();
+    expect(root.compareDocumentPosition(screen.getByLabelText("讨论楼层列表")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByLabelText("讨论楼层列表")).not.toContainElement(root);
     if (!root) throw new Error("Missing PR description");
     const reply = within(root).getByRole("button", { name: "回复" });
@@ -877,6 +879,36 @@ describe("Discussion tab (M1.5b)", () => {
       expect(editor()).toHaveValue("Top level");
       expect(panel.getByRole("button", { name: "预检并评论" })).toBeVisible();
     }
+  });
+
+  it("folds only marked LLVM bot summaries and respects manual expansion", async () => {
+    const user = userEvent.setup();
+    const [description] = PR_DISCUSSION.messages;
+    if (!description) throw new Error("Missing PR fixture");
+    const bot = { ...description, id: "bot", author_login: "llvmorg-github-actions" };
+    const marker = "<!--LLVM PR SUMMARY COMMENT-->";
+    installMock([PR_ITEM], { prDiscussion: {
+      ...PR_DISCUSSION,
+      messages: [
+        description,
+        { ...bot, body: `\n${marker}\n\n@llvm/pr-subscribers-foo\n\nFull diff: generated` },
+        { ...bot, id: "failure", body: "Build failed" },
+        { ...description, id: "human", body: `${marker}\n\nHuman comment` },
+      ],
+    }});
+    renderApp();
+    const list = await screen.findByLabelText("讨论楼层列表");
+    expect(list).toHaveTextContent("Build failed");
+    expect(list).toHaveTextContent("Human comment");
+    expect(list).toHaveTextContent("@llvm/pr-subscribers-foo");
+    expect(list).not.toHaveTextContent(marker);
+    expect(list).not.toHaveTextContent("Full diff: generated");
+    await user.click(screen.getByRole("button", { name: "展开 @llvmorg-github-actions 的发言" }));
+    expect(list).toHaveTextContent("Full diff: generated");
+    await user.click(screen.getByRole("button", { name: "折叠全部" }));
+    expect(list).not.toHaveTextContent("Full diff: generated");
+    await user.click(screen.getByRole("button", { name: "展开全部" }));
+    expect(list).toHaveTextContent("Full diff: generated");
   });
 
   it("orders PR blocks by publication time without reversing a review thread", async () => {
@@ -946,6 +978,20 @@ describe("Discussion tab (M1.5b)", () => {
     expect(await screen.findByLabelText("回复讨论")).toHaveValue("Still checking");
   });
 
+  it("keeps the author checklist out of the PR timeline until requested", async () => {
+    const user = userEvent.setup();
+    installMock([PR_ITEM]);
+    renderApp();
+    const trigger = await screen.findByRole("button", {name: "作者迭代清单"});
+    expect(screen.queryByText("ci/llvm-check")).toBeNull();
+    await user.click(trigger);
+    const dialog = screen.getByRole("dialog", {name: "作者迭代清单"});
+    expect(dialog).toHaveTextContent("ci/llvm-check");
+    await user.click(within(dialog).getByRole("button", {name: "关闭"}));
+    expect(screen.queryByRole("dialog", {name: "作者迭代清单"})).toBeNull();
+    expect(trigger).toHaveFocus();
+  });
+
   it("renders PR hunk lines with scroll+flash, handles missing line/file fallbacks, and preserves diff_side on reply", async () => {
     const user = userEvent.setup();
     installMock([PR_ITEM]);
@@ -953,7 +999,8 @@ describe("Discussion tab (M1.5b)", () => {
     Element.prototype.scrollIntoView = scrollSpy;
     renderApp();
 
-    const checklist = await screen.findByLabelText("作者迭代清单");
+    await user.click(await screen.findByRole("button", { name: "作者迭代清单" }));
+    const checklist = await screen.findByRole("dialog", { name: "作者迭代清单" });
     expect(checklist).toHaveTextContent("ci/llvm-check");
     expect(checklist).toHaveTextContent("仅在本地修改，不会自动推送或发信");
 
@@ -967,6 +1014,7 @@ describe("Discussion tab (M1.5b)", () => {
 
     // Missing line inside existing file surfaces line-specific fallback notice (no false flash!).
     await user.click(screen.getByRole("button", { name: "讨论" }));
+    await user.click(await screen.findByRole("button", { name: "作者迭代清单" }));
     const missingLineBtn = await screen.findByRole("button", { name: "src/mask.rs:999" });
     await user.click(missingLineBtn);
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -976,6 +1024,7 @@ describe("Discussion tab (M1.5b)", () => {
 
     // Missing file surfaces file-not-found fallback notice.
     await user.click(screen.getByRole("button", { name: "讨论" }));
+    await user.click(await screen.findByRole("button", { name: "作者迭代清单" }));
     const missingFileBtn = await screen.findByRole("button", { name: "absent.rs:99" });
     await user.click(missingFileBtn);
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -1028,7 +1077,8 @@ describe("Discussion tab (M1.5b)", () => {
     });
 
     renderApp();
-    const checklist = await screen.findByLabelText("作者迭代清单");
+    await user.click(await screen.findByRole("button", { name: "作者迭代清单" }));
+    const checklist = await screen.findByRole("dialog", { name: "作者迭代清单" });
     await user.click(within(checklist).getByRole("button", { name: "src/mask.rs:10-12" }));
 
     // While /diff is pending, shows loading state and NO false missing_file notice.

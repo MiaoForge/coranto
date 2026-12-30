@@ -263,7 +263,7 @@ describe("AgentBar", () => {
       await user.click(screen.getByRole("button", {name: "恢复指令以重试"}));
       expect(screen.getByRole("textbox")).toHaveValue("Check edge cases");
       await user.click(screen.getByRole("button", {name: "附加上下文"}));
-      expect(screen.getByRole("button", {name: /✓ Worktree logs/})).toBeVisible();
+      expect(screen.getByRole("button", {name: /✓ 工作树日志/})).toBeVisible();
     } else {
       expect(screen.getByRole("heading", {name:"Review"})).toBeVisible();
       expect(screen.getByText("No findings")).toBeVisible();
@@ -306,7 +306,7 @@ describe("AgentBar", () => {
     expect(screen.getByText("answer one")).toBeVisible();
     expect(screen.queryByText("answer two")).toBeNull();
     await user.click(screen.getByRole("button", {name:"附加上下文"}));
-    expect(screen.getByRole("button", {name:/✓ Worktree logs/})).toBeVisible();
+    expect(screen.getByRole("button", {name:/✓ 工作树日志/})).toBeVisible();
   });
 
   it("distinguishes equal-length branches by their latest question", async () => {
@@ -328,6 +328,44 @@ describe("AgentBar", () => {
     await user.click(screen.getByRole("button", {name:/first branch/}));
     expect(screen.getByText("reply 1")).toBeVisible();
     expect(screen.queryByText("reply 2")).toBeNull();
+  });
+
+  it("restores a model from history, resets incompatible effort and sends the new pair", async () => {
+    const user = userEvent.setup();
+    const calls: unknown[] = [];
+    const run = { run_id: "prior", session_id: "s", item_id: "item-1", revision: "v3",
+      provider: "codex", contexts: [], prompt: "first", status: "completed", stage: "completed",
+      progress_message: "done", started_at: 100, model_selection: { model: "alpha", reasoning_effort: "max" } };
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = input.toString();
+      if (url.includes("/agent/providers")) return jsonResponse({ providers: [], codex_models: [
+        {id: "alpha", name: "Alpha", efforts: ["low", "max"], default_effort: "low"},
+        {id: "beta", name: "Beta", efforts: ["medium", "xhigh"], default_effort: "medium"},
+      ]});
+      if (url.includes("/agent/suggestions")) return jsonResponse({
+        item_id: "item-1", revision: "v3", comments: [], build_notes: [], active_runs: [run],
+      });
+      if (typeof init?.body === "string") calls.push(JSON.parse(init.body));
+      return jsonResponse({...run, run_id: "next"}, 202);
+    });
+    renderAgentBar();
+    const trigger = screen.getByRole("button", {name: "选择 Coding Agent Provider"});
+    await waitFor(() => expect(trigger).toHaveTextContent("Alpha · Max"));
+    await user.click(trigger);
+    await user.click(screen.getByRole("button", {name: "跟随 CLI 默认设置"}));
+    expect(trigger).toHaveTextContent("Codex");
+    await user.click(trigger);
+    await user.keyboard("beta");
+    await user.click(await screen.findByRole("option", {name:"Beta"}));
+    expect(trigger).toHaveTextContent("Beta · Medium");
+    expect(screen.queryByRole("button", {name:"Max"})).toBeNull();
+    await user.click(screen.getByRole("button", {name:"Extra High"}));
+    expect(trigger).toHaveTextContent("Beta · Extra High");
+    await user.type(screen.getByRole("textbox", { name: "Coding Agent 指令输入" }), "continue");
+    await user.click(screen.getByRole("button", { name: "发送给 Coding Agent" }));
+    await waitFor(() => expect(calls[0]).toMatchObject({
+      provider: "codex", parent_run_id: "prior", model_selection: {model:"beta", reasoning_effort:"xhigh"},
+    }));
   });
 
   it("mounts context chips, switches provider, starts run, and stops cleanly", async () => {
@@ -380,15 +418,14 @@ describe("AgentBar", () => {
     renderAgentBar();
 
     await user.click(screen.getByRole("button", { name: "附加上下文" }));
-    await user.click(screen.getByRole("button", { name: /\+ Worktree logs/ }));
+    await user.click(screen.getByRole("button", { name: /\+ 工作树日志/ }));
     expect(
-      screen.getByRole("button", { name: /✓ Worktree logs/ }),
+      screen.getByRole("button", { name: /✓ 工作树日志/ }),
     ).toBeInTheDocument();
 
-    await user.selectOptions(
-      screen.getByRole("combobox", { name: "选择 Coding Agent Provider" }),
-      "ensemble",
-    );
+    await user.click(screen.getByRole("button", { name: "选择 Coding Agent Provider" }));
+    expect(screen.getByRole("button", { name: "工作树日志" })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("option", { name: "Ensemble" }));
 
     await user.type(
       screen.getByRole("textbox", { name: "Coding Agent 指令输入" }),
@@ -807,23 +844,23 @@ describe("AgentBar", () => {
     const user = userEvent.setup();
     renderAgentBar();
 
-    const select = screen.getByRole("combobox", {
-      name: "选择 Coding Agent Provider",
-    });
-    expect(
-      await screen.findByRole("option", { name: "Codex (未登录)" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("option", { name: "OMP (不可用)" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("option", { name: "AGY (未安装)" }),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByRole("option", { name: "Generic ACP" }),
-    ).toBeInTheDocument();
-
-    await user.selectOptions(select, "generic_acp");
+    const trigger = screen.getByRole("button", { name: "选择 Coding Agent Provider" });
+    await user.click(trigger);
+    expect(await screen.findByRole("option", { name: /Codex.*未登录/ })).toBeVisible();
+    expect(screen.getByRole("option", { name: /OMP.*ACP 不可用/ })).toBeVisible();
+    expect(screen.getByRole("option", { name: /AGY.*未安装/ })).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await user.click(trigger);
+    await user.click(screen.getByRole("button", { name: "工作树日志" }));
+    await user.click(screen.getByRole("textbox", { name: "Coding Agent 指令输入" }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await user.click(trigger);
+    await user.keyboard("generic");
+    expect(screen.queryByRole("option", {name: /Codex/})).toBeNull();
+    await user.keyboard("{Enter}");
+    expect(trigger).toHaveTextContent("Generic ACP");
     await user.type(
       screen.getByRole("textbox", { name: "Coding Agent 指令输入" }),
       "Run generic",
@@ -838,7 +875,7 @@ describe("AgentBar", () => {
     expect(startCalls[0]).toEqual({
       prompt: "Run generic",
       provider: "generic_acp",
-      contexts: ["current_diff"],
+      contexts: ["current_diff", "worktree_logs"],
       revision: "v3",
     });
     expect(

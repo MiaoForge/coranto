@@ -420,6 +420,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
     // Missing worktree_path fails closed.
     let wt_err = coord
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-no-wt".to_owned(),
             session_id: "sess-no-wt".to_owned(),
             session_token: "tok-no-wt".to_owned(),
@@ -440,6 +441,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
     let wt_dir = tempfile::tempdir().expect("wt tempdir");
     let run = coord
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-1".to_owned(),
             session_id: "sess-1".to_owned(),
             session_token: "tok-secret-123".to_owned(),
@@ -464,6 +466,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
     // Duplicate run_id rejected.
     let dup_err = coord
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-1".to_owned(),
             session_id: "sess-dup".to_owned(),
             session_token: "tok-dup".to_owned(),
@@ -497,6 +500,7 @@ async fn coordinator_enforces_worktree_duplicate_run_shutdown_and_cancellation()
     coord.begin_shutdown();
     let shut_err = coord
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-after-shutdown".to_owned(),
             session_id: "sess-after".to_owned(),
             session_token: "tok-after".to_owned(),
@@ -520,6 +524,7 @@ async fn coordinator_fails_closed_without_transport_factory() {
     let coord = AgentSessionCoordinator::new(None, None);
     let err = coord
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-x".to_owned(),
             session_id: "sess-x".to_owned(),
             session_token: "tok-x".to_owned(),
@@ -694,6 +699,63 @@ impl AgentTransportFactory for CapturingMockFactory {
 }
 
 #[tokio::test]
+async fn coordinator_confirms_model_then_effort_before_prompt() {
+    let choice = coranto_core::AgentModelSelection {
+        model: "example".into(),
+        reasoning_effort: "high".into(),
+    };
+    let factory = Arc::new(CapturingMockFactory {
+        handles: Mutex::new(Vec::new()),
+    });
+    let coord = AgentSessionCoordinator::new(Some(factory.clone()), None);
+    let wt_dir = tempfile::tempdir().expect("wt dir");
+    let run = coord
+        .start_run(StartAgentSessionInput {
+            model_selection: Some(choice.clone()),
+            run_id: "run-mcp-mount".to_owned(),
+            session_id: "sess-mcp-mount".to_owned(),
+            session_token: "tok-mounted-xyz".to_owned(),
+            item_id: "item-1".to_owned(),
+            revision: "v3".to_owned(),
+            worktree_path: Some(wt_dir.path().to_path_buf()),
+            read_only: false,
+            provider: AgentProviderChoice::Codex,
+            contexts: vec![AgentContextAttachment::CurrentDiff],
+            context_contents: Vec::new(),
+            prompt: "Review".to_owned(),
+            started_at: 100,
+            resource_guard: None,
+        })
+        .expect("start run");
+
+    assert_eq!(run.model_selection, Some(choice));
+    let frames = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(handle) = factory.handles.lock().unwrap().first() {
+                let frames = handle.recorded_frames();
+                if frames.iter().any(|f| f["method"] == "session/prompt") {
+                    break frames;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let settings: Vec<_> = frames
+        .iter()
+        .take_while(|f| f["method"] != "session/prompt")
+        .filter(|f| f["method"] == "session/set_config_option")
+        .map(|f| &f["params"])
+        .collect();
+    assert_eq!(settings.len(), 2);
+    assert_eq!(settings[0]["configId"], "model");
+    assert_eq!(settings[0]["value"], "example");
+    assert_eq!(settings[1]["configId"], "reasoning_effort");
+    assert_eq!(settings[1]["value"], "high");
+}
+
+#[tokio::test]
 async fn coordinator_mounts_authenticated_coranto_mcp_server_in_session_new() {
     let factory = Arc::new(CapturingMockFactory {
         handles: Mutex::new(Vec::new()),
@@ -708,6 +770,7 @@ async fn coordinator_mounts_authenticated_coranto_mcp_server_in_session_new() {
     let wt_dir = tempfile::tempdir().expect("wt dir");
     coord
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run-mcp-mount".to_owned(),
             session_id: "sess-mcp-mount".to_owned(),
             session_token: "tok-mounted-xyz".to_owned(),
@@ -805,6 +868,77 @@ fn gate2_trailer_check_and_strip_use_shared_strict_normalization() {
 }
 
 #[tokio::test]
+async fn coordinator_preserves_streamed_markdown_during_review_build() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let factory = Arc::new(MockAgentTransportFactory::new(|_| {
+        MockAcpTransport::new("review").with_steps(vec![
+            MockPromptStep::TextChunk {
+                text: "Checking.".into(),
+                is_thought: false,
+            },
+            MockPromptStep::ToolCall {
+                tool_call_id: "one".into(),
+                title: "Read file".into(),
+                status: Some("pending".into()),
+                command: Some("private".into()),
+            },
+            MockPromptStep::TextChunk {
+                text: "## Re".into(),
+                is_thought: false,
+            },
+            MockPromptStep::TextChunk {
+                text: "sult".into(),
+                is_thought: false,
+            },
+        ])
+    }));
+    let observer = Arc::new(RecordingObserver::default());
+    let coord = AgentSessionCoordinator::new(Some(factory), Some(observer.clone()));
+    coord
+        .start_with_history(
+            StartAgentSessionInput {
+                model_selection: None,
+                run_id: "run".into(),
+                session_id: "session".into(),
+                session_token: "test-token".into(),
+                item_id: "item".into(),
+                revision: "v1".into(),
+                worktree_path: Some(tmp.path().into()),
+                read_only: true,
+                provider: AgentProviderChoice::Codex,
+                contexts: vec![],
+                context_contents: vec![],
+                prompt: "review".into(),
+                started_at: 1,
+                resource_guard: None,
+            },
+            &[],
+            None,
+            Some(Box::new(|_, progress| {
+                Box::pin(async move {
+                    progress("review_test", "Building".into());
+                    Ok(coranto_mcp::coordinator::PreparedReview {
+                        verification: None,
+                        instructions: String::new(),
+                        contexts: vec![],
+                        guard: Box::new(()),
+                    })
+                })
+            })),
+        )
+        .expect("start");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while observer.completed.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("completion");
+    let run = coord.get_run("run").unwrap();
+    assert_eq!(run.response.as_deref(), Some("Checking.\n\n## Result"));
+}
+
+#[tokio::test]
 async fn coordinator_returns_public_response_without_thoughts_or_tool_text() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let factory = Arc::new(MockAgentTransportFactory::new(|_| {
@@ -861,6 +995,7 @@ async fn coordinator_returns_public_response_without_thoughts_or_tool_text() {
     let coord = AgentSessionCoordinator::new(Some(factory), Some(observer.clone()));
     coord
         .start_run(StartAgentSessionInput {
+            model_selection: None,
             run_id: "run".into(),
             session_id: "session".into(),
             session_token: "test-token".into(),
@@ -938,6 +1073,7 @@ async fn coordinator_start_run_atomic_registration_and_bounded_retention() {
         let run_id = format!("race-{i}");
         coord
             .start_run(StartAgentSessionInput {
+                model_selection: None,
                 run_id: run_id.clone(),
                 session_id: format!("sess-race-{i}"),
                 session_token: format!("tok-race-{i}"),
@@ -976,6 +1112,7 @@ async fn coordinator_start_run_atomic_registration_and_bounded_retention() {
         let run_id = format!("cap-{i}");
         coord
             .start_run(StartAgentSessionInput {
+                model_selection: None,
                 run_id: run_id.clone(),
                 session_id: format!("sess-cap-{i}"),
                 session_token: format!("tok-cap-{i}"),

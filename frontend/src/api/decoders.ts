@@ -1759,6 +1759,15 @@ export function decodeAgentProvidersResponse(
   const obj = asRecord(value, label);
   return {
     providers: reqArray(obj.providers, `${label}.providers`, decodeProviderStatus),
+    codex_models: reqArray(obj.codex_models ?? [], `${label}.codex_models`, (entry, path) => {
+      const model = asRecord(entry, path);
+      return {
+        id: reqString(model, "id", path),
+        name: reqString(model, "name", path),
+        efforts: reqStringArray(model.efforts, `${path}.efforts`),
+        default_effort: reqString(model, "default_effort", path),
+      };
+    }),
   };
 }
 
@@ -1888,7 +1897,12 @@ export function decodeAgentRun(
   label = "AgentRunDto",
 ): AgentRunDto {
   const obj = asRecord(value, label);
+  const selection = obj.model_selection == null ? undefined : asRecord(obj.model_selection, `${label}.model_selection`);
   return {
+    model_selection: selection && {
+      model: reqString(selection, "model", label),
+      reasoning_effort: reqString(selection, "reasoning_effort", label),
+    },
     run_id: reqString(obj, "run_id", label),
     session_id: reqString(obj, "session_id", label),
     item_id: reqString(obj, "item_id", label),

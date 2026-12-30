@@ -78,9 +78,9 @@ pub use logging::{
     LogFormat, LogLevel, LogListResponse,
 };
 pub use mcp::{
-    AgentActionDto, AgentBuildNoteDto, AgentContextAttachment, AgentProviderChoice,
-    AgentProvidersResponse, AgentReviewCommentDto, AgentReviewSeverity, AgentReviewSide,
-    AgentRunDto, AgentRunStatus, AgentSuggestionDecision, AgentSuggestionStatus,
+    AgentActionDto, AgentBuildNoteDto, AgentContextAttachment, AgentModelDto, AgentModelSelection,
+    AgentProviderChoice, AgentProvidersResponse, AgentReviewCommentDto, AgentReviewSeverity,
+    AgentReviewSide, AgentRunDto, AgentRunStatus, AgentSuggestionDecision, AgentSuggestionStatus,
     AgentSuggestionsResponse, StartAgentRunRequest, TranslateDraftRequest, TranslateDraftResponse,
     TranslateTargetKind, UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse,
     AGENT_BUILD_NOTE_SOURCE,
