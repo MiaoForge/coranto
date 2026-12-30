@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { Bold, Code, Italic, Link2, List, Quote } from "lucide-react";
 import { ReviewText } from "./ReviewText";
@@ -13,12 +14,12 @@ interface ReviewEditorProps {
 }
 
 const formats = [
-  { label: "加粗", Icon: Bold, prefix: "**", suffix: "**", key: "b" },
-  { label: "斜体", Icon: Italic, prefix: "_", suffix: "_", key: "i" },
-  { label: "引用", Icon: Quote, prefix: "> ", suffix: "" },
-  { label: "代码", Icon: Code, prefix: "`", suffix: "`" },
-  { label: "链接", Icon: Link2, prefix: "[", suffix: "](https://)", key: "k" },
-  { label: "列表", Icon: List, prefix: "- ", suffix: "" },
+  { get label() { return tr("加粗"); }, Icon: Bold, prefix: "**", suffix: "**", key: "b" },
+  { get label() { return tr("斜体"); }, Icon: Italic, prefix: "_", suffix: "_", key: "i" },
+  { get label() { return tr("引用"); }, Icon: Quote, prefix: "> ", suffix: "" },
+  { get label() { return tr("代码"); }, Icon: Code, prefix: "`", suffix: "`" },
+  { get label() { return tr("链接"); }, Icon: Link2, prefix: "[", suffix: "](https://)", key: "k" },
+  { get label() { return tr("列表"); }, Icon: List, prefix: "- ", suffix: "" },
 ];
 
 export function ReviewEditor({
@@ -53,7 +54,7 @@ export function ReviewEditor({
       prefix = "```\n";
       suffix = "\n```";
     }
-    if (!selected) inner = key === "k" ? "链接文字" : "";
+    if (!selected) inner = key === "k" ? tr("链接文字") : "";
     const from = start + prefix.length;
     selection.current = key === "k" && selected
       ? [from + inner.length + 2, from + inner.length + suffix.length - 1]
@@ -65,7 +66,7 @@ export function ReviewEditor({
   const tools = (
     <>
         <div className="flex gap-0.5">
-          {["编写", "预览"].map((mode, i) => {
+          {[tr("编写"), tr("预览")].map((mode, i) => {
             const active = preview === (i === 1);
             return (
               <button type="button" key={mode} aria-pressed={active}
@@ -96,7 +97,7 @@ export function ReviewEditor({
     </>
   );
   return (
-    <div role="group" aria-label={label + "编辑器"}
+    <div role="group" aria-label={label + tr("编辑器")}
       className={floating ? "min-w-0" : "min-w-0 overflow-hidden rounded-[9px] border border-black/15 bg-white focus-within:border-[#0071E3] focus-within:ring-2 focus-within:ring-[#0071E3]/10"}>
       {!floating && (
         <div className="flex flex-wrap items-center justify-between gap-x-1 px-2 pt-1 bg-[#F6F8FA] border-b border-black/10">
@@ -124,8 +125,8 @@ export function ReviewEditor({
         className={`${size} ${preview ? "hidden" : "block"} w-full [field-sizing:content] ${floating ? "px-1.5 py-1 resize-none" : "px-3.5 py-3 resize-y"} text-ui text-[#1D1D1F] leading-[1.65] outline-none`}
       />
       {preview && (
-        <div aria-label={label + "预览"} className={`${size} overflow-auto ${floating ? "px-1.5 py-1" : "px-3.5 py-3"} text-ui text-[#1D1D1F] leading-[1.65] [overflow-wrap:anywhere]`}>
-          {value.trim() ? <ReviewText text={value} /> : <span className="text-[#6E6E73]">尚无可预览的内容</span>}
+        <div aria-label={label + tr("预览")} className={`${size} overflow-auto ${floating ? "px-1.5 py-1" : "px-3.5 py-3"} text-ui text-[#1D1D1F] leading-[1.65] [overflow-wrap:anywhere]`}>
+          {value.trim() ? <ReviewText text={value} /> : <span className="text-[#6E6E73]">{tr("尚无可预览的内容")}</span>}
         </div>
       )}
       {floating && (

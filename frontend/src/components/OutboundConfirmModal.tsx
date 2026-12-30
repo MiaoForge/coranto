@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { ReviewText } from "./ReviewText";
 import { GithubReviewPreview } from "./GithubReviewPreview";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -82,7 +83,7 @@ function CommentPreview({ body }: { body: string }) {
         <ReviewText text={body} />
       </div>
       <details onToggle={(event) => setShowSource(event.currentTarget.open)}>
-        <summary className="cursor-pointer text-ui-sm text-[#62626B]">查看 Markdown 原文</summary>
+        <summary className="cursor-pointer text-ui-sm text-[#62626B]">{tr("查看 Markdown 原文")}</summary>
         {showSource && <pre className="mt-2 whitespace-pre-wrap font-mono-code text-code">{body}</pre>}
       </details>
     </div>
@@ -186,7 +187,7 @@ export function OutboundConfirmModal({
           return;
         }
         setPreflightError(
-          err instanceof Error ? err.message : "预检请求失败，已阻止确认发送",
+          err instanceof Error ? err.message : tr("预检请求失败，已阻止确认发送"),
         );
       })
       .finally(() => {
@@ -219,12 +220,12 @@ export function OutboundConfirmModal({
   const resolvedConfirmLabel =
     confirmLabel ??
     (isResume
-      ? "确认并继续发送未成功补丁"
+      ? tr("确认并继续发送未成功补丁")
       : payload.kind === "github_pr_review"
-        ? "确认并提交 GitHub Review"
+        ? tr("确认并提交 GitHub Review")
         : payload.kind === "mailing_list_series"
-          ? "确认并发送补丁系列"
-          : "确认并发送回信");
+          ? tr("确认并发送补丁系列")
+          : tr("确认并发送回信"));
 
   const handleConfirm = async () => {
     if (!canConfirm || !preflight) {
@@ -255,7 +256,7 @@ export function OutboundConfirmModal({
       if (isStaleHeadError(err)) {
         setStaleHeadDetected(true);
       }
-      setSubmitError(err instanceof Error ? err.message : "发送或提交失败");
+      setSubmitError(err instanceof Error ? err.message : tr("发送或提交失败"));
     } finally {
       setSubmitting(false);
     }
@@ -293,7 +294,7 @@ export function OutboundConfirmModal({
                 {title}
               </h2>
               <p className="text-[11px] text-[#6E6E73] truncate">
-                {threadAction ? "请核对 GitHub 仓库、代码位置和操作" : "本次确认仅对下方内容有效，修改后需重新确认"}
+                {threadAction ? tr("请核对 GitHub 仓库、代码位置和操作") : tr("本次确认仅对下方内容有效，修改后需重新确认")}
                 {isResume && resumeDeliveryId
                   ? ` · Resume ${resumeDeliveryId}`
                   : ""}
@@ -302,7 +303,7 @@ export function OutboundConfirmModal({
           </div>
           <button
             type="button"
-            aria-label="关闭确认弹窗"
+            aria-label={tr("关闭确认弹窗")}
             disabled={submitting}
             className="p-1 rounded-[6px] text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer disabled:opacity-40"
             onClick={onClose}
@@ -314,7 +315,7 @@ export function OutboundConfirmModal({
         <div className="flex-1 overflow-y-auto p-5 space-y-4 bg-[#FAFAFB]/70">
           {/* Step 1: Preflight status */}
           <section
-            aria-label="预检结果"
+            aria-label={tr("预检结果")}
             className="rounded-[10px] border border-black/[0.08] bg-white p-4 space-y-2.5"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -323,21 +324,21 @@ export function OutboundConfirmModal({
                   <>
                     <Loader2 className="w-4 h-4 animate-spin text-[#0071E3]" />
                     <span className="text-[#1D1D1F]">
-                      步骤 1/2：正在执行守护进程预检…
+                      {tr("步骤 1/2：正在执行守护进程预检…")}
                     </span>
                   </>
                 ) : preflightError || (preflight && !preflight.ok) ? (
                   <>
                     <AlertTriangle className="w-4 h-4 text-[#CF222E]" />
                     <span className="text-[#CF222E]">
-                      步骤 1/2：预检未通过（已阻止确认发送）
+                      {tr("步骤 1/2：预检未通过（已阻止确认发送）")}
                     </span>
                   </>
                 ) : (
                   <>
                     <CheckCircle2 className="w-4 h-4 text-[#1A7F37]" />
                     <span className="text-[#1A7F37]">
-                      步骤 1/2：预检通过，请核对精确内容
+                      {tr("步骤 1/2：预检通过，请核对精确内容")}
                     </span>
                   </>
                 )}
@@ -381,17 +382,17 @@ export function OutboundConfirmModal({
 
           {/* Step 2: Exact outgoing payload review */}
           <section
-            aria-label="待发送精确内容"
+            aria-label={tr("待发送精确内容")}
             className="rounded-[10px] border border-black/[0.08] bg-white p-4 space-y-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[#1D1D1F]">
                 <ShieldCheck className="w-4 h-4 text-[#0071E3]" />
-                <span>{threadAction ? "步骤 2/2：核对讨论操作" : "步骤 2/2：核对待发送精确内容"}</span>
+                <span>{threadAction ? tr("步骤 2/2：核对讨论操作") : tr("步骤 2/2：核对待发送精确内容")}</span>
               </div>
               {isResume && (
                 <span className="px-2 py-0.5 rounded-full bg-[#FFF8EB] border border-[#FF9500]/30 text-[11px] font-medium text-[#8A4B00]">
-                  仅发送未成功补丁
+                  {tr("仅发送未成功补丁")}
                 </span>
               )}
             </div>
@@ -405,15 +406,15 @@ export function OutboundConfirmModal({
                   </dd>
                   <dt className="text-[#86868B]">To</dt>
                   <dd className="font-mono-code text-[#1D1D1F] break-all">
-                    {payload.to.length > 0 ? payload.to.join(", ") : "（空）"}
+                    {payload.to.length > 0 ? payload.to.join(", ") : tr("（空）")}
                   </dd>
                   <dt className="text-[#86868B]">Cc</dt>
                   <dd className="font-mono-code text-[#1D1D1F] break-all">
-                    {payload.cc.length > 0 ? payload.cc.join(", ") : "（无）"}
+                    {payload.cc.length > 0 ? payload.cc.join(", ") : tr("（无）")}
                   </dd>
                   <dt className="text-[#86868B]">In-Reply-To</dt>
                   <dd className="font-mono-code text-[#1D1D1F] break-all">
-                    {payload.in_reply_to ?? "（顶层邮件）"}
+                    {payload.in_reply_to ?? tr("（顶层邮件）")}
                   </dd>
                   {payload.trailers.length > 0 && (
                     <>
@@ -430,7 +431,7 @@ export function OutboundConfirmModal({
                 </dl>
                 <div className="space-y-1">
                   <div className="text-[11px] font-medium text-[#6E6E73]">
-                    72 列纯文本正文
+                    {tr("72 列纯文本正文")}
                   </div>
                   <pre className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] px-3 py-2.5 font-mono-code text-[11.5px] leading-[1.6] text-[#1D1D1F] overflow-x-auto whitespace-pre-wrap max-h-[260px]">
                     {previewText ?? payload.body_72col}
@@ -443,8 +444,8 @@ export function OutboundConfirmModal({
               <div className="space-y-3 text-[12px]">
                 {allowTransportChoice && (
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[#6E6E73]">发送通道：</span>
-                    <div role="group" aria-label="邮件发送通道" className="seg-track">
+                    <span className="text-[#6E6E73]">{tr("发送通道：")}</span>
+                    <div role="group" aria-label={tr("邮件发送通道")} className="seg-track">
                       <button
                         type="button"
                         aria-pressed={transport === "git_send_email"}
@@ -460,8 +461,8 @@ export function OutboundConfirmModal({
                         disabled={!b4Available}
                         title={
                           b4Available
-                            ? "通过 b4 send 发送已准备的补丁系列"
-                            : "需要已准备的隔离 b4 Worktree"
+                            ? tr("通过 b4 send 发送已准备的补丁系列")
+                            : tr("需要已准备的隔离 b4 Worktree")
                         }
                         aria-pressed={transport === "b4_send"}
                         className={`seg-btn text-[11.5px] py-0.5 px-2.5 disabled:opacity-40 disabled:cursor-not-allowed ${
@@ -476,17 +477,17 @@ export function OutboundConfirmModal({
                 )}
 
                 <dl className="grid grid-cols-1 sm:grid-cols-[110px_1fr] gap-y-1.5 gap-x-3">
-                  <dt className="text-[#86868B]">发送通道</dt>
+                  <dt className="text-[#86868B]">{tr("发送通道")}</dt>
                   <dd className="font-mono-code text-[#1D1D1F]">
                     {transport === "b4_send" ? "b4 send" : "git send-email"}
                   </dd>
                   <dt className="text-[#86868B]">To</dt>
                   <dd className="font-mono-code text-[#1D1D1F] break-all">
-                    {payload.to.length > 0 ? payload.to.join(", ") : "（空）"}
+                    {payload.to.length > 0 ? payload.to.join(", ") : tr("（空）")}
                   </dd>
                   <dt className="text-[#86868B]">Cc</dt>
                   <dd className="font-mono-code text-[#1D1D1F] break-all">
-                    {payload.cc.length > 0 ? payload.cc.join(", ") : "（无）"}
+                    {payload.cc.length > 0 ? payload.cc.join(", ") : tr("（无）")}
                   </dd>
                   {payload.in_reply_to && (
                     <>
@@ -496,12 +497,12 @@ export function OutboundConfirmModal({
                       </dd>
                     </>
                   )}
-                  <dt className="text-[#86868B]">补丁数量</dt>
+                  <dt className="text-[#86868B]">{tr("补丁数量")}</dt>
                   <dd className="font-mono-code text-[#1D1D1F]">
                     {payload.patches.length}
                     {payload.total_patches !== undefined &&
                     payload.total_patches !== payload.patches.length
-                      ? `（原系列共 ${payload.total_patches} 个）`
+                      ? tr("（原系列共 {0} 个）", payload.total_patches)
                       : ""}
                     {payload.cover_letter ? " + Cover Letter" : ""}
                   </dd>
@@ -522,7 +523,7 @@ export function OutboundConfirmModal({
                 {payload.cover_letter && (
                   <div className="space-y-1">
                     <div className="text-[11px] font-medium text-[#6E6E73]">
-                      Cover Letter 预览
+                      {tr("Cover Letter 预览")}
                     </div>
                     <pre className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] px-3 py-2 font-mono-code text-[11.5px] leading-[1.55] text-[#1D1D1F] overflow-x-auto whitespace-pre-wrap max-h-[180px]">
                       {payload.cover_letter}
@@ -532,7 +533,7 @@ export function OutboundConfirmModal({
 
                 <div className="space-y-1">
                   <div className="text-[11px] font-medium text-[#6E6E73]">
-                    有序补丁列表（{payload.patches.length}）
+                    {tr("有序补丁列表（")}{payload.patches.length}）
                   </div>
                   <ol className="rounded-[8px] border border-black/[0.06] bg-[#FAFAFC] divide-y divide-black/[0.05] max-h-[180px] overflow-y-auto">
                     {payload.patches.map((patch) => (
@@ -579,8 +580,8 @@ export function OutboundConfirmModal({
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>
                   {staleHeadDetected
-                    ? "PR HEAD SHA 已变更，已阻止提交至过期提交"
-                    : "发送 / 提交失败"}
+                    ? tr("PR HEAD SHA 已变更，已阻止提交至过期提交")
+                    : tr("发送 / 提交失败")}
                 </span>
               </div>
               <p className="whitespace-pre-wrap">{submitError}</p>
@@ -593,7 +594,7 @@ export function OutboundConfirmModal({
                     onRecheckStaleHead();
                   }}
                 >
-                  重新检查并迁移到最新 HEAD
+                  {tr("重新检查并迁移到最新 HEAD")}
                 </button>
               )}
             </div>
@@ -603,8 +604,8 @@ export function OutboundConfirmModal({
         <div className="px-5 py-3.5 hairline-t bg-white/95 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <p className="text-[11px] text-[#86868B]">
             {threadAction && payload.operation !== "reply"
-              ? "确认后会立即更改 GitHub 上的讨论状态，不会发送回复。"
-              : "确认后将立即发送。修改内容后需重新确认。"}
+              ? tr("确认后会立即更改 GitHub 上的讨论状态，不会发送回复。")
+              : tr("确认后将立即发送。修改内容后需重新确认。")}
           </p>
           <div className="flex items-center gap-2 shrink-0">
             <button
@@ -613,7 +614,7 @@ export function OutboundConfirmModal({
               className="px-3.5 py-1.5 rounded-[8px] border border-black/[0.1] bg-white hover:bg-[#F5F5F7] text-[12.5px] font-medium text-[#1D1D1F] cursor-pointer disabled:opacity-40"
               onClick={onClose}
             >
-              取消
+              {tr("取消")}
             </button>
             <button
               type="button"
@@ -626,7 +627,7 @@ export function OutboundConfirmModal({
               ) : (
                 <Send className="w-3.5 h-3.5" />
               )}
-              <span>{submitting ? "正在提交…" : resolvedConfirmLabel}</span>
+              <span>{submitting ? tr("正在提交…") : resolvedConfirmLabel}</span>
             </button>
           </div>
         </div>

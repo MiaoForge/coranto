@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import {
   Archive,
   Inbox,
@@ -24,8 +25,8 @@ const VIEW_ITEMS: ReadonlyArray<{
   label: string;
   Icon: typeof Inbox;
 }> = [
-  { view: "involved", label: "与我相关", Icon: MessagesSquare },
-  { view: "all", label: "全部信箱", Icon: Inbox },
+  { view: "involved", get label() { return tr("与我相关"); }, Icon: MessagesSquare },
+  { view: "all", get label() { return tr("全部信箱"); }, Icon: Inbox },
 ];
 
 export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProps) {
@@ -53,7 +54,7 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
 
   return (
     <nav
-      aria-label="主视图导航"
+      aria-label={tr("主视图导航")}
       className="w-[46px] shrink-0 flex flex-col items-center justify-between py-1.5 select-none"
     >
       <div className="flex flex-col items-center gap-2">
@@ -83,9 +84,9 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
         <button
           type="button"
           className={`rail-btn ${!settingsOpen && showArchived ? "active" : ""}`}
-          aria-label="已归档"
+          aria-label={tr("已归档")}
           aria-pressed={!settingsOpen && showArchived}
-          title="已归档条目"
+          title={tr("已归档条目")}
           onClick={toggleShowArchived}
         >
           <Archive className="w-[16px] h-[16px]" />
@@ -96,8 +97,8 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
         <button
           type="button"
           className="rail-btn"
-          aria-label="命令面板"
-          title="命令面板 (⌘K / /)"
+          aria-label={tr("命令面板")}
+          title={tr("命令面板 (⌘K / /)")}
           onClick={() => setCommandPaletteOpen(true)}
         >
           <Search className="w-[16px] h-[16px]" />
@@ -107,8 +108,8 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
           type="button"
           className="rail-btn disabled:opacity-45 disabled:cursor-not-allowed"
           disabled={!canPrepareSeries}
-          aria-label="发包与 Cover Letter 编排"
-          title={canPrepareSeries ? "发包与 Cover Letter 编排" : "请选择邮件列表补丁系列后再发包"}
+          aria-label={tr("发包与 Cover Letter 编排")}
+          title={canPrepareSeries ? tr("发包与 Cover Letter 编排") : tr("请选择邮件列表补丁系列后再发包")}
           onClick={() => setPublishPlaceholderOpen(true)}
         >
           <PackageCheck className="w-[16px] h-[16px]" />
@@ -119,9 +120,9 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
         <button
           type="button"
           className={`rail-btn ${buildRailActive ? "active" : ""}`}
-          aria-label="本地 Worktree 构建状态"
+          aria-label={tr("本地 Worktree 构建状态")}
           aria-pressed={buildRailActive}
-          title="本地 Worktree 与构建状态"
+          title={tr("本地 Worktree 与构建状态")}
           onClick={() => {
             setSettingsOpen(false);
             setActiveTab("build");
@@ -140,9 +141,9 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
         <button
           type="button"
           className={`rail-btn ${settingsOpen ? "active" : ""}`}
-          aria-label="设置"
+          aria-label={tr("设置")}
           aria-pressed={settingsOpen}
-          title="设置 (⌘,)"
+          title={tr("设置 (⌘,)")}
           onClick={() => setSettingsOpen(!settingsOpen)}
         >
           <Settings className="w-[16px] h-[16px]" />
@@ -151,8 +152,8 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
         <button
           type="button"
           className="rail-btn"
-          aria-label="键盘快捷键"
-          title="键盘快捷键 (?)"
+          aria-label={tr("键盘快捷键")}
+          title={tr("键盘快捷键 (?)")}
           onClick={() => setShortcutsOpen(true)}
         >
           <Keyboard className="w-[16px] h-[16px]" />

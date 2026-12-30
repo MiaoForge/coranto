@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import {decisionLabels, githubSubmissionStatusBadge} from "../utils/githubReview";
 import { isSafeHttpUrl } from "../utils/links";
 import { useState } from "react";
@@ -18,7 +19,7 @@ import type {
 } from "../generated";
 
 function formatTimestamp(unixSecs: number): string {
-  return new Date(unixSecs * 1000).toLocaleString("zh-CN", {
+  return new Date(unixSecs * 1000).toLocaleString(currentLocale(), {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -114,7 +115,7 @@ export function MailDeliveryHistory({
   onRefresh,
   onResumeDelivery,
   defaultExpandedId = null,
-  title = "历史发信记录",
+  title = tr("历史发信记录"),
 }: MailDeliveryHistoryProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() =>
     defaultExpandedId ? new Set([defaultExpandedId]) : new Set(),
@@ -152,23 +153,23 @@ export function MailDeliveryHistory({
             onClick={onRefresh}
           >
             <RefreshCw className="w-3 h-3" />
-            <span>刷新记录</span>
+            <span>{tr("刷新记录")}</span>
           </button>
         )}
       </div>
 
       {isLoading ? (
-        <p className="text-[12px] text-[#86868B]">正在加载历史发信记录…</p>
+        <p className="text-[12px] text-[#86868B]">{tr("正在加载历史发信记录…")}</p>
       ) : isError ? (
         <div
           aria-live="polite"
           className="rounded-[8px] border border-[#CF222E]/20 bg-[#FFF3F2] px-3 py-2 text-[12px] text-[#7C1D24] flex items-center gap-2"
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>{errorMessage ?? "加载历史发信记录失败"}</span>
+          <span>{errorMessage ?? tr("加载历史发信记录失败")}</span>
         </div>
       ) : deliveries.length === 0 ? (
-        <p className="text-[12px] text-[#86868B]">暂无已记录的发信尝试。</p>
+        <p className="text-[12px] text-[#86868B]">{tr("暂无已记录的发信尝试。")}</p>
       ) : (
         <ul className="space-y-2">
           {deliveries.map((delivery) => {
@@ -194,7 +195,7 @@ export function MailDeliveryHistory({
                       <button
                         type="button"
                         aria-expanded={isExpanded}
-                        aria-label={`展开或收起投递详情 ${delivery.id}`}
+                        aria-label={tr("展开或收起投递详情 {0}", delivery.id)}
                         className="inline-flex items-center gap-1 font-mono-code text-[#1D1D1F] hover:text-[#0071E3] cursor-pointer"
                         onClick={() => toggleExpanded(delivery.id)}
                       >
@@ -216,9 +217,9 @@ export function MailDeliveryHistory({
                           : "git send-email"}
                       </span>
                       <span className="text-[11px] text-[#6E6E73]">
-                        {delivery.sent_count}/{delivery.total_messages} 已发送
+                        {delivery.sent_count}/{delivery.total_messages} {tr("已发送")}
                         {delivery.failed_count > 0
-                          ? ` · ${delivery.failed_count} 失败`
+                          ? tr(" · {0} 失败", delivery.failed_count)
                           : ""}
                       </span>
                     </div>
@@ -227,7 +228,7 @@ export function MailDeliveryHistory({
                       <span>{formatTimestamp(delivery.created_at)}</span>
                       {uniqueRecipients.length > 0 && (
                         <span className="font-mono-code truncate max-w-[360px]">
-                          收件人: {uniqueRecipients.join(", ")}
+                          {tr("收件人:")} {uniqueRecipients.join(", ")}
                         </span>
                       )}
                     </div>
@@ -249,8 +250,8 @@ export function MailDeliveryHistory({
                       <Play className="w-3 h-3" />
                       <span>
                         {isResuming
-                          ? "正在准备续发…"
-                          : "继续发送未成功补丁 (Resume)"}
+                          ? tr("正在准备续发…")
+                          : tr("继续发送未成功补丁 (Resume)")}
                       </span>
                     </button>
                   )}
@@ -329,7 +330,7 @@ export function GithubReviewHistory({
   isError,
   errorMessage = null,
   onRefresh,
-  title = "历史 GitHub Review 提交记录",
+  title = tr("历史 GitHub Review 提交记录"),
 }: GithubReviewHistoryProps) {
   return (
     <section
@@ -351,23 +352,23 @@ export function GithubReviewHistory({
             onClick={onRefresh}
           >
             <RefreshCw className="w-3 h-3" />
-            <span>刷新记录</span>
+            <span>{tr("刷新记录")}</span>
           </button>
         )}
       </div>
 
       {isLoading ? (
-        <p className="text-[12px] text-[#86868B]">正在加载历史提交记录…</p>
+        <p className="text-[12px] text-[#86868B]">{tr("正在加载历史提交记录…")}</p>
       ) : isError ? (
         <div
           aria-live="polite"
           className="rounded-[8px] border border-[#CF222E]/20 bg-[#FFF3F2] px-3 py-2 text-[12px] text-[#7C1D24] flex items-center gap-2"
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>{errorMessage ?? "加载历史提交记录失败"}</span>
+          <span>{errorMessage ?? tr("加载历史提交记录失败")}</span>
         </div>
       ) : submissions.length === 0 ? (
-        <p className="text-[12px] text-[#86868B]">暂无已记录的 Review 提交尝试。</p>
+        <p className="text-[12px] text-[#86868B]">{tr("暂无已记录的 Review 提交尝试。")}</p>
       ) : (
         <ul className="space-y-2">
           {submissions.map((sub) => {
@@ -396,7 +397,7 @@ export function GithubReviewHistory({
                       {decisionLabels[sub.decision]}
                     </span>
                     <span className="text-[11px] text-[#6E6E73]">
-                      {sub.inline_comment_count} 条行内评论
+                      {sub.inline_comment_count} {tr("条行内评论")}
                     </span>
                   </div>
                   {safeUrl && (
@@ -406,7 +407,7 @@ export function GithubReviewHistory({
                       rel="noreferrer noopener"
                       className="inline-flex items-center gap-1 text-[11.5px] text-[#0071E3] hover:underline shrink-0"
                     >
-                      <span title="浏览器需单独登录有仓库权限的 GitHub 账号，本地 gh 登录不会同步到网页">在 GitHub 查看</span>
+                      <span title={tr("浏览器需单独登录有仓库权限的 GitHub 账号，本地 gh 登录不会同步到网页")}>{tr("在 GitHub 查看")}</span>
                       <ExternalLink className="w-3 h-3" />
                     </a>
                   )}

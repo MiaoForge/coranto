@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { tr, currentLocale, useLocale, languages, setLocale, isLocale } from "../i18n";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -69,7 +70,7 @@ import {
 function formatMailingListSource(source: string): string {
   switch (source) {
     case "catalog":
-      return "内置目录";
+      return tr("内置目录");
     case "git_config":
       return "git config";
     case "b4_config":
@@ -98,10 +99,10 @@ interface SettingsPageProps {
 }
 
 const SUB_KINDS: ReadonlyArray<{ value: SubscriptionKind; label: string }> = [
-  { value: "lei_query", label: "lei 查询" },
+  { value: "lei_query", get label() { return tr("lei 查询"); } },
   { value: "b4_mbox", label: "b4 mbox" },
-  { value: "github_pr_query", label: "GitHub PR 查询" },
-  { value: "github_pr_number", label: "GitHub PR 编号" },
+  { value: "github_pr_query", get label() { return tr("GitHub PR 查询"); } },
+  { value: "github_pr_number", get label() { return tr("GitHub PR 编号"); } },
 ];
 
 type SettingsNavGroupId = "general" | "workspace" | "utility";
@@ -120,122 +121,123 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
   {
     id: "general",
     group: "general",
-    groupLabel: "偏好",
-    label: "常规",
-    description: "自定义界面排版、Diff 视图与后台刷新策略。",
-    keywords: [
-      "自动刷新",
-      "周期",
-      "同步",
+    get groupLabel() { return tr("偏好"); },
+    get label() { return tr("常规"); },
+    get description() { return tr("自定义界面排版、Diff 视图与后台刷新策略。"); },
+    get keywords() { return [
+      tr("语言"), "language", "locale",
+      tr("自动刷新"),
+      tr("周期"),
+      tr("同步"),
       "refresh",
       "appearance",
       "font",
       "typography",
       "diff",
-      "字体",
-      "字号",
-      "外观",
-      "常规",
-      "偏好",
-    ],
+      tr("字体"),
+      tr("字号"),
+      tr("外观"),
+      tr("常规"),
+      tr("偏好"),
+    ]; },
     Icon: SlidersHorizontal,
   },
   {
     id: "accounts",
     group: "general",
-    groupLabel: "偏好",
-    label: "账号与认证",
-    description: "查看当前本机 GitHub CLI (gh) 登录账号并快速切换默认访问身份。",
-    keywords: [
+    get groupLabel() { return tr("偏好"); },
+    get label() { return tr("账号与认证"); },
+    get description() { return tr("查看当前本机 GitHub CLI (gh) 登录账号并快速切换默认访问身份。"); },
+    get keywords() { return [
       "github",
       "gh",
       "account",
       "auth",
       "login",
-      "账号",
-      "认证",
-      "切换",
-      "身份",
-    ],
+      tr("账号"),
+      tr("认证"),
+      tr("切换"),
+      tr("身份"),
+    ]; },
     Icon: ShieldCheck,
   },
   {
     id: "shortcuts",
     group: "general",
-    groupLabel: "偏好",
-    label: "快捷键",
-    description: "查看工作台与设置页面的键盘操作速查表。",
-    keywords: ["keyboard", "hotkey", "shortcut", "键盘", "快捷键"],
+    get groupLabel() { return tr("偏好"); },
+    get label() { return tr("快捷键"); },
+    get description() { return tr("查看工作台与设置页面的键盘操作速查表。"); },
+    get keywords() { return ["keyboard", "hotkey", "shortcut", tr("键盘"), tr("快捷键")]; },
     Icon: Keyboard,
   },
   {
     id: "repositories",
     group: "workspace",
-    groupLabel: "工作区",
-    label: "仓库接入",
-    description: "管理 GitHub PR 与邮件列表评审来源及同步状态。",
-    keywords: ["repo", "github", "git", "slot", "仓库", "接入", "槽位"],
+    get groupLabel() { return tr("工作区"); },
+    get label() { return tr("仓库接入"); },
+    get description() { return tr("管理 GitHub PR 与邮件列表评审来源及同步状态。"); },
+    get keywords() { return ["repo", "github", "git", "slot", tr("仓库"), tr("接入"), tr("槽位")]; },
     Icon: FolderGit2,
   },
   {
     id: "subscriptions",
     group: "workspace",
-    groupLabel: "工作区",
-    label: "订阅规则",
-    description: "配置 lei 查询、b4 mbox 与 GitHub PR 同步订阅。",
-    keywords: ["subscription", "lei", "b4", "mbox", "pr", "订阅", "邮件列表"],
+    get groupLabel() { return tr("工作区"); },
+    get label() { return tr("订阅规则"); },
+    get description() { return tr("配置 lei 查询、b4 mbox 与 GitHub PR 同步订阅。"); },
+    get keywords() { return ["subscription", "lei", "b4", "mbox", "pr", tr("订阅"), tr("邮件列表")]; },
     Icon: Radio,
   },
   {
     id: "storage",
     group: "workspace",
-    groupLabel: "工作区",
-    label: "存储管理",
-    description: "查看项目工作树，管理构建缓存与自动回收。",
-    keywords: ["storage", "worktree", "缓存", "空间", "工作树"],
+    get groupLabel() { return tr("工作区"); },
+    get label() { return tr("存储管理"); },
+    get description() { return tr("查看项目工作树，管理构建缓存与自动回收。"); },
+    get keywords() { return ["storage", "worktree", tr("缓存"), tr("空间"), tr("工作树")]; },
     Icon: HardDrive,
   },
   {
     id: "data",
     group: "workspace",
-    groupLabel: "工作区",
-    label: "数据与备份",
-    description: "导出 Coranto 本地配置、草稿、已阅状态与状态覆盖记录。",
-    keywords: ["export", "backup", "json", "数据", "备份", "导出"],
+    get groupLabel() { return tr("工作区"); },
+    get label() { return tr("数据与备份"); },
+    get description() { return tr("导出 Coranto 本地配置、草稿、已阅状态与状态覆盖记录。"); },
+    get keywords() { return ["export", "backup", "json", tr("数据"), tr("备份"), tr("导出")]; },
     Icon: Database,
   },
   {
     id: "system",
     group: "utility",
-    groupLabel: "系统",
-    label: "守护进程与环境",
-    description: "只读查看当前 corantod 连接状态、版本与运行时信息。",
-    keywords: [
+    get groupLabel() { return tr("系统"); },
+    get label() { return tr("守护进程与环境"); },
+    get description() { return tr("只读查看当前 corantod 连接状态、版本与运行时信息。"); },
+    get keywords() { return [
       "daemon",
       "corantod",
       "version",
       "env",
-      "守护进程",
-      "环境",
-      "版本",
-    ],
+      tr("守护进程"),
+      tr("环境"),
+      tr("版本"),
+    ]; },
     Icon: Server,
   },
   {
     id: "logs",
     group: "utility",
-    groupLabel: "系统",
-    label: "运行日志与诊断",
-    description: "检索脱敏后的守护进程与前端运行日志，并一键导出诊断包。",
-    keywords: ["log", "diagnostic", "debug", "日志", "诊断", "导出"],
+    get groupLabel() { return tr("系统"); },
+    get label() { return tr("运行日志与诊断"); },
+    get description() { return tr("检索脱敏后的守护进程与前端运行日志，并一键导出诊断包。"); },
+    get keywords() { return ["log", "diagnostic", "debug", tr("日志"), tr("诊断"), tr("导出")]; },
     Icon: ScrollText,
   },
 ];
 
 const NAV_GROUPS: ReadonlyArray<{ id: SettingsNavGroupId; label: string }> = [
-  { id: "general", label: "偏好" },
-  { id: "workspace", label: "工作区" },
-  { id: "utility", label: "系统" },
+  { id: "general", get label() { return tr("偏好"); } },
+  { id: "workspace", get label() { return tr("工作区"); } },
+  { id: "utility", get label() { return tr("系统"); } },
 ];
 
 export function SettingsPage({
@@ -253,6 +255,7 @@ export function SettingsPage({
   const section = useUiStore((s) => s.settingsSection);
   const setSettingsSection = useUiStore((s) => s.setSettingsSection);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const locale = useLocale();
   const preferences = useUiStore((s) => s.preferences);
   const updatePreferences = useUiStore((s) => s.updatePreferences);
   const resetPreferences = useUiStore((s) => s.resetPreferences);
@@ -345,7 +348,7 @@ export function SettingsPage({
     enabled: authenticated && section === "logs",
   });
 
-  const filteredNavItems = useMemo(() => {
+  const filteredNavItems = (() => {
     const q = navSearch.trim().toLowerCase();
     if (!q) {
       return SETTINGS_NAV_ITEMS;
@@ -357,7 +360,7 @@ export function SettingsPage({
         item.groupLabel.toLowerCase().includes(q) ||
         item.keywords.some((kw) => kw.toLowerCase().includes(q)),
     );
-  }, [navSearch]);
+  })();
 
   const activeNav =
     SETTINGS_NAV_ITEMS.find((item) => item.id === section) ??
@@ -398,10 +401,10 @@ export function SettingsPage({
     try {
       const updated = await apiClient.switchGithubAccount({ username, host });
       queryClient.setQueryData(queryKeys.githubAuth, updated);
-      notifySuccess(`已切换 GitHub CLI 活跃账号为 ${username}`);
+      notifySuccess(tr("已切换 GitHub CLI 活跃账号为 {0}", username));
     } catch (err) {
       notifyError(
-        err instanceof Error ? err.message : "切换 GitHub 账号失败",
+        err instanceof Error ? err.message : tr("切换 GitHub 账号失败"),
       );
     } finally {
       setSwitchingGhUser(null);
@@ -410,7 +413,7 @@ export function SettingsPage({
 
   const handleRestoreDefaults = () => {
     resetPreferences();
-    notifySuccess("已恢复常规偏好设置为默认值");
+    notifySuccess(tr("已恢复常规偏好设置为默认值"));
   };
 
   const handleExportDiagnostics = async () => {
@@ -436,7 +439,7 @@ export function SettingsPage({
       });
     } catch (err) {
       notifyError(
-        err instanceof Error ? err.message : "导出脱敏诊断包失败",
+        err instanceof Error ? err.message : tr("导出脱敏诊断包失败"),
       );
     } finally {
       setIsExportingDiagnostics(false);
@@ -469,7 +472,7 @@ export function SettingsPage({
     }
     const trimmedName = editRepoName.trim();
     if (!trimmedName) {
-      notifyError("显示名称不能为空");
+      notifyError(tr("显示名称不能为空"));
       return;
     }
     const trimmedPath = editRepoLocalPath.trim();
@@ -494,7 +497,7 @@ export function SettingsPage({
       });
       handleCancelEditRepo();
     } catch (err) {
-      notifyError(err instanceof Error ? err.message : "更新仓库失败");
+      notifyError(err instanceof Error ? err.message : tr("更新仓库失败"));
     } finally {
       setIsSavingRepoEdit(false);
     }
@@ -533,7 +536,7 @@ export function SettingsPage({
       });
     } catch (err) {
       notifyError(
-        err instanceof Error ? err.message : "更新邮件列表订阅失败",
+        err instanceof Error ? err.message : tr("更新邮件列表订阅失败"),
       );
     } finally {
       setTogglingMlId(null);
@@ -543,7 +546,7 @@ export function SettingsPage({
   const handleAddSub = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!effectiveSubRepoId || !subQuery.trim()) {
-      notifyError("请选择仓库并填写订阅查询规则");
+      notifyError(tr("请选择仓库并填写订阅查询规则"));
       return;
     }
     await runAction(async () => {
@@ -557,16 +560,16 @@ export function SettingsPage({
       await queryClient.invalidateQueries({
         queryKey: queryKeys.discoveredMailingLists(effectiveSubRepoId),
       });
-    }, "添加订阅失败");
+    }, tr("添加订阅失败"));
   };
 
   return (
     <main
-      aria-label="设置页面"
+      aria-label={tr("设置页面")}
       className="canvas-sheet relative flex-1 flex h-full min-w-0 overflow-hidden bg-[#F8F9FB]"
     >
       <nav
-        aria-label="设置导航"
+        aria-label={tr("设置导航")}
         className="w-[224px] shrink-0 border-r border-black/[0.06] bg-[#F7F8FA] p-3 flex flex-col gap-3 overflow-y-auto"
       >
         <div className="space-y-2.5">
@@ -576,7 +579,7 @@ export function SettingsPage({
             className="w-full px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-[12.5px] font-medium text-[#4B5563] hover:text-[#111827] hover:bg-black/[0.045] transition-colors cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
-            <span>返回工作台</span>
+            <span>{tr("返回工作台")}</span>
           </button>
 
           <div className="relative flex items-center">
@@ -584,7 +587,7 @@ export function SettingsPage({
             <input
               ref={navSearchInputRef}
               type="search"
-              aria-label="搜索设置"
+              aria-label={tr("搜索设置")}
               value={navSearch}
               onChange={(e) => setNavSearch(e.target.value)}
               onKeyDown={(e) => {
@@ -592,13 +595,13 @@ export function SettingsPage({
                   setSettingsSection(filteredNavItems[0]!.id);
                 }
               }}
-              placeholder="搜索设置…"
+              placeholder={tr("搜索设置…")}
               className="w-full h-[30px] pl-8 pr-7 rounded-[8px] bg-white border border-black/[0.075] text-[12px] text-[#111827] placeholder:text-[#9CA3AF] outline-none focus:border-[#0071E3]/60 focus:ring-2 focus:ring-[#0071E3]/12 transition-all"
             />
             {navSearch.length > 0 ? (
               <button
                 type="button"
-                aria-label="清空设置搜索"
+                aria-label={tr("清空设置搜索")}
                 onClick={() => setNavSearch("")}
                 className="absolute right-2 text-[#9CA3AF] hover:text-[#111827] cursor-pointer"
               >
@@ -614,7 +617,7 @@ export function SettingsPage({
 
         {filteredNavItems.length === 0 ? (
           <p className="px-2 py-6 text-[12px] text-[#9CA3AF] text-center">
-            未找到匹配的设置项
+            {tr("未找到匹配的设置项")}
           </p>
         ) : (
           <div className="space-y-4 pt-1">
@@ -649,7 +652,7 @@ export function SettingsPage({
                             active ? "text-[#0071E3]" : "text-[#6B7280]"
                           }`}
                         />
-                        <span className="truncate">{label}</span>
+                        <span className="min-w-0 break-words">{label}</span>
                       </button>
                     );
                   })}
@@ -672,7 +675,7 @@ export function SettingsPage({
           }`}
         >
           {section === "general" && (
-            <section aria-label="常规设置" className="space-y-6">
+            <section aria-label={tr("常规设置")} className="space-y-6">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}
@@ -680,26 +683,45 @@ export function SettingsPage({
                   <button
                     type="button"
                     onClick={handleRestoreDefaults}
-                    title="恢复默认常规偏好设置"
+                    title={tr("恢复默认常规偏好设置")}
                     className={SETTING_BTN_SECONDARY}
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>恢复默认</span>
+                    <span>{tr("恢复默认")}</span>
                   </button>
                 }
               />
 
               <SettingSection
-                title="外观与排版"
-                description="字体和字号会保存在本机，未安装所选字体时自动回退至可用替代字体。"
+                title={tr("外观与排版")}
+                description={tr("字体和字号会保存在本机，未安装所选字体时自动回退至可用替代字体。")}
               >
                 <SettingCard>
                   <SettingRow
-                    title="界面字体"
-                    description="用于导航、队列列表、讨论正文与设置页面的主要字体。"
+                    title={tr("界面语言")}
+                    description={tr("选择界面语言，立即生效并保存在此设备上。")}
                     control={
                       <SettingSelect
-                        aria-label="界面字体"
+                        aria-label={tr("界面语言")}
+                        value={locale}
+                        onChange={event => {
+                          const value = event.currentTarget.value;
+                          if (isLocale(value)) setLocale(value);
+                        }}
+                        className="min-w-[168px]"
+                      >
+                        {languages.map(({ id, name }) => (
+                          <option key={id} value={id} lang={id}>{name}</option>
+                        ))}
+                      </SettingSelect>
+                    }
+                  />
+                  <SettingRow
+                    title={tr("界面字体")}
+                    description={tr("用于导航、队列列表、讨论正文与设置页面的主要字体。")}
+                    control={
+                      <SettingSelect
+                        aria-label={tr("界面字体")}
                         value={preferences.uiFontFamily}
                         onChange={(e) =>
                           updatePreferences({
@@ -708,18 +730,18 @@ export function SettingsPage({
                         }
                         className="min-w-[168px]"
                       >
-                        <option value="system">系统字体</option>
-                        <option value="inter">Inter（默认）</option>
+                        <option value="system">{tr("系统字体")}</option>
+                        <option value="inter">{tr("Inter（默认）")}</option>
                         <option value="noto-sans">Noto Sans SC</option>
                       </SettingSelect>
                     }
                   />
                   <SettingRow
-                    title="界面字号"
-                    description="控制应用全局基础排版缩放比例（px）。"
+                    title={tr("界面字号")}
+                    description={tr("控制应用全局基础排版缩放比例（px）。")}
                     control={
                       <SettingSegmented
-                        ariaLabel="界面字号"
+                        ariaLabel={tr("界面字号")}
                         value={String(preferences.uiFontSize)}
                         onChange={(val) =>
                           updatePreferences({
@@ -736,11 +758,11 @@ export function SettingsPage({
                     }
                   />
                   <SettingRow
-                    title="代码与 Diff 字体"
-                    description="用于 Unified / Split Diff、补丁代码片段与终端预览的等宽字体。"
+                    title={tr("代码与 Diff 字体")}
+                    description={tr("用于 Unified / Split Diff、补丁代码片段与终端预览的等宽字体。")}
                     control={
                       <SettingSelect
-                        aria-label="代码与 Diff 字体"
+                        aria-label={tr("代码与 Diff 字体")}
                         value={preferences.codeFontFamily}
                         onChange={(e) =>
                           updatePreferences({
@@ -752,21 +774,21 @@ export function SettingsPage({
                       >
                         <option value="sf-mono">SF Mono / JetBrains Mono</option>
                         <option value="jetbrains-mono">
-                          JetBrains Mono（默认）
+                          {tr("JetBrains Mono（默认）")}
                         </option>
                         <option value="fira-code">Fira Code</option>
                         <option value="system-mono">
-                          系统等宽 (ui-monospace)
+                          {tr("系统等宽 (ui-monospace)")}
                         </option>
                       </SettingSelect>
                     }
                   />
                   <SettingRow
-                    title="代码字号"
-                    description="控制代码 Diff 行与邮件等宽预览的字号大小（px）。"
+                    title={tr("代码字号")}
+                    description={tr("控制代码 Diff 行与邮件等宽预览的字号大小（px）。")}
                     control={
                       <SettingSegmented
-                        ariaLabel="代码字号"
+                        ariaLabel={tr("代码字号")}
                         value={String(preferences.codeFontSize)}
                         onChange={(val) =>
                           updatePreferences({
@@ -784,11 +806,11 @@ export function SettingsPage({
                   />
                   <div className="px-4 py-3 bg-[#FAFAFB] space-y-2">
                     <div className="text-[11px] font-medium text-[#86868B]">
-                      实时排版预览
+                      {tr("实时排版预览")}
                     </div>
                     <div className="rounded-[9px] bg-white border border-black/[0.06] overflow-hidden">
                       <div className="px-3 py-2 text-ui text-[#111827] border-b border-black/[0.045]">
-                        评审摘要：保持邮件正文在 72 列内换行，确保引用与补丁上下文清晰可读。
+                        {tr("评审摘要：保持邮件正文在 72 列内换行，确保引用与补丁上下文清晰可读。")}
                       </div>
                       <div className="px-3 py-2 bg-[#ECFDF5]/70 font-mono-code text-code text-[#065F46] break-all">
                         + fn verify_worktree_path(root: &amp;Path, leaf:
@@ -800,16 +822,16 @@ export function SettingsPage({
               </SettingSection>
 
               <SettingSection
-                title="工作台与刷新"
-                description="定制默认 Diff 视图、收件箱密度以及 GitHub PR 后台轮询策略。"
+                title={tr("工作台与刷新")}
+                description={tr("定制默认 Diff 视图、收件箱密度以及 GitHub PR 后台轮询策略。")}
               >
                 <SettingCard>
                   <SettingRow
-                    title="默认 Diff 视图模式"
-                    description="切换进入改动标签页时默认采用的对比模式。"
+                    title={tr("默认 Diff 视图模式")}
+                    description={tr("切换进入改动标签页时默认采用的对比模式。")}
                     control={
                       <SettingSegmented
-                        ariaLabel="默认 Diff 视图模式"
+                        ariaLabel={tr("默认 Diff 视图模式")}
                         value={preferences.defaultDiffView}
                         onChange={(val) =>
                           updatePreferences({ defaultDiffView: val })
@@ -822,11 +844,11 @@ export function SettingsPage({
                     }
                   />
                   <SettingRow
-                    title="紧凑队列列表"
-                    description="减小左侧收件箱条目的上下间距，在一屏内显示更多待评审 PR 与补丁。"
+                    title={tr("紧凑队列列表")}
+                    description={tr("减小左侧收件箱条目的上下间距，在一屏内显示更多待评审 PR 与补丁。")}
                     control={
                       <SettingSwitch
-                        label="紧凑队列列表"
+                        label={tr("紧凑队列列表")}
                         checked={preferences.compactQueueRows}
                         onChange={(compactQueueRows) =>
                           updatePreferences({ compactQueueRows })
@@ -838,14 +860,14 @@ export function SettingsPage({
                     <div className="flex items-center justify-between gap-4">
                       <div className="min-w-0 space-y-0.5">
                         <div className="text-ui font-medium text-[#111827]">
-                          GitHub PR 自动刷新
+                          {tr("GitHub PR 自动刷新")}
                         </div>
                         <p className="text-ui-sm text-[#6B7280] leading-[1.45]">
-                          仅更新 GitHub 评审数据，不拉取 Git 主线。空闲 6 分钟后自动暂停，额度不足时降频。
+                          {tr("仅更新 GitHub 评审数据，不拉取 Git 主线。空闲 6 分钟后自动暂停，额度不足时降频。")}
                         </p>
                       </div>
                       <SettingSwitch
-                        label="自动刷新"
+                        label={tr("自动刷新")}
                         checked={preferences.autoRefresh}
                         onChange={(autoRefresh) =>
                           updatePreferences({ autoRefresh })
@@ -858,8 +880,8 @@ export function SettingsPage({
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                           <span>
                             {latest
-                              ? `最近刷新 ${new Date(latest * 1000).toLocaleTimeString()}`
-                              : "等待首次自动刷新"}
+                              ? tr("最近刷新 {0}", new Date(latest * 1000).toLocaleTimeString(currentLocale()))
+                              : tr("等待首次自动刷新")}
                           </span>
                           {quota && (
                             <span className="tabular-nums">
@@ -868,13 +890,13 @@ export function SettingsPage({
                           )}
                           {paused > 0 ? (
                             <span className="text-[#B45309]">
-                              受额度限制，暂停至{" "}
-                              {new Date(paused * 1000).toLocaleTimeString()}
+                              {tr("受额度限制，暂停至")}{" "}
+                              {new Date(paused * 1000).toLocaleTimeString(currentLocale())}
                             </span>
                           ) : (
                             statuses.some((s) => s.failed) && (
                               <span className="text-[#B45309]">
-                                部分刷新未完成，将自动重试
+                                {tr("部分刷新未完成，将自动重试")}
                               </span>
                             )
                           )}
@@ -890,7 +912,7 @@ export function SettingsPage({
                           ) : (
                             <ChevronRight className="w-3.5 h-3.5" />
                           )}
-                          高级频率设置
+                          {tr("高级频率设置")}
                         </button>
                       </div>
                     )}
@@ -919,7 +941,7 @@ export function SettingsPage({
                           >
                             {values.map((n) => (
                               <option key={n} value={n}>
-                                {n < 60 ? `${n} 秒` : `${n / 60} 分钟`}
+                                {n < 60 ? tr("{0} 秒", n) : tr("{0} 分钟", n / 60)}
                               </option>
                             ))}
                           </SettingSelect>
@@ -932,7 +954,7 @@ export function SettingsPage({
           )}
 
           {section === "accounts" && (
-            <section aria-label="账号与认证" className="space-y-6">
+            <section aria-label={tr("账号与认证")} className="space-y-6">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}
@@ -948,14 +970,14 @@ export function SettingsPage({
                         githubAuthQuery.isFetching ? "animate-spin" : ""
                       }`}
                     />
-                    刷新状态
+                    {tr("刷新状态")}
                   </button>
                 }
               />
 
               <SettingSection
-                title="GitHub CLI 账号"
-                description="Coranto 通过本机系统 gh CLI 读取 GitHub PR 与提交批量评审。"
+                title={tr("GitHub CLI 账号")}
+                description={tr("Coranto 通过本机系统 gh CLI 读取 GitHub PR 与提交批量评审。")}
               >
                 <SettingCard>
                   <div className="px-4 py-3 flex items-center justify-between gap-3 bg-[#FAFAFB]">
@@ -963,7 +985,7 @@ export function SettingsPage({
                       {githubAuthQuery.isLoading ? (
                         <span className="inline-flex items-center gap-1.5 text-[#6B7280]">
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          正在检测{" "}
+                          {tr("正在检测")}{" "}
                           <code className="font-mono-code text-[12px]">
                             gh auth status
                           </code>
@@ -972,14 +994,14 @@ export function SettingsPage({
                       ) : githubAuthQuery.data?.active_account ? (
                         <span className="inline-flex items-center gap-1.5">
                           <CheckCircle2 className="w-4 h-4 text-[#16A34A]" />
-                          当前活跃账号：
+                          {tr("当前活跃账号：")}
                           <strong className="font-mono-code text-[#111827]">
                             {githubAuthQuery.data.active_account}
                           </strong>
                         </span>
                       ) : (
                         <span className="text-[#86868B]">
-                          未检测到活跃的 GitHub CLI 登录账号
+                          {tr("未检测到活跃的 GitHub CLI 登录账号")}
                         </span>
                       )}
                     </div>
@@ -998,20 +1020,20 @@ export function SettingsPage({
                     >
                       {githubAuthQuery.error instanceof Error
                         ? githubAuthQuery.error.message
-                        : "读取 GitHub CLI 登录状态失败"}
+                        : tr("读取 GitHub CLI 登录状态失败")}
                     </div>
                   )}
 
                   {!githubAuthQuery.isLoading &&
                     (githubAuthQuery.data?.accounts.length ?? 0) === 0 && (
                       <div className="px-4 py-6 text-[12.5px] text-[#6B7280] space-y-1.5">
-                        <p>尚未在本地 gh CLI 中检测到已登录的 GitHub 账号。</p>
+                        <p>{tr("尚未在本地 gh CLI 中检测到已登录的 GitHub 账号。")}</p>
                         <p className="text-[12px] text-[#86868B]">
-                          请在终端运行{" "}
+                          {tr("请在终端运行")}{" "}
                           <code className="font-mono-code px-1.5 py-0.5 rounded bg-[#F1F3F6] text-[#111827]">
                             gh auth login
                           </code>{" "}
-                          完成登录后点击右上角刷新状态。
+                          {tr("完成登录后点击右上角刷新状态。")}
                         </p>
                       </div>
                     )}
@@ -1038,9 +1060,9 @@ export function SettingsPage({
                           <p className="text-ui-sm text-[#6B7280] truncate">
                             {[
                               acct.host,
-                              acct.protocol ? `协议: ${acct.protocol}` : null,
+                              acct.protocol ? tr("协议: {0}", acct.protocol) : null,
                               acct.scopes.length > 0
-                                ? `权限: ${acct.scopes.join(", ")}`
+                                ? tr("权限: {0}", acct.scopes.join(", "))
                                 : null,
                             ]
                               .filter(Boolean)
@@ -1052,7 +1074,7 @@ export function SettingsPage({
                         {acct.active ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#DCFCE7] text-[#15803D] text-[11.5px] font-medium">
                             <UserCheck className="w-3.5 h-3.5" />
-                            当前使用中
+                            {tr("当前使用中")}
                           </span>
                         ) : (
                           <button
@@ -1069,7 +1091,7 @@ export function SettingsPage({
                             {switchingGhUser === acct.username && (
                               <Loader2 className="w-3.5 h-3.5 animate-spin" />
                             )}
-                            设为当前账号
+                            {tr("设为当前账号")}
                           </button>
                         )}
                       </div>
@@ -1081,7 +1103,7 @@ export function SettingsPage({
           )}
 
           {section === "repositories" && (
-            <section aria-label="仓库接入" className="space-y-6">
+            <section aria-label={tr("仓库接入")} className="space-y-6">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}
@@ -1092,7 +1114,7 @@ export function SettingsPage({
                     className={SETTING_BTN_PRIMARY}
                   >
                     <Plus className="w-4 h-4" />
-                    接入仓库
+                    {tr("接入仓库")}
                   </button>
                 }
               />
@@ -1105,10 +1127,10 @@ export function SettingsPage({
                     </div>
                     <div className="space-y-1">
                       <div className="text-[14px] font-semibold text-[#111827]">
-                        尚未接入任何仓库
+                        {tr("尚未接入任何仓库")}
                       </div>
                       <p className="text-[12.5px] text-[#6B7280] max-w-[380px] mx-auto">
-                        连接 GitHub 仓库或本地 Git / 邮件列表项目，即可在工作台同步待评审 PR 与补丁。
+                        {tr("连接 GitHub 仓库或本地 Git / 邮件列表项目，即可在工作台同步待评审 PR 与补丁。")}
                       </p>
                     </div>
                     <div className="pt-1">
@@ -1118,13 +1140,13 @@ export function SettingsPage({
                         className={SETTING_BTN_PRIMARY}
                       >
                         <Plus className="w-4 h-4" />
-                        接入第一个仓库
+                        {tr("接入第一个仓库")}
                       </button>
                     </div>
                   </div>
                 </SettingCard>
               ) : (
-                <SettingSection title={`已接入仓库 (${repos.length})`}>
+                <SettingSection title={tr("已接入仓库 ({0})", repos.length)}>
                   <SettingCard>
                     {repos.map((repo) => {
                       const result = recent[repo.id];
@@ -1136,7 +1158,7 @@ export function SettingsPage({
                         return (
                           <form
                             key={repo.id}
-                            aria-label={`编辑仓库 ${repo.display_name}`}
+                            aria-label={tr("编辑仓库 {0}", repo.display_name)}
                             onSubmit={(e) => void handleSaveEditRepo(e, repo)}
                             className="px-4 py-4 bg-[#F8FAFF] space-y-3 text-[12.5px]"
                           >
@@ -1153,8 +1175,8 @@ export function SettingsPage({
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                               <input
                                 type="text"
-                                aria-label="编辑显示名称"
-                                placeholder="显示名称"
+                                aria-label={tr("编辑显示名称")}
+                                placeholder={tr("显示名称")}
                                 value={editRepoName}
                                 onChange={(e) =>
                                   setEditRepoName(e.target.value)
@@ -1162,24 +1184,24 @@ export function SettingsPage({
                                 className={`${SETTING_INPUT_CLASS} bg-white`}
                               />
                               <SettingSelect
-                                aria-label="编辑固定槽位"
+                                aria-label={tr("编辑固定槽位")}
                                 value={editRepoSlot}
                                 onChange={(e) =>
                                   setEditRepoSlot(e.target.value)
                                 }
                                 className="w-full h-[34px] bg-white"
                               >
-                                <option value="">不固定</option>
-                                <option value="0">槽位 1</option>
-                                <option value="1">槽位 2</option>
-                                <option value="2">槽位 3</option>
-                                <option value="3">槽位 4</option>
+                                <option value="">{tr("不固定")}</option>
+                                <option value="0">{tr("槽位 1")}</option>
+                                <option value="1">{tr("槽位 2")}</option>
+                                <option value="2">{tr("槽位 3")}</option>
+                                <option value="3">{tr("槽位 4")}</option>
                               </SettingSelect>
                               <input
                                 type="text"
-                                aria-label="编辑本地 Git 路径"
+                                aria-label={tr("编辑本地 Git 路径")}
                                 readOnly={repo.managed}
-                                placeholder="可选本地 Git 路径（留空则清除）"
+                                placeholder={tr("可选本地 Git 路径（留空则清除）")}
                                 value={editRepoLocalPath}
                                 onChange={(e) =>
                                   setEditRepoLocalPath(e.target.value)
@@ -1194,14 +1216,14 @@ export function SettingsPage({
                                 onClick={handleCancelEditRepo}
                                 className={SETTING_BTN_GHOST}
                               >
-                                取消
+                                {tr("取消")}
                               </button>
                               <button
                                 type="submit"
                                 disabled={isSavingRepoEdit}
                                 className={SETTING_BTN_PRIMARY}
                               >
-                                {isSavingRepoEdit ? "保存中…" : "保存修改"}
+                                {isSavingRepoEdit ? tr("保存中…") : tr("保存修改")}
                               </button>
                             </div>
                           </form>
@@ -1236,7 +1258,7 @@ export function SettingsPage({
                                 </span>
                                 {repo.pinned_slot !== undefined && (
                                   <span className="shrink-0 text-[11px] bg-[#EFF6FF] text-[#0071E3] px-1.5 py-0.5 rounded-[5px] font-medium">
-                                    槽位 {repo.pinned_slot + 1}
+                                    {tr("槽位")} {repo.pinned_slot + 1}
                                   </span>
                                 )}
                               </div>
@@ -1252,10 +1274,10 @@ export function SettingsPage({
                                     className="shrink-0"
                                     title={repo.local_git_path}
                                   >
-                                    · Coranto 托管 ·{" "}
+                                    {tr("· Coranto 托管 ·")}{" "}
                                     {repo.mainline
-                                      ? `主线 ${repo.mainline}`
-                                      : "等待首次克隆"}
+                                      ? tr("主线 {0}", repo.mainline)
+                                      : tr("等待首次克隆")}
                                   </span>
                                 ) : (
                                   repo.local_git_path && (
@@ -1282,9 +1304,9 @@ export function SettingsPage({
                                   {progress[repo.id] ||
                                     (repo.managed
                                       ? repo.mainline
-                                        ? "正在更新主线与 PR…"
-                                        : "正在克隆并同步…"
-                                      : "正在同步…")}
+                                        ? tr("正在更新主线与 PR…")
+                                        : tr("正在克隆并同步…")
+                                      : tr("正在同步…"))}
                                 </span>
                               ) : result ? (
                                 <div className="space-y-0.5">
@@ -1303,10 +1325,10 @@ export function SettingsPage({
                                       }`}
                                     />
                                     {result.status === "failed"
-                                      ? "同步失败"
+                                      ? tr("同步失败")
                                       : result.status === "cancelled"
-                                        ? "已停止同步"
-                                        : `同步成功 · ${result.items_touched} 条`}
+                                        ? tr("已停止同步")
+                                        : tr("同步成功 · {0} 条", result.items_touched)}
                                   </div>
                                   {summary[repo.id] && (
                                     <div className="text-[11px] text-[#6B7280]">
@@ -1314,10 +1336,10 @@ export function SettingsPage({
                                     </div>
                                   )}
                                   <div className="text-[11px] text-[#9CA3AF] tabular-nums">
-                                    <time title="此浏览器最近一次同步">
+                                    <time title={tr("此浏览器最近一次同步")}>
                                       {new Date(
                                         result.synced_at * 1000,
-                                      ).toLocaleString("zh-CN", {
+                                      ).toLocaleString(currentLocale(), {
                                         hour12: false,
                                       })}
                                     </time>
@@ -1325,7 +1347,7 @@ export function SettingsPage({
                                 </div>
                               ) : (
                                 <span className="text-[#9CA3AF]">
-                                  暂无同步记录
+                                  {tr("暂无同步记录")}
                                 </span>
                               )}
                             </div>
@@ -1335,8 +1357,8 @@ export function SettingsPage({
                                 <button
                                   type="button"
                                   className="w-7 h-7 rounded-[7px] flex items-center justify-center text-[#6B7280] hover:text-[#111827] hover:bg-black/[0.05] transition-colors cursor-pointer"
-                                  title="编辑仓库"
-                                  aria-label={`编辑 ${repo.display_name}`}
+                                  title={tr("编辑仓库")}
+                                  aria-label={tr("编辑 {0}", repo.display_name)}
                                   onClick={() => handleStartEditRepo(repo)}
                                 >
                                   <Pencil className="w-3.5 h-3.5" />
@@ -1346,12 +1368,12 @@ export function SettingsPage({
                                 type="button"
                                 className="w-7 h-7 rounded-[7px] flex items-center justify-center text-[#6B7280] hover:text-[#111827] hover:bg-black/[0.05] transition-colors cursor-pointer disabled:opacity-40"
                                 disabled={syncing}
-                                title="手动只读同步"
-                                aria-label={`同步 ${repo.display_name}`}
+                                title={tr("手动只读同步")}
+                                aria-label={tr("同步 {0}", repo.display_name)}
                                 onClick={() =>
                                   void runAction(
                                     () => onSyncRepo(repo.id),
-                                    "同步仓库失败",
+                                    tr("同步仓库失败"),
                                   )
                                 }
                               >
@@ -1365,12 +1387,12 @@ export function SettingsPage({
                                 type="button"
                                 className="w-7 h-7 rounded-[7px] flex items-center justify-center text-[#6B7280] hover:text-[#CF222E] hover:bg-[#FFF2F2] transition-colors cursor-pointer disabled:opacity-40"
                                 disabled={syncing}
-                                title="删除仓库"
-                                aria-label={`删除 ${repo.display_name}`}
+                                title={tr("删除仓库")}
+                                aria-label={tr("删除 {0}", repo.display_name)}
                                 onClick={() =>
                                   void runAction(
                                     () => onDeleteRepo(repo.id),
-                                    "删除仓库失败",
+                                    tr("删除仓库失败"),
                                   )
                                 }
                               >
@@ -1394,17 +1416,17 @@ export function SettingsPage({
           )}
 
           {section === "subscriptions" && (
-            <section aria-label="订阅规则" className="space-y-6">
+            <section aria-label={tr("订阅规则")} className="space-y-6">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}
               />
 
-              <SettingSection title={`当前订阅 (${subscriptions.length})`}>
+              <SettingSection title={tr("当前订阅 ({0})", subscriptions.length)}>
                 <SettingCard>
                   {subscriptions.length === 0 ? (
                     <div className="px-4 py-7 text-center text-[12.5px] text-[#86868B]">
-                      暂无自定义订阅规则。
+                      {tr("暂无自定义订阅规则。")}
                     </div>
                   ) : (
                     subscriptions.map((sub) => {
@@ -1438,14 +1460,14 @@ export function SettingsPage({
                                       sub.repo_id,
                                     ),
                                   });
-                                }, "更新订阅状态失败")
+                                }, tr("更新订阅状态失败"))
                               }
                             >
-                              {sub.enabled ? "已启用" : "已停用"}
+                              {sub.enabled ? tr("已启用") : tr("已停用")}
                             </button>
                             <button
                               type="button"
-                              aria-label={`删除订阅 ${sub.query}`}
+                              aria-label={tr("删除订阅 {0}", sub.query)}
                               className="w-7 h-7 rounded-[7px] flex items-center justify-center text-[#6B7280] hover:text-[#CF222E] hover:bg-[#FFF2F2] transition-colors cursor-pointer"
                               onClick={() =>
                                 void runAction(async () => {
@@ -1455,7 +1477,7 @@ export function SettingsPage({
                                       sub.repo_id,
                                     ),
                                   });
-                                }, "删除订阅失败")
+                                }, tr("删除订阅失败"))
                               }
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -1473,33 +1495,33 @@ export function SettingsPage({
                   {!isMail ? (
                     <div className="p-4 rounded-[12px] bg-[#EFF6FF]/75 border border-[#0071E3]/15 text-[12.5px] space-y-1">
                       <h3 className="font-semibold text-[#111827]">
-                        GitHub PR 同步范围
+                        {tr("GitHub PR 同步范围")}
                       </h3>
                       <p className="text-[#4B5563] leading-[1.5]">
-                        自动同步个人相关的开放 PR，其余按需加载。可在收件箱按作者、路径、标签和 CI 筛选，或在这里补充跟踪已关闭的 PR。
+                        {tr("自动同步个人相关的开放 PR，其余按需加载。可在收件箱按作者、路径、标签和 CI 筛选，或在这里补充跟踪已关闭的 PR。")}
                       </p>
                     </div>
                   ) : (
                     <SettingSection
-                      title="发现的邮件列表（可选订阅）"
-                      description="勾选后才会创建订阅。"
+                      title={tr("发现的邮件列表（可选订阅）")}
+                      description={tr("勾选后才会创建订阅。")}
                     >
                       <SettingCard>
                         {mailingListsQuery.isLoading ? (
                           <div className="px-4 py-5 flex items-center gap-2 text-[12.5px] text-[#6B7280]">
                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            正在检测邮件列表…
+                            {tr("正在检测邮件列表…")}
                           </div>
                         ) : mailingListsQuery.isError ? (
                           <p className="px-4 py-4 text-[12.5px] text-[#CF222E]">
                             {mailingListsQuery.error instanceof Error
                               ? mailingListsQuery.error.message
-                              : "加载邮件列表候选失败"}
+                              : tr("加载邮件列表候选失败")}
                           </p>
                         ) : (mailingListsQuery.data?.items.length ?? 0) ===
                           0 ? (
                           <p className="px-4 py-5 text-[12.5px] text-[#86868B]">
-                            未发现匹配的邮件列表，可在下方手动添加自定义订阅规则。
+                            {tr("未发现匹配的邮件列表，可在下方手动添加自定义订阅规则。")}
                           </p>
                         ) : (
                           mailingListsQuery.data?.items.map((item) => {
@@ -1513,7 +1535,7 @@ export function SettingsPage({
                                   type="checkbox"
                                   checked={item.subscribed}
                                   disabled={isBusy}
-                                  aria-label={`订阅邮件列表 ${item.list_address}`}
+                                  aria-label={tr("订阅邮件列表 {0}", item.list_address)}
                                   onChange={(e) =>
                                     void handleToggleDiscoveredList(
                                       item,
@@ -1535,7 +1557,7 @@ export function SettingsPage({
                                     </span>
                                     {item.subscribed && (
                                       <span className="px-1.5 py-0.5 rounded bg-[#DCFCE7] text-[10.5px] font-medium text-[#15803D]">
-                                        已订阅
+                                        {tr("已订阅")}
                                       </span>
                                     )}
                                   </div>
@@ -1554,7 +1576,7 @@ export function SettingsPage({
                     </SettingSection>
                   )}
 
-                  <SettingSection title="手动添加自定义订阅规则">
+                  <SettingSection title={tr("手动添加自定义订阅规则")}>
                     <SettingCard>
                       <form
                         onSubmit={(e) => void handleAddSub(e)}
@@ -1567,7 +1589,7 @@ export function SettingsPage({
                               setSubRepoId(e.target.value);
                               setSubQuery("");
                             }}
-                            aria-label="订阅所属仓库"
+                            aria-label={tr("订阅所属仓库")}
                             className="w-full h-[34px]"
                           >
                             {repos.map((r) => (
@@ -1588,7 +1610,7 @@ export function SettingsPage({
                                 setSubKind(matched.value);
                               }
                             }}
-                            aria-label="订阅类型"
+                            aria-label={tr("订阅类型")}
                             className="w-full h-[34px]"
                           >
                             {kinds.map((k) => (
@@ -1600,7 +1622,7 @@ export function SettingsPage({
                         </div>
                         <input
                           type="text"
-                          placeholder="查询表达式或 PR 号"
+                          placeholder={tr("查询表达式或 PR 号")}
                           value={subQuery}
                           onChange={(e) => setSubQuery(e.target.value)}
                           className={`sm:col-span-4 ${SETTING_INPUT_CLASS} w-full`}
@@ -1610,7 +1632,7 @@ export function SettingsPage({
                           className={`sm:col-span-2 ${SETTING_BTN_PRIMARY} h-[34px] w-full`}
                         >
                           <Plus className="w-3.5 h-3.5" />
-                          添加订阅
+                          {tr("添加订阅")}
                         </button>
                       </form>
                     </SettingCard>
@@ -1619,15 +1641,15 @@ export function SettingsPage({
               ) : (
                 <SettingCard>
                   <SettingRow
-                    title="尚未接入仓库"
-                    description="添加订阅规则前请先接入至少一个仓库。"
+                    title={tr("尚未接入仓库")}
+                    description={tr("添加订阅规则前请先接入至少一个仓库。")}
                     control={
                       <button
                         type="button"
                         className={SETTING_BTN_PRIMARY}
                         onClick={() => setSettingsSection("repositories")}
                       >
-                        前往仓库接入
+                        {tr("前往仓库接入")}
                       </button>
                     }
                   />
@@ -1639,28 +1661,28 @@ export function SettingsPage({
           {section === "storage" && <StorageSettings repos={repos} />}
 
           {section === "data" && (
-            <section aria-label="数据与备份" className="space-y-6">
+            <section aria-label={tr("数据与备份")} className="space-y-6">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}
               />
 
-              <SettingSection title="本地状态备份">
+              <SettingSection title={tr("本地状态备份")}>
                 <SettingCard>
                   <SettingRow
                     align="start"
-                    title="导出本地状态备份（JSON）"
-                    description="导出内容包含已接入仓库、订阅规则、本地回信草稿、逐文件已阅状态、分诊与角色覆盖记录及构建配方；不包含会话 Cookie、CSRF 令牌或审批密钥。"
+                    title={tr("导出本地状态备份（JSON）")}
+                    description={tr("导出内容包含已接入仓库、订阅规则、本地回信草稿、逐文件已阅状态、分诊与角色覆盖记录及构建配方；不包含会话 Cookie、CSRF 令牌或审批密钥。")}
                     control={
                       <button
                         type="button"
                         className={SETTING_BTN_PRIMARY}
                         onClick={() =>
-                          void runAction(onExportJson, "导出备份失败")
+                          void runAction(onExportJson, tr("导出备份失败"))
                         }
                       >
                         <Download className="w-3.5 h-3.5" />
-                        导出 JSON 备份
+                        {tr("导出 JSON 备份")}
                       </button>
                     }
                   />
@@ -1670,16 +1692,16 @@ export function SettingsPage({
           )}
 
           {section === "system" && (
-            <section aria-label="守护进程与环境" className="space-y-6">
+            <section aria-label={tr("守护进程与环境")} className="space-y-6">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}
               />
 
-              <SettingSection title="运行时状态">
+              <SettingSection title={tr("运行时状态")}>
                 <SettingCard>
                   <div className="px-4 py-3 flex items-center justify-between gap-4 text-[13px]">
-                    <span className="text-[#6B7280]">WebSocket 实时连接</span>
+                    <span className="text-[#6B7280]">{tr("WebSocket 实时连接")}</span>
                     <span
                       className={`inline-flex items-center gap-1.5 font-medium ${
                         wsConnected ? "text-[#15803D]" : "text-[#86868B]"
@@ -1690,51 +1712,51 @@ export function SettingsPage({
                           wsConnected ? "bg-[#22C55E]" : "bg-[#C7C7CC]"
                         }`}
                       />
-                      {wsConnected ? "已连接" : "未连接"}
+                      {wsConnected ? tr("已连接") : tr("未连接")}
                     </span>
                   </div>
                   <div className="px-4 py-3 flex items-center justify-between gap-4 text-[13px]">
-                    <span className="text-[#6B7280]">守护进程版本</span>
+                    <span className="text-[#6B7280]">{tr("守护进程版本")}</span>
                     <span className="font-mono-code text-[12.5px] text-[#111827]">
                       {infoQuery.isLoading
-                        ? "读取中…"
+                        ? tr("读取中…")
                         : infoQuery.isError
-                          ? "无法读取"
+                          ? tr("无法读取")
                           : infoQuery.data
                             ? `${infoQuery.data.name} ${infoQuery.data.version}`
                             : "—"}
                     </span>
                   </div>
                   <div className="px-4 py-3 flex items-center justify-between gap-4 text-[13px]">
-                    <span className="text-[#6B7280]">API 版本</span>
+                    <span className="text-[#6B7280]">{tr("API 版本")}</span>
                     <span className="font-mono-code text-[12.5px] text-[#111827]">
                       {infoQuery.data?.api_version ?? "—"}
                     </span>
                   </div>
                   <div className="px-4 py-3 flex items-center justify-between gap-4 text-[13px]">
-                    <span className="text-[#6B7280]">监听地址</span>
+                    <span className="text-[#6B7280]">{tr("监听地址")}</span>
                     <span className="font-mono-code text-[12.5px] text-[#111827]">
                       {infoQuery.data?.bind_addr ?? "—"}
                     </span>
                   </div>
                   <div className="px-4 py-3 flex items-center justify-between gap-4 text-[13px]">
-                    <span className="text-[#6B7280]">托管静态资源</span>
+                    <span className="text-[#6B7280]">{tr("托管静态资源")}</span>
                     <span className="text-[#111827]">
                       {infoQuery.data
                         ? infoQuery.data.static_assets_available
-                          ? "可用"
-                          : "未构建"
+                          ? tr("可用")
+                          : tr("未构建")
                         : "—"}
                     </span>
                   </div>
                   <div className="px-4 py-3 flex items-center justify-between gap-4 text-[13px]">
-                    <span className="text-[#6B7280]">访问模式</span>
+                    <span className="text-[#6B7280]">{tr("访问模式")}</span>
                     <span className="text-[#111827] text-right">
-                      同源相对路径{" "}
+                      {tr("同源相对路径")}{" "}
                       <code className="font-mono-code px-1.5 py-0.5 rounded bg-[#F1F3F6] text-[12px]">
                         /api/v1
                       </code>
-                      （本机浏览器 / SSH 转发 / Tauri 共用）
+                      {tr("（本机浏览器 / SSH 转发 / Tauri 共用）")}
                     </span>
                   </div>
                 </SettingCard>
@@ -1743,7 +1765,7 @@ export function SettingsPage({
           )}
 
           {section === "logs" && (
-            <section aria-label="运行日志与诊断" className="space-y-5">
+            <section aria-label={tr("运行日志与诊断")} className="space-y-5">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}
@@ -1760,7 +1782,7 @@ export function SettingsPage({
                           logsQuery.isFetching ? "animate-spin" : ""
                         }`}
                       />
-                      刷新日志
+                      {tr("刷新日志")}
                     </button>
                     <button
                       type="button"
@@ -1769,7 +1791,7 @@ export function SettingsPage({
                       className={SETTING_BTN_PRIMARY}
                     >
                       <Download className="w-3.5 h-3.5" />
-                      {isExportingDiagnostics ? "导出中…" : "导出脱敏诊断包"}
+                      {isExportingDiagnostics ? tr("导出中…") : tr("导出脱敏诊断包")}
                     </button>
                   </>
                 }
@@ -1777,7 +1799,7 @@ export function SettingsPage({
 
               <div className="flex flex-wrap items-center gap-2.5">
                 <SettingSelect
-                  aria-label="日志级别筛选"
+                  aria-label={tr("日志级别筛选")}
                   value={logLevelFilter}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -1794,7 +1816,7 @@ export function SettingsPage({
                   }}
                   className="bg-white h-[34px]"
                 >
-                  <option value="all">全部级别</option>
+                  <option value="all">{tr("全部级别")}</option>
                   <option value="error">Error</option>
                   <option value="warn">Warn+</option>
                   <option value="info">Info+</option>
@@ -1805,8 +1827,8 @@ export function SettingsPage({
                   <Search className="w-3.5 h-3.5 text-[#9CA3AF] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
-                    aria-label="搜索日志"
-                    placeholder="搜索组件、消息或字段…"
+                    aria-label={tr("搜索日志")}
+                    placeholder={tr("搜索组件、消息或字段…")}
                     value={logSearchQuery}
                     onChange={(e) => setLogSearchQuery(e.target.value)}
                     className={`${SETTING_INPUT_CLASS} w-full pl-8.5 bg-white`}
@@ -1816,11 +1838,11 @@ export function SettingsPage({
 
               {logsQuery.data && (
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12px] text-[#6B7280] px-0.5">
-                  <span>已保留 {logsQuery.data.total_retained} 条</span>
-                  <span>当前级别：{logsQuery.data.log_level}</span>
-                  <span>格式：{logsQuery.data.log_format}</span>
+                  <span>{tr("已保留")} {logsQuery.data.total_retained} {tr("条")}</span>
+                  <span>{tr("当前级别：")}{logsQuery.data.log_level}</span>
+                  <span>{tr("格式：")}{logsQuery.data.log_format}</span>
                   <span className="font-mono-code text-[11.5px] truncate">
-                    目录：{logsQuery.data.log_dir}
+                    {tr("目录：")}{logsQuery.data.log_dir}
                   </span>
                 </div>
               )}
@@ -1829,7 +1851,7 @@ export function SettingsPage({
                 <SettingCard>
                   <div className="px-4 py-8 flex items-center justify-center gap-2 text-[12.5px] text-[#6B7280]">
                     <Loader2 className="w-4 h-4 animate-spin text-[#0071E3]" />
-                    正在读取运行日志…
+                    {tr("正在读取运行日志…")}
                   </div>
                 </SettingCard>
               ) : logsQuery.isError ? (
@@ -1839,36 +1861,36 @@ export function SettingsPage({
                 >
                   {logsQuery.error instanceof Error
                     ? logsQuery.error.message
-                    : "加载运行日志失败"}
+                    : tr("加载运行日志失败")}
                 </p>
               ) : (logsQuery.data?.entries.length ?? 0) === 0 ? (
                 <SettingCard>
                   <div className="px-4 py-8 text-center text-[12.5px] text-[#86868B]">
-                    当前筛选条件下暂无日志记录。
+                    {tr("当前筛选条件下暂无日志记录。")}
                   </div>
                 </SettingCard>
               ) : (
                 <SettingCard className="overflow-x-auto divide-y-0">
                   <table
-                    aria-label="运行日志列表"
+                    aria-label={tr("运行日志列表")}
                     className="w-full text-left border-collapse text-[12px]"
                   >
                     <thead className="bg-[#FAFAFB] border-b border-black/[0.06] text-[11px] text-[#6B7280]">
                       <tr>
                         <th className="py-2.5 px-3.5 font-medium whitespace-nowrap">
-                          时间
+                          {tr("时间")}
                         </th>
                         <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">
-                          级别
+                          {tr("级别")}
                         </th>
                         <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">
-                          来源
+                          {tr("来源")}
                         </th>
                         <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">
-                          组件
+                          {tr("组件")}
                         </th>
                         <th className="py-2.5 px-3.5 font-medium">
-                          消息与脱敏字段
+                          {tr("消息与脱敏字段")}
                         </th>
                       </tr>
                     </thead>
@@ -1887,7 +1909,7 @@ export function SettingsPage({
                           : [];
                         const timeLabel = new Date(
                           entry.timestamp_unix_ms,
-                        ).toLocaleTimeString();
+                        ).toLocaleTimeString(currentLocale());
                         return (
                           <tr
                             key={`${entry.timestamp_unix_ms}-${entry.source}-${entry.component}-${idx}`}
@@ -1939,7 +1961,7 @@ export function SettingsPage({
           )}
 
           {section === "shortcuts" && (
-            <section aria-label="快捷键" className="space-y-6">
+            <section aria-label={tr("快捷键")} className="space-y-6">
               <SettingPageHeader
                 title={activeNav.label}
                 description={activeNav.description}

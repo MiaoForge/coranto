@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { GithubAvatar } from "./GithubAvatar";
 import { groupReviews } from "../utils/githubReview";
 import { GithubReviewGroup } from "./GithubReviewGroup";
@@ -65,7 +66,7 @@ interface DiscussionTabProps {
 }
 
 function formatDate(unixSecs: number): string {
-  return new Date(unixSecs * 1000).toLocaleString("zh-CN", {
+  return new Date(unixSecs * 1000).toLocaleString(currentLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -116,11 +117,11 @@ function computeVisibleTreeMessages(
 function checklistKindLabel(kind: AuthorChecklistEntryDto["kind"]): string {
   switch (kind) {
     case "failing_check":
-      return "CI 失败";
+      return tr("CI 失败");
     case "reviewer_comment":
-      return "审稿意见";
+      return tr("审稿意见");
     case "reviewer_reply":
-      return "审稿回复";
+      return tr("审稿回复");
   }
 }
 
@@ -131,19 +132,19 @@ function provenanceBadge(provenance: TrailerProvenance): {
   switch (provenance) {
     case "community_collected_via_b4":
       return {
-        label: "社区回填",
+        label: tr("社区回填"),
         className:
           "bg-[#0071E3]/[0.09] text-[#0058B0] border border-[#0071E3]/20",
       };
     case "local_daemon_verified":
       return {
-        label: "本地验证",
+        label: tr("本地验证"),
         className:
           "bg-[#1A7F37]/[0.10] text-[#116329] border border-[#1A7F37]/20",
       };
     case "human_manual":
       return {
-        label: "人工填写",
+        label: tr("人工填写"),
         className: "bg-black/[0.05] text-[#4B4B50] border border-black/[0.08]",
       };
   }
@@ -362,7 +363,7 @@ export function DiscussionTab({
     }
     const ids = checklistEntryIds.filter((id) => selectedFeedbackIds.has(id));
     if (ids.length === 0 && extraInstruction.trim().length === 0) {
-      setAuthorError("请至少勾选一项审稿意见，或填写补充修改指令。");
+      setAuthorError(tr("请至少勾选一项审稿意见，或填写补充修改指令。"));
       return;
     }
     const reqItemId = itemId;
@@ -392,7 +393,7 @@ export function DiscussionTab({
         return;
       }
       setAuthorError(
-        err instanceof Error ? err.message : "Agent 修改并升版失败",
+        err instanceof Error ? err.message : tr("Agent 修改并升版失败"),
       );
     } finally {
       if (
@@ -432,7 +433,7 @@ export function DiscussionTab({
         return;
       }
       setAuthorError(
-        err instanceof Error ? err.message : "b4 trailers -u 同步失败",
+        err instanceof Error ? err.message : tr("b4 trailers -u 同步失败"),
       );
     } finally {
       if (
@@ -450,7 +451,7 @@ export function DiscussionTab({
     }
     const trimmed = editableChangelog.trim();
     if (!trimmed) {
-      setAuthorError("Changelog 内容不能为空。");
+      setAuthorError(tr("Changelog 内容不能为空。"));
       return;
     }
     const reqItemId = itemId;
@@ -505,7 +506,7 @@ export function DiscussionTab({
         ) {
           return;
         }
-        const msg = "已将编辑后的 Changelog 保存至 Cover Letter 草稿";
+        const msg = tr("已将编辑后的 Changelog 保存至 Cover Letter 草稿");
         setChangelogSavedNotice(msg);
         notifySuccess(msg);
       } else {
@@ -536,7 +537,7 @@ export function DiscussionTab({
         ) {
           return;
         }
-        const msg = "已将编辑后的 Changelog 保存至回信草稿";
+        const msg = tr("已将编辑后的 Changelog 保存至回信草稿");
         setChangelogSavedNotice(msg);
         notifySuccess(msg);
       }
@@ -548,7 +549,7 @@ export function DiscussionTab({
         return;
       }
       setAuthorError(
-        err instanceof Error ? err.message : "保存 Changelog 失败",
+        err instanceof Error ? err.message : tr("保存 Changelog 失败"),
       );
     } finally {
       if (
@@ -580,18 +581,18 @@ export function DiscussionTab({
   return (
     <div className="space-y-5">
       {description && (
-        <article aria-label="PR 描述" className="space-y-2">
+        <article aria-label={tr("PR 描述")} className="space-y-2">
           <header className="flex items-center gap-2 text-ui-sm text-[#62626B]">
             <GithubAvatar name={description.author_login || description.author_name} />
             <strong className="text-[#1D1D1F]">@{description.author_login || description.author_name}</strong>
             <span>{formatDate(description.sent_at)}</span>
             <button type="button" className="ml-auto inline-flex items-center gap-1 hover:text-[#0062C4]"
               onClick={(event) => onCommentReply?.(description, event.currentTarget)}>
-              <Reply size={14} />回复
+              <Reply size={14} />{tr("回复")}
             </button>
           </header>
           <div className="text-ui leading-[1.7] [overflow-wrap:anywhere]">
-            {description.body.trim() ? <ReviewText text={description.body} /> : "暂无 PR 描述"}
+            {description.body.trim() ? <ReviewText text={description.body} /> : tr("暂无 PR 描述")}
           </div>
           {description.file_refs.length > 0 && (
             <div className="flex flex-wrap gap-2">
@@ -611,29 +612,29 @@ export function DiscussionTab({
       )}
       {checklist && (
         <section
-          aria-label="作者迭代清单"
+          aria-label={tr("作者迭代清单")}
           className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] overflow-hidden"
         >
           <div className="px-4 py-3 hairline-b flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <CheckCircle2 className="w-4 h-4 text-[#1D1D1F]" />
               <h2 className="text-[13.5px] font-semibold text-[#1D1D1F]">
-                作者迭代清单
+                {tr("作者迭代清单")}
               </h2>
               <span className="text-[11.5px] text-[#6E6E73]">
-                {checklist.failing_check_count} 项 CI 失败 ·{" "}
-                {checklist.feedback_comment_count} 条审稿意见
+                {checklist.failing_check_count} {tr("项 CI 失败 ·")}{" "}
+                {checklist.feedback_comment_count} {tr("条审稿意见")}
               </span>
             </div>
             <span className="inline-flex items-center gap-1 text-[11px] text-[#6E6E73]">
               <ShieldCheck className="w-3.5 h-3.5 text-[#1A7F37]" />
-              仅在本地修改，不会自动推送或发信
+              {tr("仅在本地修改，不会自动推送或发信")}
             </span>
           </div>
 
           {checklist.entries.length === 0 ? (
             <div className="px-4 py-4 text-[12.5px] text-[#6E6E73]">
-              当前暂无未处理的审稿意见或失败 CI 检查。
+              {tr("当前暂无未处理的审稿意见或失败 CI 检查。")}
             </div>
           ) : (
             <ul className="divide-y divide-black/[0.05]">
@@ -657,7 +658,7 @@ export function DiscussionTab({
                     <div className="flex items-start gap-2.5 min-w-0">
                       <input
                         type="checkbox"
-                        aria-label={`选择意见：${entry.title}`}
+                        aria-label={tr("选择意见：{0}", entry.title)}
                         checked={isChecked}
                         onChange={() => toggleFeedbackSelection(entry.id)}
                         className="mt-[3px] h-3.5 w-3.5 rounded accent-[#0071E3] cursor-pointer shrink-0"
@@ -734,10 +735,10 @@ export function DiscussionTab({
             <div className="flex flex-wrap items-center gap-2">
               <input
                 type="text"
-                aria-label="补充修改指令"
+                aria-label={tr("补充修改指令")}
                 value={extraInstruction}
                 onChange={(e) => setExtraInstruction(e.target.value)}
-                placeholder="可选：补充给 Agent 的本地修改说明…"
+                placeholder={tr("可选：补充给 Agent 的本地修改说明…")}
                 className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-[7px] text-[12px] bg-white border border-black/[0.10] text-[#1D1D1F] placeholder:text-[#86868B] focus:outline-none focus:border-[#0071E3]"
               />
               <button
@@ -748,7 +749,7 @@ export function DiscussionTab({
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 {isIterating
-                  ? "Agent 修改中…"
+                  ? tr("Agent 修改中…")
                   : "Let Agent fix per feedback & bump version"}
               </button>
               <button
@@ -761,7 +762,7 @@ export function DiscussionTab({
                   className={`w-3.5 h-3.5 ${isSyncingTrailers ? "animate-spin" : ""}`}
                 />
                 {isSyncingTrailers
-                  ? "同步 Trailers…"
+                  ? tr("同步 Trailers…")
                   : "Sync community trailers (b4 trailers -u)"}
               </button>
             </div>
@@ -777,7 +778,7 @@ export function DiscussionTab({
 
             {iterationResult && (
               <div
-                aria-label="作者迭代结果"
+                aria-label={tr("作者迭代结果")}
                 className="rounded-[8px] bg-[#FBFBFD] border border-black/[0.08] p-3 space-y-2.5"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
@@ -802,22 +803,22 @@ export function DiscussionTab({
                         }
                         ·{" "}
                         {iterationResult.verification.passed
-                          ? "验证通过"
-                          : "验证失败"}
+                          ? tr("验证通过")
+                          : tr("验证失败")}
                       </span>
                     )}
                   </div>
                   <span className="text-[11px] text-[#6E6E73]">
-                    已预填至草稿 {iterationResult.draft_id} · 未推送/未发信
+                    {tr("已预填至草稿")} {iterationResult.draft_id} {tr("· 未推送/未发信")}
                   </span>
                 </div>
 
                 <label className="block space-y-1">
                   <span className="text-[11.5px] font-medium text-[#6E6E73]">
-                    生成的 Changelog（可编辑）
+                    {tr("生成的 Changelog（可编辑）")}
                   </span>
                   <textarea
-                    aria-label="生成的 Changelog"
+                    aria-label={tr("生成的 Changelog")}
                     value={editableChangelog}
                     onChange={(e) => {
                       setAuthorChangelogDraft(itemId, e.target.value);
@@ -840,16 +841,16 @@ export function DiscussionTab({
                   >
                     <Save className="w-3 h-3" />
                     {isSavingChangelog
-                      ? "保存中…"
+                      ? tr("保存中…")
                       : protocol === "mailing_list"
-                        ? "保存 Changelog 到 Cover Letter"
-                        : "保存 Changelog 到回信草稿"}
+                        ? tr("保存 Changelog 到 Cover Letter")
+                        : tr("保存 Changelog 到回信草稿")}
                   </button>
                 </div>
 
                 {iterationResult.modified_files.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6E6E73]">
-                    <span>修改文件：</span>
+                    <span>{tr("修改文件：")}</span>
                     {iterationResult.modified_files.map((path) => (
                       <span
                         key={path}
@@ -865,17 +866,17 @@ export function DiscussionTab({
 
             {combinedTrailers.length > 0 && (
               <div
-                aria-label="已收集的 Trailers"
+                aria-label={tr("已收集的 Trailers")}
                 className="rounded-[8px] bg-[#FBFBFD] border border-black/[0.08] p-3 space-y-2"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#6E6E73]">
                   <span className="font-medium text-[#1D1D1F]">
-                    已收集的 Trailers（共 {combinedTrailers.length} 条）
+                    {tr("已收集的 Trailers（共")} {combinedTrailers.length} {tr("条）")}
                   </span>
                   {trailerResult && (
                     <span>
-                      社区回填 {trailerResult.community_count} · 本地验证{" "}
-                      {trailerResult.local_verified_count} · 人工填写{" "}
+                      {tr("社区回填")} {trailerResult.community_count} {tr("· 本地验证")}{" "}
+                      {trailerResult.local_verified_count} {tr("· 人工填写")}{" "}
                       {trailerResult.human_manual_count}
                     </span>
                   )}
@@ -910,7 +911,7 @@ export function DiscussionTab({
         <div className="flex flex-wrap items-center gap-3">
           <div
             role="group"
-            aria-label="讨论排序模式"
+            aria-label={tr("讨论排序模式")}
             className="seg-track shrink-0"
           >
             <button
@@ -920,7 +921,7 @@ export function DiscussionTab({
               onClick={() => setViewMode("tree")}
             >
               <ListTree className="w-3.5 h-3.5" />
-              对话树
+              {tr("对话树")}
             </button>
             <button
               type="button"
@@ -929,20 +930,20 @@ export function DiscussionTab({
               onClick={() => setViewMode("chronological")}
             >
               <Clock className="w-3.5 h-3.5" />
-              时间顺序
+              {tr("时间顺序")}
             </button>
           </div>
           {protocol === "github_pr" && (
-            <div role="group" aria-label="评论排序" className="seg-track shrink-0">
+            <div role="group" aria-label={tr("评论排序")} className="seg-track shrink-0">
               <button type="button" aria-pressed={order === "newest"}
                 className={`seg-btn flex items-center gap-1.5 ${order === "newest" ? "active" : ""}`}
                 onClick={() => updatePreferences({ prCommentOrder: "newest" })}>
-                <ArrowDown size={14} />最新在前
+                <ArrowDown size={14} />{tr("最新在前")}
               </button>
               <button type="button" aria-pressed={order === "oldest"}
                 className={`seg-btn flex items-center gap-1.5 ${order === "oldest" ? "active" : ""}`}
                 onClick={() => updatePreferences({ prCommentOrder: "oldest" })}>
-                <ArrowUp size={14} />最早在前
+                <ArrowUp size={14} />{tr("最早在前")}
               </button>
             </div>
           )}
@@ -954,14 +955,14 @@ export function DiscussionTab({
             className="px-2.5 py-1 rounded-[6px] text-[12px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"
             onClick={expandAll}
           >
-            展开全部
+            {tr("展开全部")}
           </button>
           <button
             type="button"
             className="px-2.5 py-1 rounded-[6px] text-[12px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"
             onClick={collapseAll}
           >
-            折叠全部
+            {tr("折叠全部")}
           </button>
         </div>
       </div>
@@ -969,7 +970,7 @@ export function DiscussionTab({
       {isLoading && (
         <div className="py-10 text-center text-[12.5px] text-[#86868B] flex items-center justify-center gap-2">
           <RotateCw className="w-3.5 h-3.5 animate-spin" />
-          正在加载讨论线程…
+          {tr("正在加载讨论线程…")}
         </div>
       )}
 
@@ -985,12 +986,12 @@ export function DiscussionTab({
       {!isLoading && !errorMessage && messages.length === 0 && (
         <div className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] px-5 py-8 text-center text-[13px] text-[#6E6E73]">
           <MessageSquare className="w-4 h-4 mx-auto mb-2 text-[#86868B]" />
-          当前条目暂无讨论记录。
+          {tr("当前条目暂无讨论记录。")}
         </div>
       )}
 
       {!isLoading && !errorMessage && visibleMessages.length > 0 && (
-        <ol aria-label="讨论楼层列表" className="space-y-2.5">
+        <ol aria-label={tr("讨论楼层列表")} className="space-y-2.5">
           {visibleMessages.map((msg) => {
             const group = reviews?.get(msg.id);
             if (group && detail) return <GithubReviewGroup key={msg.id} group={group} detail={detail} onJumpToCode={onJumpToCode}/>;
@@ -1022,7 +1023,7 @@ export function DiscussionTab({
               /^chatgpt-codex-connector(?:\[bot\])?$/i.test(msg.author_login ?? msg.author_name) &&
               msg.body.trimStart().startsWith("<!-- codex-pull-request-review-summary -->");
             const statusTitle = statusPost
-              ? msg.body.match(/<summary>(.*?)<\/summary>/i)?.[1]?.replace(/<[^>]+>/g, "") ?? "Codex 评审状态"
+              ? msg.body.match(/<summary>(.*?)<\/summary>/i)?.[1]?.replace(/<[^>]+>/g, "") ?? tr("Codex 评审状态")
               : null;
             const bodySegments = splitBodyWithFileLinks(msg.body, msg.file_refs);
 
@@ -1045,8 +1046,8 @@ export function DiscussionTab({
                         aria-expanded={!isCollapsed}
                         aria-label={
                           isCollapsed
-                            ? `展开 ${displayAuthor} 的发言`
-                            : `折叠 ${displayAuthor} 的发言`
+                            ? tr("展开 {0} 的发言", displayAuthor)
+                            : tr("折叠 {0} 的发言", displayAuthor)
                         }
                         className="p-0.5 rounded text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer shrink-0"
                         onClick={() => toggleCollapse(msg.id)}
@@ -1079,12 +1080,12 @@ export function DiscussionTab({
                       )}
                       {msg.is_resolved && (
                         <span className="text-[10.5px] text-[#1A7F37] shrink-0">
-                          已解决
+                          {tr("已解决")}
                         </span>
                       )}
                       {msg.is_outdated && (
                         <span className="text-[10.5px] text-[#86868B] shrink-0">
-                          已过时
+                          {tr("已过时")}
                         </span>
                       )}
                       <span className="text-[11px] text-[#86868B] shrink-0">
@@ -1095,7 +1096,7 @@ export function DiscussionTab({
                     <div className="flex items-center gap-2 shrink-0">
                       {isCollapsed && hiddenReplies > 0 && (
                         <span className="text-[11px] text-[#86868B]">
-                          已隐藏 {hiddenReplies} 条回复
+                          {tr("已隐藏")} {hiddenReplies} {tr("条回复")}
                         </span>
                       )}
                       <button
@@ -1115,7 +1116,7 @@ export function DiscussionTab({
                         }
                       >
                         <Reply className="w-3 h-3" />
-                        回复
+                        {tr("回复")}
                       </button>
                     </div>
                   </header>

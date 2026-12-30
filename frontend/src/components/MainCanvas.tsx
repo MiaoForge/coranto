@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { useDiscussionWindow } from "./useDiscussionWindow";
 import { useEffect, useRef, useState } from "react";
 import { GithubComment, type GithubCommentHandle } from "./GithubComment";
@@ -91,11 +92,11 @@ interface MainCanvasProps {
 function roleLabel(role: InboxItemSummaryDto["role"]): string {
   switch (role) {
     case "to_review":
-      return "待我评审";
+      return tr("待我评审");
     case "authored":
-      return "我提交的";
+      return tr("我提交的");
     case "watching":
-      return "关注中";
+      return tr("关注中");
   }
 }
 
@@ -104,7 +105,7 @@ function protocolLabel(protocol: InboxItemSummaryDto["protocol"]): string {
 }
 
 function formatDate(unixSecs: number): string {
-  return new Date(unixSecs * 1000).toLocaleString("zh-CN", {
+  return new Date(unixSecs * 1000).toLocaleString(currentLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -133,22 +134,22 @@ function worktreeStatusMeta(status: WorktreeStatus): {
   switch (status) {
     case "ready":
       return {
-        label: "就绪",
+        label: tr("就绪"),
         className: "bg-[#34C759]/12 text-[#1A7F37]",
       };
     case "preparing":
       return {
-        label: "准备中",
+        label: tr("准备中"),
         className: "bg-[#0071E3]/10 text-[#0058B3]",
       };
     case "removing":
       return {
-        label: "移除中",
+        label: tr("移除中"),
         className: "bg-[#FF9500]/12 text-[#8A4B00]",
       };
     case "error":
       return {
-        label: "异常",
+        label: tr("异常"),
         className: "bg-[#FF3B30]/12 text-[#CF222E]",
       };
   }
@@ -258,14 +259,14 @@ export function MainCanvas({
   const modeSwitch = commentDetail ? (
     <div className="flex items-center gap-1 shrink-0">
       {handle}
-      <div role="group" aria-label="输入模式" className="seg-track shrink-0">
+      <div role="group" aria-label={tr("输入模式")} className="seg-track shrink-0">
         <button type="button" aria-pressed={showComment}
           className={`seg-btn flex items-center gap-1.5 ${showComment ? "active" : ""}`}
           onClick={() => {
             setInputMode({tab: activeTab, itemId: commentDetail.item.id, mode: "comment"});
             commentEditor.current?.compose();
           }}>
-          <MessageSquare size={14}/>发评论
+          <MessageSquare size={14}/>{tr("发评论")}
         </button>
         <button type="button" aria-pressed={!showComment}
           className={`seg-btn flex items-center gap-1.5 ${!showComment ? "active" : ""}`}
@@ -273,7 +274,7 @@ export function MainCanvas({
             setInputMode({tab: activeTab, itemId: commentDetail.item.id, mode: "agent"});
             agentEditor.current?.expand();
           }}>
-          <Sparkles size={14}/>问 Agent
+          <Sparkles size={14}/>{tr("问 Agent")}
         </button>
       </div>
     </div>
@@ -286,8 +287,8 @@ export function MainCanvas({
           <button
             type="button"
             className="p-1.5 -ml-1.5 rounded-[6px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04] transition-colors cursor-pointer"
-            aria-label="收起或展开侧栏"
-            title="收起/展开侧栏 (b)"
+            aria-label={tr("收起或展开侧栏")}
+            title={tr("收起/展开侧栏 (b)")}
             onClick={toggleDrawer}
           >
             <PanelLeft className="w-4 h-4" />
@@ -312,7 +313,7 @@ export function MainCanvas({
           </div>
         </div>
 
-        <nav className="seg-track mx-3 shrink-0" aria-label="主工作区标签">
+        <nav className="seg-track mx-3 shrink-0" aria-label={tr("主工作区标签")}>
           {WORKSPACE_TABS.map((tab) => (
             <button
               key={tab.id}
@@ -337,11 +338,11 @@ export function MainCanvas({
             type="button"
             className="flex shrink-0 items-center gap-1.5 px-3 py-1.5 rounded-[7px] text-[12.5px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] active:scale-[0.98] transition-all cursor-pointer disabled:opacity-60"
             disabled={isSyncing}
-            title="手动同步当前仓库或队列"
+            title={tr("手动同步当前仓库或队列")}
             onClick={onRefresh}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin" : ""}`} />
-            <span>{isSyncing ? "同步中…" : "刷新"}</span>
+            <span>{isSyncing ? tr("同步中…") : tr("刷新")}</span>
           </button>
         </div>
       </header>
@@ -360,17 +361,17 @@ export function MainCanvas({
         >
           {!selectedItem && activeTab === "build" ? (
             <section
-              aria-label="本地 Worktree 与构建总览"
+              aria-label={tr("本地 Worktree 与构建总览")}
               className="w-full max-w-[1160px] mx-auto space-y-6 pt-2"
             >
               <div className="pb-4 hairline-b flex items-start justify-between gap-4">
                 <div>
                   <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[#1D1D1F] flex items-center gap-2">
                     <Terminal className="w-5 h-5 text-[#6E6E73]" />
-                    本地 Worktree 与构建总览
+                    {tr("本地 Worktree 与构建总览")}
                   </h1>
                   <p className="mt-1 text-[12.5px] text-[#6E6E73]">
-                    查看已准备的隔离 detached worktree 与磁盘占用汇总；选择具体条目即可运行构建配方与内嵌终端。
+                    {tr("查看已准备的隔离 detached worktree 与磁盘占用汇总；选择具体条目即可运行构建配方与内嵌终端。")}
                   </p>
                 </div>
               </div>
@@ -381,7 +382,7 @@ export function MainCanvas({
                     <FolderGit2 className="w-4 h-4 text-[#0071E3]" />
                   </div>
                   <div>
-                    <div className="text-[11.5px] text-[#6E6E73]">已准备 Worktree</div>
+                    <div className="text-[11.5px] text-[#6E6E73]">{tr("已准备 Worktree")}</div>
                     <div className="text-[18px] font-semibold text-[#1D1D1F] font-mono-code">
                       {worktreeList?.disk_summary.worktree_count ?? 0}
                     </div>
@@ -392,7 +393,7 @@ export function MainCanvas({
                     <HardDrive className="w-4 h-4 text-[#6E6E73]" />
                   </div>
                   <div>
-                    <div className="text-[11.5px] text-[#6E6E73]">磁盘占用汇总</div>
+                    <div className="text-[11.5px] text-[#6E6E73]">{tr("磁盘占用汇总")}</div>
                     <div className="text-[18px] font-semibold text-[#1D1D1F] font-mono-code">
                       {formatBytes(worktreeList?.disk_summary.total_disk_bytes ?? 0)}
                     </div>
@@ -403,10 +404,10 @@ export function MainCanvas({
               {(worktreeList?.worktrees.length ?? 0) === 0 ? (
                 <div className="p-6 rounded-[12px] bg-[#FAFAFC] border border-dashed border-black/[0.10] text-center space-y-2.5">
                   <p className="text-[14px] font-medium text-[#1D1D1F]">
-                    当前尚无已准备的本地 Worktree
+                    {tr("当前尚无已准备的本地 Worktree")}
                   </p>
                   <p className="text-[12.5px] text-[#6E6E73] max-w-[460px] mx-auto leading-[1.6]">
-                    从左侧队列选择一条补丁系列或 PR 即可准备隔离 Worktree、运行构建验证并打开内嵌调试终端。
+                    {tr("从左侧队列选择一条补丁系列或 PR 即可准备隔离 Worktree、运行构建验证并打开内嵌调试终端。")}
                   </p>
                   <div className="pt-1">
                     <button
@@ -414,14 +415,14 @@ export function MainCanvas({
                       className="px-3.5 py-1.5 rounded-[7px] text-[12.5px] font-medium text-[#1D1D1F] bg-white border border-black/[0.10] hover:bg-[#F5F5F7] transition-colors cursor-pointer"
                       onClick={() => openSettings("repositories")}
                     >
-                      配置仓库与订阅
+                      {tr("配置仓库与订阅")}
                     </button>
                   </div>
                 </div>
               ) : (
                 <div className="space-y-2">
                   <h2 className="text-[12px] font-semibold text-[#6E6E73] uppercase tracking-[0.04em]">
-                    本地 Worktree 列表 ({worktreeList!.worktrees.length})
+                    {tr("本地 Worktree 列表 (")}{worktreeList!.worktrees.length})
                   </h2>
                   {worktreeList!.worktrees.map((wt) => {
                     const matchedItem = availableItems.find((i) => i.id === wt.item_id);
@@ -431,8 +432,8 @@ export function MainCanvas({
                       <button
                         type="button"
                         disabled={isDeleting || wt.status === "removing"}
-                        aria-label={`清理 Worktree ${matchedItem ? matchedItem.title : wt.item_id}`}
-                        title="删除并清理此本地 Worktree"
+                        aria-label={tr("清理 Worktree {0}", matchedItem ? matchedItem.title : wt.item_id)}
+                        title={tr("删除并清理此本地 Worktree")}
                         onClick={(e) => {
                           e.stopPropagation();
                           onDeleteWorktree(wt.id);
@@ -440,7 +441,7 @@ export function MainCanvas({
                         className="inline-flex items-center gap-1 px-2 py-1 rounded-[6px] text-[11.5px] font-medium text-[#CF222E] hover:bg-[#FFF3F2] disabled:opacity-50 transition-colors cursor-pointer shrink-0"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                        <span>{isDeleting ? "清理中…" : "清理"}</span>
+                        <span>{isDeleting ? tr("清理中…") : tr("清理")}</span>
                       </button>
                     ) : null;
                     const info = (
@@ -464,10 +465,10 @@ export function MainCanvas({
                           {wt.path}
                         </div>
                         <div className="text-[11px] text-[#606067] flex flex-wrap items-center gap-x-2">
-                          <span>版本 {wt.applied_revision.slice(0, 12)}</span>
+                          <span>{tr("版本")} {wt.applied_revision.slice(0, 12)}</span>
                           <span>· {formatBytes(wt.disk_bytes)}</span>
                           {wt.active_leases > 0 && (
-                            <span>· 活跃租约 {wt.active_leases}</span>
+                            <span>{tr("· 活跃租约")} {wt.active_leases}</span>
                           )}
                         </div>
                       </div>
@@ -488,7 +489,7 @@ export function MainCanvas({
                           >
                             {info}
                             <span className="text-[11.5px] font-medium text-[#0071E3] shrink-0">
-                              打开构建 →
+                              {tr("打开构建 →")}
                             </span>
                           </button>
                           {cleanupBtn}
@@ -512,31 +513,31 @@ export function MainCanvas({
             <div className="min-h-[60vh] flex flex-col items-center justify-center text-center">
               <BrandLogo className="h-9 w-auto mx-auto mb-5 opacity-95" />
               <p className="text-[15px] font-medium text-[#1D1D1F]">
-                {!emptyState ? "从左侧队列选择一条补丁系列或 PR"
-                  : emptyState === "setup" ? "接入你的第一个仓库"
-                  : isSyncing ? "正在同步仓库…"
-                  : emptyState === "failed" ? "最近一次仓库同步失败"
-                  : emptyState === "github" ? "当前视图暂无 PR" : "当前视图暂无条目"}
+                {!emptyState ? tr("从左侧队列选择一条补丁系列或 PR")
+                  : emptyState === "setup" ? tr("接入你的第一个仓库")
+                  : isSyncing ? tr("正在同步仓库…")
+                  : emptyState === "failed" ? tr("最近一次仓库同步失败")
+                  : emptyState === "github" ? tr("当前视图暂无 PR") : tr("当前视图暂无条目")}
               </p>
               <p className="mt-2 text-[12.5px] text-[#6E6E73]">
-                {!emptyState ? "使用 j / k 切换条目，或打开命令面板。"
-                  : emptyState === "setup" ? "添加 GitHub 仓库或邮件列表，开始接收评审。"
-                  : isSyncing ? "匹配的条目会陆续出现在左侧队列。"
-                  : emptyState === "failed" ? "请检查账号权限和网络连接，然后重试。"
-                  : emptyState === "github" ? "普通 PR 按需加载，个人队列单独同步。请检查仓库范围、个人视图和筛选条件。"
-                  : "请检查当前筛选条件和仓库订阅规则。"}
+                {!emptyState ? tr("使用 j / k 切换条目，或打开命令面板。")
+                  : emptyState === "setup" ? tr("添加 GitHub 仓库或邮件列表，开始接收评审。")
+                  : isSyncing ? tr("匹配的条目会陆续出现在左侧队列。")
+                  : emptyState === "failed" ? tr("请检查账号权限和网络连接，然后重试。")
+                  : emptyState === "github" ? tr("普通 PR 按需加载，个人队列单独同步。请检查仓库范围、个人视图和筛选条件。")
+                  : tr("请检查当前筛选条件和仓库订阅规则。")}
               </p>
               {emptyState && (
                 <div className="mt-5 flex items-center gap-3 text-[13px]">
                   {emptyState !== "setup" && (
                     <button type="button" disabled={isSyncing} onClick={onRefresh}
                       className="px-4 py-2 rounded-lg bg-[#0071E3] text-white disabled:opacity-50 cursor-pointer">
-                      {isSyncing ? "正在同步…" : emptyState === "failed" ? "重试同步" : "立即同步"}
+                      {isSyncing ? tr("正在同步…") : emptyState === "failed" ? tr("重试同步") : tr("立即同步")}
                     </button>
                   )}
                   <button type="button" className="px-4 py-2 rounded-lg bg-[#F5F5F7] hover:bg-[#ECECEF] cursor-pointer"
                     onClick={() => openSettings(emptyState === "github" || emptyState === "empty" ? "subscriptions" : "repositories")}>
-                    {emptyState === "setup" ? "配置仓库与订阅" : emptyState === "failed" ? "查看仓库" : "管理订阅"}
+                    {emptyState === "setup" ? tr("配置仓库与订阅") : emptyState === "failed" ? tr("查看仓库") : tr("管理订阅")}
                   </button>
                 </div>
               )}
@@ -569,7 +570,7 @@ export function MainCanvas({
                   {onUpdateItemRole ? (
                     <div
                       role="group"
-                      aria-label="切换条目角色"
+                      aria-label={tr("切换条目角色")}
                       className="inline-flex items-center rounded-[6px] bg-black/[0.045] p-0.5 text-[11.5px]"
                     >
                       <button
@@ -587,7 +588,7 @@ export function MainCanvas({
                             : "text-[#6E6E73] hover:text-[#1D1D1F]"
                         }`}
                       >
-                        待我评审
+                        {tr("待我评审")}
                       </button>
                       <button
                         type="button"
@@ -604,7 +605,7 @@ export function MainCanvas({
                             : "text-[#6E6E73] hover:text-[#1D1D1F]"
                         }`}
                       >
-                        我提交的
+                        {tr("我提交的")}
                       </button>
                     </div>
                   ) : (
@@ -615,9 +616,9 @@ export function MainCanvas({
                     {selectedItem.repo_slug}
                   </span>
                   <span className="text-[#C7C7CC]">·</span>
-                  <span>{selectedItem.message_or_comment_count} 条讨论</span>
+                  <span>{selectedItem.message_or_comment_count} {tr("条讨论")}</span>
                   <span className="text-[#C7C7CC]">·</span>
-                  <span>更新于 {formatDate(latestActivity)}</span>
+                  <span>{tr("更新于")} {formatDate(latestActivity)}</span>
                   {selectedItem.ci_summary && selectedItem.ci_summary !== "none" && (
                     <>
                       <span className="text-[#C7C7CC]">·</span>
@@ -726,7 +727,7 @@ export function MainCanvas({
       <div
         ref={floating}
         role={selectedItem ? "region" : undefined}
-        aria-label={selectedItem ? (discussionWindow ? "讨论悬浮窗" : "Agent 悬浮窗") : undefined}
+        aria-label={selectedItem ? (discussionWindow ? tr("讨论悬浮窗") : tr("Agent 悬浮窗")) : undefined}
         style={selectedItem && position ? {
           left: `clamp(12px, ${position.x}px, 100% - min(var(--discussion-width), 100% - 40px) - 12px)`,
           top: `clamp(64px, ${position.y}px, 100% - var(--panel-height, 0px) - 12px)`,

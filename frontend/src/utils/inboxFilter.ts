@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   InboxItemSummaryDto,
   InboxView,
@@ -46,7 +47,7 @@ export interface SavedInboxView {
 export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
   {
     id: "builtin-all-active",
-    name: "全部活跃",
+    get name() { return tr("全部活跃"); },
     builtIn: true,
     searchQuery: "",
     sortField: "updated",
@@ -57,7 +58,7 @@ export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
   },
   {
     id: "builtin-open-pr",
-    name: "全部开放 PR",
+    get name() { return tr("全部开放 PR"); },
     builtIn: true,
     searchQuery: "is:open",
     sortField: "updated",
@@ -68,7 +69,7 @@ export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
   },
   {
     id: "builtin-involved",
-    name: "与我相关",
+    get name() { return tr("与我相关"); },
     builtIn: true,
     searchQuery: "",
     sortField: "updated",
@@ -79,7 +80,7 @@ export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
   },
   {
     id: "builtin-failing-ci",
-    name: "CI 失败",
+    get name() { return tr("CI 失败"); },
     builtIn: true,
     searchQuery: "checks:failing",
     sortField: "updated",
@@ -90,7 +91,7 @@ export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
   },
   {
     id: "builtin-conflicts",
-    name: "存在冲突",
+    get name() { return tr("存在冲突"); },
     builtIn: true,
     searchQuery: "is:conflict",
     sortField: "updated",
@@ -101,7 +102,7 @@ export const BUILT_IN_SAVED_VIEWS: ReadonlyArray<SavedInboxView> = [
   },
   {
     id: "builtin-drafts",
-    name: "草稿 PR",
+    get name() { return tr("草稿 PR"); },
     builtIn: true,
     searchQuery: "is:draft",
     sortField: "updated",
@@ -448,10 +449,10 @@ export function buildQueueSections(
   if (!personal && triageFilter !== "active") {
     const label =
       triageFilter === "archived"
-        ? "已归档"
+        ? tr("已归档")
         : triageFilter === "snoozed"
-          ? "稍后处理"
-          : "已静音";
+          ? tr("稍后处理")
+          : tr("已静音");
     return items.length > 0 ? [{ id: triageFilter, label, items: [...items] }] : [];
   }
 
@@ -475,21 +476,21 @@ export function buildQueueSections(
 
   if (personal) {
     return [
-      { id: "authored", label: "我创建的", items: authored },
-      { id: "to_review", label: "请求我评审", items: toReview },
-      { id: "watching", label: "我参与的", items: watching },
+      { id: "authored", label: tr("我创建的"), items: authored },
+      { id: "to_review", label: tr("请求我评审"), items: toReview },
+      { id: "watching", label: tr("我参与的"), items: watching },
     ];
   }
 
   const sections: QueueSection[] = [];
   if (toReview.length > 0) {
-    sections.push({ id: "to_review", label: "待我评审", items: toReview });
+    sections.push({ id: "to_review", label: tr("待我评审"), items: toReview });
   }
   if (authored.length > 0) {
-    sections.push({ id: "authored", label: "我提交的", items: authored });
+    sections.push({ id: "authored", label: tr("我提交的"), items: authored });
   }
   if (watching.length > 0) {
-    const label = watching.every((item) => item.protocol === "github_pr") ? "仓库 PR" : "关注";
+    const label = watching.every((item) => item.protocol === "github_pr") ? tr("仓库 PR") : tr("关注");
     sections.push({ id: "watching", label, items: watching });
   }
   return sections;

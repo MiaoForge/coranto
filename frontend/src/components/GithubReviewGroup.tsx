@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { GithubAvatar } from "./GithubAvatar";
 import { useHighlightedLines } from "../utils/shiki";
 import { useUiStore } from "../store/uiStore";
@@ -46,12 +47,12 @@ function Byline({
       <strong className="text-[#1D1D1F]">{name}</strong>
       {children}
       <span>
-        {children ? "回复于" : message.thread_id ? "评论于" : "评审于"}{" "}
-        {new Date(message.sent_at * 1000).toLocaleString("zh-CN")}
+        {children ? tr("回复于") : message.thread_id ? tr("评论于") : tr("评审于")}{" "}
+        {new Date(message.sent_at * 1000).toLocaleString(currentLocale())}
       </span>
       {author && author === name && (
         <span className="ml-auto rounded-full border border-black/15 px-2 text-xs">
-          作者
+          {tr("作者")}
         </span>
       )}
     </div>
@@ -59,9 +60,9 @@ function Byline({
 }
 
 const labels = {
-  reply: "发送回复",
-  resolve: "解决讨论",
-  reopen: "重新打开讨论",
+  get reply() { return tr("发送回复"); },
+  get resolve() { return tr("解决讨论"); },
+  get reopen() { return tr("重新打开讨论"); },
 };
 const options = {
   allow_human_signed_off_by: false,
@@ -95,7 +96,7 @@ function ThreadMessages({
   // The daemon returns parents first. Ignore the PR body's parent link outside this thread.
   const seen = new Map<string, { message: Message; depth: number }>();
   return (
-    <ol aria-label="行内讨论" className="border-t border-black/10">
+    <ol aria-label={tr("行内讨论")} className="border-t border-black/10">
       {messages.map((m) => {
         const parent = m.parent_id ? seen.get(m.parent_id) : undefined;
         const depth = parent ? parent.depth + 1 : 0;
@@ -134,7 +135,7 @@ function ThreadMessages({
                     setPinned(pinned === target.id ? null : target.id);
                   }}
                 >
-                  <span aria-hidden>↩ </span>回复 @
+                  <span aria-hidden>↩ </span>{tr("回复 @")}
                   {target.author_login || target.author_name}
                 </button>
               )}
@@ -191,8 +192,8 @@ function Thread({
     root.file_path,
     line &&
       (root.start_line && root.start_line !== line
-        ? `第 ${root.start_line}–${line} 行`
-        : `第 ${line} 行`),
+        ? tr("第 {0}–{1} 行", root.start_line, line)
+        : tr("第 {0} 行", line)),
   ]
     .filter(Boolean)
     .join("  ");
@@ -208,24 +209,24 @@ function Thread({
           onClick={() => setCollapsed(!collapsed)}
         >
           {collapsed ? <ChevronRight size={16} /> : <ChevronDown size={16} />}
-          <span className="break-all">{location || "行内讨论"}</span>
+          <span className="break-all">{location || tr("行内讨论")}</span>
         </button>
         {collapsed && (
-          <span className="text-[#62626B]">{messages.length} 条消息</span>
+          <span className="text-[#62626B]">{messages.length} {tr("条消息")}</span>
         )}
         {collapsed && root.is_resolved && (
           <button
             className="text-[#0062C4] hover:underline"
             onClick={() => prepare("reopen")}
           >
-            重新打开讨论
+            {tr("重新打开讨论")}
           </button>
         )}
-        {root.is_outdated && <span>已过时</span>}
+        {root.is_outdated && <span>{tr("已过时")}</span>}
         {root.is_resolved && (
           <span className="flex items-center gap-1 text-[#1A7F37]">
             <CheckCircle2 size={14} />
-            已解决
+            {tr("已解决")}
           </span>
         )}
         {root.file_path && root.start_line && !root.is_outdated && (
@@ -245,7 +246,7 @@ function Thread({
             }
           >
             <FileCode2 size={15} />
-            查看改动
+            {tr("查看改动")}
           </button>
         )}
       </div>
@@ -263,23 +264,23 @@ function Thread({
           <div className="space-y-2 border-t border-black/10 bg-[#F6F8FA] p-2.5">
             {editing && (
               <ReviewEditor
-                label="回复讨论"
+                label={tr("回复讨论")}
                 value={body}
                 onChange={setBody}
                 autoFocus
-                placeholder="写下回复，支持 Markdown"
+                placeholder={tr("写下回复，支持 Markdown")}
               />
             )}
             <div className="flex flex-wrap items-center justify-end gap-2 text-ui-sm">
               {editing ? (
                 <>
-                  <button onClick={() => setEditing(false)}>收起</button>
+                  <button onClick={() => setEditing(false)}>{tr("收起")}</button>
                   <button
                     disabled={!body.trim()}
                     className="rounded-md bg-[#0071E3] px-3 py-1.5 text-white disabled:opacity-50"
                     onClick={() => prepare("reply")}
                   >
-                    预检并回复
+                    {tr("预检并回复")}
                   </button>
                 </>
               ) : (
@@ -287,7 +288,7 @@ function Thread({
                   className="min-w-0 flex-1 truncate rounded-md border border-black/15 bg-white px-3 py-1.5 text-left text-[#62626B]"
                   onClick={() => setEditing(true)}
                 >
-                  {body || "写下回复…"}
+                  {body || tr("写下回复…")}
                 </button>
               )}
               <button
@@ -313,7 +314,7 @@ function Thread({
           options={options}
           previewText={location}
           threadContext={`@${root.author_login || root.author_name} · ${root.body}`}
-          confirmLabel={`确认并${labels[pending.operation]}`}
+          confirmLabel={tr("确认并{0}", labels[pending.operation])}
           onClose={() => setPending(null)}
           onExecute={async ({ approvalToken }) => {
             await apiClient.submitGithubThread({
@@ -330,7 +331,7 @@ function Thread({
             }
             if (pending.operation === "reopen") setCollapsed(false);
             setPending(null);
-            setNotice("已提交到 GitHub，正在同步…");
+            setNotice(tr("已提交到 GitHub，正在同步…"));
             try {
               // The daemon has already committed the confirmed thread state.
               // Show it even if the full repository sync is slow or unavailable.
@@ -342,7 +343,7 @@ function Thread({
               await refreshReview(client, item);
               setNotice("");
             } catch {
-              setNotice("已提交到 GitHub，同步失败，请刷新后核对。");
+              setNotice(tr("已提交到 GitHub，同步失败，请刷新后核对。"));
             }
           }}
         />

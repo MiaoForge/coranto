@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import { GripVertical, RotateCcw } from "lucide-react";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 
@@ -80,8 +81,8 @@ export function useDiscussionWindow(
 
   const handle = (
     <div className="flex shrink-0 items-center">
-      <button type="button" aria-label={discussionWindow ? "移动讨论悬浮窗" : "移动 Agent 悬浮窗"}
-        title="拖动或按方向键移动，双击或按 Home 复位"
+      <button type="button" aria-label={discussionWindow ? tr("移动讨论悬浮窗") : tr("移动 Agent 悬浮窗")}
+        title={tr("拖动或按方向键移动，双击或按 Home 复位")}
         className="touch-none select-none cursor-grab active:cursor-grabbing rounded-md px-1 py-1.5 text-[#62626B] hover:bg-black/5"
         onPointerDown={(event) => {
           const panel = floating.current;
@@ -116,7 +117,7 @@ export function useDiscussionWindow(
         <GripVertical size={16} />
       </button>
       {position && (
-        <button type="button" aria-label="复位悬浮窗" title="恢复底部居中"
+        <button type="button" aria-label={tr("复位悬浮窗")} title={tr("恢复底部居中")}
           className="rounded-md p-1.5 text-[#62626B] hover:bg-black/5"
           onClick={() => setPosition(null)}>
           <RotateCcw size={14} />

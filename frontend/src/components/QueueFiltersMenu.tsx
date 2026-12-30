@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type { PrLabelDto } from "../generated";
 import { queryKeys } from "../api/ws";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -86,7 +87,7 @@ export function QueueFiltersMenu({ repoId, localLabels, pageSize, onPageSizeChan
   }
 
   return (
-    <div role="dialog" aria-label="筛选条件"
+    <div role="dialog" aria-label={tr("筛选条件")}
       className={surface + " absolute left-0 top-full z-30 mt-1 w-[min(100%,260px)]"}
       onKeyDown={event => {
         if (event.key === "Escape" && open) {
@@ -95,38 +96,38 @@ export function QueueFiltersMenu({ repoId, localLabels, pageSize, onPageSizeChan
         }
       }}>
       <div className="flex items-center justify-between px-2 py-1.5 text-xs font-semibold text-slate-600">
-        筛选条件
+        {tr("筛选条件")}
         {countActiveFilters(filters) > 0 && (
-          <button className="cursor-pointer font-medium text-[#0058B3]" onClick={clear}>清空筛选</button>
+          <button className="cursor-pointer font-medium text-[#0058B3]" onClick={clear}>{tr("清空筛选")}</button>
         )}
       </div>
-      <button ref={trigger} type="button" aria-label="标签筛选" aria-expanded={open} aria-haspopup="dialog"
+      <button ref={trigger} type="button" aria-label={tr("标签筛选")} aria-expanded={open} aria-haspopup="dialog"
         className={row + " cursor-pointer aria-expanded:bg-blue-50 aria-expanded:text-[#0058B3]"}
         onClick={() => open ? closeLabels() : setOpen(true)}>
         <Tags size={15} className="text-slate-500" />
-        标签
+        {tr("标签")}
         <span className={`ml-auto max-w-[55%] truncate text-xs ${selected.length ? "text-[#0058B3]" : "text-slate-500"}`}>
-          {selected.length > 1 ? `已选 ${selected.length} 个` : selected[0] ?? "全部"}
+          {selected.length > 1 ? tr("已选 {0} 个", selected.length) : selected[0] ?? tr("全部")}
         </span>
         <ChevronRight size={14} className="text-slate-400" />
       </button>
       {open && (
-        <div role="dialog" aria-label="选择标签"
+        <div role="dialog" aria-label={tr("选择标签")}
           className={surface + " absolute -top-px left-[calc(100%+6px)] flex max-h-[min(72vh,calc(100dvh-180px))] w-[300px] flex-col max-[700px]:left-0 max-[700px]:z-10 max-[700px]:w-full"}>
           <div className="flex shrink-0 items-center gap-2 border-b border-slate-200 px-2 text-slate-500 focus-within:border-blue-500">
             <Search size={15} />
-            <input autoFocus type="search" value={search} aria-label="搜索标签" placeholder="搜索标签"
+            <input autoFocus type="search" value={search} aria-label={tr("搜索标签")} placeholder={tr("搜索标签")}
               className="h-10 min-w-0 flex-1 text-ui-sm text-slate-900 outline-none"
               onChange={event => setSearch(event.target.value)} />
-            <button aria-label="关闭标签列表" className="cursor-pointer rounded p-1 hover:bg-slate-100" onClick={closeLabels}><X size={14} /></button>
+            <button aria-label={tr("关闭标签列表")} className="cursor-pointer rounded p-1 hover:bg-slate-100" onClick={closeLabels}><X size={14} /></button>
           </div>
           <div className="flex items-center justify-between px-2 py-1.5 text-ui-meta text-slate-500">
-            {selected.length ? <button className="cursor-pointer text-[#0058B3]" onClick={() => set({ labels: [] })}>清空已选 ({selected.length})</button> : <span>可多选</span>}
-            {repoId && <span title="当前仓库已缓存的开放 PR，包含草稿">本地开放 PR 数</span>}
+            {selected.length ? <button className="cursor-pointer text-[#0058B3]" onClick={() => set({ labels: [] })}>{tr("清空已选 (")}{selected.length})</button> : <span>{tr("可多选")}</span>}
+            {repoId && <span title={tr("当前仓库已缓存的开放 PR，包含草稿")}>{tr("本地开放 PR 数")}</span>}
           </div>
           <div className="min-h-0 overflow-y-auto overscroll-contain text-ui-sm">
-            {catalog.isLoading && !options.length && <p className="p-2 text-slate-500">正在同步标签…</p>}
-            {catalog.isError && <button className="p-2 text-[#0058B3]" onClick={() => void catalog.refetch()}>标签同步失败，点击重试</button>}
+            {catalog.isLoading && !options.length && <p className="p-2 text-slate-500">{tr("正在同步标签…")}</p>}
+            {catalog.isError && <button className="p-2 text-[#0058B3]" onClick={() => void catalog.refetch()}>{tr("标签同步失败，点击重试")}</button>}
             {matches.map(label => (
               <button key={label.name} type="button" aria-pressed={selected.includes(label.name)}
                 disabled={selected.length >= 10 && !selected.includes(label.name)}
@@ -139,24 +140,24 @@ export function QueueFiltersMenu({ repoId, localLabels, pageSize, onPageSizeChan
               </button>
             ))}
             {!matches.length && !catalog.isLoading && (
-              term ? <button className="w-full break-all p-2 text-left text-[#0058B3]" disabled={selected.length >= 10} onClick={() => toggle(term)}>使用「{term}」</button>
-                : <p className="p-2 text-slate-500">{repoId ? "暂无标签" : "输入完整标签名，或选择单个仓库浏览标签"}</p>
+              term ? <button className="w-full break-all p-2 text-left text-[#0058B3]" disabled={selected.length >= 10} onClick={() => toggle(term)}>{tr("使用「{0}」", term)}</button>
+                : <p className="p-2 text-slate-500">{repoId ? tr("暂无标签") : tr("输入完整标签名，或选择单个仓库浏览标签")}</p>
             )}
           </div>
         </div>
       )}
-      <Choice icon={FilePenLine} name="草稿状态" value={filters.draft} change={draft => set({ draft })}
-        options={{ any: "全部", draft: "草稿", ready: "就绪" }} />
-      <Choice icon={GitMerge} name="合并冲突" value={filters.conflict} change={conflict => set({ conflict })}
-        options={{ any: "全部", conflict: "有冲突", clean: "无冲突" }} />
-      <Choice icon={MessageSquare} name="评审状态" value={filters.review} change={review => set({ review })}
-        options={{ any: "全部", review_required: "待评审", changes_requested: "需要修改", approved: "已批准" }} />
-      <Choice icon={CircleCheck} name="CI 检查" value={filters.checks} change={checks => set({ checks })}
-        options={{ any: "全部", passing: "通过", failing: "失败", running: "运行中" }} />
+      <Choice icon={FilePenLine} name={tr("草稿状态")} value={filters.draft} change={draft => set({ draft })}
+        options={{ any: tr("全部"), draft: tr("草稿"), ready: tr("就绪") }} />
+      <Choice icon={GitMerge} name={tr("合并冲突")} value={filters.conflict} change={conflict => set({ conflict })}
+        options={{ any: tr("全部"), conflict: tr("有冲突"), clean: tr("无冲突") }} />
+      <Choice icon={MessageSquare} name={tr("评审状态")} value={filters.review} change={review => set({ review })}
+        options={{ any: tr("全部"), review_required: tr("待评审"), changes_requested: tr("需要修改"), approved: tr("已批准") }} />
+      <Choice icon={CircleCheck} name={tr("CI 检查")} value={filters.checks} change={checks => set({ checks })}
+        options={{ any: tr("全部"), passing: tr("通过"), failing: tr("失败"), running: tr("运行中") }} />
       {onPageSizeChange && pageSize !== undefined && (
         <div className="mt-1 border-t border-slate-200 pt-1">
-          <Choice icon={List} name="每页条数" value={String(pageSize)} change={value => onPageSizeChange(Number(value))}
-            options={{ 5: "5 条", 25: "25 条", 50: "50 条", 100: "100 条" }} />
+          <Choice icon={List} name={tr("每页条数")} value={String(pageSize)} change={value => onPageSizeChange(Number(value))}
+            options={{ 5: tr("5 条"), 25: tr("25 条"), 50: tr("50 条"), 100: tr("100 条") }} />
         </div>
       )}
     </div>

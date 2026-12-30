@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -28,7 +29,7 @@ import {
 } from "./settings/SettingsPrimitives";
 
 const date = (seconds: number) =>
-  new Date(seconds * 1000).toLocaleString("zh-CN", {
+  new Date(seconds * 1000).toLocaleString(currentLocale(), {
     dateStyle: "short",
     timeStyle: "short",
   });
@@ -48,13 +49,13 @@ export function StorageSettings({
     return (
       <div className="space-y-6">
         <SettingPageHeader
-          title="存储管理"
-          description="查看隔离工作树、构建产物与共享缓存占用，配置自动回收策略。"
+          title={tr("存储管理")}
+          description={tr("查看隔离工作树、构建产物与共享缓存占用，配置自动回收策略。")}
         />
         <SettingCard>
           <div className="px-5 py-10 text-center space-y-2">
             <HardDrive className="w-6 h-6 text-[#9CA3AF] mx-auto" />
-            <p className="text-[13px] text-[#6B7280]">接入仓库后可管理存储。</p>
+            <p className="text-[13px] text-[#6B7280]">{tr("接入仓库后可管理存储。")}</p>
           </div>
         </SettingCard>
       </div>
@@ -150,12 +151,12 @@ function Project({
 
   const header = (
     <SettingPageHeader
-      title="存储管理"
-      description="查看隔离工作树、构建产物与共享缓存占用，配置自动回收策略。"
+      title={tr("存储管理")}
+      description={tr("查看隔离工作树、构建产物与共享缓存占用，配置自动回收策略。")}
       actions={
         <>
           <SettingSelect
-            aria-label="当前仓库"
+            aria-label={tr("当前仓库")}
             value={repo.id}
             onChange={(e) => onSelectRepo(e.target.value)}
             className="max-w-[220px] font-mono-code text-[12px]"
@@ -180,7 +181,7 @@ function Project({
             <RefreshCw
               className={`w-3.5 h-3.5 ${query.isFetching ? "animate-spin" : ""}`}
             />
-            刷新
+            {tr("刷新")}
           </button>
         </>
       }
@@ -199,12 +200,12 @@ function Project({
                 className={SETTING_BTN_SECONDARY}
                 onClick={() => void query.refetch()}
               >
-                读取失败，重试
+                {tr("读取失败，重试")}
               </button>
             ) : (
               <>
                 <LoaderCircle className="w-4 h-4 animate-spin text-[#0071E3]" />
-                <span>正在统计工作树并检查本地修改…</span>
+                <span>{tr("正在统计工作树并检查本地修改…")}</span>
               </>
             )}
           </div>
@@ -273,7 +274,7 @@ function Project({
           className="inline-flex items-center gap-1.5 text-[12px] text-[#0071E3]"
         >
           <LoaderCircle className="w-3.5 h-3.5 animate-spin" />
-          正在试编 LLVMDemangle…
+          {tr("正在试编 LLVMDemangle…")}
         </span>
       );
     }
@@ -286,7 +287,7 @@ function Project({
           disabled={pending}
           onClick={() => setConfirm(undefined)}
         >
-          取消
+          {tr("取消")}
         </button>
         <button
           type="button"
@@ -298,7 +299,7 @@ function Project({
           disabled={disabled || pending}
           onClick={() => mutation.mutate(op)}
         >
-          确认{label}
+          {tr("确认")}{label}
         </button>
       </div>
     ) : (
@@ -325,7 +326,7 @@ function Project({
         <div className="px-4 py-4 space-y-3">
           <div className="flex items-baseline justify-between gap-3">
             <span className="text-[13px] font-medium text-[#111827]">
-              总占用空间
+              {tr("总占用空间")}
             </span>
             <span className="text-[18px] font-semibold tabular-nums tracking-[-0.02em] text-[#111827]">
               {formatSize(grandTotal)}
@@ -354,19 +355,19 @@ function Project({
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-[12px] text-[#6B7280] tabular-nums">
             <span className="inline-flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-[#0D9488]" />
-              工作树源码 {formatSize(worktreeBytes)}
+              {tr("工作树源码")} {formatSize(worktreeBytes)}
             </span>
             {data.managed && (
               <>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-[#7C3AED]" />
-                  构建产物 {formatSize(artifactBytes)}
+                  {tr("构建产物")} {formatSize(artifactBytes)}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-[#D97706]" />
-                  共享缓存 {formatSize(cacheTotal)}
+                  {tr("共享缓存")} {formatSize(cacheTotal)}
                   {data.limit_mb > 0 &&
-                    ` / ${formatSize(data.limit_mb * 1000000)} 上限`}
+                    tr(" / {0} 上限", formatSize(data.limit_mb * 1000000))}
                 </span>
               </>
             )}
@@ -380,26 +381,26 @@ function Project({
             <span className="text-[#CF222E]">{mutation.error.message}</span>
           ) : pending ? (
             mutation.variables?.action === "probe" ? (
-              "正在沙箱内配置 LLVM 并试编 LLVMDemangle…"
+              tr("正在沙箱内配置 LLVM 并试编 LLVMDemangle…")
             ) : (
-              "正在更新存储信息…"
+              tr("正在更新存储信息…")
             )
           ) : query.isError ? (
-            "刷新失败，请重试"
+            tr("刷新失败，请重试")
           ) : mutation.isSuccess ? (
             mutation.variables.action === "probe" ? (
-              "试编完成，结果见共享缓存"
+              tr("试编完成，结果见共享缓存")
             ) : (
-              "存储设置已更新"
+              tr("存储设置已更新")
             )
           ) : (
-            "移除工作树、清理构建产物和回收共享缓存相互独立。"
+            tr("移除工作树、清理构建产物和回收共享缓存相互独立。")
           )}
         </div>
       </SettingCard>
 
       <SettingSection
-        title={`工作树源码 · ${data.trees.length}`}
+        title={tr("工作树源码 · {0}", data.trees.length)}
         action={
           <span className="inline-flex items-center gap-1 text-[12px] text-[#6B7280] tabular-nums">
             <GitBranch className="w-3.5 h-3.5 text-[#0D9488]" />
@@ -410,7 +411,7 @@ function Project({
         <SettingCard>
           {!data.trees.length ? (
             <div className="px-4 py-6 text-center text-[12.5px] text-[#86868B]">
-              暂无本地工作树
+              {tr("暂无本地工作树")}
             </div>
           ) : (
             data.trees.map((t) => (
@@ -429,10 +430,10 @@ function Project({
                     <code className="font-mono-code px-1.5 py-0.5 rounded bg-[#F1F3F6] text-[11px] text-[#374151]">
                       {t.revision.slice(0, 10)}
                     </code>
-                    <span>上次使用 {date(t.last_used_at)}</span>
+                    <span>{tr("上次使用")} {date(t.last_used_at)}</span>
                     {(t.pinned || t.protection) && (
                       <span className="px-1.5 py-0.5 rounded bg-[#FFF7ED] text-[#B45309] text-[11px] font-medium">
-                        {[t.pinned && "已固定", t.protection]
+                        {[t.pinned && tr("已固定"), t.protection]
                           .filter(Boolean)
                           .join(" · ")}
                       </span>
@@ -455,14 +456,14 @@ function Project({
                       })
                     }
                   >
-                    {t.pinned ? "取消固定" : "固定"}
+                    {t.pinned ? tr("取消固定") : tr("固定")}
                   </button>
                   {action(
                     t.id,
-                    "移除",
+                    tr("移除"),
                     { action: "remove", id: t.id },
                     t.pinned || !!t.protection || !data.managed,
-                    "将删除此本地检出，保留评审记录。",
+                    tr("将删除此本地检出，保留评审记录。"),
                     true,
                   )}
                 </div>
@@ -475,8 +476,8 @@ function Project({
       {data.managed ? (
         <>
           <SettingSection
-            title="构建产物"
-            description="超出上限时按上次使用时间从早到晚清理 build-review/，设为 0 关闭自动回收。"
+            title={tr("构建产物")}
+            description={tr("超出上限时按上次使用时间从早到晚清理 build-review/，设为 0 关闭自动回收。")}
             action={
               <span className="inline-flex items-center gap-1 text-[12px] text-[#6B7280] tabular-nums">
                 <Archive className="w-3.5 h-3.5 text-[#7C3AED]" />
@@ -488,7 +489,7 @@ function Project({
               <div className="px-4 py-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <label className="inline-flex items-center gap-2 text-[13px] font-medium text-[#111827]">
-                    产物上限
+                    {tr("产物上限")}
                     <input
                       type="number"
                       className={`${SETTING_INPUT_CLASS} h-[30px] w-28 tabular-nums`}
@@ -507,7 +508,7 @@ function Project({
                   </label>
                   {action(
                     "outputs",
-                    "应用上限",
+                    tr("应用上限"),
                     {
                       action: "artifacts",
                       limit_mb: outputMb,
@@ -519,29 +520,29 @@ function Project({
                       (outputMb === data.artifact_limit_mb &&
                         (!outputMb || !eligible.some((t) => !t.approved))),
                     outputMb
-                      ? `授权回收以下 ${eligible.length} 个可清理目录，立即执行并每 5 分钟复查。`
-                      : "关闭产物自动回收？",
+                      ? tr("授权回收以下 {0} 个可清理目录，立即执行并每 5 分钟复查。", eligible.length)
+                      : tr("关闭产物自动回收？"),
                   )}
                 </div>
                 {!validOutput && (
                   <p className="text-[12px] text-[#CF222E]">
-                    请输入 0 至 1000000 的整数。
+                    {tr("请输入 0 至 1000000 的整数。")}
                   </p>
                 )}
                 {planned.length > 0 && (
                   <p className="rounded-[8px] bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-[12px] text-[#92400E]">
-                    确认应用后预计清理 {planned.length} 个目录，共{" "}
+                    {tr("确认应用后预计清理")} {planned.length} {tr("个目录，共")}{" "}
                     {formatSize(
                       planned.reduce((n, t) => n + t.artifact_bytes, 0),
                     )}
-                    。目录内所有文件都会删除。
+                    {tr("。目录内所有文件都会删除。")}
                   </p>
                 )}
               </div>
 
               {!outputs.length ? (
                 <div className="px-4 py-5 text-center text-[12.5px] text-[#86868B]">
-                  暂无识别到的构建产物
+                  {tr("暂无识别到的构建产物")}
                 </div>
               ) : (
                 outputs.map((t) => (
@@ -559,20 +560,20 @@ function Project({
                       <p className="text-[12px] text-[#6B7280]">
                         <code className="font-mono-code">build-review/</code> ·{" "}
                         {t.pinned
-                          ? "已固定"
+                          ? tr("已固定")
                           : t.active
-                            ? "正在使用"
+                            ? tr("正在使用")
                             : !t.artifact_snapshot
-                              ? "来源未确认，仅统计"
+                              ? tr("来源未确认，仅统计")
                               : data.artifact_limit_mb > 0 &&
                                   !t.approved &&
                                   confirm !== "outputs"
-                                ? "需重新确认"
+                                ? tr("需重新确认")
                                 : planned.includes(t)
-                                  ? "确认后清理"
+                                  ? tr("确认后清理")
                                   : t.approved
-                                    ? "已授权"
-                                    : "可清理"}
+                                    ? tr("已授权")
+                                    : tr("可清理")}
                       </p>
                     </div>
                     <span className="text-[13px] font-medium tabular-nums text-[#111827]">
@@ -580,14 +581,14 @@ function Project({
                     </span>
                     {action(
                       "output-" + t.id,
-                      "清理产物",
+                      tr("清理产物"),
                       {
                         action: "clean_output",
                         id: t.id,
                         snapshot: t.artifact_snapshot,
                       },
                       !eligible.includes(t),
-                      "删除整个 build-review/ 目录，保留源码和共享缓存。",
+                      tr("删除整个 build-review/ 目录，保留源码和共享缓存。"),
                       true,
                     )}
                   </div>
@@ -597,8 +598,8 @@ function Project({
           </SettingSection>
 
           <SettingSection
-            title="共享缓存"
-            description="优先回收最早发布的编译缓存，不含临时目录与工作树内的构建产物。"
+            title={tr("共享缓存")}
+            description={tr("优先回收最早发布的编译缓存，不含临时目录与工作树内的构建产物。")}
             action={
               <span className="inline-flex items-center gap-1 text-[12px] text-[#6B7280] tabular-nums">
                 <Archive className="w-3.5 h-3.5 text-[#D97706]" />
@@ -622,7 +623,7 @@ function Project({
                 )}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <label className="inline-flex items-center gap-2 text-[13px] font-medium text-[#111827]">
-                    缓存上限
+                    {tr("缓存上限")}
                     <input
                       type="number"
                       className={`${SETTING_INPUT_CLASS} h-[30px] w-28 tabular-nums`}
@@ -641,27 +642,27 @@ function Project({
                   </label>
                   {action(
                     "budget",
-                    "保存",
+                    tr("保存"),
                     { action: "limit", limit_mb: mb },
                     !valid || mb === data.limit_mb || data.busy,
                     !mb
-                      ? "关闭自动回收？"
-                      : "启用后立即按此上限回收，之后每 5 分钟检查一次。",
+                      ? tr("关闭自动回收？")
+                      : tr("启用后立即按此上限回收，之后每 5 分钟检查一次。"),
                   )}
                 </div>
                 <p className="text-[12px] text-[#6B7280]">
                   {data.busy
-                    ? "正在使用缓存，请稍后刷新。"
+                    ? tr("正在使用缓存，请稍后刷新。")
                     : !valid
-                      ? "请输入 0 至 1000000 的整数。"
+                      ? tr("请输入 0 至 1000000 的整数。")
                       : mb === 0
-                        ? "设为 0 关闭自动回收。"
-                        : "优先回收最早发布的缓存。"}
+                        ? tr("设为 0 关闭自动回收。")
+                        : tr("优先回收最早发布的缓存。")}
                 </p>
                 {count > 0 && (
                   <p className="rounded-[8px] bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-[12px] text-[#92400E]">
-                    预计回收最早的 {count} 项，共 {formatSize(removed)}
-                    。下次构建时可能需要重新编译。
+                    {tr("预计回收最早的")} {count} {tr("项，共")} {formatSize(removed)}
+                    {tr("。下次构建时可能需要重新编译。")}
                   </p>
                 )}
                 {llvm &&
@@ -669,13 +670,12 @@ function Project({
                   data.caches.some((e) => e.key.startsWith("cmake/")) && (
                     <div className="pt-2 border-t border-black/[0.05] space-y-2 text-[12px] text-[#6B7280]">
                       <p>
-                        验证复用会在断网沙箱内用选定工作树试编 LLVMDemangle
-                        并检查热缓存和跨代复用，不写入共享缓存。
+                        {tr("验证复用会在断网沙箱内用选定工作树试编 LLVMDemangle 并检查热缓存和跨代复用，不写入共享缓存。")}
                       </p>
                       {data.trees.length > 1 && (
                         <SettingSelect
                           disabled={pending}
-                          aria-label="验证工作树"
+                          aria-label={tr("验证工作树")}
                           value={tree.id}
                           onChange={(e) => {
                             setTreeId(e.target.value);
@@ -697,7 +697,7 @@ function Project({
 
               {!data.caches.length ? (
                 <div className="px-4 py-5 text-center text-[12.5px] text-[#86868B]">
-                  暂无已发布的缓存
+                  {tr("暂无已发布的缓存")}
                 </div>
               ) : (
                 data.caches
@@ -727,17 +727,17 @@ function Project({
                         e.key.startsWith("cmake/") &&
                         action(
                           "probe-" + e.key,
-                          "验证复用",
+                          tr("验证复用"),
                           { action: "probe", id: tree.id, key: e.key },
                           tree.active,
-                          `使用 ${tree.title.split(" · ")[0]} 运行本地试编？`,
+                          tr("使用 {0} 运行本地试编？", tree.title.split(" · ")[0]),
                         )}
                       {action(
                         e.key,
-                        "回收",
+                        tr("回收"),
                         { action: "evict", key: e.key },
                         data.busy,
-                        "下次构建可能需要重新编译。",
+                        tr("下次构建可能需要重新编译。"),
                         true,
                       )}
                     </div>
@@ -753,7 +753,7 @@ function Project({
               {!probing && probe.length > 0 && (
                 <div className="p-4">
                   <Stats
-                    title={`本次试编 · LLVMDemangle · ${tree?.title.split(" · ")[0]} · ${sample}`}
+                    title={tr("本次试编 · LLVMDemangle · {0} · {1}", tree?.title.split(" · ")[0], sample)}
                     rows={probe}
                   />
                 </div>
@@ -762,7 +762,7 @@ function Project({
               {data.compilations.length > 0 && (
                 <div className="p-4">
                   <Stats
-                    title="最近评审 · 各阶段最后一次记录"
+                    title={tr("最近评审 · 各阶段最后一次记录")}
                     rows={data.compilations}
                   />
                 </div>
@@ -775,7 +775,7 @@ function Project({
                     className={SETTING_BTN_SECONDARY}
                     onClick={() => setExpanded(!expanded)}
                   >
-                    {expanded ? "收起" : `展开全部 ${data.caches.length} 项`}
+                    {expanded ? tr("收起") : tr("展开全部 {0} 项", data.caches.length)}
                   </button>
                 </div>
               )}
@@ -784,7 +784,7 @@ function Project({
         </>
       ) : (
         <p className="text-[12.5px] text-[#6B7280] px-1">
-          只有托管仓库支持缓存管理与工作树移除。
+          {tr("只有托管仓库支持缓存管理与工作树移除。")}
         </p>
       )}
     </div>
@@ -809,15 +809,15 @@ function Stats({
           >
             <span title={date(r.measured_at)}>{r.label}</span>
             <span className="ml-auto text-[#6B7280]">
-              命中 {r.hits} / {r.hits + r.misses}
+              {tr("命中")} {r.hits} / {r.hits + r.misses}
             </span>
             <span className="w-16 text-right font-medium text-[#111827]">
               {r.hits + r.misses
                 ? `${((100 * r.hits) / (r.hits + r.misses)).toFixed(1)}%`
-                : "无样本"}
+                : tr("无样本")}
             </span>
             <span className="w-28 text-right text-[#6B7280]">
-              共享读取 {r.reads} 次
+              {tr("共享读取")} {r.reads} {tr("次")}
             </span>
           </div>
         ))}

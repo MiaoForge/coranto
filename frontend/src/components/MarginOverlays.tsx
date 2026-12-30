@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { AdoptSuggestionButton } from "./AdoptSuggestionButton";
 import { ReviewEditor } from "./ReviewEditor";
 import { SuggestionText } from "./SuggestionText";
@@ -18,7 +19,7 @@ function formatShortTime(unixSecs: number): string {
   if (!unixSecs) {
     return "";
   }
-  return new Date(unixSecs * 1000).toLocaleString("zh-CN", {
+  return new Date(unixSecs * 1000).toLocaleString(currentLocale(), {
     month: "2-digit",
     day: "2-digit",
     hour: "2-digit",
@@ -67,17 +68,17 @@ export function InlineCommentComposer({
             {rangeLabel}
           </span>
           <span className="px-1.5 py-0.5 rounded-[4px] bg-[#0071E3]/10 text-[#0058B3] text-[10.5px] font-medium shrink-0">
-            {side === "old" ? "旧侧 (-)" : "新侧 (+)"}
+            {side === "old" ? tr("旧侧 (-)") : tr("新侧 (+)")}
           </span>
           {endLine > startLine && (
             <span className="text-[10.5px] text-[#6E6E73] shrink-0">
-              共 {endLine - startLine + 1} 行
+              {tr("共")} {endLine - startLine + 1} {tr("行")}
             </span>
           )}
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <span className="hidden sm:inline text-[10.5px] text-[#86868B]">
-            Shift+Click 同侧行可扩展范围
+            {tr("Shift+Click 同侧行可扩展范围")}
           </span>
           <button
             type="button"
@@ -86,21 +87,21 @@ export function InlineCommentComposer({
             onClick={onExtendOneLine}
           >
             <Plus className="w-3 h-3" />
-            扩展 1 行
+            {tr("扩展 1 行")}
           </button>
         </div>
       </div>
 
       {protocol === "github_pr" ? (
-        <ReviewEditor autoFocus label="人工行间评论输入" value={initialBody}
-          onChange={onBodyChange} placeholder="针对这段代码发表评论，支持 Markdown…" />
+        <ReviewEditor autoFocus label={tr("人工行间评论输入")} value={initialBody}
+          onChange={onBodyChange} placeholder={tr("针对这段代码发表评论，支持 Markdown…")} />
       ) : (
         <textarea
           autoFocus
-          aria-label="人工行间评论输入"
+          aria-label={tr("人工行间评论输入")}
           value={initialBody}
           onChange={(e) => onBodyChange(e.target.value)}
-          placeholder="输入针对该代码行的评论草稿（将持久化保存在本地）…"
+          placeholder={tr("输入针对该代码行的评论草稿（将持久化保存在本地）…")}
           rows={3}
           className="w-full rounded-[7px] bg-white border border-black/[0.12] focus:border-[#0071E3] px-2.5 py-1.5 text-[12px] text-[#1D1D1F] leading-[1.5] outline-none resize-y"
         />
@@ -112,7 +113,7 @@ export function InlineCommentComposer({
           className="px-2.5 py-1 rounded-[6px] text-[11.5px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
           onClick={onCancel}
         >
-          取消
+          {tr("取消")}
         </button>
         <button
           type="button"
@@ -120,7 +121,7 @@ export function InlineCommentComposer({
           className="px-3 py-1 rounded-[6px] text-[11.5px] font-medium bg-[#1D1D1F] text-white hover:bg-[#0071E3] disabled:opacity-45 cursor-pointer disabled:cursor-not-allowed"
           onClick={onSave}
         >
-          保存草稿
+          {tr("保存草稿")}
         </button>
       </div>
     </div>
@@ -190,14 +191,14 @@ export function InlineDraftCard({
             }`}
           >
             {isAi
-              ? `${draft.sourceLabel ?? "AI 建议"}（已采纳草稿）`
-              : "人工评论草稿"}
+              ? tr("{0}（已采纳草稿）", draft.sourceLabel ?? tr("AI 建议"))
+              : tr("人工评论草稿")}
           </span>
           <span className="font-mono-code text-[#86868B] truncate">
             {rangeLabel}
           </span>
           <span className="text-[#A1A1AA] shrink-0">
-            {draft.side === "old" ? "旧侧" : "新侧"}
+            {draft.side === "old" ? tr("旧侧") : tr("新侧")}
           </span>
         </div>
 
@@ -208,7 +209,7 @@ export function InlineDraftCard({
               className="px-1.5 py-0.5 rounded-[4px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
               onClick={() => onStartEdit(draft)}
             >
-              编辑
+              {tr("编辑")}
             </button>
           )}
           {isAi && (
@@ -218,7 +219,7 @@ export function InlineDraftCard({
               onClick={() => onReturnToMargin(draft.id)}
             >
               <RotateCcw className="w-3 h-3" />
-              退回右栏
+              {tr("退回右栏")}
             </button>
           )}
           <button
@@ -227,7 +228,7 @@ export function InlineDraftCard({
             onClick={() => onDelete(draft.id)}
           >
             <Trash2 className="w-3 h-3" />
-            删除
+            {tr("删除")}
           </button>
         </div>
       </div>
@@ -241,11 +242,11 @@ export function InlineDraftCard({
       {editing ? (
         <div className="space-y-2 pt-1">
           {protocol === "github_pr" ? (
-            <ReviewEditor autoFocus label="编辑行间草稿" value={editBody}
-              onChange={(body) => onEditBodyChange(draft.id, body)} placeholder="针对这段代码发表评论，支持 Markdown…" />
+            <ReviewEditor autoFocus label={tr("编辑行间草稿")} value={editBody}
+              onChange={(body) => onEditBodyChange(draft.id, body)} placeholder={tr("针对这段代码发表评论，支持 Markdown…")} />
           ) : (
             <textarea
-              aria-label="编辑行间草稿"
+              aria-label={tr("编辑行间草稿")}
               value={editBody}
               onChange={(e) => onEditBodyChange(draft.id, e.target.value)}
               rows={3}
@@ -258,7 +259,7 @@ export function InlineDraftCard({
               className="px-2 py-0.5 rounded-[5px] text-[11px] text-[#6E6E73] hover:bg-black/[0.05] cursor-pointer"
               onClick={() => onCancelEdit(draft.id)}
             >
-              取消
+              {tr("取消")}
             </button>
             <button
               type="button"
@@ -266,7 +267,7 @@ export function InlineDraftCard({
               className="px-2.5 py-0.5 rounded-[5px] text-[11px] font-medium bg-[#1D1D1F] text-white hover:bg-[#0071E3] disabled:opacity-45 cursor-pointer"
               onClick={handleSaveEdit}
             >
-              保存
+              {tr("保存")}
             </button>
           </div>
         </div>
@@ -345,10 +346,10 @@ export function MarginCard({
         </span>
         <span className="text-[11px] text-[#606067] shrink-0">
           {card.threadNodes.length > 0 && card.suggestions.length > 0
-            ? "讨论 + AI"
+            ? tr("讨论 + AI")
             : card.suggestions.length > 0
-              ? "AI 建议"
-              : `${card.threadNodes.length} 条讨论`}
+              ? tr("AI 建议")
+              : tr("{0} 条讨论", card.threadNodes.length)}
         </span>
       </div>
 
@@ -389,7 +390,7 @@ export function MarginCard({
                     )}
                     <button
                       type="button"
-                      aria-label={`回复 ${msg.author_name}`}
+                      aria-label={tr("回复 {0}", msg.author_name)}
                       className="inline-flex items-center gap-0.5 text-[10.5px] text-[#0071E3] hover:underline cursor-pointer"
                       onClick={() =>
                         onReplyToFloor(
@@ -409,7 +410,7 @@ export function MarginCard({
                       }
                     >
                       <Reply className="w-2.5 h-2.5" />
-                      回复
+                      {tr("回复")}
                     </button>
                   </div>
                 </div>
@@ -417,7 +418,7 @@ export function MarginCard({
                 {node.parentId && node.parentAuthor && (
                   <button
                     type="button"
-                    aria-label={`高亮父楼层 ${node.parentAuthor}`}
+                    aria-label={tr("高亮父楼层 {0}", node.parentAuthor)}
                     className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] text-[#0071E3]/90 hover:text-[#0071E3] cursor-pointer"
                     onMouseEnter={() => setHoveredParentId(node.parentId ?? null)}
                     onMouseLeave={() => setHoveredParentId(null)}
@@ -429,7 +430,7 @@ export function MarginCard({
                       )
                     }
                   >
-                    <span>↩ 回复 {node.parentAuthor}</span>
+                    <span>{tr("↩ 回复")} {node.parentAuthor}</span>
                   </button>
                 )}
 
@@ -456,7 +457,7 @@ export function MarginCard({
             }`}
           >
             <div className="flex items-center gap-1.5 text-ui-meta font-medium mb-1.5 text-[#55555F]">
-              {sugHigh && <span className="rounded bg-red-50 px-1.5 text-red-800">高优先级</span>}
+              {sugHigh && <span className="rounded bg-red-50 px-1.5 text-red-800">{tr("高优先级")}</span>}
               <Sparkles className="w-3 h-3 shrink-0" />
               <span className="truncate">{sug.sourceLabel}</span>
             </div>
@@ -475,7 +476,7 @@ export function MarginCard({
                 className="px-2 py-1 rounded-[6px] text-[11px] text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
                 onClick={() => onDismissSuggestion(sug.id)}
               >
-                忽略
+                {tr("忽略")}
               </button>
             </div>
           </div>

@@ -1,3 +1,4 @@
+import { tr } from "../i18n";
 import type {
   DiffFileDto,
   DiffLineDto,
@@ -1230,7 +1231,7 @@ export function migratePrInlineComments(params: {
       uncertainById[cid] = {
         ...baseNotice,
         reason: "diff_unavailable",
-        message: "无法读取新版本 Diff，请人工确认评论位置后再提交。",
+        message: tr("无法读取新版本 Diff，请人工确认评论位置后再提交。"),
       };
       continue;
     }
@@ -1246,7 +1247,7 @@ export function migratePrInlineComments(params: {
       uncertainById[cid] = {
         ...baseNotice,
         reason: "file_missing",
-        message: `目标文件 ${comment.file_path} 在新版本 Diff 中已移除或不可用，请核对或删除。`,
+        message: tr("目标文件 {0} 在新版本 Diff 中已移除或不可用，请核对或删除。", comment.file_path),
       };
       continue;
     }
@@ -1285,7 +1286,7 @@ export function migratePrInlineComments(params: {
           relocatedById[cid] = {
             ...baseNotice,
             reason: "remapped",
-            message: `文件已重命名：原 ${comment.file_path} → 新 ${newFile.display_path}`,
+            message: tr("文件已重命名：原 {0} → 新 {1}", comment.file_path, newFile.display_path),
           };
         }
         continue;
@@ -1326,7 +1327,7 @@ export function migratePrInlineComments(params: {
         relocatedById[cid] = {
           ...baseNotice,
           reason: "remapped",
-          message: `代码已移动，已重映射：原 ${oldLoc} → 新 ${newLoc}`,
+          message: tr("代码已移动，已重映射：原 {0} → 新 {1}", oldLoc, newLoc),
         };
         continue;
       }
@@ -1336,7 +1337,7 @@ export function migratePrInlineComments(params: {
         uncertainById[cid] = {
           ...baseNotice,
           reason: "ambiguous_match",
-          message: `在新版本 ${newFile.display_path} 中找到 ${matches.length} 处相同代码，无法唯一确定位置，请人工核对。`,
+          message: tr("在新版本 {0} 中找到 {1} 处相同代码，无法唯一确定位置，请人工核对。", newFile.display_path, matches.length),
         };
         continue;
       }
@@ -1346,8 +1347,8 @@ export function migratePrInlineComments(params: {
         ...baseNotice,
         reason: rangePresent ? "content_changed" : "line_missing",
         message: rangePresent
-          ? "原行代码在新版本中已变更且未找到唯一匹配，请核对位置后再提交。"
-          : "原行号已不在新版本 Diff 中且未找到匹配代码，请核对或删除。",
+          ? tr("原行代码在新版本中已变更且未找到唯一匹配，请核对位置后再提交。")
+          : tr("原行号已不在新版本 Diff 中且未找到匹配代码，请核对或删除。"),
       };
       continue;
     }
@@ -1358,8 +1359,8 @@ export function migratePrInlineComments(params: {
       ...baseNotice,
       reason: rangePresent ? "no_anchor_context" : "line_missing",
       message: rangePresent
-        ? "缺少原行代码快照，无法自动确认内容是否变化，请人工确认位置。"
-        : "原行号已不在新版本 Diff 中，且缺少代码快照，请核对或删除。",
+        ? tr("缺少原行代码快照，无法自动确认内容是否变化，请人工确认位置。")
+        : tr("原行号已不在新版本 Diff 中，且缺少代码快照，请核对或删除。"),
     };
   }
 

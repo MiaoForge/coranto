@@ -1,3 +1,4 @@
+import { tr, currentLocale } from "../i18n";
 import { agentPhase } from "../utils/agentConversation";
 import { apiClient } from "../api/client";
 import { useEffect, useState } from "react";
@@ -34,12 +35,12 @@ function TaskRow({ task }: { task: Task }) {
           {title}
         </span>
         <span className="ml-auto shrink-0 tabular-nums text-xs text-[#5B6370]">
-          {elapsed >= 60 ? Math.floor(elapsed / 60) + " 分 " : ""}
-          {elapsed % 60} 秒
+          {elapsed >= 60 ? Math.floor(elapsed / 60) + tr(" 分 ") : ""}
+          {elapsed % 60} {tr("秒")}
         </span>
         <button
           type="button"
-          aria-label={"停止 " + title}
+          aria-label={tr("停止 ") + title}
           className="px-2 py-0.5 text-xs rounded-md bg-black/5 hover:bg-black/10 shrink-0"
           disabled={stopping}
           onClick={() => {
@@ -51,20 +52,20 @@ function TaskRow({ task }: { task: Task }) {
             });
           }}
         >
-          {stopping ? "停止中…" : "停止"}
+          {stopping ? tr("停止中…") : tr("停止")}
         </button>
       </div>
       {error && (
         <p role="alert" className="text-xs text-red-700">
-          停止失败，请重试
+          {tr("停止失败，请重试")}
         </p>
       )}
       <div className="flex justify-between gap-2 text-xs text-[#495464]">
         <span className="break-all">{phase}</span>
         {counts && (
           <span className="shrink-0 tabular-nums">
-            {counts.completed.toLocaleString()} /{" "}
-            {counts.total.toLocaleString()}
+            {counts.completed.toLocaleString(currentLocale())} /{" "}
+            {counts.total.toLocaleString(currentLocale())}
           </span>
         )}
       </div>
@@ -95,7 +96,7 @@ export function TaskProgress({
   const tasks: Task[] = [];
   for (const repo of repos) {
     if (!progress[repo.id] && !pending[repo.id]) continue;
-    const message = progress[repo.id] || "正在连接仓库…";
+    const message = progress[repo.id] || tr("正在连接仓库…");
     // Older daemons report only the human-readable page message.
     const page =
       /^第 (\d+) 页 · 完成 (\d+) · 缓存 (\d+) · 失败 (\d+) · 剩余 (\d+)$/.exec(
@@ -107,7 +108,7 @@ export function TaskProgress({
       id: "repo-" + repo.id,
       title: repo.slug,
       phase: page
-        ? `同步开放 PR · 第 ${page[1]} 页 · 缓存 ${page[3]}`
+        ? tr("同步开放 PR · 第 {0} 页 · 缓存 {1}", page[1], page[3])
         : message,
       counts:
         counts[repo.id] ??
@@ -119,7 +120,7 @@ export function TaskProgress({
       stop: async () => useUiStore.getState().setSelectedItemId(null),
       id: "open-" + opening.id,
       title: opening.repo_slug + " #" + opening.pr_number,
-      phase: "正在加载讨论和 Diff…",
+      phase: tr("正在加载讨论和 Diff…"),
     });
   for (const [id, run] of Object.entries(agents)) {
     const item = items.find((i) => i.id === id);
@@ -141,7 +142,7 @@ export function TaskProgress({
   if (!tasks.length) return null;
   return (
     <aside
-      aria-label="后台任务"
+      aria-label={tr("后台任务")}
       className="pointer-events-auto w-[328px] max-w-full rounded-2xl border border-black/10 bg-white/95 px-3.5 text-[#1D1D1F] shadow-lg backdrop-blur-md"
     >
       <button
@@ -154,7 +155,7 @@ export function TaskProgress({
           className="motion-safe:animate-spin text-[#0071E3]"
           size={15}
         />
-        后台任务 · {tasks.length}
+        {tr("后台任务 ·")} {tasks.length}
         {collapsed ? (
           <ChevronUp size={15} className="ml-auto" />
         ) : (
