@@ -202,6 +202,9 @@ async fn run(args: CliArgs, log_hub: LogHub) -> Result<(), DaemonError> {
         ..DaemonConfig::default()
     };
 
+    // A supervisor can terminate us as soon as the ready file appears.
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let handle = start_server(config).await?;
     let secret_file_path = match args.bootstrap_secret_file {
         Some(path) => Some(path),
@@ -258,7 +261,13 @@ async fn run(args: CliArgs, log_hub: LogHub) -> Result<(), DaemonError> {
         warn!("frontend static directory not found; serving API/WS only until frontend is built");
     }
 
-    wait_for_shutdown_signal().await;
+    #[cfg(unix)]
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = sigterm.recv() => {}
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
     info!("shutdown signal received, stopping corantod");
     let shutdown_res = handle.shutdown().await;
     if wrote_ready_file {
@@ -277,26 +286,4 @@ async fn run(args: CliArgs, log_hub: LogHub) -> Result<(), DaemonError> {
     }
     shutdown_res?;
     Ok(())
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(stream) = &mut sigterm {
-                    let _ = stream.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
