@@ -1,3 +1,4 @@
+import { decodeAgentRun } from "../api/decoders";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
@@ -21,11 +22,11 @@ it("keeps the inspected failure open through a retry and collapses restored turn
   const view = render(<AgentTimeline {...props} run={run}/>);
   await user.click(screen.getByText("失败"));
   expect(screen.getByText(/退出码 101/)).toBeVisible();
-  view.rerender(<AgentTimeline {...props} run={done}/>);
+  view.rerender(<AgentTimeline {...props} run={decodeAgentRun(done)}/>);
   expect(screen.getByText(/退出码 101/)).toBeVisible();
   expect(screen.getByText(/退出码 0/)).not.toBeVisible();
   view.unmount();
-  render(<AgentTimeline {...props} run={done}/>);
+  render(<AgentTimeline {...props} run={decodeAgentRun(done)}/>);
   const button = screen.getByRole("button", { name: /48 秒.*2 次命令.*1 次失败/ });
   expect(button).toHaveAttribute("aria-expanded", "false");
   button.focus();
@@ -37,6 +38,6 @@ it("keeps the inspected failure open through a retry and collapses restored turn
 it("auto-collapses on completion while following the tail", () => {
   const props = { builds: [], openLog: vi.fn(), reading: false, pause: vi.fn() };
   const view = render(<AgentTimeline {...props} run={run}/>);
-  view.rerender(<AgentTimeline {...props} run={done}/>);
+  view.rerender(<AgentTimeline {...props} run={decodeAgentRun(done)}/>);
   expect(screen.getByRole("button")).toHaveAttribute("aria-expanded", "false");
 });

@@ -1893,6 +1893,18 @@ export function decodeAgentRun(
     session_mode: optString(obj, "session_mode", label),
     parent_run_id: optString(obj, "parent_run_id", label),
     activity: optStringArray(obj, "activity", label),
+    timeline_truncated: optBoolean(obj, "timeline_truncated", label),
+    timeline: obj.timeline == null ? undefined : reqArray(obj.timeline, `${label}.timeline`, (value, path) => {
+      const action = asRecord(value, path);
+      return {
+        kind: reqString(action, "kind", path),
+        tool: reqString(action, "tool", path),
+        status: reqString(action, "status", path),
+        duration_ms: optNumber(action, "duration_ms", path) ?? null,
+        exit_code: optNumber(action, "exit_code", path) ?? null,
+        diagnostic: optString(action, "diagnostic", path) ?? null,
+      };
+    }),
     response: optString(obj, "response", label),
     worktree_path: optString(obj, "worktree_path", label),
     error: optString(obj, "error", label),
