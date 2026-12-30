@@ -1,3 +1,4 @@
+import { version as appVersion } from "../../package.json";
 import { GithubAvatar, GithubAvatarImage } from "./GithubAvatar";
 import { tr, currentLocale, useLocale, languages, setLocale, isLocale } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -676,7 +677,7 @@ export function SettingsPage({
 
         <div className="mt-auto pt-3 border-t border-black/[0.055] px-2 flex items-center justify-between text-[11px] text-[#9CA3AF]">
           <span>Coranto</span>
-          <span className="font-mono-code">v0.1.0</span>
+          <span className="font-mono-code">v{appVersion}</span>
         </div>
       </nav>
 
