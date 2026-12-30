@@ -805,6 +805,76 @@ fn gate2_trailer_check_and_strip_use_shared_strict_normalization() {
 }
 
 #[tokio::test]
+async fn coordinator_preserves_streamed_markdown_during_review_build() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let factory = Arc::new(MockAgentTransportFactory::new(|_| {
+        MockAcpTransport::new("review").with_steps(vec![
+            MockPromptStep::TextChunk {
+                text: "Checking.".into(),
+                is_thought: false,
+            },
+            MockPromptStep::ToolCall {
+                tool_call_id: "one".into(),
+                title: "Read file".into(),
+                status: Some("pending".into()),
+                command: Some("private".into()),
+            },
+            MockPromptStep::TextChunk {
+                text: "## Re".into(),
+                is_thought: false,
+            },
+            MockPromptStep::TextChunk {
+                text: "sult".into(),
+                is_thought: false,
+            },
+        ])
+    }));
+    let observer = Arc::new(RecordingObserver::default());
+    let coord = AgentSessionCoordinator::new(Some(factory), Some(observer.clone()));
+    coord
+        .start_with_history(
+            StartAgentSessionInput {
+                run_id: "run".into(),
+                session_id: "session".into(),
+                session_token: "test-token".into(),
+                item_id: "item".into(),
+                revision: "v1".into(),
+                worktree_path: Some(tmp.path().into()),
+                read_only: true,
+                provider: AgentProviderChoice::Codex,
+                contexts: vec![],
+                context_contents: vec![],
+                prompt: "review".into(),
+                started_at: 1,
+                resource_guard: None,
+            },
+            &[],
+            None,
+            Some(Box::new(|_, progress| {
+                Box::pin(async move {
+                    progress("review_test", "Building".into());
+                    Ok(coranto_mcp::coordinator::PreparedReview {
+                        verification: None,
+                        instructions: String::new(),
+                        contexts: vec![],
+                        guard: Box::new(()),
+                    })
+                })
+            })),
+        )
+        .expect("start");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while observer.completed.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("completion");
+    let run = coord.get_run("run").unwrap();
+    assert_eq!(run.response.as_deref(), Some("Checking.\n\n## Result"));
+}
+
+#[tokio::test]
 async fn coordinator_returns_public_response_without_thoughts_or_tool_text() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let factory = Arc::new(MockAgentTransportFactory::new(|_| {

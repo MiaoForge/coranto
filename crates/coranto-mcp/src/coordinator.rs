@@ -678,7 +678,7 @@ impl AgentSessionCoordinator {
                     // Publish readiness now, including for restored sessions.
                     update_progress(
                         &state_map, &run_id, observer.as_deref(),
-                        "thinking".into(), "Analyzing…".into(), None, &TurnActivity::default(),
+                        "thinking".into(), "Analyzing…".into(), None, &mut TurnActivity::default(),
                     );
                     event_task = Some(spawn_turn_events(event_rx, state_for_events, run_id_for_events, observer_for_events));
                     let mut prompt_text = compose_agent_prompt_with_contexts(
@@ -1148,7 +1148,7 @@ fn spawn_turn_events(
                         stage,
                         msg,
                         chunk.as_deref(),
-                        &turn,
+                        &mut turn,
                     );
                 }
             }
@@ -1289,6 +1289,7 @@ fn safe_tool_name(title: &str) -> Option<&'static str> {
 
 #[derive(Default)]
 struct TurnActivity {
+    paragraph_break: bool,
     labels: Vec<String>,
     // Legacy labels also include transient thinking/permission messages.
     actions: std::collections::BTreeMap<usize, AgentActionDto>,
@@ -1302,7 +1303,7 @@ fn update_progress(
     stage: String,
     message: String,
     chunk: Option<&str>,
-    turn: &TurnActivity,
+    turn: &mut TurnActivity,
 ) {
     let snapshot = {
         let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1317,9 +1318,12 @@ fn update_progress(
         }
         if let Some(text) = chunk.filter(|s| !s.is_empty()) {
             let response = entry.dto.response.get_or_insert_with(String::new);
-            // Keep Markdown intact across tokens, separating distinct tool-delimited messages.
-            let separator = !response.is_empty() && entry.dto.stage != "streaming";
+            // Build progress can own the displayed stage while ACP streams a single message.
+            let separator = !response.is_empty() && turn.paragraph_break;
             append_response(response, text, separator);
+            turn.paragraph_break = false;
+        } else if matches!(stage.as_str(), "tool_call" | "thinking" | "permission") {
+            turn.paragraph_break = true;
         }
         if !turn.actions.is_empty() {
             entry.dto.timeline = Some(turn.actions.values().cloned().collect());

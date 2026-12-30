@@ -2,6 +2,7 @@ import { tr, currentLocale } from "../i18n";
 import { AgentTimeline } from "./AgentTimeline";
 import { CircleCheck, CircleAlert, Loader2, CornerDownRight, Sparkles } from "lucide-react";
 import type { AgentReviewCommentDto, AgentRunDto, VerificationRunDto } from "../generated";
+import { restoreReviewParagraphs } from "../utils/reviewParagraphs";
 import { ReviewText } from "./ReviewText";
 
 const labels = {
@@ -91,7 +92,9 @@ export function AgentHistory({ comments, runs, disabled, restore, follow, builds
 }
 
 function ReviewResponse({run, comments}: {run: AgentRunDto; comments: AgentReviewCommentDto[]}) {
-  const response = run.response && <div className="leading-relaxed"><ReviewText text={run.response} /></div>;
+  const text = run.response && run.review_steps?.length && run.status === "completed"
+    ? restoreReviewParagraphs(run.response) : run.response;
+  const response = text && <div className="leading-relaxed"><ReviewText text={text} /></div>;
   if (!run.review_steps?.length || run.status !== "completed") return response;
 
   const local = comments.filter(c => c.session_id === run.session_id);
