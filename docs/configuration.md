@@ -104,9 +104,42 @@ All persistent files live on the machine running `corantod`:
   baseline caches (`cmake-v1/`) persist per project, reuse `ccache` across
   generations (including cross-generation read-only cache reuse on `ccache`
   4.14+), and are mounted read-only during PR and trial-merge runs.
-- **Local checkouts are never modified:** If you attach an existing local Git
-  directory instead of a managed clone, Coranto does not rewrite its branches
-  and removing the repository from Settings does not delete your local files.
+- **Attached Git repositories:** When you prepare a PR worktree or request a
+  review, Coranto checks for the synchronized head and base commits. It fetches
+  missing objects from the configured GitHub project without updating branches,
+  tags, the index, your working files or `FETCH_HEAD`. Removing the repository
+  from Settings does not delete your local files.
+
+## LLVM compiler cache
+
+For `llvm/llvm-project` with a managed clone or an attached Git checkout,
+`corantod` checks upstream `main` every 24 hours while running. The first check
+starts about a minute after startup. A first review can request the cache sooner.
+The daemon retries failed background checks after an hour. Metadata-only
+repositories do not trigger builds.
+
+The cache lives under `$XDG_DATA_HOME/coranto/repositories/<repo-id>/cmake-v1/`.
+For an attached checkout, a private shallow mirror in the adjacent `main.git/`
+tracks the official upstream. This leaves the user's branches, index, and build
+directory untouched. The initial download and Clang build can take considerable
+time and disk space. Prewarming uses up to eight parallel jobs. The daemon keeps the
+active cache and the latest publication from each earlier week for 30 days.
+Weeks start Monday at 00:00 UTC. Reads and unchanged daily checks do not extend
+retention. Cleanup waits for active builds to finish. A configured size limit
+can evict entries earlier.
+
+The daemon builds Clang and its test tools when the upstream commit, toolchain,
+architecture, or build configuration changes. An unchanged key reuses the existing
+generation. Only a successful build publishes a replacement. While it runs,
+`verify_cmake` can still use the previous cache. PR and merge builds check the
+active cache first, then weekly snapshots from newest to oldest. They mount
+all snapshots read-only and use separate writable build directories. The
+compressed compiler cache excludes linked binaries, archives and debug output
+from a worktree's own build directory. This does not alter
+manually configured recipes or commands run directly in a terminal.
+
+Use **Settings → Storage** to inspect cache sizes or set a cleanup budget. Removing
+a cache does not remove the attached checkout. The next review may need to rebuild.
 
 ## GitHub PR cache
 

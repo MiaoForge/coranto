@@ -610,6 +610,9 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     };
 
     let maintenance = tokio::spawn(crate::storage::manage::worker(state.clone()));
+    let prewarm = tokio::spawn(crate::handlers_agent::review::cmake::warm::worker(
+        state.clone(),
+    ));
     let router = build_router(state);
     let server_shutdown = shutdown.clone();
     let shutdown_grace = config.shutdown_grace;
@@ -623,6 +626,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         .await;
         server_shutdown.cancel();
         let _ = maintenance.await;
+        let _ = prewarm.await;
         result
     });
 

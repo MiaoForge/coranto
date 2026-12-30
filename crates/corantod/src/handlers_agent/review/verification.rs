@@ -40,7 +40,7 @@ impl Review {
                     workspace = Some(coranto_build::runner::BuildWorkspace {
                         source: review.path.clone(),
                         output: root.into(),
-                        seed: None,
+                        seeds: Vec::new(),
                     });
                 }
                 if !permitted(root, &check) {
@@ -59,7 +59,7 @@ impl Review {
                     },
                     args: check.args,
                     env: if workspace.is_some() {
-                        cmake::environment(None)
+                        cmake::environment(&[])
                     } else {
                         Default::default()
                     },

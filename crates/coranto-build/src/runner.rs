@@ -345,7 +345,7 @@ where
 pub struct BuildWorkspace {
     pub source: PathBuf,
     pub output: PathBuf,
-    pub seed: Option<PathBuf>,
+    pub seeds: Vec<PathBuf>,
 }
 
 #[derive(Clone, Default)]
@@ -496,7 +496,7 @@ where
         if let Some(w) = &input.workspace {
             inner_spec.env_clear = true;
             spec = spec.isolated_build_layout().temp_dir(&w.output);
-            if let Some(seed) = &w.seed {
+            for seed in &w.seeds {
                 spec = spec.ro_bind(seed);
             }
         } else if let Some(ref probe) = sandbox_probe {

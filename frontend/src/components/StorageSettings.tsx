@@ -147,6 +147,7 @@ function Project({
   });
 
   const data = query.data;
+  const sharedCache = data?.managed || (llvm && repo.protocol === "github_pr" && !!repo.local_git_path);
   const pending = mutation.isPending || query.isFetching;
 
   const header = (
@@ -357,7 +358,7 @@ function Project({
               <span className="w-2 h-2 rounded-full bg-[#0D9488]" />
               {tr("工作树源码")} {formatSize(worktreeBytes)}
             </span>
-            {data.managed && (
+            {sharedCache && (
               <>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-[#7C3AED]" />
@@ -473,8 +474,7 @@ function Project({
         </SettingCard>
       </SettingSection>
 
-      {data.managed ? (
-        <>
+      {data.managed && (
           <SettingSection
             title={tr("构建产物")}
             description={tr("超出上限时按上次使用时间从早到晚清理 build-review/，设为 0 关闭自动回收。")}
@@ -597,9 +597,13 @@ function Project({
             </SettingCard>
           </SettingSection>
 
+      )}
+      {sharedCache ? (
           <SettingSection
             title={tr("共享缓存")}
-            description={tr("优先回收最早发布的编译缓存，不含临时目录与工作树内的构建产物。")}
+            description={llvm
+              ? tr("每 24 小时检查上游 main，提交或编译配置变化时更新。每周保留最新一份，历史缓存保留 30 天。所有 LLVM 评审工作树按从新到旧的顺序只读复用。")
+              : tr("优先回收最早发布的编译缓存，不含临时目录与工作树内的构建产物。")}
             action={
               <span className="inline-flex items-center gap-1 text-[12px] text-[#6B7280] tabular-nums">
                 <Archive className="w-3.5 h-3.5 text-[#D97706]" />
@@ -665,7 +669,7 @@ function Project({
                     {tr("。下次构建时可能需要重新编译。")}
                   </p>
                 )}
-                {llvm &&
+                {llvm && data.managed &&
                   tree &&
                   data.caches.some((e) => e.key.startsWith("cmake/")) && (
                     <div className="pt-2 border-t border-black/[0.05] space-y-2 text-[12px] text-[#6B7280]">
@@ -781,10 +785,9 @@ function Project({
               )}
             </SettingCard>
           </SettingSection>
-        </>
       ) : (
         <p className="text-[12.5px] text-[#6B7280] px-1">
-          {tr("只有托管仓库支持缓存管理与工作树移除。")}
+          {tr("此仓库不支持共享缓存管理。仅托管仓库支持移除工作树。")}
         </p>
       )}
     </div>

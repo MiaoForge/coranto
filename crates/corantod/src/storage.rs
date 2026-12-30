@@ -94,17 +94,19 @@ pub(crate) async fn get_storage(
                 metadata_bytes: sizes.get(&repo.id).copied().unwrap_or_default().max(0) as u64,
                 ..Default::default()
             };
-            if let Some(git) = managed_git::managed_path(&repo) {
-                if let Some(dir) = git.parent() {
-                    if fs::symlink_metadata(dir).is_ok_and(|m| m.is_symlink()) {
-                        row.partial = true;
-                    } else {
+            if let Some(dir) = managed_git::cache_root(&repo) {
+                if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_symlink()) {
+                    row.partial = true;
+                } else {
+                    if let Some(git) = managed_git::managed_path(&repo) {
                         row.git_bytes = scan.bytes(&git, &mut row.partial);
-                        for name in ["cmake-v1", "python-cache-v1"] {
-                            row.cache_bytes = row
-                                .cache_bytes
-                                .saturating_add(scan.bytes(&dir.join(name), &mut row.partial));
-                        }
+                    } else {
+                        row.git_bytes = scan.bytes(&dir.join("main.git"), &mut row.partial);
+                    }
+                    for name in ["cmake-v1", "python-cache-v1"] {
+                        row.cache_bytes = row
+                            .cache_bytes
+                            .saturating_add(scan.bytes(&dir.join(name), &mut row.partial));
                     }
                 }
             }

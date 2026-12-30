@@ -501,6 +501,20 @@ pub(crate) async fn prepare_worktree(
                         }
                         _ => HttpError::service_unavailable("managed_pr_fetch", e.to_string()),
                     })?;
+            } else if let Some(pr) = pr_record.as_ref().filter(|pr| pr.head_sha == commit_ref) {
+                crate::managed_git::ManagedGit::ensure_attached(
+                    state,
+                    &repo,
+                    pr,
+                    cancel.child_token(),
+                )
+                .await
+                .map_err(|e| match e {
+                    crate::managed_git::ManagedError::Stale => {
+                        HttpError::conflict("stale_pr", e.to_string())
+                    }
+                    _ => HttpError::service_unavailable("attached_pr_fetch", e.to_string()),
+                })?;
             }
             state
                 .worktrees
