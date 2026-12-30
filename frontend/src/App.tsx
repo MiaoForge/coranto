@@ -28,6 +28,7 @@ import { AuthGate } from "./components/AuthGate";
 import { BrandAppIcon } from "./components/BrandMark";
 import { CommandPalette } from "./components/CommandPalette";
 import { IconRail, type WorktreeBuildStatus } from "./components/IconRail";
+import { CachedPrPreview } from "./components/CachedPrPreview";
 import { MainCanvas } from "./components/MainCanvas";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { SeriesPrepModal } from "./components/SeriesPrepModal";
@@ -488,6 +489,7 @@ export function App() {
       const id = selectedItemId ?? "";
       const detail = await apiClient.openItem(id,signal);
       queryClient.setQueryData(queryKeys.itemDetail(id), detail);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.localLabels(detail.item.repo_id) });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: queryKeys.itemDiscussion(id) }),
         queryClient.invalidateQueries({ queryKey: queryKeys.itemDiff(id) }),
@@ -1384,7 +1386,15 @@ export function App() {
             onRefresh={handleRefresh}
           />
 
-          {pendingDetail && (!detailQuery.data || openQuery.isError) ? (
+          {pendingDetail && selectedItem?.cached_revision && !openQuery.isSuccess ? (
+            <CachedPrPreview
+              key={selectedItem.id}
+              item={selectedItem}
+              revision={selectedItem.cached_revision}
+              error={openQuery.error}
+              retry={() => void openQuery.refetch()}
+            />
+          ) : pendingDetail && (!detailQuery.data || openQuery.isError) ? (
             <main className="flex-1 min-w-0 rounded-xl border border-black/10 bg-white/70 grid place-items-center">
               <div role="status" className="space-y-3 text-center max-w-lg px-6">
                 <div className="text-ui-meta text-[#606067]">{selectedItem?.repo_slug} · #{selectedItem?.pr_number}</div>

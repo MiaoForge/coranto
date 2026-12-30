@@ -15,6 +15,8 @@ export const queryKeys = {
   logs: (params: { level: string; q: string }) =>
     ["daemon-logs", params.level, params.q] as const,
   inbox: ["inbox"] as const,
+  localLabels: (repoId?: string) => repoId ? ["local-labels", repoId] as const : ["local-labels"] as const,
+  localPages: (repoId?: string) => repoId ? ["local-pages", repoId] as const : ["local-pages"] as const,
   pinnedRepos: ["repos", "pinned"] as const,
   repos: ["repos", "list"] as const,
   discoveredMailingLists: (repoId: string) =>
@@ -188,6 +190,8 @@ function invalidateAllDaemonQueries(
   queryClient: QueryClient,
   activeItemId?: string | null,
 ): void {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.localLabels() });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.localPages() });
   void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
   void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
   void queryClient.invalidateQueries({ queryKey: queryKeys.repos });
@@ -292,6 +296,8 @@ export function invalidateQueriesForWsEvent(
       }
       break;
     case "pr_refreshed": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.localLabels(event.payload.repo_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.localPages(event.payload.repo_id) });
       const id = event.payload.item_id;
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
@@ -303,6 +309,8 @@ export function invalidateQueriesForWsEvent(
       break;
     }
     case "sync_completed":
+      void queryClient.invalidateQueries({ queryKey: queryKeys.localLabels(event.payload.repo_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.localPages(event.payload.repo_id) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
       void queryClient.invalidateQueries({ queryKey: queryKeys.subscriptions });

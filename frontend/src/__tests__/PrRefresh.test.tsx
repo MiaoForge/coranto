@@ -55,6 +55,17 @@ it("rejects corrupted stored periods without losing valid choices", () => {
     .toEqual({ ...defaultIntervals, personal_seconds: 60 });
 });
 
+it("refreshes only local counts and page metadata for the changed repository", () => {
+  const client = new QueryClient();
+  const keys = [
+    queryKeys.localLabels("one"), [...queryKeys.localPages("one"), {cursor: null}],
+    queryKeys.localLabels("two"), ["pr-labels", "one"], ["pr-pages", "one"],
+  ];
+  for (const key of keys) client.setQueryData(key, {});
+  invalidateQueriesForWsEvent(client, { type: "pr_refreshed", payload: { repo_id: "one" } });
+  expect(keys.map(key => client.getQueryState(key)?.isInvalidated)).toEqual([true, true, false, false, false]);
+});
+
 it("refreshes the current discussion without invalidating drafts or unrelated items", () => {
   const client = new QueryClient();
   const event = parseWsServerEvent(JSON.stringify({ type: "pr_refreshed", payload: { repo_id: "one", item_id: "pr1" } }));

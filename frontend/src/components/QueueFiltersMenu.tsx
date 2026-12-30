@@ -1,4 +1,6 @@
-import { useQuery } from "@tanstack/react-query";
+import type { PrLabelDto } from "../generated";
+import { queryKeys } from "../api/ws";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Check, ChevronRight, CircleCheck, FilePenLine, GitMerge, List, MessageSquare,
   Search, Tags, X, type LucideIcon,
@@ -37,7 +39,8 @@ function Choice<T extends string>({ icon: Icon, name, value, options, change }: 
   );
 }
 
-export function QueueFiltersMenu({ repoId, pageSize, onPageSizeChange }: {
+export function QueueFiltersMenu({ repoId, localLabels, pageSize, onPageSizeChange }: {
+  localLabels?: PrLabelDto[];
   repoId?: string;
   pageSize?: number;
   onPageSizeChange?: (size: number) => void;
@@ -48,17 +51,26 @@ export function QueueFiltersMenu({ repoId, pageSize, onPageSizeChange }: {
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
-  // Fetch once for the whole menu. Typing in the flyout never changes the query key.
+  const client = useQueryClient();
   const catalog = useQuery({
     queryKey: ["pr-labels", repoId],
-    enabled: !!repoId,
-    queryFn: ({ signal }) => apiClient.prLabels(repoId ?? "", "", signal),
+    enabled: !!repoId && open,
+    queryFn: async ({ signal }) => {
+      const id = repoId ?? "";
+      const rows = await apiClient.prLabels(id, "", signal);
+      if (!signal.aborted) {
+        const queryKey = queryKeys.localLabels(id);
+        await client.cancelQueries({ queryKey });
+        client.setQueryData(queryKey, rows);
+      }
+      return rows;
+    },
     staleTime: 5 * 60_000,
     gcTime: 24 * 60 * 60_000,
     retry: false,
   });
   const selected = filters.labels;
-  const options = [...(catalog.data ?? [])];
+  const options = [...(localLabels ?? catalog.data ?? [])];
   for (const name of selected) {
     if (!options.some(l => l.name === name)) options.unshift({ name, color: "94a3b8", local_count: 0 });
   }
@@ -113,7 +125,7 @@ export function QueueFiltersMenu({ repoId, pageSize, onPageSizeChange }: {
             {repoId && <span title="当前仓库已缓存的开放 PR，包含草稿">本地开放 PR 数</span>}
           </div>
           <div className="min-h-0 overflow-y-auto overscroll-contain text-ui-sm">
-            {catalog.isLoading && <p className="p-2 text-slate-500">正在同步标签…</p>}
+            {catalog.isLoading && !options.length && <p className="p-2 text-slate-500">正在同步标签…</p>}
             {catalog.isError && <button className="p-2 text-[#0058B3]" onClick={() => void catalog.refetch()}>标签同步失败，点击重试</button>}
             {matches.map(label => (
               <button key={label.name} type="button" aria-pressed={selected.includes(label.name)}

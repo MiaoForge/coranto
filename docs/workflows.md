@@ -19,8 +19,11 @@ conventions intact.
 - **Paged syncing & on-demand details:** Repository sync fetches recent open
   PR metadata in pages without downloading full diffs or comment bodies up
   front. Selecting a PR fetches its discussion, commits, checks, and diff into
-  SQLite; reopening it reads from the local cache until the remote revision
-  changes.
+  SQLite. When a newer listing needs fresh details, you can read the last
+  local discussion and inspect the cached diff while the update runs. The preview
+  shows its revision and stays read-only until the current snapshot arrives.
+  If GitHub is unavailable, the preview remains visible with a retry action.
+  A PR without a previous snapshot still needs an initial download.
 - **Stopping an active sync:** You can cancel an in-flight repository sync
   without losing already-cached pages, local drafts, or other repositories'
   sync progress.
@@ -30,9 +33,10 @@ conventions intact.
     keywords (indexed via SQLite FTS5).
   - For a single GitHub repository, open **Filters → Labels** to search the
     label catalog locally. Select multiple labels to require all of them.
-    Counts reflect cached open PRs (including drafts) across the repository.
-    The daemon caches the catalog in SQLite for 24 hours and reuses the last
-    complete catalog if an update fails.
+    The drawer reads cached labels and counts from SQLite before you open the
+    menu. Counts reflect locally stored open PRs, including drafts. Opening
+    the label picker checks the 24-hour catalog in the background. Local labels
+    stay searchable during updates and the last complete catalog survives failures.
   - Sort cached items by update time, creation time, change size, or title.
     Merge readiness ranks PRs using local reviews, checks, conflicts and draft status.
     It does not guarantee that GitHub allows merging. Attention prioritizes review requests,
