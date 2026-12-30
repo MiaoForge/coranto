@@ -15,6 +15,7 @@ use crate::search::sanitize_fts_query;
 pub struct InboxFilters {
     pub path: Option<String>,
     pub labels: Vec<String>,
+    pub exact_labels: Vec<String>,
     pub authors: Vec<String>,
     pub repos: Vec<String>,
     pub checks: Vec<String>,
@@ -788,19 +789,49 @@ pub async fn query_inbox(
         qb.push("INNER JOIN fts_ranked f ON f.item_id = i.id AND f.rn = 1 ");
     }
     push_inbox_where(&mut qb, params);
-    qb.push(match params.filters.sort.as_deref() {
-        Some("oldest") => " ORDER BY i.created_at ASC, i.id LIMIT ",
-        Some("smallest") => {
-            " ORDER BY (pr.additions+pr.deletions) ASC NULLS LAST,i.updated_at DESC,i.id LIMIT "
+    // Rank local evidence before LIMIT. A pending detail uses the listing
+    // rollup, since its previously stored individual checks may be obsolete.
+    const BLOCKED: &str = "upper(coalesce(pr.mergeable,pr.mergeable_state,''))='CONFLICTING'
+        OR pr.review_decision='CHANGES_REQUESTED'
+        OR CASE WHEN lc.detail_pending=1 THEN lc.checks_state='failing' ELSE chk.checks_failed>0 END";
+    if matches!(
+        params.filters.sort.as_deref(),
+        Some("readiness" | "attention")
+    ) {
+        qb.push(" ORDER BY CASE WHEN i.status NOT IN ('open','draft') THEN 9 ");
+        if params.filters.sort.as_deref() == Some("attention") {
+            qb.push(
+                "WHEN pr.review_requested_for_me OR i.role='to_review' THEN 0
+                     WHEN i.role='authored' AND (",
+            )
+            .push(BLOCKED)
+            .push(") THEN 1 ELSE 2 ");
+        } else {
+            qb.push("WHEN pr.item_id IS NULL THEN 8 WHEN pr.is_draft OR i.status='draft' THEN 7 WHEN ")
+                .push(BLOCKED)
+                .push(" THEN 6 ELSE
+                    CASE WHEN pr.review_decision='APPROVED' OR
+                         (pr.review_decision IS NULL AND pr.approval_count>0) THEN 0
+                         WHEN pr.review_decision='REVIEW_REQUIRED' THEN 3 ELSE 2 END
+                    + CASE WHEN lc.detail_pending=1 THEN CASE WHEN lc.checks_state='passing' THEN 0 ELSE 1 END
+                           WHEN chk.checks_passed>0 AND chk.checks_running=0 THEN 0 ELSE 1 END ");
         }
-        Some("created") => " ORDER BY i.created_at DESC, i.updated_at DESC, i.id LIMIT ",
-        Some("diff_size") => {
-            " ORDER BY coalesce(pr.additions+pr.deletions,0) DESC,i.updated_at DESC,i.id LIMIT "
-        }
-        Some("title") => " ORDER BY i.title COLLATE NOCASE, i.updated_at DESC,i.id LIMIT ",
-        _ if fts_query.is_some() => " ORDER BY f.score ASC, i.updated_at DESC, i.id ASC LIMIT ",
-        _ => " ORDER BY i.updated_at DESC, i.id ASC LIMIT ",
-    });
+        qb.push("END, i.updated_at DESC, i.id LIMIT ");
+    } else {
+        qb.push(match params.filters.sort.as_deref() {
+            Some("oldest") => " ORDER BY i.created_at ASC, i.id LIMIT ",
+            Some("smallest") => {
+                " ORDER BY (pr.additions+pr.deletions) ASC NULLS LAST,i.updated_at DESC,i.id LIMIT "
+            }
+            Some("created") => " ORDER BY i.created_at DESC, i.updated_at DESC, i.id LIMIT ",
+            Some("diff_size") => {
+                " ORDER BY coalesce(pr.additions+pr.deletions,0) DESC,i.updated_at DESC,i.id LIMIT "
+            }
+            Some("title") => " ORDER BY i.title COLLATE NOCASE, i.updated_at DESC,i.id LIMIT ",
+            _ if fts_query.is_some() => " ORDER BY f.score ASC, i.updated_at DESC, i.id ASC LIMIT ",
+            _ => " ORDER BY i.updated_at DESC, i.id ASC LIMIT ",
+        });
+    }
     qb.push_bind(limit);
     qb.push(" OFFSET ");
     qb.push_bind(offset);
@@ -1017,6 +1048,13 @@ fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams
             .push("))>0) OR i.id IN (SELECT value FROM json_each(")
             .push_bind(f.path_item_ids_json.clone())
             .push(")))");
+    }
+    // Picker entries are exact names. Text qualifiers retain substring matching.
+    for label in &f.exact_labels {
+        sep(qb);
+        qb.push("EXISTS (SELECT 1 FROM json_each(pr.labels_json) WHERE value = ")
+            .push_bind(label.clone())
+            .push(" COLLATE NOCASE)");
     }
     for label in &f.labels {
         sep(qb);
