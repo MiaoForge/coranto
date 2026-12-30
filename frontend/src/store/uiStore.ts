@@ -1,3 +1,4 @@
+import { defaultIntervals, readIntervals, type RefreshIntervals } from "../utils/prRefresh";
 import { create } from "zustand";
 import type {
   AuthorIterationResultDto,
@@ -43,6 +44,8 @@ export interface UserPreferences {
   codeFontSize: 11 | 12 | 13 | 14;
   defaultDiffView: "unified" | "split";
   prCommentOrder: "newest" | "oldest";
+  autoRefresh: boolean;
+  refreshIntervals: RefreshIntervals;
   compactQueueRows: boolean;
 }
 
@@ -53,6 +56,8 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   codeFontSize: 13,
   defaultDiffView: "unified",
   prCommentOrder: "newest",
+  autoRefresh: true,
+  refreshIntervals: defaultIntervals,
   compactQueueRows: false,
 };
 
@@ -100,6 +105,8 @@ function loadUserPreferences(): UserPreferences {
           : DEFAULT_USER_PREFERENCES.codeFontSize,
       defaultDiffView: rec.defaultDiffView === "split" ? "split" : "unified",
       prCommentOrder: rec.prCommentOrder === "oldest" ? "oldest" : "newest",
+      autoRefresh: rec.autoRefresh !== false,
+      refreshIntervals: readIntervals(rec.refreshIntervals),
       compactQueueRows: rec.compactQueueRows === true,
     };
   } catch {
@@ -511,7 +518,7 @@ export const useUiStore = create<UiState>((set) => ({
   selectedItemId: null,
   activePatchIndex: 0,
   pendingExplicitNav: null,
-  activeTab: "diff",
+  activeTab: "thread",
   discussionViewMode: "tree",
   diffViewMode: "unified",
   lastCodeViewMode: "unified",
@@ -596,6 +603,7 @@ export const useUiStore = create<UiState>((set) => ({
         ? state
         : {
             selectedItemId: itemId,
+            activeTab: itemId === null ? state.activeTab : "thread",
             activePatchIndex: 0,
             pendingExplicitNav: null,
             pendingCodeJump: null,

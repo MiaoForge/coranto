@@ -107,6 +107,10 @@ async fn auto_discovers_github_pr_queues_without_manual_subscriptions_and_suppor
 
     let script = r#"#!/bin/sh
 case "$*" in
+  *CorantoActivity*rateLimit*--include*)
+    printf 'HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4321\r\n\r\n'
+    echo '{"data":{"rateLimit":{"remaining":4321,"limit":5000,"resetAt":"2099-01-01T01:00:00Z","cost":2},"repository":{"pullRequest":{"headRefOid":"h20","baseRefOid":"b20","state":"OPEN","updatedAt":"2026-12-29T02:00:00Z","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}}'
+    exit 0 ;;
   *CorantoCachedStates*) echo '{"data":{"repository":{"p30":{"state":"OPEN"},"p40":{"state":"MERGED","updatedAt":"2026-12-30T00:00:00Z"}}}}'; exit 0 ;;
   *CorantoSearch*involves:@me*cursor=personal*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
   *CorantoSearch*involves:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":2,"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"personal"}}}}'; exit 0 ;;
@@ -391,6 +395,47 @@ esac
     assert_eq!(pr20.checks_passed, Some(1));
     assert_eq!(pr20.checks_total, Some(1));
 
+    // Two visible windows share the first probe and queue pass. An unchanged
+    // PR should not trigger either another detail read or a manual sync.
+    let refresh_url = format!("/api/v1/repos/{}/pr-refresh", repo.id);
+    let mut request = serde_json::json!({
+        "item_id":pr20.id,"active_seconds":30,"settled_seconds":60,"personal_seconds":120,
+        "inbox_seconds":300,"reconcile_seconds":900,"detail_seconds":1800
+    });
+    for _ in 0..2 {
+        let (status, body, _) = send_http(
+            addr,
+            "POST",
+            &refresh_url,
+            &mut_auth,
+            Some(&request.to_string()),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let result: coranto_core::inbox::PrRefreshStatus = serde_json::from_str(&body).unwrap();
+        assert!(!result.failed, "{body}");
+        assert!(result.last_success.is_some());
+        assert_eq!(result.remaining, Some(4321));
+        assert_eq!(result.spent, 6);
+    }
+    assert_eq!(
+        std::fs::read_to_string(&fetch_log).unwrap().lines().count(),
+        2
+    );
+    request["inbox_seconds"] = serde_json::json!(0);
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            &refresh_url,
+            &mut_auth,
+            Some(&request.to_string())
+        )
+        .await
+        .0,
+        400
+    );
+
     // Override PR #20 role to Watching manually; subsequent re-sync must respect override.
     let (status, role_body, _) = send_http(
         addr,
@@ -570,6 +615,70 @@ esac
         .await
         .unwrap();
     assert!(open.contains(&30) && !open.contains(&40));
+    // An active draft has advanced again, independently of manual sync. The
+    // probe, listing, snapshot check and Diff must converge on the new head.
+    let advanced=changed.replace("new-head","tip-3")
+        .replace("*CorantoActivity*rateLimit*--include*)",r#"*CorantoActivity*number=10*)
+    echo '{"data":{"repository":{"pullRequest":{"headRefOid":"tip-3","baseRefOid":"b10","state":"OPEN","updatedAt":"2026-12-29T01:00:00Z"}}}}'
+    exit 0 ;;
+  *CorantoActivity*rateLimit*--include*)"#)
+        .replace(r#""data":{"repository":{"pullRequest":{"number":10"#,r#""data":{"viewer":{"login":"me-user"},"repository":{"pullRequest":{"number":10"#);
+    write_exec_script(&mock_gh, &advanced);
+    request["inbox_seconds"] = serde_json::json!(300);
+    request["item_id"] = serde_json::json!(pr10.id);
+    let (status, body, _) = send_http(
+        addr,
+        "POST",
+        &refresh_url,
+        &mut_auth,
+        Some(&request.to_string()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !serde_json::from_str::<coranto_core::inbox::PrRefreshStatus>(&body)
+            .unwrap()
+            .failed,
+        "{body}"
+    );
+    let refreshed = handle
+        .db()
+        .get_inbox_item_summary(&pr10.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(refreshed.latest_revision, "tip-3");
+    assert_eq!(refreshed.detail_pending, Some(false));
+    assert!(handle
+        .db()
+        .get_pr_diff(&pr10.id, "tip-3")
+        .await
+        .unwrap()
+        .is_some());
+
+    write_exec_script(
+        &mock_gh,
+        r#"#!/bin/sh
+printf 'HTTP/2.0 403 Forbidden\r\nRetry-After: 120\r\n\r\n'
+echo '{"errors":[{"type":"RATE_LIMITED","message":"secondary rate limit"}]}'
+exit 1
+"#,
+    );
+    request["item_id"] = serde_json::json!(pr30.id);
+    let mut spent = None;
+    for _ in 0..2 {
+        let (_, body, _) = send_http(
+            addr,
+            "POST",
+            &refresh_url,
+            &mut_auth,
+            Some(&request.to_string()),
+        )
+        .await;
+        let result = serde_json::from_str::<coranto_core::inbox::PrRefreshStatus>(&body).unwrap();
+        assert!(result.paused_until.is_some(), "{body}");
+        assert_eq!(*spent.get_or_insert(result.spent), result.spent);
+    }
     handle.shutdown().await.expect("shutdown");
 }
 
@@ -628,4 +737,118 @@ async fn auto_discovery_surfaces_rate_limit_errors_cleanly() {
         "expected rate limit classification, got: {err}"
     );
     db.close().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn comment_only_pr_survives_search_misses_until_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock_gh = dir.path().join("mock-gh");
+    let events = dir.path().join("events");
+    std::fs::write(&events, r#"[
+      {"type":"IssueCommentEvent","actor":{"login":"me-user"},"repo":{"name":"Acme/Coranto"},"payload":{"issue":{"number":246325}}},
+      {"type":"PullRequestReviewCommentEvent","actor":{"login":"me-user"},"repo":{"name":"acme/coranto"},"payload":{"pull_request":{"number":12}}},
+      {"type":"PullRequestReviewEvent","actor":{"login":"me-user"},"repo":{"name":"acme/coranto"},"payload":{"pull_request":{"number":12}}},
+      {"type":"IssueCommentEvent","actor":{"login":"me-user"},"repo":{"name":"acme/coranto"},"payload":{"issue":{"number":13}}},
+      {"type":"IssueCommentEvent","actor":{"login":"other"},"repo":{"name":"acme/coranto"},"payload":{"issue":{"number":14}}},
+      {"type":"IssueCommentEvent","actor":{"login":"me-user"},"repo":{"name":"other/project"},"payload":{"issue":{"number":15}}}
+    ]"#).unwrap();
+    let script = r#"#!/bin/sh
+case "$*" in
+ *users/me-user/events*) cat '__DIR__/events' ;;
+ *CorantoOpenPrs*) echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}}}}' ;;
+ *CorantoSearch*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}}}' ;;
+ *CorantoParticipation*)
+    echo "$*" >> '__DIR__/lookups'
+    echo '{"data":{"viewer":{"login":"me-user"},"repository":{"p13":{},"p12":{"state":"MERGED"},"p246325":{"number":246325,"title":"Comment only","state":"OPEN","isDraft":false,"author":{"login":"other"},"updatedAt":"2026-12-30T14:08:59Z","createdAt":"2026-11-26T11:59:00Z","baseRefName":"main","headRefName":"topic","headRefOid":"h","baseRefOid":"b","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[]},"reviewRequests":{"nodes":[]},"additions":2,"deletions":1,"files":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":6},"commits":{"nodes":[]}}}}}' ;;
+ *CorantoCachedStates*) cat '__DIR__/states' ;;
+ *) exit 2 ;;
+esac
+"#.replace("__DIR__",dir.path().to_str().unwrap());
+    write_exec_script(&mock_gh, &script);
+    let cfg = DaemonConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        db_path: Some(dir.path().join("auto.db")),
+        gh_bin: mock_gh.clone(),
+        static_dir: dir.path().join("no-dist"),
+        ..DaemonConfig::default()
+    };
+    let handle = start_server(cfg).await.expect("start server");
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+    let auth = [("Cookie", cookie.as_str())];
+    let mut_auth = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+
+    // Add a GitHub PR repository with ZERO manual subscriptions.
+    let (status, repo_body, _) = send_http(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        &mut_auth,
+        Some(
+            &serde_json::to_string(&CreateRepositoryRequest {
+                managed: None,
+                slug: "acme/coranto".to_owned(),
+                display_name: "Coranto".to_owned(),
+                protocol: ProtocolKind::GithubPr,
+                local_git_path: None,
+                pinned_slot: Some(0),
+            })
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(status, 201, "create repo body: {repo_body}");
+    let repo: RepositoryDto = serde_json::from_str(&repo_body).expect("repo dto");
+
+    let request = serde_json::json!({"item_id":null,"active_seconds":30,"settled_seconds":60,"personal_seconds":120,"inbox_seconds":300,"reconcile_seconds":900,"detail_seconds":1800});
+    let (status, body, _) = send_http(
+        addr,
+        "POST",
+        &format!("/api/v1/repos/{}/pr-refresh", repo.id),
+        &mut_auth,
+        Some(&request.to_string()),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let inbox = || async {
+        let (_, body, _) = send_http(addr, "GET", "/api/v1/inbox?view=involved", &auth, None).await;
+        serde_json::from_str::<InboxListResponse>(&body).unwrap()
+    };
+    let page = inbox().await;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].pr_number, Some(246325));
+    let query = std::fs::read_to_string(dir.path().join("lookups")).unwrap();
+    for n in [12, 13, 246325] {
+        assert_eq!(query.matches(&format!("p{n}:")).count(), 1);
+    }
+    assert!(!query.contains("p14:") && !query.contains("p15:"));
+    let original = std::fs::read(&events).unwrap();
+    for (viewer, feed, state, count) in [
+        ("me-user", b"[]".as_slice(), "OPEN", 1),
+        ("me-user", b"invalid", "OPEN", 1),
+        ("another-user", b"[]", "OPEN", 0),
+        ("me-user", original.as_slice(), "OPEN", 1),
+        ("me-user", b"[]", "MERGED", 0),
+    ] {
+        write_exec_script(&mock_gh, &script.replace("me-user", viewer));
+        std::fs::write(&events, feed).unwrap();
+        std::fs::write(dir.path().join("states"),serde_json::json!({"data":{"repository":{"p246325":{"state":state,"updatedAt":"2026-12-31T00:00:00Z"}}}}).to_string()).unwrap();
+        let (_, body, _) = send_http(
+            addr,
+            "POST",
+            &format!("/api/v1/repos/{}/sync", repo.id),
+            &mut_auth,
+            None,
+        )
+        .await;
+        let run: SyncRunResultDto = serde_json::from_str(&body).unwrap();
+        assert_eq!(run.status, SyncStatus::Succeeded, "{body}");
+        assert_eq!(inbox().await.total, count);
+    }
+    handle.shutdown().await.unwrap();
 }

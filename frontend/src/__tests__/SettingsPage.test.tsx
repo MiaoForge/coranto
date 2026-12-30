@@ -1,3 +1,4 @@
+import { createMemoryStorage } from "./memoryStorage";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -232,6 +233,28 @@ describe("SettingsPage and navigation entry points", () => {
     vi.unstubAllGlobals();
   });
 
+  it("persists automatic PR refresh options and restores defaults", async () => {
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    const user = userEvent.setup();
+    installAppFetchMock();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "常规" }));
+    const toggle = screen.getByRole("switch", { name: "自动刷新" });
+    expect(toggle).toBeChecked();
+    expect(screen.getByLabelText("当前 PR · CI 运行中")).toHaveValue("30");
+    await user.selectOptions(screen.getByLabelText("当前 PR · CI 运行中"), "60");
+    await user.click(toggle);
+    expect(screen.queryByLabelText("当前 PR · CI 运行中")).toBeNull();
+    expect(JSON.parse(localStorage.getItem("coranto.preferences.v1") ?? "{}")).toMatchObject({
+      autoRefresh: false, refreshIntervals: { active_seconds: 60 },
+    });
+    await user.click(screen.getByRole("button", { name: "恢复默认" }));
+    expect(toggle).toBeChecked();
+    expect(screen.getByLabelText("当前 PR · CI 运行中")).toHaveValue("30");
+  });
+
   it("applies independent interface and code typography and restores the desktop defaults", async () => {
     const user = userEvent.setup();
     installAppFetchMock();
@@ -281,7 +304,7 @@ describe("SettingsPage and navigation entry points", () => {
       fireEvent.keyDown(window, { key });
     }
     expect(useUiStore.getState().selectedItemId).toBe("item-1");
-    expect(useUiStore.getState().activeTab).toBe("diff");
+    expect(useUiStore.getState().activeTab).toBe("thread");
     expect(useUiStore.getState().drawerCollapsed).toBe(false);
 
     // 3. Cmd+K works from Settings, Esc closes palette first, second Esc returns to workspace.

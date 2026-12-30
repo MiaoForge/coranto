@@ -605,6 +605,11 @@ describe("Coranto frontend shell (M1.5a)", () => {
       expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
     });
 
+    const tabs = within(screen.getByRole("navigation", { name: "主工作区标签" }));
+    expect(tabs.getByRole("button", { name: "讨论", pressed: true })).toBeInTheDocument();
+    await user.click(tabs.getByRole("button", { name: "改动" }));
+    expect(tabs.getByRole("button", { name: "改动", pressed: true })).toBeInTheDocument();
+
     // j / k follow exact visual order: item-1 -> item-2 -> item-watch -> item-1.
     fireEvent.keyDown(window, { key: "j" });
     await waitFor(() => {
@@ -618,6 +623,9 @@ describe("Coranto frontend shell (M1.5a)", () => {
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
     });
+
+    expect(tabs.getByRole("button", { name: "讨论", pressed: true })).toBeInTheDocument();
+    await user.click(tabs.getByRole("button", { name: "改动" }));
 
     // [ / ] step real navigation_targets (5 mail messages, ONLY 2 actual v2 patches!).
     await waitFor(() => {
@@ -633,12 +641,16 @@ describe("Coranto frontend shell (M1.5a)", () => {
     fireEvent.keyDown(window, { key: "[" });
     expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("2 / 2");
 
+    expect(tabs.getByRole("button", { name: "改动", pressed: true })).toBeInTheDocument();
+
     // Multi-file GitHub PR: [ / ] steps through actual diff files.
     fireEvent.keyDown(window, { key: "j" });
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[2]!.title })).toBeInTheDocument();
-      expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("src/a.rs");
     });
+    expect(tabs.getByRole("button", { name: "讨论", pressed: true })).toBeInTheDocument();
+    await user.click(tabs.getByRole("button", { name: "改动" }));
+    await waitFor(() => expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("src/a.rs"));
     fireEvent.keyDown(window, { key: "]" });
     expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("src/b.rs");
     expect(screen.getByLabelText("当前导航目标")).toHaveTextContent("2 / 2");
@@ -738,6 +750,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     await user.click(title);
     await screen.findByRole("heading", {name:SAMPLE_ITEMS[2]!.title});
     await waitFor(() => expect(calls().some(url => url.includes("/items/item-2/diff"))).toBe(true));
+    expect(screen.getByRole("button", { name: "讨论", pressed: true })).toBeInTheDocument();
     const open = calls().indexOf("/api/v1/items/item-2/open");
     expect(open).toBeGreaterThan(-1);
     expect(calls().findIndex(url => url.includes("/items/item-2/diff"))).toBeGreaterThan(open);

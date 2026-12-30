@@ -700,7 +700,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       triageFilter: "active",
       showArchived: false,
       selectedRepoId: null,
-      selectedItemId: null,
+      selectedItemId: PR_ITEM.id,
       activePatchIndex: 0,
       pendingExplicitNav: null,
       activeTab: "reply",
@@ -822,6 +822,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       return jsonResponse({ code: "not_found", message: url }, 404);
     });
 
+    useUiStore.setState({ selectedItemId: ML_ITEM.id });
     const view = renderApp();
     await screen.findByLabelText("To");
     // Default top-level root selects the cover letter, never Bob's reply.
@@ -964,6 +965,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       return jsonResponse({ code: "not_found", message: url }, 404);
     });
 
+    useUiStore.setState({ selectedItemId: ML_ITEM.id });
     renderApp();
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("读取已保存草稿失败，已阻止覆盖");
@@ -1712,6 +1714,7 @@ describe("ReplyTab protocol-split composer (M1.7)", () => {
       return jsonResponse({ code: "not_found", message: url }, 404);
     });
 
+    useUiStore.setState({ selectedItemId: ML_ITEM.id });
     const view = renderApp();
     // All 3 ML sections restored independently; stale v1 banner displayed.
     expect(await screen.findByLabelText("Mailing List 72 列回信正文")).toHaveValue("My manual note.");

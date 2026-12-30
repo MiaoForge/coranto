@@ -26,6 +26,8 @@ use crate::broadcast::EventBus;
 use crate::error::HttpError;
 use crate::session::unix_secs_now;
 
+mod refresh;
+
 const DEFAULT_PR_LIST_LIMIT: u32 = 100;
 
 /// Injectable binary paths, timeout, and user identities used by manual read-only sync.
@@ -114,6 +116,7 @@ pub struct SyncManager {
     mail_addresses: Arc<Vec<String>>,
     state: SyncStates,
     tasks: Arc<Mutex<JoinSet<()>>>,
+    refresh: Arc<refresh::Scheduler>,
     detail_locks: Arc<Mutex<HashMap<String, DetailLock>>>,
 }
 
@@ -138,6 +141,7 @@ impl SyncManager {
             mail_addresses: Arc::new(mail_addresses),
             state: Arc::new(Mutex::new(HashMap::new())),
             tasks: Arc::new(Mutex::new(JoinSet::new())),
+            refresh: Default::default(),
             detail_locks: Default::default(),
         }
     }
@@ -243,6 +247,7 @@ impl SyncManager {
                 format!("sync is already running for repository `{repo_id}`"),
             ));
         }
+        self.refresh.interrupt(repo_id);
         map.insert(repo_id.to_owned(), (SyncStatus::Running, cancel.clone()));
         Ok(SyncRunGuard {
             repo_id: repo_id.to_owned(),
@@ -615,11 +620,10 @@ impl SyncManager {
             });
             self.run_github_auto_discovery(
                 db,
-                runner,
-                events,
+                &self.github(runner),
                 shutdown.clone(),
                 repo,
-                guard,
+                Some(guard),
                 &mut processed_prs,
             )
             .await?;
@@ -688,11 +692,10 @@ impl SyncManager {
     async fn run_github_auto_discovery(
         &self,
         db: &Database,
-        runner: &CliRunner,
-        events: &EventBus,
+        client: &GhClient,
         shutdown: CancellationToken,
         repo: &RepositoryRecord,
-        guard: &mut SyncRunGuard,
+        mut guard: Option<&mut SyncRunGuard>,
         processed_prs: &mut HashSet<u64>,
     ) -> Result<(), String> {
         let req = PrPageRequest {
@@ -700,23 +703,65 @@ impl SyncManager {
             ..Default::default()
         };
         let (page, changed) = self
-            .load_page(db, runner, repo, req, shutdown.clone(), processed_prs)
+            .load_page(db, client, repo, req, shutdown.clone(), processed_prs)
             .await?;
-        guard.add_items(changed);
-        guard.add_records(changed);
-        events.publish(WsServerEvent::SyncProgress {
-            repo_id: repo.id.clone(),
-            subscription_id: None,
-            stage: "pr_page".into(),
-            message: format!("已加载最近更新的 {} 条开放 PR", page.count),
-            completed: None,
-            total: None,
-        });
-        let client = self.github(runner);
+        if let Some(guard) = guard.as_deref_mut() {
+            guard.add_items(changed);
+            guard.add_records(changed);
+            guard.events.publish(WsServerEvent::SyncProgress {
+                repo_id: repo.id.clone(),
+                subscription_id: None,
+                stage: "pr_page".into(),
+                message: format!("已加载最近更新的 {} 条开放 PR", page.count),
+                completed: None,
+                total: None,
+            });
+        }
+        let personal_count = self
+            .sync_personal(
+                db,
+                client,
+                &shutdown,
+                repo,
+                guard.as_deref_mut(),
+                processed_prs,
+                None,
+            )
+            .await?;
+        if let Some(guard) = guard {
+            guard.events.publish(WsServerEvent::SyncProgress {
+                completed: Some(page.count),
+                total: Some(page.count),
+                repo_id: repo.id.clone(),
+                subscription_id: None,
+                stage: "pr_summary".into(),
+                message: format!(
+                    "个人相关 {personal_count} 条 · 首页 {} 条 · 首页缓存命中 {} · 共 {} 条开放 PR",
+                    page.count,
+                    u64::from(page.count).saturating_sub(changed),
+                    page.total
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn sync_personal(
+        &self,
+        db: &Database,
+        client: &GhClient,
+        shutdown: &CancellationToken,
+        repo: &RepositoryRecord,
+        mut guard: Option<&mut SyncRunGuard>,
+        processed_prs: &mut HashSet<u64>,
+        since: Option<i64>,
+    ) -> Result<usize, String> {
         let slug = GithubRepoSlug::parse(&repo.slug).map_err(|e| e.to_string())?;
         // Unlike general browsing, each personal queue must be complete. Keep
         // the last complete membership if cancellation interrupts pagination.
         let mut personal = HashSet::new();
+        let mut viewer = None;
         for (scope, label) in [
             ("requested", "待我评审"),
             ("authored", "我提交的"),
@@ -732,19 +777,31 @@ impl SyncManager {
                 if shutdown.is_cancelled() {
                     return Err("sync cancelled".into());
                 }
-                events.publish(WsServerEvent::SyncProgress {
-                    repo_id: repo.id.clone(),
-                    subscription_id: None,
-                    stage: "pr_personal".into(),
-                    message: format!("同步{label} · 已加载 {} 条", numbers.len()),
-                    completed: Some(numbers.len() as u32),
-                    total,
-                });
-                let batch = client
-                    .personal_pr_page(&slug, scope, before.as_deref(), cursor, shutdown.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                if let Some(guard) = guard.as_deref() {
+                    guard.events.publish(WsServerEvent::SyncProgress {
+                        repo_id: repo.id.clone(),
+                        subscription_id: None,
+                        stage: "pr_personal".into(),
+                        message: format!("同步{label} · 已加载 {} 条", numbers.len()),
+                        completed: Some(numbers.len() as u32),
+                        total,
+                    });
+                }
+                let batch = if since.is_some() {
+                    client
+                        .recent_personal_page(&slug, scope, cursor, shutdown.clone())
+                        .await
+                } else {
+                    client
+                        .personal_pr_page(&slug, scope, before.as_deref(), cursor, shutdown.clone())
+                        .await
+                }
+                .map_err(|e| e.to_string())?;
+                if viewer.get_or_insert_with(|| batch.viewer.clone()) != &batch.viewer {
+                    return Err("GitHub viewer changed during sync".into());
+                }
                 total.get_or_insert(batch.total as u32);
+                let oldest = batch.entries.last().map(|e| e.summary.updated_at);
                 let last = batch.entries.last().map(|e| e.created_iso.clone());
                 numbers.extend(batch.entries.iter().map(|e| e.summary.number));
                 scanned += batch.entries.len();
@@ -756,14 +813,23 @@ impl SyncManager {
                         &batch.viewer,
                         batch.entries,
                         scope == "requested",
-                        &shutdown,
+                        shutdown,
                         processed_prs,
                     )
                     .await?;
                 tx.commit().await.map_err(|e| e.to_string())?;
-                guard.add_items(changed);
-                guard.add_records(changed);
-                if batch.limited && (scanned >= 980 || batch.next.is_none()) {
+                if let Some(guard) = guard.as_deref_mut() {
+                    guard.add_items(changed);
+                    guard.add_records(changed);
+                }
+                // Incremental pages are newest first. Always include the boundary
+                // second and leave removals to a successful full reconciliation.
+                if let Some(cutoff) = since {
+                    if scanned >= 980 || oldest.is_none_or(|t| t < cutoff) {
+                        break;
+                    }
+                }
+                if since.is_none() && batch.limited && (scanned >= 980 || batch.next.is_none()) {
                     // Restart before the search ceiling. Include the boundary
                     // second and deduplicate by PR number to avoid dropping ties.
                     if last.is_none() || before == last {
@@ -784,17 +850,80 @@ impl SyncManager {
             }
             personal.extend(numbers.into_iter().map(|n| (scope, n)));
         }
-        // A missing row may simply be on a later page. Require positive
-        // evidence of closure and never replace a more recent local snapshot.
-        let mut missing = db
+        let viewer = viewer.ok_or("missing GitHub viewer")?;
+        let activity_scope = format!("activity:{}", viewer.to_ascii_lowercase());
+        let cached: BTreeSet<_> = db
             .list_open_pr_numbers_for_repo(&repo.id)
             .await
-            .map_err(|e| e.to_string())?;
-        missing.retain(|n| !processed_prs.contains(n));
-        let terminal = client
-            .terminal_pr_states(&slug, &missing, shutdown.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .collect();
+        let activity = client
+            .participation_numbers(&slug, &viewer, since.is_none(), shutdown.clone())
+            .await;
+        match activity {
+            Ok(numbers) => {
+                let unknown = numbers.difference(&cached).copied().collect::<Vec<_>>();
+                let entries = match client
+                    .participation_listings(&slug, &viewer, &unknown, shutdown.clone())
+                    .await
+                {
+                    Ok(entries) => entries,
+                    Err(
+                        e @ (GithubError::Cancelled(_)
+                        | GithubError::RateLimited(_)
+                        | GithubError::InvalidInput(_)),
+                    ) => return Err(e.to_string()),
+                    Err(_) => {
+                        tracing::warn!(repo_id=%repo.id,"Could not resolve GitHub activity, retaining known participation");
+                        Vec::new()
+                    }
+                };
+                if !entries.is_empty() {
+                    let mut tx = db.begin_immediate().await.map_err(|e| e.to_string())?;
+                    let changed = self
+                        .store_listings(
+                            &mut tx,
+                            repo,
+                            &viewer,
+                            entries,
+                            false,
+                            shutdown,
+                            processed_prs,
+                        )
+                        .await?;
+                    tx.commit().await.map_err(|e| e.to_string())?;
+                    if let Some(guard) = guard.as_deref_mut() {
+                        guard.add_items(changed);
+                        guard.add_records(changed);
+                    }
+                }
+                personal.extend(
+                    numbers
+                        .into_iter()
+                        .filter(|n| processed_prs.contains(n) || cached.contains(n))
+                        .map(|n| (activity_scope.as_str(), n)),
+                );
+            }
+            Err(GithubError::Cancelled(_)) => return Err("sync cancelled".into()),
+            Err(_) => {
+                tracing::warn!(repo_id=%repo.id,"GitHub activity unavailable, retaining known participation")
+            }
+        }
+        // A missing row may simply be on a later page. Require positive
+        // evidence of closure and never replace a more recent local snapshot.
+        let terminal = if since.is_none() {
+            let missing = cached
+                .into_iter()
+                .filter(|n| !processed_prs.contains(n))
+                .collect::<Vec<_>>();
+            client
+                .terminal_pr_states(&slug, &missing, shutdown.clone())
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            Vec::new()
+        };
         if shutdown.is_cancelled() {
             return Err("sync cancelled".into());
         }
@@ -805,18 +934,13 @@ impl SyncManager {
                 .bind(status).bind(updated).bind(&repo.id).bind(format!("pr:{number}")).bind(updated)
                 .execute(&mut *tx).await.map_err(|e|e.to_string())?.rows_affected();
         }
-        sqlx::query("DELETE FROM pr_personal WHERE repo_id=?")
-            .bind(&repo.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        let personal_count = personal
-            .iter()
-            .map(|(_, n)| n)
-            .collect::<HashSet<_>>()
-            .len();
+        // Search membership is replaceable. Positive activity evidence can
+        // outlive the event window, but must never transfer to another viewer.
+        sqlx::query("DELETE FROM pr_personal WHERE repo_id=? AND scope<>? AND (? OR scope LIKE 'activity:%')")
+            .bind(&repo.id).bind(&activity_scope).bind(since.is_none())
+            .execute(&mut *tx).await.map_err(|e| e.to_string())?;
         for (scope, n) in personal {
-            sqlx::query("INSERT INTO pr_personal(repo_id,scope,pr_number) VALUES(?,?,?)")
+            sqlx::query("INSERT OR IGNORE INTO pr_personal(repo_id,scope,pr_number) VALUES(?,?,?)")
                 .bind(&repo.id)
                 .bind(scope)
                 .bind(n as i64)
@@ -824,23 +948,28 @@ impl SyncManager {
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        sqlx::query(
+            "DELETE FROM pr_personal WHERE repo_id=? AND scope=? AND NOT EXISTS (
+            SELECT 1 FROM items i WHERE i.repo_id=pr_personal.repo_id
+            AND i.external_id='pr:' || pr_personal.pr_number AND i.status IN ('open','draft'))",
+        )
+        .bind(&repo.id)
+        .bind(&activity_scope)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let personal_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT pr_number) FROM pr_personal WHERE repo_id=?")
+                .bind(&repo.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        guard.add_items(reconciled);
-        guard.add_records(reconciled);
-        events.publish(WsServerEvent::SyncProgress {
-            completed: Some(page.count),
-            total: Some(page.count),
-            repo_id: repo.id.clone(),
-            subscription_id: None,
-            stage: "pr_summary".into(),
-            message: format!(
-                "个人相关 {personal_count} 条 · 首页 {} 条 · 首页缓存命中 {} · 共 {} 条开放 PR",
-                page.count,
-                u64::from(page.count).saturating_sub(changed),
-                page.total
-            ),
-        });
-        Ok(())
+        if let Some(guard) = guard {
+            guard.add_items(reconciled);
+            guard.add_records(reconciled);
+        }
+        Ok(personal_count as usize)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -903,7 +1032,7 @@ impl SyncManager {
     pub(crate) async fn load_page(
         &self,
         db: &Database,
-        runner: &CliRunner,
+        client: &GhClient,
         repo: &RepositoryRecord,
         mut req: PrPageRequest,
         shutdown: CancellationToken,
@@ -938,8 +1067,7 @@ impl SyncManager {
                 return Ok((page, 0));
             }
         }
-        let page = self
-            .github(runner)
+        let page = client
             .open_pr_page(&slug, &req, shutdown.clone())
             .await
             .map_err(|e| e.to_string())?;

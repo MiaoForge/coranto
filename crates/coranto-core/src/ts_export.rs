@@ -1,6 +1,7 @@
 use crate::inbox::{
-    CompilationStatsDto, PrLabelDto, PrPageRequest, PrPageResponse, ProjectStorageDto,
-    StorageAction, StorageDetailsDto, StorageEntryDto, StorageTreeDto,
+    CompilationStatsDto, PrLabelDto, PrPageRequest, PrPageResponse, PrRefreshRequest,
+    PrRefreshStatus, ProjectStorageDto, StorageAction, StorageDetailsDto, StorageEntryDto,
+    StorageTreeDto,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -293,6 +294,8 @@ fn export_ts_bindings() {
             GithubReviewSubmissionStatus::export_all,
         ),
         ("InboxItemSummaryDto", InboxItemSummaryDto::export_all),
+        ("PrRefreshRequest", PrRefreshRequest::export_all),
+        ("PrRefreshStatus", PrRefreshStatus::export_all),
         ("PrPageRequest", PrPageRequest::export_all),
         ("PrPageResponse", PrPageResponse::export_all),
         ("PrLabelDto", PrLabelDto::export_all),

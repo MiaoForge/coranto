@@ -10,8 +10,12 @@ conventions intact.
   Coranto organizes items into **Authored** (我提交的) and **To review**
   (待我评审). For GitHub repositories, the **Related to me** (与我相关) view
   pulls open PRs across `review-requested:@me`, `author:@me`, and
-  `involves:@me`, deduplicated by PR. You can override an item's role locally
-  at any time.
+  `involves:@me`, deduplicated by PR. Coranto also checks the signed-in user's
+  recent GitHub activity for conversation comments, inline comments, and reviews
+  that search missed. It remembers these matches locally while the PR stays open
+  and the account stays the same. Older comments outside the activity window may
+  be missed if GitHub search also omits them. You can override an item's role
+  locally at any time.
 - **Paged syncing & on-demand details:** Repository sync fetches recent open
   PR metadata in pages without downloading full diffs or comment bodies up
   front. Selecting a PR fetches its discussion, commits, checks, and diff into

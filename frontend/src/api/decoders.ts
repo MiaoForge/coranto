@@ -323,6 +323,19 @@ export function decodeStorage(value: unknown): ProjectStorageDto[] {
   });
 }
 
+export function decodePrRefresh(value: unknown) {
+  const obj = asRecord(value, "PrRefreshStatus");
+  const field = (key: string) => obj[key] === null ? null : reqNumber(obj, key, "PrRefreshStatus");
+  return {
+    last_success: field("last_success"),
+    remaining: field("remaining"),
+    limit: field("limit"),
+    paused_until: field("paused_until"),
+    spent: reqNumber(obj, "spent", "PrRefreshStatus"),
+    failed: reqBoolean(obj, "failed", "PrRefreshStatus"),
+  };
+}
+
 export function decodePrPage(value: unknown) {
   const obj = asRecord(value, "PrPage");
   return {
@@ -2053,6 +2066,14 @@ export function decodeWsServerEvent(value: unknown): WsServerEvent | null {
               "updated_at",
               "file_viewed_updated.payload",
             ),
+          },
+        };
+      case "pr_refreshed":
+        return {
+          type,
+          payload: {
+            repo_id: reqString(payload, "repo_id", "pr_refreshed.payload"),
+            item_id: optString(payload, "item_id", "pr_refreshed.payload"),
           },
         };
       case "repo_updated":
