@@ -431,6 +431,7 @@ describe("Author Checklist iteration controls (M3.2)", () => {
       </QueryClientProvider>,
     );
 
+    await user.click(screen.getByRole("button", {name: "作者迭代清单"}));
     const iterateButtons = screen.getAllByRole("button", {
       name: "Let Agent fix per feedback & bump version",
     });
