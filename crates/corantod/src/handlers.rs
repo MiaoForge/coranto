@@ -129,6 +129,7 @@ fn row_to_inbox_dto(row: InboxItemRow) -> InboxItemSummaryDto {
         .map(|raw| serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default());
     InboxItemSummaryDto {
         detail_pending: row.detail_pending,
+        cached_revision: row.cached_revision,
         id: row.id,
         repo_id: row.repo_id,
         repo_slug: row.repo_slug,
@@ -1873,33 +1874,56 @@ pub async fn pr_refresh_handler(
         .map(Json)
 }
 
+#[derive(Deserialize)]
+pub struct CacheQuery {
+    #[serde(default)]
+    local: bool,
+}
+
 pub async fn pr_page_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<CacheQuery>,
     Json(req): Json<coranto_core::inbox::PrPageRequest>,
-) -> Result<Json<coranto_core::inbox::PrPageResponse>, HttpError> {
+) -> Result<Json<Option<coranto_core::inbox::PrPageResponse>>, HttpError> {
     require_mutation_auth(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
+    if query.local {
+        let key =
+            crate::sync::page_key(&repo, &req).map_err(|e| HttpError::bad_request("pr_page", e))?;
+        return crate::sync::cached_page(&state.db, &repo, &key, crate::sync::PAGE_RETENTION)
+            .await
+            .map(|load| Json(load.map(|l| l.page)))
+            .map_err(|e| HttpError::bad_request("pr_page", e));
+    }
+    let max_age = if req.cursor.is_some() {
+        crate::sync::CURSOR_TTL
+    } else {
+        crate::sync::PAGE_TTL
+    };
     let cancel = state.shutdown.child_token();
     let _guard = cancel.clone().drop_guard();
-    let (page, _) = state
+    let load = state
         .sync
         .load_page(
             &state.db,
             &state.sync.github(&state.cli_runner),
             &repo,
             req,
+            max_age,
             cancel,
             &mut Default::default(),
         )
         .await
         .map_err(|e| HttpError::bad_request("pr_page", e))?;
-    Ok(Json(page))
+    Ok(Json(Some(load.page)))
 }
 
 #[derive(Deserialize)]
 pub struct LabelQuery {
+    #[serde(default)]
+    local: bool,
     #[serde(default)]
     term: String,
 }
@@ -1915,18 +1939,26 @@ pub async fn labels_handler(
     if q.term.len() > 256 || q.term.chars().any(char::is_control) {
         return Err(HttpError::bad_request("labels", "invalid label query"));
     }
-    let mut labels = state
-        .sync
-        .label_catalog(
-            &state.db,
-            &state.sync.github(&state.cli_runner),
-            &repo,
-            state.shutdown.child_token(),
-        )
-        .await
-        .map_err(|e| HttpError::bad_request("labels", e.to_string()))?;
+    let mut labels = if q.local {
+        crate::sync::SyncManager::cached_labels(&state.db, &repo)
+            .await
+            .map_err(|e| HttpError::bad_request("labels", e.to_string()))?
+            .map(|(labels, _)| labels)
+            .unwrap_or_default()
+    } else {
+        state
+            .sync
+            .label_catalog(
+                &state.db,
+                &state.sync.github(&state.cli_runner),
+                &repo,
+                state.shutdown.child_token(),
+            )
+            .await
+            .map_err(|e| HttpError::bad_request("labels", e.to_string()))?
+    };
     let term = q.term.to_lowercase();
-    labels.retain(|label| label.name.to_lowercase().contains(&term));
+
     let counts = sqlx::query_as::<_, (String, i64)>(
         "SELECT label.value, COUNT(DISTINCT i.id) FROM items i
          JOIN pr_records pr ON pr.item_id=i.id JOIN json_each(pr.labels_json) label
@@ -1939,6 +1971,22 @@ pub async fn labels_handler(
     .map_err(|e| map_db_error(e.into()))?
     .into_iter()
     .collect::<std::collections::HashMap<_, _>>();
+    if q.local {
+        // Even a cold catalog can offer names already seen on local PRs.
+        let known: std::collections::HashSet<_> = labels.iter().map(|l| l.name.clone()).collect();
+        labels.extend(
+            counts
+                .keys()
+                .filter(|name| !known.contains(*name))
+                .map(|name| coranto_core::inbox::PrLabelDto {
+                    name: name.clone(),
+                    color: "94a3b8".into(),
+                    local_count: 0,
+                }),
+        );
+        labels.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+    labels.retain(|label| label.name.to_lowercase().contains(&term));
     for label in &mut labels {
         label.local_count = counts.get(&label.name).copied().unwrap_or_default() as u32;
     }

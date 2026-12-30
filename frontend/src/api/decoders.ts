@@ -461,6 +461,7 @@ export function decodeInboxItemSummary(
     checks_passed: optNumber(obj, "checks_passed", label),
     checks_total: optNumber(obj, "checks_total", label),
     approval_count: optNumber(obj, "approval_count", label),
+    cached_revision: optString(obj, "cached_revision", label),
     detail_pending: optBoolean(obj, "detail_pending", label),
     review_requested_for_me: optBoolean(obj, "review_requested_for_me", label),
     created_at: reqNumber(obj, "created_at", label),

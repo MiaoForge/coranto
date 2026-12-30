@@ -28,6 +28,58 @@ use crate::session::unix_secs_now;
 
 mod refresh;
 
+pub(crate) const PAGE_TTL: i64 = 300;
+pub(crate) const CURSOR_TTL: i64 = 1800;
+pub(crate) const PAGE_RETENTION: i64 = 86400;
+
+pub(crate) fn page_key(repo: &RepositoryRecord, request: &PrPageRequest) -> Result<String, String> {
+    let mut req = request.clone();
+    req.refresh = false;
+    if req.sort.as_deref() == Some("updated") {
+        req.sort = None;
+    }
+    req.labels.sort();
+    Ok(coranto_db::sha256_hex(
+        &serde_json::to_string(&("repository-label-v1", &repo.slug, &req))
+            .map_err(|e| e.to_string())?,
+    ))
+}
+
+pub(crate) struct PageLoad {
+    pub page: PrPageResponse,
+    changed: u64,
+    fetched_at: u64,
+}
+
+pub(crate) async fn cached_page(
+    db: &Database,
+    repo: &RepositoryRecord,
+    key: &str,
+    max_age: i64,
+) -> Result<Option<PageLoad>, String> {
+    let now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+    let row = sqlx::query_as::<_, (String, i64)>(
+        "SELECT result, fetched_at FROM pr_pages
+         WHERE repo_id=? AND scope=? AND fetched_at>? AND fetched_at<=?",
+    )
+    .bind(&repo.id)
+    .bind(key)
+    .bind(now - max_age)
+    .bind(now)
+    .fetch_optional(db.pool())
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(row.and_then(|(raw, fetched)| {
+        let mut page = serde_json::from_str::<PrPageResponse>(&raw).ok()?;
+        page.cached = true;
+        Some(PageLoad {
+            page,
+            changed: 0,
+            fetched_at: u64::try_from(fetched).ok()?,
+        })
+    }))
+}
+
 const DEFAULT_PR_LIST_LIMIT: u32 = 100;
 
 /// Injectable binary paths, timeout, and user identities used by manual read-only sync.
@@ -697,13 +749,19 @@ impl SyncManager {
         repo: &RepositoryRecord,
         mut guard: Option<&mut SyncRunGuard>,
         processed_prs: &mut HashSet<u64>,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let req = PrPageRequest {
-            refresh: true,
+            // Manual sync always bypasses the cache. An automatic full pass can
+            // share a just-completed homepage read with a connected browser.
+            refresh: guard.is_some(),
             ..Default::default()
         };
-        let (page, changed) = self
-            .load_page(db, client, repo, req, shutdown.clone(), processed_prs)
+        let PageLoad {
+            page,
+            changed,
+            fetched_at,
+        } = self
+            .load_page(db, client, repo, req, 60, shutdown.clone(), processed_prs)
             .await?;
         if let Some(guard) = guard.as_deref_mut() {
             guard.add_items(changed);
@@ -743,7 +801,7 @@ impl SyncManager {
                 ),
             });
         }
-        Ok(())
+        Ok(fetched_at)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1029,6 +1087,26 @@ impl SyncManager {
         )
     }
 
+    // Local reads never queue behind the network lock, even for an expired catalog.
+    pub(crate) async fn cached_labels(
+        db: &Database,
+        repo: &RepositoryRecord,
+    ) -> Result<Option<(Vec<coranto_core::inbox::PrLabelDto>, i64)>, GithubError> {
+        Ok(sqlx::query_as::<_, (String, i64)>(
+            "SELECT result, fetched_at FROM pr_pages WHERE repo_id=? AND scope=?",
+        )
+        .bind(&repo.id)
+        .bind(format!("labels:v1:{}", repo.slug))
+        .fetch_optional(db.pool())
+        .await
+        .map_err(coranto_db::DbError::from)?
+        .and_then(|(raw, fetched)| {
+            serde_json::from_str::<Vec<coranto_core::inbox::PrLabelDto>>(&raw)
+                .ok()
+                .map(|rows| (rows, fetched))
+        }))
+    }
+
     /// Cache the entire catalog, independent of search terms and short-lived PR cursors.
     pub(crate) async fn label_catalog(
         &self,
@@ -1042,19 +1120,7 @@ impl SyncManager {
         let lock = self.detail_lock(&format!("labels:{}", repo.id));
         let _permit = lock.lock().await;
         let now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
-        let cached = sqlx::query_as::<_, (String, i64)>(
-            "SELECT result, fetched_at FROM pr_pages WHERE repo_id=? AND scope=?",
-        )
-        .bind(&repo.id)
-        .bind(&key)
-        .fetch_optional(db.pool())
-        .await
-        .map_err(coranto_db::DbError::from)?
-        .and_then(|(raw, fetched)| {
-            serde_json::from_str::<Vec<coranto_core::inbox::PrLabelDto>>(&raw)
-                .ok()
-                .map(|rows| (rows, fetched))
-        });
+        let cached = Self::cached_labels(db, repo).await?;
         if let Some((rows, fetched)) = &cached {
             if *fetched > now - 86400 {
                 return Ok(rows.clone());
@@ -1078,44 +1144,28 @@ impl SyncManager {
         Ok(labels)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn load_page(
         &self,
         db: &Database,
         client: &GhClient,
         repo: &RepositoryRecord,
-        mut req: PrPageRequest,
+        req: PrPageRequest,
+        max_age: i64,
         shutdown: CancellationToken,
         processed_prs: &mut HashSet<u64>,
-    ) -> Result<(PrPageResponse, u64), String> {
+    ) -> Result<PageLoad, String> {
         let slug = GithubRepoSlug::parse(&repo.slug).map_err(|e| e.to_string())?;
-        let refresh = std::mem::take(&mut req.refresh);
-        if req.sort.as_deref() == Some("updated") {
-            req.sort = None;
-        }
-        let key = coranto_db::sha256_hex(
-            &serde_json::to_string(&("repository-label-v1", &repo.slug, &req))
-                .map_err(|e| e.to_string())?,
-        );
-        let now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+        let key = page_key(repo, &req)?;
         let lock = self.detail_lock(&format!("page:{}:{key}", repo.id));
         let _permit = lock.lock().await;
-        if !refresh {
-            if let Some(raw) = sqlx::query_scalar::<_, String>(
-                "SELECT result FROM pr_pages WHERE repo_id=? AND scope=? AND fetched_at>?",
-            )
-            .bind(&repo.id)
-            .bind(&key)
-            .bind(now - 300)
-            .fetch_optional(db.pool())
-            .await
-            .map_err(|e| e.to_string())?
-            {
-                let mut page: PrPageResponse =
-                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-                page.cached = true;
-                return Ok((page, 0));
+        // Recheck under the lock. The browser and the scheduler often race on startup.
+        if !req.refresh {
+            if let Some(page) = cached_page(db, repo, &key, max_age).await? {
+                return Ok(page);
             }
         }
+        let now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
         let page = client
             .open_pr_page(&slug, &req, shutdown.clone())
             .await
@@ -1143,14 +1193,6 @@ impl SyncManager {
             )
             .await?;
         sqlx::query(
-            "DELETE FROM pr_pages WHERE repo_id=? AND scope NOT LIKE 'labels:%' AND fetched_at<=?",
-        )
-        .bind(&repo.id)
-        .bind(now - 300)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| e.to_string())?;
-        sqlx::query(
             "INSERT OR REPLACE INTO pr_pages(repo_id,scope,result,fetched_at) VALUES(?,?,?,?)",
         )
         .bind(&repo.id)
@@ -1160,8 +1202,24 @@ impl SyncManager {
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        // Evict only cursor metadata. Never remove PRs, drafts, or the fallback catalog.
+        sqlx::query(
+            "DELETE FROM pr_pages WHERE repo_id=?1 AND scope NOT LIKE 'labels:%'
+             AND (fetched_at<=?2 OR scope IN (SELECT scope FROM pr_pages
+               WHERE repo_id=?1 AND scope NOT LIKE 'labels:%'
+               ORDER BY fetched_at DESC, rowid DESC LIMIT -1 OFFSET 256))",
+        )
+        .bind(&repo.id)
+        .bind(now - PAGE_RETENTION)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok((result, changed))
+        Ok(PageLoad {
+            page: result,
+            changed,
+            fetched_at: now as u64,
+        })
     }
 
     pub(crate) fn detail_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {

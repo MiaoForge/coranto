@@ -330,6 +330,10 @@ pub struct InboxItemSummaryDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub detail_pending: Option<bool>,
+    // Last stored diff for read-only preview while a newer listing awaits hydration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cached_revision: Option<String>,
     pub id: String,
     pub repo_id: String,
     pub repo_slug: String,
