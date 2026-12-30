@@ -581,7 +581,7 @@ async fn pty_ws_cleans_up_process_group_on_disconnect_and_shutdown() {
 
     ws1.send(WsMessage::Text(
         serde_json::to_string(&PtyClientFrame::Input {
-            data: "set +m; sh -c 'trap \"\" TERM; sleep 60' &\necho \"BG1\"\"=$!\"\n".to_owned(),
+            data: "set +m; sh -c 'trap \"\" TERM; sleep 60' &\necho \"BG1\"\"=\"$!\n".to_owned(),
         })
         .expect("serialize")
         .into(),
@@ -619,7 +619,7 @@ async fn pty_ws_cleans_up_process_group_on_disconnect_and_shutdown() {
 
     ws2.send(WsMessage::Text(
         serde_json::to_string(&PtyClientFrame::Input {
-            data: "set +m; sleep 60 &\necho \"BG2\"\"=$!\"\n".to_owned(),
+            data: "set +m; sleep 60 &\necho \"BG2\"\"=\"$!\n".to_owned(),
         })
         .expect("serialize")
         .into(),
