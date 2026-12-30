@@ -6,7 +6,7 @@ import { useUiStore } from "./uiStore";
 function restoreSelection(key: string) {
   try {
     const stored = sessionStorage.getItem(key);
-    return stored === null ? undefined : stored || null;
+    return stored || undefined;
   } catch { return undefined; }
 }
 
@@ -18,13 +18,12 @@ export function useAgentConversation(itemId: string, revision: string, history?:
   const selection = useMemo(() => stored === undefined ? restoreSelection(key) : stored, [key, stored]);
   function selectRun(id: string | null) {
     useUiStore.setState(s => ({ agentSelections: { ...s.agentSelections, [key]: id } }));
-    try { sessionStorage.setItem(key, id ?? ""); } catch { /* Private browsing. */ }
+    try { if (id) sessionStorage.setItem(key, id); else sessionStorage.removeItem(key); } catch { /* Private browsing. */ }
   }
 
   const branch = useMemo(() => {
     const runs = [...(history ?? [])].reverse();
-    const leaf = selection === undefined ? runs.find(r => r.provider === "codex") ?? runs[0]
-      : runs.find(r => r.run_id === selection);
+    const leaf = selection === null ? undefined : runs.find(r => r.run_id === selection) ?? runs[0];
     const turns = conversation(runs, leaf);
     const ids = new Set(turns.map(r => r.session_id));
     // Legacy suggestions may predate stored turns. Explicit /new is always empty.

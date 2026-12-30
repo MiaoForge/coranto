@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type Ref, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CONTEXT_OPTIONS, PROVIDER_OPTIONS, providerDisplayName, providerStatusBadge } from "../utils/agentProviders";
 import { Command } from "cmdk";
 import { Check, ChevronUp, Orbit, Search, Terminal } from "lucide-react";
@@ -6,6 +6,8 @@ import type { AgentContextAttachment, AgentModelDto, AgentModelSelection, AgentP
 import { tr } from "../i18n";
 
 interface Props {
+  triggerRef: Ref<HTMLButtonElement>;
+  focusPrompt: () => void;
   provider: AgentProviderChoice;
   models: readonly AgentModelDto[];
   selection: AgentModelSelection | undefined;
@@ -21,10 +23,9 @@ function effortName(value: string) {
   return value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
-export function AgentProviderPicker({ provider, models, selection, onModel, statuses, contexts, onToggleContext, onOpen, onSelect }: Props) {
+export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models, selection, onModel, statuses, contexts, onToggleContext, onOpen, onSelect }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState<string>(provider);
   const [modelView, setModelView] = useState(false);
@@ -70,7 +71,7 @@ export function AgentProviderPicker({ provider, models, selection, onModel, stat
 
   function close() {
     setOpen(false);
-    trigger.current?.focus({ preventScroll: true });
+    focusPrompt();
   }
 
   return (
@@ -81,7 +82,7 @@ export function AgentProviderPicker({ provider, models, selection, onModel, stat
         close();
       }
     }}>
-      <button type="button" ref={trigger} aria-label={tr("选择 Coding Agent Provider")}
+      <button type="button" ref={triggerRef} aria-label={tr("选择 Coding Agent Provider")}
         aria-expanded={open} aria-haspopup="dialog"
         className="flex items-center gap-1.5 rounded-full bg-black/[0.045] px-2.5 py-1.5 text-[12.5px] font-medium text-[#424245] hover:bg-black/[0.08] aria-expanded:bg-blue-50 aria-expanded:text-[#0058B3] cursor-pointer"
         onClick={() => {

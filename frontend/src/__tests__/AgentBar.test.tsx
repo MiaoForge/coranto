@@ -1,5 +1,6 @@
+import { useAgentDrafts } from "../store/useAgentDraft";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "../api/client";
@@ -72,6 +73,7 @@ function renderAgentBar() {
 describe("AgentBar", () => {
   beforeEach(() => {
     sessionStorage.clear();
+    useAgentDrafts.setState({}, true);
     apiClient.setCsrfToken("csrf-test");
     useMarginStore.getState().resetAll();
     useUiStore.setState({
@@ -86,6 +88,73 @@ describe("AgentBar", () => {
     vi.restoreAllMocks();
   });
 
+  it("navigates slash commands without sending a partial command or running a review", async () => {
+    const user = userEvent.setup();
+    const send = vi.spyOn(apiClient, "startAgentRun");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[], build_notes:[], active_runs:[]})
+      : jsonResponse({providers:[]}));
+    renderAgentBar();
+    const field = screen.getByRole("textbox");
+    await user.type(field, "/");
+    expect(screen.getByRole("option", {selected:true})).toHaveTextContent("/model");
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("option", {selected:true})).toHaveTextContent("/new");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(field).toHaveValue("/");
+    await user.keyboard("hsty{Enter}");
+    expect(await screen.findByText("此版本暂无会话")).toBeVisible();
+    expect(field).toHaveValue("");
+    await user.keyboard("/model{Enter}");
+    expect(screen.getByRole("dialog", {name:"选择 Coding Agent Provider"})).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(field).toHaveFocus();
+    await user.keyboard("/ctx{Tab}");
+    expect(screen.getByRole("button", {name:"附加上下文"})).toHaveAttribute("aria-expanded","true");
+    await user.keyboard("/rev");
+    await user.click(screen.getByRole("option", {name:/review --quick/}));
+    expect(field).toHaveValue("/review --quick");
+    expect(field).toHaveFocus();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("leaves the reader in place until jumping to the latest message and resumes typing", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[], build_notes:[], active_runs:[]})
+      : jsonResponse({providers:[]}));
+    renderAgentBar();
+    const pane = screen.getByLabelText("Coding Agent 建议与构建观察");
+    Object.defineProperties(pane, {scrollHeight: {value: 1200}, clientHeight: {value: 400}});
+    pane.scrollTop = 125;
+    fireEvent.scroll(pane);
+    const field = screen.getByRole("textbox");
+    await user.type(field, "continue");
+    expect(pane.scrollTop).toBe(125);
+    await user.click(screen.getByRole("button", {name: "跳至最新"}));
+    expect(pane.scrollTop).toBeGreaterThanOrEqual(800);
+    expect(field).toHaveFocus();
+    expect(field).toHaveValue("continue");
+  });
+
+  it("isolates unsent drafts by revision across unmounts", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
+      ? jsonResponse({item_id:"item-1", revision:"v3", comments:[], build_notes:[], active_runs:[]})
+      : jsonResponse({providers:[]}));
+    const first = renderAgentBar();
+    await user.type(screen.getByRole("textbox"), "my draft");
+    first.unmount();
+    const other = render(<QueryClientProvider client={new QueryClient()}>
+      <AgentBar itemId="item-1" revision="v4" protocol="mailing_list" />
+    </QueryClientProvider>);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    other.unmount();
+    renderAgentBar();
+    expect(screen.getByRole("textbox")).toHaveValue("my draft");
+  });
+
   it("links submitted findings to the original GitHub comment without offering restore", async () => {
     const url = "https://github.com/org/repo/pull/7#discussion_r5088858412";
     vi.spyOn(globalThis, "fetch").mockImplementation(async input => input.toString().includes("/agent/suggestions")
@@ -93,7 +162,6 @@ describe("AgentBar", () => {
         status:"submitted", submitted_url:url, submitted_author:"alice", submitted_at:1700000000, submitted_body:"**Final version**\n\n```sh\nrun-test\n```"}], build_notes:[], active_runs:[]})
       : jsonResponse({providers:[]}));
     renderAgentBar();
-    await userEvent.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
     expect(await screen.findByRole("link", {name:"在 GitHub 查看原评论"})).toHaveAttribute("href", url);
     expect(screen.getByText(/codex · 已发布/)).toBeVisible();
     expect(screen.getByLabelText("AI 原始建议")).toHaveTextContent(SAMPLE_COMMENT.suggested_comment);
@@ -156,7 +224,6 @@ describe("AgentBar", () => {
         status:"submitted", submitted_body}], build_notes:[], active_runs:[]})
       : jsonResponse({providers:[]}));
     renderAgentBar();
-    await userEvent.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
     expect(await screen.findByText("原文发布")).toBeVisible();
     expect(screen.queryByRole("button", {name:"查看差异"})).toBeNull();
     expect(screen.queryByRole("separator", {name:"原始建议栏宽度"})).toBeNull();
@@ -173,7 +240,6 @@ describe("AgentBar", () => {
           prompt:"Review", status:"completed", started_at:100, response:"均已通过 Coranto 成功提交。",
         }]}) : jsonResponse({providers:[]}));
     renderAgentBar();
-    await userEvent.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
     expect(await screen.findByText("已记录到本地 2 条 · 已发布 1 条")).toBeVisible();
     expect(screen.getByText("1 条待处理 · 已发布 1 条")).toBeVisible();
     const claim = screen.getByText("均已通过 Coranto 成功提交。");
@@ -190,7 +256,6 @@ describe("AgentBar", () => {
         status:"submitted", suggested_comment:original, submitted_body:published}], build_notes:[], active_runs:[]})
       : jsonResponse({providers:[]}));
     renderAgentBar();
-    await userEvent.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
     await userEvent.click(await screen.findByRole("button", {name:"查看差异"}));
     const left = screen.getByLabelText("AI 原始建议");
     const right = screen.getByLabelText("最终发布的评论");
@@ -214,7 +279,6 @@ describe("AgentBar", () => {
       ? jsonResponse({item_id:"item-1", revision:"v3", comments:[SAMPLE_COMMENT], build_notes:[], active_runs:[]})
       : jsonResponse({providers:[]}));
     renderAgentBar();
-    await user.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
     await user.click(await screen.findByRole("button", {name: "对比已有草稿"}));
     expect(screen.getByText(/Earlier finding/)).toBeVisible();
     expect(screen.getByText("作为不同问题另存")).toBeVisible();
@@ -255,7 +319,7 @@ describe("AgentBar", () => {
       return jsonResponse({providers: []});
     });
     renderAgentBar();
-    await user.click(await screen.findByRole("button", {name: "展开 Agent 建议"}));
+    await screen.findByLabelText("独立评审进度");
     expect(screen.queryByText(/暂无 AI 评审建议/)).toBeNull();
     expect(screen.queryByRole("button", {name:"停止"})).toBeNull();
     if (status === "failed") {
@@ -297,13 +361,11 @@ describe("AgentBar", () => {
         })),
       }) : jsonResponse({providers: []}));
     const view = renderAgentBar();
-    await user.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
     await user.click(screen.getByRole("button", {name:"历史会话"}));
-    await user.click(screen.getByText("one"));
+    await user.click(await screen.findByText("one"));
     view.unmount();
     renderAgentBar();
-    await user.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
-    expect(screen.getByText("answer one")).toBeVisible();
+    expect(await screen.findByText("answer one")).toBeVisible();
     expect(screen.queryByText("answer two")).toBeNull();
     await user.click(screen.getByRole("button", {name:"附加上下文"}));
     expect(screen.getByRole("button", {name:/✓ 工作树日志/})).toBeVisible();
@@ -322,9 +384,8 @@ describe("AgentBar", () => {
         })),
       }) : jsonResponse({providers: []}));
     renderAgentBar();
-    await user.click(await screen.findByRole("button", {name:"展开 Agent 建议"}));
     await user.click(screen.getByRole("button", {name:"历史会话"}));
-    expect(screen.getByRole("button", {name:/second branch/})).toHaveAttribute("aria-current","true");
+    expect(await screen.findByRole("button", {name:/second branch/})).toHaveAttribute("aria-current","true");
     await user.click(screen.getByRole("button", {name:/first branch/}));
     expect(screen.getByText("reply 1")).toBeVisible();
     expect(screen.queryByText("reply 2")).toBeNull();
@@ -510,7 +571,6 @@ describe("AgentBar", () => {
     const user = userEvent.setup();
     renderAgentBar();
 
-    await user.click(await screen.findByRole("button", { name: "展开 Agent 建议" }));
     expect(await screen.findByText("Switch to irqsave lock")).toBeInTheDocument();
     expect(
       screen.getByText(/Agent 观察 · 未获 Tested-by 资格/),
@@ -523,7 +583,7 @@ describe("AgentBar", () => {
     expect(useUiStore.getState().pendingCodeJump?.anchor).toMatchObject({
       suggestionId: SAMPLE_COMMENT.suggestion_id, startLine: 42, endLine: 44, side: "new",
     });
-    await user.click(screen.getByRole("button", {name: "展开 Agent 建议"}));
+    await user.click(screen.getByRole("button", {name: "继续输入 Agent 指令"}));
 
     await user.click(screen.getByRole("button", { name: "采纳到草稿" }));
     await waitFor(() => {
@@ -580,7 +640,6 @@ describe("AgentBar", () => {
     const user = userEvent.setup();
     renderAgentBar();
 
-    await user.click(await screen.findByRole("button", { name: "展开 Agent 建议" }));
     await user.click(await screen.findByRole("button", { name: "采纳到草稿" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("boom");
@@ -744,7 +803,6 @@ describe("AgentBar", () => {
     const user = userEvent.setup();
     renderAgentBar();
 
-    await user.click(await screen.findByRole("button", { name: "展开 Agent 建议" }));
     await user.click(await screen.findByRole("button", { name: "退回" }));
 
     await waitFor(() => {
@@ -850,7 +908,7 @@ describe("AgentBar", () => {
     expect(screen.getByRole("option", { name: /OMP.*ACP 不可用/ })).toBeVisible();
     expect(screen.getByRole("option", { name: /AGY.*未安装/ })).toBeVisible();
     await user.keyboard("{Escape}");
-    expect(trigger).toHaveFocus();
+    expect(screen.getByRole("textbox", {name:"Coding Agent 指令输入"})).toHaveFocus();
     expect(trigger).toHaveAttribute("aria-expanded", "false");
     await user.click(trigger);
     await user.click(screen.getByRole("button", { name: "工作树日志" }));

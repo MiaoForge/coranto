@@ -1287,14 +1287,14 @@ describe("DiffTab margin discussions, manual range comments, and reversible AI s
     expect(within(rail).getByText("src/tlb.rs:11 if start == end").tagName).toBe("CODE");
     expect(within(rail).queryByText("Older review")).toBeNull();
     const panel = within(screen.getByRole("region", { name: "Agent 悬浮窗" }));
-    await user.click(panel.getByRole("button", { name: "展开 Agent 建议" }));
+    await user.click(panel.getByRole("button", { name: "继续输入 Agent 指令" }));
     await user.click(panel.getByRole("button", { name: "历史会话" }));
     await user.click(panel.getByText("review old"));
     expect(within(rail).getByText("Older review")).toBeVisible();
     expect(within(rail).queryByText("建议核验边界与空值处理路径")).toBeNull();
     await user.click(panel.getByRole("button", { name: "定位到 src/tlb.rs:11" }));
     expect(await screen.findByLabelText("代码定位高亮")).toBeVisible();
-    await user.click(panel.getByRole("button", { name: "展开 Agent 建议" }));
+    await user.click(panel.getByRole("button", { name: "继续输入 Agent 指令" }));
     await user.click(panel.getByRole("button", { name: "新会话" }));
     expect(screen.queryByLabelText("代码定位高亮")).toBeNull();
     expect(rail.querySelector("[data-ai-suggestion-id]")).toBeNull();

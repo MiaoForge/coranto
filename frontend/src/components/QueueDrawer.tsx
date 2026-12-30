@@ -15,6 +15,7 @@ import {
   ArrowUpNarrowWide,
   CalendarArrowDown,
   CalendarArrowUp,
+  ChartNoAxesCombined,
   Check,
   ListChecks,
   type LucideIcon,
@@ -243,6 +244,7 @@ export function QueueDrawer({
   const savedViews = useUiStore((s) => s.savedViews);
   const activeSavedViewId = useUiStore((s) => s.activeSavedViewId);
 
+  const openSettings = useUiStore((s) => s.openSettings);
   const setTriageFilter = useUiStore((s) => s.setTriageFilter);
   const toggleRepoFilter = useUiStore((s) => s.toggleRepoFilter);
   const setSelectedRepoId = useUiStore((s) => s.setSelectedRepoId);
@@ -1087,9 +1089,18 @@ export function QueueDrawer({
       </div>
       {(repos.length > 0 || showPagination) && (
         <div className={showPagination
-          ? "mx-1 flex shrink-0 items-center justify-between gap-1 border-t border-black/[0.08] px-1 py-2"
-          : "absolute bottom-3 left-2 z-10"}>
+          ? "mx-1 flex shrink-0 flex-wrap items-center gap-1.5 border-t border-black/[0.08] px-1 py-2"
+          : "absolute bottom-3 left-2 z-10 flex items-center gap-1.5"}>
           {repos.length > 0 && <StorageBar key={selectedRepoId ?? "all"} repos={repos} scope={repoScope} />}
+          <button
+            type="button"
+            aria-label={tr("AI 用量")}
+            title={tr("AI 用量")}
+            onClick={() => openSettings("usage")}
+            className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-full bg-white/85 text-[#27364D] shadow-[0_1px_5px_#24324b14,0_0_0_1px_#24324b0d] backdrop-blur-xl transition-colors hover:bg-white hover:text-[#0058B3] focus-visible:ring-2 focus-visible:ring-blue-500"
+          >
+            <ChartNoAxesCombined size={15} aria-hidden="true" />
+          </button>
           {showPagination && onPageChange && (
             <nav aria-label={tr("队列分页")} className="ml-auto flex items-center gap-0.5 text-xs tabular-nums text-[#46546A]">
               <button aria-label={tr("上一页")} title={tr("上一页")} disabled={page === 1} className="grid size-7 place-items-center rounded-lg enabled:hover:bg-white/70 disabled:opacity-35" onClick={() => onPageChange(page-1)}>

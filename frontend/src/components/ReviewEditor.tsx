@@ -1,5 +1,5 @@
 import { tr } from "../i18n";
-import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, type KeyboardEvent, useLayoutEffect, useRef, useState } from "react";
 import { Bold, Code, Italic, Link2, List, Quote } from "lucide-react";
 import { ReviewText } from "./ReviewText";
 
@@ -9,7 +9,9 @@ interface ReviewEditorProps {
   onChange: (value: string) => void;
   placeholder: string;
   summary?: boolean;
-  floating?: { modes: ReactNode; actions: ReactNode; onSubmit?: () => void };
+  floating?: { modes: ReactNode; actions: ReactNode; onSubmit?: () => void;
+    commands?: { keyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void; listId?: string; activeId?: string };
+  };
   autoFocus?: boolean;
 }
 
@@ -104,10 +106,13 @@ export function ReviewEditor({
           {tools}
         </div>
       )}
-      <textarea ref={input} aria-label={label} autoFocus={autoFocus}
+      <textarea aria-controls={floating?.commands?.listId} aria-activedescendant={floating?.commands?.activeId}
+        aria-autocomplete={floating?.commands?.listId ? "list" : undefined} ref={input} aria-label={label} autoFocus={autoFocus}
         hidden={preview} rows={floating ? 1 : summary ? 5 : 3} value={value} placeholder={placeholder}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
+          floating?.commands?.keyDown(event);
+          if (event.defaultPrevented) return;
           if (floating?.onSubmit) {
             if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault();

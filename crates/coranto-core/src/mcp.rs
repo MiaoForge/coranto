@@ -295,6 +295,9 @@ pub struct AgentRunDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub completed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub token_usage: Option<Vec<crate::usage::TokenSample>>,
 }
 
 /// Response payload for `GET /api/v1/items/:item_id/agent/suggestions`.

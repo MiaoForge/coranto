@@ -209,6 +209,14 @@ describe("QueueDrawer rich PR inbox UX", () => {
     vi.spyOn(apiClient,"prLabels").mockResolvedValue([{name:"clang:frontend",color:"3388dd",local_count:7}]);
   });
 
+  it("opens AI usage directly from the queue footer", async () => {
+    const user = userEvent.setup();
+    render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "AI 用量" }));
+    expect(useUiStore.getState()).toMatchObject({ settingsOpen: true, settingsSection: "usage" });
+    useUiStore.setState({ settingsOpen: false, settingsSection: "repositories" });
+  });
+
   it("scopes the storage estimate and dismisses details without moving the queue", async () => {
     const user = userEvent.setup();
     render(<Harness />);

@@ -1454,7 +1454,7 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     const input = within(panel).getByRole("textbox", { name: "Coding Agent 指令输入" });
     expect(input).toHaveAttribute("rows", "1");
     await user.type(input, "Check{Shift>}{Enter}{/Shift}regression");
-    await user.click(within(panel).getByRole("button", { name: "展开 Agent 建议" }));
+    expect(within(panel).getByRole("button", { name: "历史会话" })).toBeVisible();
     expect(within(panel).getByText("Split margin suggestion")).toBeVisible();
     expect(panel).toHaveClass("absolute");
     expect(within(panel).getByLabelText("Coding Agent 建议与构建观察")).toHaveClass("overflow-y-auto");

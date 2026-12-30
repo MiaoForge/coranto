@@ -226,6 +226,34 @@ impl CliRunner {
         }
     }
 
+    /// Keep stdin open between request/response pairs for a short-lived stdio RPC
+    /// probe. The provider owns framing. This runner owns admission and teardown.
+    pub async fn probe_stdio<T, F, Fut>(&self, spec: &CliSpec, exchange: F) -> std::io::Result<T>
+    where
+        F: FnOnce(tokio::process::ChildStdin, tokio::process::ChildStdout) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<T>>,
+    {
+        use std::io::{Error, ErrorKind};
+        let active = self.tracker.try_acquire().ok_or(ErrorKind::Interrupted)?;
+        if self.shutdown.is_cancelled() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let child = build_command(spec)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut guard = ProcessGuard::new(child, spec.kill_grace, active);
+        let child = guard.child_mut().ok_or(ErrorKind::BrokenPipe)?;
+        let input = child.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
+        let output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+        let result = tokio::select! {
+            _ = self.shutdown.cancelled() => Err(Error::from(ErrorKind::Interrupted)),
+            result = tokio::time::timeout(spec.timeout.unwrap_or(Duration::from_secs(10)), exchange(input,output)) =>
+                result.unwrap_or_else(|_| Err(Error::from(ErrorKind::TimedOut))),
+        };
+        guard.terminate_and_reap().await;
+        result
+    }
     /// Returns a child cancellation token linked to the runner's shutdown token.
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.child_token()

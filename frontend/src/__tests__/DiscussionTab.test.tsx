@@ -1,3 +1,4 @@
+import { useAgentDrafts } from "../store/useAgentDraft";
 import { createMemoryStorage } from "./memoryStorage";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -591,6 +592,7 @@ describe("Discussion utilities", () => {
 
 describe("Discussion tab (M1.5b)", () => {
   beforeEach(() => {
+    useAgentDrafts.setState({}, true);
     vi.stubGlobal("WebSocket", MockWebSocket);
     vi.stubGlobal("localStorage", createMemoryStorage());
     apiClient.setCsrfToken(null);
@@ -760,6 +762,25 @@ describe("Discussion tab (M1.5b)", () => {
     expect(panel.getByRole("textbox")).toHaveValue("@grace Thanks");
   });
 
+  it("keeps the agent conversation and draft open across workspace tabs", async () => {
+    const user = userEvent.setup();
+    installMock([PR_ITEM]);
+    renderApp();
+    await user.click(await screen.findByRole("button", {name:"问 Agent"}));
+    const input = screen.getByRole("textbox", {name:"Coding Agent 指令输入"});
+    await user.type(input, "Follow up");
+    for (const tab of ["改动", "构建", "讨论"]) {
+      await user.click(screen.getByRole("button", {name: tab}));
+      expect(screen.getByRole("textbox", {name:"Coding Agent 指令输入"})).toHaveValue("Follow up");
+      expect(screen.getByRole("button", {name:"历史会话"})).toBeVisible();
+    }
+    await user.click(screen.getByRole("button", {name:"收起 Agent 面板"}));
+    expect(screen.queryByRole("button", {name:"历史会话"})).toBeNull();
+    await user.click(screen.getByRole("button", {name:"继续输入 Agent 指令"}));
+    expect(screen.getByRole("button", {name:"历史会话"})).toBeVisible();
+    expect(screen.getByRole("textbox", {name:"Coding Agent 指令输入"})).toHaveFocus();
+  });
+
   it("reserves space for the expanded composer without scrolling the discussion", async () => {
     const user = userEvent.setup();
     const observers = new Map<Element, () => void>();
@@ -837,7 +858,7 @@ describe("Discussion tab (M1.5b)", () => {
     expect(within(floating).queryByRole("button", {name:"预览"})).toBeNull();
     await user.type(agentInput(), "Check{Shift>}{Enter}{/Shift}diff");
     expect(agentInput()).toHaveValue("Check\ndiff");
-    await user.click(within(floating).getByRole("button", {name:"收起"}));
+    await user.click(within(floating).getByRole("button", {name:"收起 Agent 面板"}));
     await user.click(within(floating).getByRole("button", {name:"继续输入 Agent 指令"}));
     await user.click(screen.getByRole("button", {name:"发评论"}));
     expect(editor()).toHaveValue("Top level");
