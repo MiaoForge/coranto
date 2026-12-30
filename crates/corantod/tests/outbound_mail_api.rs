@@ -896,7 +896,8 @@ exec sleep 5
         trusted_origins: Vec::new(),
         git_bin: mock_git,
         b4_bin: mock_b4,
-        cli_timeout: Duration::from_millis(150),
+        // Allow the initial mock git config process to start on macOS.
+        cli_timeout: Duration::from_secs(1),
         ..DaemonConfig::default()
     };
     let handle = start_server(config).await.expect("start server");

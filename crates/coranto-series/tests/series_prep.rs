@@ -41,7 +41,7 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
 
 fn init_series_repo() -> (TempDir, PathBuf, String) {
     let tmp = TempDir::new().expect("tempdir");
-    let wt = tmp.path().join("repo").join("item");
+    let wt = tmp.path().canonicalize().unwrap().join("repo").join("item");
     fs::create_dir_all(&wt).expect("mkdir");
     run_git(&wt, &["init", "-b", "main"]);
     run_git(&wt, &["config", "user.name", "Test Author"]);
@@ -199,7 +199,7 @@ fn cover_letter_validation_and_formatting() {
 #[test]
 fn path_and_ref_confinement_rejects_escapes_and_symlinks() {
     let tmp = TempDir::new().expect("tempdir");
-    let wt_root = tmp.path().join("wt");
+    let wt_root = tmp.path().canonicalize().unwrap().join("wt");
     let wt = wt_root.join("repo").join("item");
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&wt).expect("mkdir wt");
@@ -806,7 +806,7 @@ async fn perl_helpers_cannot_modify_worktree_or_git_file() {
     run_git(&main_repo, &["commit", "-m", "base"]);
     let base_oid = run_git(&main_repo, &["rev-parse", "HEAD"]);
 
-    let wt_root = tmp.path().join("wt");
+    let wt_root = tmp.path().canonicalize().unwrap().join("wt");
     fs::create_dir_all(&wt_root).expect("mkdir wt root");
     let wt = wt_root.join("repo").join("item");
     fs::create_dir_all(wt.parent().unwrap()).expect("mkdir wt parent");
@@ -897,7 +897,7 @@ async fn rejects_in_worktree_gitdir_redirect_and_symlink_git_metadata() {
     run_git(&main_repo, &["commit", "-m", "base"]);
     let base_oid = run_git(&main_repo, &["rev-parse", "HEAD"]);
 
-    let wt_root = tmp.path().join("wt");
+    let wt_root = tmp.path().canonicalize().unwrap().join("wt");
     let wt = wt_root.join("repo").join("item");
     fs::create_dir_all(wt.parent().unwrap()).expect("mkdir wt parent");
     run_git(

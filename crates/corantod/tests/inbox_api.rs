@@ -74,10 +74,13 @@ async fn send_http(
     }
     req.push_str("Connection: close\r\n\r\n");
 
-    stream.write_all(req.as_bytes()).await.expect("write head");
-    if !body_bytes.is_empty() {
-        stream.write_all(body_bytes).await.expect("write body");
-    }
+    // Auth rejection can close the connection before a separate body write
+    // arrives. Send the complete request together to avoid a TCP reset.
+    req.push_str(body.unwrap_or_default());
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write request");
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.expect("read response");

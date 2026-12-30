@@ -60,7 +60,11 @@ async fn setup_test_db() -> (TempDir, PathBuf, Database) {
 
 fn setup_worktree() -> (TempDir, PathBuf, PathBuf) {
     let root = TempDir::new().expect("tempdir");
-    let wt = root.path().join("wt-item-22");
+    let wt = root
+        .path()
+        .canonicalize()
+        .expect("temp root")
+        .join("wt-item-22");
     let outside = root.path().join("outside");
     let sibling = root.path().join("wt-item-220");
     fs::create_dir_all(wt.join("src")).expect("create wt/src");

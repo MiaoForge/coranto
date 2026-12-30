@@ -158,7 +158,7 @@ fn permitted(root: &Path, check: &Check) -> bool {
 #[test]
 fn checks_are_scoped_to_the_worktree() {
     let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
+    let root = &temp.path().canonicalize().unwrap();
     std::fs::create_dir(root.join("llvm")).unwrap();
     std::fs::create_dir(root.join("build")).unwrap();
     std::fs::write(root.join("build/clang"), "").unwrap();
