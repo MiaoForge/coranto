@@ -686,11 +686,36 @@ pub async fn open_item_handler(
 }
 
 pub(crate) async fn ensure_pr_detail(state: &AppState, item_id: &str) -> Result<(), HttpError> {
-    use coranto_github::{GhClient, GhConfig, GithubIngestRequest, GithubIngestor, GithubRepoSlug};
+    refresh_pr_detail(
+        state,
+        item_id,
+        &state.sync.github(&state.cli_runner),
+        false,
+        state.shutdown.child_token(),
+    )
+    .await
+}
+
+pub(crate) async fn refresh_pr_detail(
+    state: &AppState,
+    item_id: &str,
+    client: &coranto_github::GhClient,
+    force: bool,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), HttpError> {
+    use coranto_github::{GithubIngestRequest, GithubIngestor, GithubRepoSlug};
     let lock = state.sync.detail_lock(item_id);
     let _guard = lock.lock().await;
-    let role=sqlx::query_scalar::<_,String>("SELECT coalesce(i.synced_role,i.role) FROM items i JOIN pr_list_cache c ON i.id=c.item_id WHERE i.id=? AND c.detail_pending=1")
-        .bind(item_id).fetch_optional(state.db.pool()).await.map_err(|e|map_db_error(e.into()))?;
+    let role = sqlx::query_scalar::<_, String>(
+        "SELECT coalesce(i.synced_role,i.role) FROM items i
+         LEFT JOIN pr_list_cache c ON i.id=c.item_id
+         WHERE i.id=? AND (c.detail_pending=1 OR ?)",
+    )
+    .bind(item_id)
+    .bind(force)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| map_db_error(e.into()))?;
     let Some(role) = role else { return Ok(()) };
     let role = ItemRole::from_str(&role).map_err(|e| HttpError::internal("invalid_role", e))?;
     let missing = || HttpError::not_found("missing_listing", "PR 或仓库记录已移除");
@@ -714,17 +739,14 @@ pub(crate) async fn ensure_pr_detail(state: &AppState, item_id: &str) -> Result<
         .ok_or_else(missing)?;
     let slug = GithubRepoSlug::parse(&repo.slug)
         .map_err(|e| HttpError::bad_request("invalid_slug", e.to_string()))?;
-    let client = GhClient::new(
-        state.cli_runner.clone(),
-        GhConfig {
-            bin: state.gh_bin.clone(),
-            timeout: state.cli_timeout,
-            ..GhConfig::default()
-        },
-    );
+    let cached = state
+        .db
+        .get_pr_diff(item_id, &listed.head_sha)
+        .await
+        .map_err(map_db_error)?;
     let n = u64::try_from(listed.pr_number).map_err(|_| missing())?;
     let pr = client
-        .fetch_pull_request(&slug, n, state.shutdown.child_token())
+        .fetch_with_cached_diff(&slug, n, cached, cancel.clone())
         .await
         .map_err(|e| {
             HttpError::service_unavailable(
@@ -732,6 +754,9 @@ pub(crate) async fn ensure_pr_detail(state: &AppState, item_id: &str) -> Result<
                 format!("无法获取 PR #{n} 详情：{e}"),
             )
         })?;
+    if cancel.is_cancelled() {
+        return Err(HttpError::service_unavailable("cancelled", "已取消刷新"));
+    }
     GithubIngestor::ingest_snapshot(
         &state.db,
         &GithubIngestRequest {
@@ -1827,6 +1852,21 @@ async fn github_repo(state: &AppState, id: &str) -> Result<RepositoryRecord, Htt
         .ok_or_else(|| HttpError::not_found("repo_not_found", "GitHub 仓库不存在"))
 }
 
+pub async fn pr_refresh_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<coranto_core::inbox::PrRefreshRequest>,
+) -> Result<Json<coranto_core::inbox::PrRefreshStatus>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+    let repo = github_repo(&state, &id).await?;
+    state
+        .sync
+        .refresh_active(&state, &repo, req)
+        .await
+        .map(Json)
+}
+
 pub async fn pr_page_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1841,7 +1881,7 @@ pub async fn pr_page_handler(
         .sync
         .load_page(
             &state.db,
-            &state.cli_runner,
+            &state.sync.github(&state.cli_runner),
             &repo,
             req,
             cancel,

@@ -101,6 +101,8 @@ export type { GithubReviewDecision } from "./GithubReviewDecision";
 export type { GithubReviewSubmissionDto } from "./GithubReviewSubmissionDto";
 export type { GithubReviewSubmissionStatus } from "./GithubReviewSubmissionStatus";
 export type { InboxItemSummaryDto } from "./InboxItemSummaryDto";
+export type { PrRefreshRequest } from "./PrRefreshRequest";
+export type { PrRefreshStatus } from "./PrRefreshStatus";
 export type { PrPageRequest } from "./PrPageRequest";
 export type { PrPageResponse } from "./PrPageResponse";
 export type { PrLabelDto } from "./PrLabelDto";

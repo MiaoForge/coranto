@@ -1,6 +1,6 @@
 import type {StorageAction} from "../generated";
-import type {PrLabelDto, PrPageRequest, PrPageResponse} from "../generated";
-import {decodePrPage,decodePrLabels,decodeStorage,decodeStorageDetails,decodeCompilations} from "./decoders";
+import type {PrRefreshRequest, PrRefreshStatus, PrLabelDto, PrPageRequest, PrPageResponse} from "../generated";
+import {decodePrRefresh,decodePrPage,decodePrLabels,decodeStorage,decodeStorageDetails,decodeCompilations} from "./decoders";
 import type {
   AgentProvidersResponse,
   AgentRunDto,
@@ -720,6 +720,10 @@ export class CorantoApiClient {
 
   stopSync(id:string) {
     return this.requestJson("POST", "/repos/"+encodeURIComponent(id)+"/sync/stop", value=>value===true);
+  }
+
+  refreshPrs(id: string, request: PrRefreshRequest, signal: AbortSignal): Promise<PrRefreshStatus> {
+    return this.requestJson("POST", `/repos/${encodeURIComponent(id)}/pr-refresh`, decodePrRefresh, request, { signal });
   }
 
   loadPrPage(id:string, request:PrPageRequest, signal:AbortSignal):Promise<PrPageResponse> {

@@ -754,6 +754,31 @@ pub struct StateExportDto {
     pub build_recipes: Vec<ExportBuildRecipeDto>,
 }
 
+/// Active browser demand. Intervals are seconds and validated by the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct PrRefreshRequest {
+    pub item_id: Option<String>,
+    pub active_seconds: u32,
+    pub settled_seconds: u32,
+    pub personal_seconds: u32,
+    pub inbox_seconds: u32,
+    pub reconcile_seconds: u32,
+    pub detail_seconds: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct PrRefreshStatus {
+    #[ts(type = "number | null")]
+    pub last_success: Option<u64>,
+    pub remaining: Option<u32>,
+    pub limit: Option<u32>,
+    pub spent: u32,
+    #[ts(type = "number | null")]
+    pub paused_until: Option<u64>,
+    pub failed: bool,
+}
+
 /// Structured remote scope. Never forward arbitrary GitHub search expressions.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(default, deny_unknown_fields)]

@@ -536,12 +536,50 @@ async fn fetches_ingests_full_pr_and_resyncs_preserving_local_state() {
     .expect("snooze");
     stx.commit().await.expect("commit state");
 
+    let cached = db
+        .get_pr_diff(&sum_v1.item_id, "sha-v1")
+        .await
+        .unwrap()
+        .unwrap();
+    let same = client
+        .fetch_with_cached_diff(&slug, 42, Some(cached.clone()), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(same.raw_diff, pr_v1.raw_diff);
+    assert_eq!(
+        std::fs::read_to_string(&args_log)
+            .unwrap()
+            .matches("pr diff 42")
+            .count(),
+        1
+    );
+    let mut moved_base = cached.clone();
+    moved_base.base_sha = "unrelated-base".to_owned();
+    client
+        .fetch_with_cached_diff(&slug, 42, Some(moved_base), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&args_log)
+            .unwrap()
+            .matches("pr diff 42")
+            .count(),
+        2
+    );
+
     // Incremental v2 sync: new head_sha, extra commit, edited comment, resolved+outdated, pruned check.
     std::fs::write(&json_file, core_pr_v2_json()).expect("write v2 json");
     let pr_v2 = client
-        .fetch_pull_request(&slug, 42, CancellationToken::new())
+        .fetch_with_cached_diff(&slug, 42, Some(cached), CancellationToken::new())
         .await
         .expect("fetch v2");
+    assert_eq!(
+        std::fs::read_to_string(&args_log)
+            .unwrap()
+            .matches("pr diff 42")
+            .count(),
+        3
+    );
     assert_eq!(pr_v2.ci_summary, "passed (2/2)");
     let sum_v2 = GithubIngestor::ingest_pull_request(
         &db,

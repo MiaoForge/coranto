@@ -1,8 +1,11 @@
+import { refreshFields } from "../utils/prRefresh";
+import { refreshStatusKey } from "../hooks/usePrRefresh";
+import type { PrRefreshStatus } from "../generated";
 import { StorageSettings } from "./StorageSettings";
 import { HardDrive } from "lucide-react";
 import { useRepoSync } from "../store/repoSync";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   Check,
@@ -111,7 +114,7 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     groupLabel: "通用",
     label: "常规",
     description: "配置界面与代码排版字体、字号及默认工作台偏好。",
-    keywords: ["appearance", "font", "typography", "diff", "字体", "字号", "外观", "常规", "偏好"],
+    keywords: ["自动刷新", "周期", "同步", "refresh", "appearance", "font", "typography", "diff", "字体", "字号", "外观", "常规", "偏好"],
     Icon: SlidersHorizontal,
   },
   {
@@ -244,6 +247,14 @@ export function SettingsPage({
   const setSettingsSection = useUiStore((s) => s.setSettingsSection);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const preferences = useUiStore((s) => s.preferences);
+  const refreshStatus = useQuery<Record<string, PrRefreshStatus>>({
+    queryKey: refreshStatusKey, queryFn: skipToken,
+  });
+  const statuses = repos.flatMap(({ id }) => refreshStatus.data?.[id] ?? [])
+    .sort((a, b) => (b.last_success ?? 0) - (a.last_success ?? 0));
+  const latest = Math.max(0, ...statuses.map((s) => s.last_success ?? 0));
+  const quota = statuses.find((s) => s.remaining !== null);
+  const paused = Math.max(0, ...statuses.map((s) => s.paused_until ?? 0));
   const updatePreferences = useUiStore((s) => s.updatePreferences);
   const resetPreferences = useUiStore((s) => s.resetPreferences);
   const notifySuccess = useUiStore((s) => s.notifySuccess);
@@ -1032,6 +1043,30 @@ export function SettingsPage({
                       </button>
                     }
                   />
+                </SettingCard>
+                <SettingCard title="GitHub PR 自动刷新" description="周期保存在本机。页面隐藏或空闲 6 分钟后暂停，返回时检查到期项目。额度不足时自动降频。">
+                  <SettingRow title="自动刷新" description="仅更新 GitHub 评审数据，不拉取 Git 主线。关闭后仍可手动刷新。"
+                    control={<button type="button" role="switch" aria-label="自动刷新" aria-checked={preferences.autoRefresh}
+                      onClick={() => updatePreferences({ autoRefresh: !preferences.autoRefresh })}
+                      className={`relative w-9 h-5 rounded-full transition-colors ${preferences.autoRefresh ? "bg-[#34C759]" : "bg-black/20"}`}>
+                      <span className={`absolute top-0.5 left-0.5 h-4 w-4 bg-white rounded-full shadow transition-transform ${preferences.autoRefresh ? "translate-x-4" : ""}`} />
+                    </button>}
+                  />
+                  {preferences.autoRefresh && refreshFields.map(({ key, title, description, values }) => (
+                    <SettingRow key={key} title={title} description={description} control={
+                      <select aria-label={title} value={preferences.refreshIntervals[key]}
+                        className="h-[32px] min-w-[120px] px-2.5 rounded-[7px] bg-[#FAFAFC] border border-black/10 text-ui-sm focus:bg-white focus:border-[#0071E3]"
+                        onChange={(e) => updatePreferences({ refreshIntervals: { ...preferences.refreshIntervals, [key]: Number(e.target.value) } })}>
+                        {values.map((n) => <option key={n} value={n}>{n < 60 ? `${n} 秒` : `${n / 60} 分钟`}</option>)}
+                      </select>
+                    } />
+                  ))}
+                  {preferences.autoRefresh && <div className="px-4 py-3 text-ui-sm text-[#6E6E73] space-y-1">
+                    <p>{latest ? `最近自动刷新 · ${new Date(latest * 1000).toLocaleString()}` : "等待首次自动刷新"}</p>
+                    {quota && <p>GraphQL 剩余 {quota.remaining} / {quota.limit} 点 · 自动刷新近一小时已用 {quota.spent} / 1000 点</p>}
+                    {paused > 0 ? <p>受额度限制，暂停至 {new Date(paused * 1000).toLocaleTimeString()}</p>
+                      : statuses.some((s) => s.failed) && <p>部分刷新未完成，将自动重试。</p>}
+                  </div>}
                 </SettingCard>
               </section>
             )}

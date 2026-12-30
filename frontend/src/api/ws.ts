@@ -291,6 +291,17 @@ export function invalidateQueriesForWsEvent(
         void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
       }
       break;
+    case "pr_refreshed": {
+      const id = event.payload.item_id;
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
+      if (id) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.itemDetail(id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.itemDiscussion(id) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.itemDiff(id) });
+      }
+      break;
+    }
     case "sync_completed":
       void queryClient.invalidateQueries({ queryKey: queryKeys.pinnedRepos });
       void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });

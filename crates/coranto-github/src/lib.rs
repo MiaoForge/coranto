@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod cli;
 pub mod error;
 pub mod ingest;

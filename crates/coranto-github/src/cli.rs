@@ -157,6 +157,37 @@ pub struct OpenPrPage {
     pub next: Option<String>,
 }
 
+fn strip_headers(body: &mut Vec<u8>) -> String {
+    if body.starts_with(b"HTTP/") {
+        for sep in [b"\r\n\r\n".as_slice(), b"\n\n"] {
+            if let Some(index) = body.windows(sep.len()).position(|s| s == sep) {
+                let headers = String::from_utf8_lossy(&body[..index]).into_owned();
+                body.drain(..index + sep.len());
+                return headers;
+            }
+        }
+    }
+    String::new()
+}
+
+pub struct PrActivity {
+    pub head: String,
+    pub base: String,
+    pub updated: i64,
+    pub state: String,
+    pub checks: &'static str,
+    pub fingerprint: String,
+}
+
+fn checks_state(state: Option<&str>) -> &'static str {
+    match state {
+        Some("SUCCESS") => "passing",
+        Some("FAILURE" | "ERROR") => "failing",
+        Some("PENDING" | "EXPECTED") => "running",
+        _ => "none",
+    }
+}
+
 pub struct PrListing {
     pub created_iso: String,
     pub summary: PullRequestSummary,
@@ -497,11 +528,70 @@ impl Default for GhConfig {
 pub struct GhClient {
     runner: CliRunner,
     config: GhConfig,
+    budget: Option<std::sync::Arc<crate::budget::RefreshBudget>>,
 }
 
 impl GhClient {
     pub fn new(runner: CliRunner, config: GhConfig) -> Self {
-        Self { runner, config }
+        Self {
+            runner,
+            config,
+            budget: None,
+        }
+    }
+
+    pub fn automatic(mut self, budget: std::sync::Arc<crate::budget::RefreshBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    /// Only read a small change fingerprint. Include CI counts because individual
+    /// jobs can finish while the aggregate state remains pending.
+    pub async fn activity(
+        &self,
+        repo: &GithubRepoSlug,
+        number: u64,
+        cancel: CancellationToken,
+    ) -> Result<PrActivity, GithubError> {
+        let data = self
+            .run_graphql_query(
+                r#"query CorantoActivity($owner:String!, $name:String!, $number:Int!) {
+            repository(owner:$owner,name:$name) { pullRequest(number:$number) {
+                updatedAt headRefOid baseRefOid state isDraft mergeable reviewDecision
+                comments { totalCount } reviews { totalCount } reviewThreads { totalCount }
+                commits(last:1) { nodes { commit { statusCheckRollup {
+                    state contexts(first:100) { totalCount nodes {
+                        ... on CheckRun { id status conclusion }
+                        ... on StatusContext { id state }
+                    } }
+                } } } }
+            } }
+        }"#,
+                &[
+                    GqlVar::Str("owner", repo.owner()),
+                    GqlVar::Str("name", repo.repo()),
+                    GqlVar::Int("number", number),
+                ],
+                cancel,
+            )
+            .await?;
+        let pr = &data["repository"]["pullRequest"];
+        let field = |name: &str| {
+            pr[name]
+                .as_str()
+                .ok_or_else(|| GithubError::ParseFailed(format!("missing activity field {name}")))
+        };
+        let rollup = pr
+            .pointer("/commits/nodes/0/commit/statusCheckRollup/state")
+            .and_then(Value::as_str);
+        Ok(PrActivity {
+            head: field("headRefOid")?.to_owned(),
+            base: field("baseRefOid")?.to_owned(),
+            updated: parse_rfc3339_unix_secs(field("updatedAt")?)?,
+            state: field("state")?.to_ascii_lowercase(),
+            checks: checks_state(rollup),
+            fingerprint: coranto_db::sha256_hex(&pr.to_string()),
+        })
     }
 
     pub async fn labels(
@@ -537,6 +627,30 @@ impl GhClient {
         cursor: Option<String>,
         cancel: CancellationToken,
     ) -> Result<OpenPrPage, GithubError> {
+        self.personal_page(repo, scope, before, cursor, false, cancel)
+            .await
+    }
+
+    pub async fn recent_personal_page(
+        &self,
+        repo: &GithubRepoSlug,
+        scope: &str,
+        cursor: Option<String>,
+        cancel: CancellationToken,
+    ) -> Result<OpenPrPage, GithubError> {
+        self.personal_page(repo, scope, None, cursor, true, cancel)
+            .await
+    }
+
+    async fn personal_page(
+        &self,
+        repo: &GithubRepoSlug,
+        scope: &str,
+        before: Option<&str>,
+        cursor: Option<String>,
+        recent: bool,
+        cancel: CancellationToken,
+    ) -> Result<OpenPrPage, GithubError> {
         let filter = match scope {
             "authored" => "author:@me",
             "requested" => "review-requested:@me",
@@ -546,8 +660,9 @@ impl GhClient {
         let date = before
             .map(|d| format!(" created:<={d}"))
             .unwrap_or_default();
+        let sort = if recent { "updated" } else { "created" };
         let query = format!(
-            "repo:{} is:pr is:open {filter}{date} sort:created-desc",
+            "repo:{} is:pr is:open {filter}{date} sort:{sort}-desc",
             repo.full_name()
         );
         self.fetch_page(
@@ -557,6 +672,7 @@ impl GhClient {
                 ..Default::default()
             },
             Some(query),
+            false,
             cancel,
         )
         .await
@@ -569,8 +685,31 @@ impl GhClient {
         req: &PrPageRequest,
         cancel: CancellationToken,
     ) -> Result<OpenPrPage, GithubError> {
-        self.fetch_page(repo, req, search_expression(repo, req)?, cancel)
+        self.fetch_page(repo, req, search_expression(repo, req)?, false, cancel)
             .await
+    }
+
+    /// A selected PR can close or merge between reads. Its lookup must not
+    /// use the open-only search filter or replace the open-page cache.
+    pub async fn current_listing(
+        &self,
+        repo: &GithubRepoSlug,
+        number: u32,
+        cancel: CancellationToken,
+    ) -> Result<OpenPrPage, GithubError> {
+        let request = PrPageRequest {
+            number: Some(number),
+            ..Default::default()
+        };
+        let page = self.fetch_page(repo, &request, None, true, cancel).await?;
+        if !page
+            .entries
+            .first()
+            .is_some_and(|e| e.summary.number == u64::from(number))
+        {
+            return Err(GithubError::NotFound(format!("{repo}#{number}")));
+        }
+        Ok(page)
     }
 
     async fn fetch_page(
@@ -578,6 +717,7 @@ impl GhClient {
         repo: &GithubRepoSlug,
         req: &PrPageRequest,
         expression: Option<String>,
+        include_closed: bool,
         cancel: CancellationToken,
     ) -> Result<OpenPrPage, GithubError> {
         let mut vars = vec![
@@ -640,7 +780,7 @@ impl GhClient {
             let node = &data["repository"]["pullRequest"];
             let nodes: Vec<_> = node
                 .as_object()
-                .filter(|_| node["state"] == "OPEN")
+                .filter(|_| include_closed || node["state"] == "OPEN")
                 .into_iter()
                 .collect();
             serde_json::json!({"totalCount":nodes.len(),"nodes":nodes,"pageInfo":{"hasNextPage":false}})
@@ -671,8 +811,24 @@ impl GhClient {
         } else {
             None
         };
+        let entries = self.listing_entries(repo, page.nodes, cancel).await?;
+        Ok(OpenPrPage {
+            viewer,
+            total: total.unwrap_or(entries.len()),
+            limited: expression.is_some() && total.is_some_and(|n| n > 1000),
+            entries,
+            next,
+        })
+    }
+
+    async fn listing_entries(
+        &self,
+        repo: &GithubRepoSlug,
+        nodes: Vec<Option<RawOpenPr>>,
+        cancel: CancellationToken,
+    ) -> Result<Vec<PrListing>, GithubError> {
         let mut entries = Vec::new();
-        for mut node in page.nodes.into_iter().flatten() {
+        for mut node in nodes.into_iter().flatten() {
             let mut paths = Vec::new();
             let mut seen = std::collections::HashSet::new();
             while let Some(files) = node.files.take() {
@@ -705,16 +861,11 @@ impl GhClient {
                 }
                 node.files = Some(serde_json::from_value(pr["files"].clone())?);
             }
-            let checks = match node
-                .commits
-                .pointer("/nodes/0/commit/statusCheckRollup/state")
-                .and_then(Value::as_str)
-            {
-                Some("SUCCESS") => "passing",
-                Some("FAILURE" | "ERROR") => "failing",
-                Some("PENDING" | "EXPECTED") => "running",
-                _ => "none",
-            };
+            let checks = checks_state(
+                node.commits
+                    .pointer("/nodes/0/commit/statusCheckRollup/state")
+                    .and_then(Value::as_str),
+            );
             entries.push(PrListing {
                 author_name: node.item.author.as_ref().and_then(|a| a.name.clone()),
                 summary: pr_summary(node.item)?,
@@ -735,13 +886,109 @@ impl GhClient {
                 comments: node.comments["totalCount"].as_i64().unwrap_or_default(),
             });
         }
-        Ok(OpenPrPage {
-            viewer,
-            total: total.unwrap_or(entries.len()),
-            limited: expression.is_some() && total.is_some_and(|n| n > 1000),
-            entries,
-            next,
-        })
+        Ok(entries)
+    }
+
+    /// Search indexing can omit ordinary conversation comments. Read a bounded
+    /// activity window, including private events visible to the signed-in user.
+    pub async fn participation_numbers(
+        &self,
+        repo: &GithubRepoSlug,
+        viewer: &str,
+        full: bool,
+        cancel: CancellationToken,
+    ) -> Result<std::collections::BTreeSet<u64>, GithubError> {
+        if viewer.is_empty()
+            || !viewer
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(GithubError::InvalidInput("invalid viewer login".into()));
+        }
+        let mut numbers = std::collections::BTreeSet::new();
+        let slug = repo.full_name();
+        for page in 1..=if full { 3 } else { 1 } {
+            let spec = CliSpec::new(&self.config.bin)
+                .args([
+                    "api",
+                    &format!("users/{viewer}/events?per_page=100&page={page}"),
+                ])
+                .timeout(self.config.timeout)
+                .kill_grace(self.config.kill_grace);
+            let (body, _) = self.read_api(spec, cancel.clone()).await?;
+            let events: Vec<Value> = serde_json::from_slice(&body)?;
+            for event in &events {
+                if !event["actor"]["login"]
+                    .as_str()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(viewer))
+                    || !event["repo"]["name"]
+                        .as_str()
+                        .is_some_and(|v| v.eq_ignore_ascii_case(&slug))
+                {
+                    continue;
+                }
+                let payload = &event["payload"];
+                let number = match event["type"].as_str() {
+                    Some("IssueCommentEvent") => payload["issue"]["number"].as_u64(),
+                    Some("PullRequestReviewEvent" | "PullRequestReviewCommentEvent") => payload
+                        ["pull_request"]["number"]
+                        .as_u64()
+                        .or_else(|| payload["number"].as_u64()),
+                    _ => None,
+                };
+                if let Some(n) = number.filter(|&n| n > 0 && i32::try_from(n).is_ok()) {
+                    numbers.insert(n);
+                }
+            }
+            if events.len() < 100 {
+                break;
+            }
+        }
+        Ok(numbers)
+    }
+
+    /// IssueCommentEvent also covers ordinary issues. Resolving the union
+    /// directly avoids both search indexing and a request per comment.
+    pub async fn participation_listings(
+        &self,
+        repo: &GithubRepoSlug,
+        viewer: &str,
+        numbers: &[u64],
+        cancel: CancellationToken,
+    ) -> Result<Vec<PrListing>, GithubError> {
+        let mut entries = Vec::new();
+        for batch in numbers.chunks(20) {
+            let fields = batch
+                .iter()
+                .map(|n| format!("p{n}:issueOrPullRequest(number:{n}){{...Listing}}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let query = format!("query CorantoParticipation($owner:String!,$name:String!){{viewer{{login}} repository(owner:$owner,name:$name){{{fields}}}}}\n{LISTING_FRAGMENT}");
+            let data = self
+                .run_graphql_query(
+                    &query,
+                    &[
+                        GqlVar::Str("owner", repo.owner()),
+                        GqlVar::Str("name", repo.repo()),
+                    ],
+                    cancel.clone(),
+                )
+                .await?;
+            if data["viewer"]["login"] != viewer {
+                return Err(GithubError::InvalidInput(
+                    "GitHub viewer changed during sync".into(),
+                ));
+            }
+            let mut nodes = Vec::new();
+            for n in batch {
+                let node = &data["repository"][format!("p{n}")];
+                if node["state"] == "OPEN" && node["number"] == *n {
+                    nodes.push(Some(serde_json::from_value(node.clone())?));
+                }
+            }
+            entries.extend(self.listing_entries(repo, nodes, cancel.clone()).await?);
+        }
+        Ok(entries)
     }
 
     /// Fetch only lifecycle changes for cached rows absent from the open pages.
@@ -892,6 +1139,17 @@ impl GhClient {
         &self,
         repo: &GithubRepoSlug,
         pr_number: u64,
+        cancel: CancellationToken,
+    ) -> Result<FetchedPullRequest, GithubError> {
+        self.fetch_with_cached_diff(repo, pr_number, None, cancel)
+            .await
+    }
+
+    pub async fn fetch_with_cached_diff(
+        &self,
+        repo: &GithubRepoSlug,
+        pr_number: u64,
+        cached: Option<coranto_db::PrDiffRecord>,
         cancel: CancellationToken,
     ) -> Result<FetchedPullRequest, GithubError> {
         if pr_number == 0 {
@@ -1111,7 +1369,12 @@ impl GhClient {
         )
         .await?;
 
-        let raw_diff = self.fetch_pr_diff(repo, pr_number, cancel.clone()).await?;
+        let raw_diff = match cached {
+            Some(diff) if diff.head_sha == pr.head_ref_oid && diff.base_sha == pr.base_ref_oid => {
+                diff.raw_diff
+            }
+            _ => self.fetch_pr_diff(repo, pr_number, cancel.clone()).await?,
+        };
 
         // Re-verify baseRefOid and headRefOid after fetching paginated pages and
         // unified diff so a concurrent push cannot mix snapshots under the old SHA.
@@ -1206,8 +1469,59 @@ impl GhClient {
             .timeout(self.config.timeout)
             .kill_grace(self.config.kill_grace);
 
-        let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
+        let output = self
+            .runner
+            .run_checked_with_cancel(&spec, cancel)
+            .await
+            .map_err(|error| {
+                let error = GithubError::from(error);
+                if let Some(budget) = &self.budget {
+                    if matches!(error, GithubError::RateLimited(_)) {
+                        budget.limited("");
+                    }
+                }
+                error
+            })?;
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    // REST and GraphQL share secondary rate-limit backoff. Only GraphQL
+    // queries reserve points and update the reported GraphQL quota.
+    async fn read_api(
+        &self,
+        mut spec: CliSpec,
+        cancel: CancellationToken,
+    ) -> Result<(Vec<u8>, String), GithubError> {
+        if self.budget.is_some() {
+            spec = spec.args(["--include"]);
+        }
+        let mut output = self
+            .runner
+            .run_checked_with_cancel(&spec, cancel)
+            .await
+            .map_err(|mut error| {
+                let mut headers = String::new();
+                if let (Some(_), coranto_cli::CliError::NonZeroExit { stdout, .. }) =
+                    (&self.budget, &mut error)
+                {
+                    headers = strip_headers(stdout);
+                }
+                let error = GithubError::from(error);
+                if let Some(budget) = &self.budget {
+                    if matches!(error, GithubError::RateLimited(_))
+                        || headers.contains(" 429 ")
+                        || headers
+                            .to_ascii_lowercase()
+                            .contains("x-ratelimit-remaining: 0")
+                        || headers.to_ascii_lowercase().contains("retry-after:")
+                    {
+                        budget.limited(&headers);
+                    }
+                }
+                error
+            })?;
+        let headers = strip_headers(&mut output.stdout);
+        Ok((output.stdout, headers))
     }
 
     async fn run_graphql_query(
@@ -1225,6 +1539,14 @@ impl GhClient {
             ));
         }
 
+        let metered;
+        let query = if let Some(budget) = &self.budget {
+            budget.reserve()?;
+            metered = query.replacen('{', "{ rateLimit { cost limit remaining resetAt } ", 1);
+            metered.as_str()
+        } else {
+            query
+        };
         let mut spec = CliSpec::new(&self.config.bin)
             .args(["api", "graphql", "-f", &format!("query={query}")])
             .timeout(self.config.timeout)
@@ -1244,19 +1566,21 @@ impl GhClient {
             }
         }
 
-        let output = self.runner.run_checked_with_cancel(&spec, cancel).await?;
-        let resp: RawGraphQlResponse = serde_json::from_slice(&output.stdout)
+        let (body, headers) = self.read_api(spec, cancel).await?;
+        let resp: RawGraphQlResponse = serde_json::from_slice(&body)
             .map_err(|err| GithubError::ParseFailed(format!("invalid GraphQL JSON: {err}")))?;
-
-        if let Some(errors) = resp.errors {
-            if let Some(first) = errors.into_iter().next() {
-                return Err(classify_graphql_error(
-                    first.kind.as_deref(),
-                    &first.message,
-                ));
+        if let Some(first) = resp.errors.and_then(|errors| errors.into_iter().next()) {
+            let error = classify_graphql_error(first.kind.as_deref(), &first.message);
+            if let Some(budget) = &self.budget {
+                if matches!(error, GithubError::RateLimited(_)) {
+                    budget.limited(&headers);
+                }
             }
+            return Err(error);
         }
-
+        if let (Some(budget), Some(data)) = (&self.budget, &resp.data) {
+            budget.observe(&data["rateLimit"]);
+        }
         resp.data
             .ok_or_else(|| GithubError::ParseFailed("GraphQL response missing `data`".to_owned()))
     }

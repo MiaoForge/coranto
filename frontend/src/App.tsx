@@ -1,3 +1,4 @@
+import { usePrRefresh, useRefreshDelivery } from "./hooks/usePrRefresh";
 import { useRepoSync, syncRepository } from "./store/repoSync";
 import { codeFontMap, uiFontMap } from "./utils/typography";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -80,6 +81,7 @@ export function App() {
   const queueSort = useUiStore((s) => s.queueSort);
   const queueFilters = useUiStore((s) => s.queueFilters);
   const authenticated = useUiStore((s) => s.authenticated);
+  const deliverRefresh = useRefreshDelivery(authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
   const preferences = useUiStore((s) => s.preferences);
@@ -270,6 +272,10 @@ export function App() {
         void beginAutoReauth();
       },
       onEvent: (event, meta) => {
+        if (event.type === "pr_refreshed") {
+          deliverRefresh(event);
+          return;
+        }
         invalidateQueriesForWsEvent(queryClient, event, {
           isReconnectReady: meta.isReconnectReady,
           activeItemId: selectedItemIdRef.current,
@@ -358,6 +364,7 @@ export function App() {
     authenticated,
     beginAutoReauth,
     clearAgentLiveProgress,
+    deliverRefresh,
     hasInFlightViewedForItem,
     pushToast,
     queryClient,
@@ -468,6 +475,7 @@ export function App() {
     [orderedItems, selectedItemId],
   );
 
+  usePrRefresh(authenticated, repos, selectedRepoId, selectedItem, deliverRefresh);
   const pendingDetail = selectedItem?.detail_pending === true;
   const openQuery = useQuery({
     queryKey: ["open-pr", selectedItemId, selectedItem?.latest_revision, selectedItem?.updated_at],
@@ -1374,7 +1382,7 @@ export function App() {
             onRefresh={handleRefresh}
           />
 
-          {pendingDetail ? (
+          {pendingDetail && (!detailQuery.data || openQuery.isError) ? (
             <main className="flex-1 min-w-0 rounded-xl border border-black/10 bg-white/70 grid place-items-center">
               <div role="status" className="space-y-3 text-center max-w-lg px-6">
                 <div className="text-ui-meta text-[#606067]">{selectedItem?.repo_slug} · #{selectedItem?.pr_number}</div>

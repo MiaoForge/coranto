@@ -759,6 +759,10 @@ pub fn build_router(state: AppState) -> Router {
             "/repos/:repo_id/sync/stop",
             post(crate::handlers::stop_sync_handler),
         )
+        .route(
+            "/repos/:repo_id/pr-refresh",
+            post(crate::handlers::pr_refresh_handler),
+        )
         .route("/repos/:repo_id/sync", post(sync_repo_handler))
         .route(
             "/repos/:repo_id/recipes",

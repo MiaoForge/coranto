@@ -97,6 +97,39 @@ All persistent files live on the machine running `corantod`:
   directory instead of a managed clone, Coranto does not rewrite its branches
   and removing the repository from Settings does not delete your local files.
 
+## Automatic GitHub PR refresh
+
+Open **Settings → General → GitHub PR automatic refresh** (设置 → 常规 → GitHub PR
+自动刷新) to turn automatic reads off or change any interval. Preferences are saved
+in this browser or desktop webview. The selected repository sets the scope. With
+all repositories selected, every configured GitHub repository is eligible.
+
+| What gets refreshed | Default interval |
+| --- | --- |
+| Current PR with pending checks or no checks | 30 seconds |
+| Current PR with settled checks | 1 minute |
+| Recently updated PRs involving you | 2 minutes |
+| First page of recently updated open PRs | 5 minutes |
+| All personal queue pages and cached PR closure checks | 15 minutes |
+| Current PR details, including edits missed by the summary | 30 minutes |
+
+Hidden windows and windows idle for six minutes stop requesting updates. Returning
+to the page checks for overdue work. Active windows share deadlines in `corantod`.
+The shortest requested interval can therefore apply across windows. Automatic reads
+do not fetch Git objects or run custom subscriptions. Use **Refresh** for a full sync.
+
+Personal refresh also reads one page of up to 100 recent account events per
+repository via the GitHub REST API. Full sync reads up to three pages. Coranto
+checks uncached candidates in batches of up to 20 using GraphQL.
+
+The settings panel shows the latest successful refresh and GitHub GraphQL quota.
+The daemon runs up to two automatic jobs at once and tracks a rolling budget of
+1,000 GraphQL points per hour in memory. At half the account quota, intervals double.
+Below 20%, only the current PR and recent personal queue updates continue at four
+times their usual intervals. Below 10%, automatic reads pause until reset. GitHub
+rate limits can also pause reads. Manual sync remains available, subject to GitHub
+limits. Restarting the daemon clears its local accounting and leaves GitHub limits intact.
+
 ## Backups & Diagnostic Exports
 
 From **Settings** (`Cmd/Ctrl + ,`):
