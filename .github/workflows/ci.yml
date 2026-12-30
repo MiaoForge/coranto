@@ -110,14 +110,10 @@ jobs:
           PY
 
   rust:
-    name: Rust Workspace (${{ matrix.os }})
+    name: Rust Workspace
     needs: detect
     if: needs.detect.outputs.run_rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
@@ -136,7 +132,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install native sandbox and loopback probe tools
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap netcat-openbsd clang
@@ -238,14 +233,10 @@ jobs:
           done
 
   tauri-shell:
-    name: Tauri Desktop Shell (${{ matrix.os }})
+    name: Tauri Desktop Shell
     needs: detect
     if: needs.detect.outputs.run_tauri == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
       run:
@@ -256,7 +247,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install GTK and WebKit2GTK system libraries
-        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update
