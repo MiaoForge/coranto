@@ -41,7 +41,10 @@ If you are running the Vite dev server (`pnpm --dir frontend dev`), open
 ## Agent session or sandboxed build fails closed
 
 Coranto refuses to run coding agents, author iteration, or confined builds
-when no Linux write-confinement backend is available:
+when no supported sandbox is available. On macOS, check that
+`/usr/bin/sandbox-exec` is present and permitted. See [macOS setup](deployment.md#macos).
+
+On Linux, check the following prerequisites.
 
 - Install **Bubblewrap** (`bwrap`) via your distribution's package manager
   (e.g., `sudo apt install bubblewrap` or `sudo pacman -S bubblewrap`), or

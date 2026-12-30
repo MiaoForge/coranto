@@ -71,6 +71,38 @@ Open **`http://localhost:13737`** or **`http://127.0.0.1:13737`** locally.
 - Tears down the `corantod` process group cleanly (`SIGTERM` → grace →
   `SIGKILL`) when the app exits.
 
+### macOS
+
+Install Xcode Command Line Tools (`xcode-select --install`), Node.js 22+, pnpm 10
+and current stable Rust. The desktop lockfile requires Rust 1.97 or newer. From the
+repository root, build a locally signed app for the current Mac with
+
+```sh
+export CARGO_PROFILE_RELEASE_STRIP=none
+pnpm --dir frontend install --frozen-lockfile
+src-tauri/scripts/prepare-sidecars.sh
+(cd src-tauri && npm exec --yes --package=@tauri-apps/cli@2.13.1 -- tauri build --ci --bundles app -- --locked)
+codesign --verify --deep --strict src-tauri/target/release/bundle/macos/Coranto.app
+open src-tauri/target/release/bundle/macos/Coranto.app
+```
+
+Quit any browser-mode daemon using the same database before opening the app.
+This uses ad hoc signing for local use. The app includes the web UI, daemon and MCP
+bridge. It has no Developer ID signature or notarization. For browser-only use, follow
+[Getting Started](getting-started.md). Keep `CARGO_PROFILE_RELEASE_STRIP=none` if
+release builds report a misaligned LINKEDIT string pool while loading a Rust macro.
+
+The daemon probes the system's `/usr/bin/sandbox-exec` before launching agents or
+confined builds. Apple marks this tool as deprecated. If the probe fails, these
+operations stay disabled. Direct and SSH-forwarded browser access use the sandbox
+on the daemon host.
+
+For managed CMake verification, install CMake, Ninja and ccache in the default
+Homebrew prefix (`/opt/homebrew` on Apple Silicon or `/usr/local` on Intel).
+The LLVM plan also expects `ld.lld`. Individual build recipes can use the tools
+available on the daemon's PATH. Automatic verification has no network access,
+so install dependencies beforehand.
+
 ### Linux Desktop Prerequisites
 
 Install the [Tauri v2 system prerequisites](https://v2.tauri.app/start/prerequisites/)

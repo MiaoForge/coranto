@@ -31,11 +31,12 @@ Every agent session, author iteration run, and confined build runs inside an
 isolated detached Git worktree (`~/.coranto/wt/<repo>/<item-id>/`) with two
 layers of protection:
 
-1. **OS write confinement (fail-closed):** On Linux, Coranto uses Bubblewrap
+1. **OS write confinement (fail-closed):** macOS uses Seatbelt via
+   `/usr/bin/sandbox-exec`. Linux uses Bubblewrap
    (`bwrap`) or Landlock (`coranto-landlock-exec`) to confine writes to the
    target worktree and temporary directories, keeping `~/.coranto/` state
    (database, secrets, logs) and the rest of your home directory protected. If
-   neither confinement backend is available, sandboxed execution refuses to
+   no supported backend is available, sandboxed execution refuses to
    start.
 2. **Credential stripping:** Subprocesses launched for agents and sandboxed
    builds have sensitive environment variables stripped, including `GH_TOKEN`,
@@ -45,8 +46,10 @@ layers of protection:
 > **Important:** OS sandboxing isolates local files and credentials, but a
 > local coding agent binary (`codex`, `omp`, `agy`, etc.) still communicates
 > with its own model provider over the network using its own local login.
-> Managed CMake/LLVM verification builds run in a network-isolated `bwrap`
-> sandbox.
+> Managed CMake/LLVM verification uses read-only sources and a writable output
+> directory with networking disabled. On macOS, Seatbelt denies reads of known
+> credential files and Coranto state but allows general file reads. It does not
+> provide Linux mount or PID namespaces.
 
 ## The Four Outbound & Agent Safeguards
 

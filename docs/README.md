@@ -30,7 +30,7 @@ local browsers, SSH-forwarded browsers, and the Tauri v2 desktop app.
   and `CORANTO_*` environment variables, storage paths, managed repository
   caches, backups, and structured logging.
 - **[Security & Safeguards](security.md)** — Loopback authentication and CSRF
-  protection, Linux `bwrap`/Landlock sandboxing, credential stripping, and the
+  protection, macOS Seatbelt and Linux `bwrap`/Landlock sandboxing, credential stripping, and the
   outbound confirmation and audit safeguards.
 - **[Troubleshooting](troubleshooting.md)** — Fixes for common setup issues
   with CLI `PATH` detection, Codex/ACP adapters, sandbox failures, SSH
