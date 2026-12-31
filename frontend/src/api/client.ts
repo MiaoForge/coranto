@@ -532,7 +532,16 @@ export class CorantoApiClient {
   }
 
   prepareUpdate() {
-    return this.requestVoid("POST", "/updates/prepare");
+    return this.requestJson("POST", "/updates/prepare", (ticket) => {
+      if (typeof ticket !== "string" || !ticket) throw new Error("Invalid installation ticket");
+      return ticket;
+    });
+  }
+
+  cancelUpdate(ticket: string) {
+    return this.requestJson("POST", "/updates/cancel", (ok) => {
+      if (ok !== true) throw new Error("Failed to resume daemon");
+    }, ticket);
   }
 
   getInfo(): Promise<DaemonInfo> {

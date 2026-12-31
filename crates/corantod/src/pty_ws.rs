@@ -75,7 +75,13 @@ pub async fn pty_ws_handler(State(state): State<AppState>, mut parts: Parts) -> 
     let pty_manager = state.pty_manager.clone();
     let wt_root = state.worktrees.root().to_path_buf();
     let wt_leases = state.worktrees.leases().clone();
-    ws.on_upgrade(move |socket| {
+    // The HTTP permit ends at upgrade, before the PTY process starts.
+    let permit = match state.updates.admit() {
+        Ok(permit) => permit,
+        Err(err) => return err.into_response(),
+    };
+    ws.on_upgrade(move |socket| async move {
+        let _permit = permit;
         handle_pty_socket(
             socket,
             shutdown,
@@ -85,6 +91,7 @@ pub async fn pty_ws_handler(State(state): State<AppState>, mut parts: Parts) -> 
             wt_leases,
             query,
         )
+        .await
     })
 }
 

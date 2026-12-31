@@ -291,7 +291,9 @@ pub(crate) async fn handle(
             let (tx, rx) = tokio::sync::mpsc::channel(2);
             let service = state.clangd.clone();
             let shutdown = state.shutdown.clone();
+            let permit = state.updates.admit()?;
             tokio::spawn(async move {
+                let _permit = permit;
                 let result = service
                     .analyze(&shutdown, project, &repo_id, document, Some(&tx))
                     .await;

@@ -79,7 +79,7 @@ it("requires a separate install action and successful backup", async () => {
   const prepare = vi
     .spyOn(apiClient, "prepareUpdate")
     .mockRejectedValueOnce(new Error())
-    .mockResolvedValue(undefined);
+    .mockResolvedValue("ticket");
   mount(true);
   fireEvent.click(await screen.findByText("下载更新"));
   const install = await screen.findByText("安装并重启");
@@ -94,6 +94,21 @@ it("requires a separate install action and successful backup", async () => {
     }),
   );
 });
+it("resumes the daemon on install failure and keeps it paused on success", async () => {
+  vi.spyOn(apiClient, "prepareUpdate").mockResolvedValueOnce("first").mockResolvedValue("second");
+  const cancel = vi.spyOn(apiClient, "cancelUpdate").mockResolvedValue(undefined);
+  mount(true);
+  fireEvent.click(await screen.findByText("下载更新"));
+  const install = await screen.findByText("安装并重启");
+  invoke.mockRejectedValueOnce("write");
+  fireEvent.click(install);
+  await screen.findByText("备份或安装失败，请重试");
+  expect(cancel).toHaveBeenCalledWith("first");
+  fireEvent.click(install);
+  await waitFor(() => expect(invoke.mock.calls.filter(([cmd]) => cmd === "install_update")).toHaveLength(2));
+  expect(cancel).toHaveBeenCalledTimes(1);
+});
+
 it("does not offer installation when desktop verification fails", async () => {
   mount(true);
   const download = await screen.findByText("下载更新");

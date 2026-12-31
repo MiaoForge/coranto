@@ -262,6 +262,15 @@ impl SyncManager {
         set.spawn(fut);
     }
 
+    pub(crate) fn has_active_tasks(&self) -> bool {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while tasks.try_join_next().is_some() {}
+        !tasks.is_empty()
+    }
+
     pub fn status_for(&self, repo_id: &str) -> SyncStatus {
         self.state
             .lock()

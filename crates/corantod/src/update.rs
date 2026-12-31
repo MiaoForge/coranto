@@ -1,15 +1,25 @@
 //! Only the daemon discovers releases. No request can supply a URL, executable or path.
 use crate::{error::HttpError, handlers::require_mutation_auth, server::AppState};
-use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    Json,
-};
+use axum::{extract::State, http::HeaderMap, Json};
 use coranto_core::update::{UpdateCheck, UpdateStatus};
 use semver::Version;
 use serde::Deserialize;
+use std::sync::Arc;
 use std::{path::PathBuf, time::Duration};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
+
+fn busy() -> HttpError {
+    HttpError::conflict("update_busy", "Update or other work in progress")
+}
+
+pub(crate) async fn admit(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, HttpError> {
+    let _permit = state.updates.admit()?;
+    Ok(next.run(req).await)
+}
 
 const SIX_HOURS: u32 = 6 * 3600;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -17,7 +27,8 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub(crate) struct Updates {
     db: PathBuf,
     cache: Mutex<Option<UpdateStatus>>,
-    backup: Mutex<()>,
+    admission: Arc<RwLock<()>>,
+    installation: Mutex<Option<(String, OwnedRwLockWriteGuard<()>)>>,
 }
 
 impl Updates {
@@ -33,9 +44,14 @@ impl Updates {
         Self {
             db,
             cache: Mutex::new(cached),
-            backup: Mutex::new(()),
+            admission: Arc::default(),
+            installation: Mutex::default(),
         }
     }
+    pub(crate) fn admit(&self) -> Result<OwnedRwLockReadGuard<()>, HttpError> {
+        self.admission.clone().try_read_owned().map_err(|_| busy())
+    }
+
     async fn refresh<F>(&self, now: u32, force: bool, fetch: F) -> Result<UpdateStatus, HttpError>
     where
         F: std::future::Future<Output = Option<UpdateStatus>>,
@@ -148,11 +164,18 @@ pub(crate) async fn check(
 pub(crate) async fn prepare(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<StatusCode, HttpError> {
+) -> Result<Json<String>, HttpError> {
     require_mutation_auth(&state, &headers)?;
-    let busy = || HttpError::conflict("update_busy", "Finish active tasks before restarting");
-    let _guard = state.updates.backup.try_lock().map_err(|_| busy())?;
+    // Exclude new requests before inspecting detached tasks. Any early return
+    // drops the guard, but a successful backup transfers it to the daemon.
+    let guard = state
+        .updates
+        .admission
+        .clone()
+        .try_write_owned()
+        .map_err(|_| busy())?;
     if state.pty_manager.active_count() > 0
+        || state.sync.has_active_tasks()
         || !state.build_tasks.is_empty()
         || state.agent_coordinator.has_active_runs()
         || state.cli_runner.active_count() > 0
@@ -184,7 +207,24 @@ pub(crate) async fn prepare(
         .await
         .map_err(|_| error())?;
     temp.persist(&path).map_err(|_| error())?;
-    Ok(StatusCode::NO_CONTENT)
+    let ticket = crate::session::generate_random_hex_token().map_err(|_| error())?;
+    *state.updates.installation.lock().await = Some((ticket.clone(), guard));
+    Ok(Json(ticket))
+}
+
+// A delayed failure from an earlier attempt must never unlock a later install.
+pub(crate) async fn cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(ticket): Json<String>,
+) -> Result<Json<bool>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+    let mut pending = state.updates.installation.lock().await;
+    if !pending.as_ref().is_some_and(|(id, _)| id == &ticket) {
+        return Err(busy());
+    }
+    *pending = None;
+    Ok(Json(true))
 }
 
 #[cfg(test)]

@@ -125,10 +125,21 @@ function useUpdate(enabled: boolean) {
     }
     setInstalling(true);
     setError("");
+    let ticket: string | undefined;
     try {
-      await apiClient.prepareUpdate();
+      ticket = await apiClient.prepareUpdate();
       await invoke("install_update", { version: ready });
     } catch (e) {
+      // A failed relaunch happens after the old daemon has already stopped.
+      if (ticket && e !== "restart") {
+        try {
+          await apiClient.cancelUpdate(ticket);
+        } catch {
+          setInstalling(false);
+          setError(tr("请手动重启"));
+          return;
+        }
+      }
       setInstalling(false);
       setError(
         e instanceof CorantoApiError && e.code === "update_busy"

@@ -729,16 +729,10 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
 /// WebSocket upgrade, and runtime-checked static frontend serving.
 pub fn build_router(state: AppState) -> Router {
     let api_router = Router::new()
-        .route("/health", get(health_handler))
-        .route(
-            "/auth/session",
-            get(get_session_handler).post(create_session_handler),
-        )
         .route("/auth/github", get(get_github_auth_status_handler))
         .route("/auth/github/switch", post(switch_github_account_handler))
         .route("/info", get(info_handler))
         .route("/updates/check", post(crate::update::check))
-        .route("/updates/prepare", post(crate::update::prepare))
         .route("/confirm/check", post(confirm_check_handler))
         .route("/inbox", get(list_inbox_handler))
         .route("/repos/pinned", get(list_pinned_repos_handler))
@@ -952,6 +946,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/logs/export", get(export_logs_handler))
         .route("/pty/ws", get(pty_ws_handler))
         .route("/ws", get(ws_handler))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::update::admit,
+        ))
+        // Keep authentication available for cancellation after a long install.
+        .route("/health", get(health_handler))
+        .route(
+            "/auth/session",
+            get(get_session_handler).post(create_session_handler),
+        )
+        .route("/updates/prepare", post(crate::update::prepare))
+        .route("/updates/cancel", post(crate::update::cancel))
         .fallback(api_not_found_handler);
 
     let router = Router::new()
