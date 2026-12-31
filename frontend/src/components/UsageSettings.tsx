@@ -1,5 +1,6 @@
 import { type ReactNode, useLayoutEffect, useEffect, useState, useRef } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { quotaProviders, quotaQuery, refreshQuota } from "../api/quota";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChartNoAxesCombined,
   RefreshCw,
@@ -72,20 +73,36 @@ function useClock() {
   return now;
 }
 
-function usageQuery(source: string, scope: "limits" | "tokens") {
-  return {
-    queryKey: ["agent-usage", source, scope],
-    queryFn: () => apiClient.agentUsage(source, scope),
-    enabled: false,
-    retry: false,
-    gcTime: 1800000,
-  };
+function useReset(provider: string | undefined, data?: UsageReport) {
+  const client = useQueryClient();
+  useEffect(() => {
+    if (!provider || !data) return;
+    // Opening the view already revalidates past resets. Only schedule future ones.
+    const now = clock();
+    const reset = Math.min(...data.windows.flatMap((w) =>
+      w.resets_at != null && w.resets_at > now ? [w.resets_at] : []
+    ));
+    if (!Number.isFinite(reset)) return;
+    let timer: number;
+    const schedule = () => {
+      const delay = reset * 1000 - Date.now();
+      if (delay > 0) {
+        // Monthly windows may exceed the browser's signed 32-bit timer range.
+        timer = window.setTimeout(schedule, Math.min(2147483647, delay));
+      } else {
+        void client.prefetchQuery(quotaQuery(client, provider));
+      }
+    };
+    schedule();
+    return () => window.clearTimeout(timer);
+  }, [client, provider, data]);
 }
 
-// Only display a recent, explicitly requested reading. Mounting the composer
-// must never start a CLI or scan history.
-export function UsageButton({ provider }: { provider: string }) {
-  const { data, isError } = useQuery(usageQuery(provider, "limits"));
+export function UsageButton({ provider, active }: { provider: string; active: boolean }) {
+  const client = useQueryClient();
+  const enabled = active && quotaProviders.includes(provider);
+  const { data, isError } = useQuery({ ...quotaQuery(client, provider), enabled });
+  useReset(enabled ? provider : undefined, data);
   const now = useClock();
   const windows = data?.windows.filter((w) => w.resets_at == null || w.resets_at > now) ?? [];
   const fresh = !isError && !data?.partial && data?.checked_at && now - data.checked_at < 300;
@@ -145,7 +162,13 @@ function windowLabel(label: string) {
     .join(" · ");
 }
 
-function Limits({ report, now, failed }: { report: UsageReport; now: number; failed: boolean }) {
+function Limits({ provider, report, now, failed }: {
+  provider: string;
+  report: UsageReport;
+  now: number;
+  failed: boolean;
+}) {
+  useReset(provider, report);
   const stale = failed || report.partial || report.checked_at == null || now - report.checked_at >= 300;
   if (!report.windows.length) return <p className="text-slate-500">{tr("额度不可用，请检查登录状态。")}</p>;
   return (
@@ -861,13 +884,16 @@ export function UsageSettings() {
   const limits = view === "limits";
   const source = limits ? limitSource : "coranto";
   const unsupported = limits && ["pi", "omp"].includes(source);
-  const sources = source === "all" ? ["codex", "agy"] : unsupported ? [] : [source];
+  const client = useQueryClient();
+  const sources = source === "all" ? quotaProviders : unsupported ? [] : [source];
   const queries = useQueries({
-    queries: sources.map((id) => ({
-      ...usageQuery(id, limits ? "limits" : "tokens"),
-      enabled: !limits,
+    queries: sources.map((id) => limits ? quotaQuery(client, id) : {
+      queryKey: ["agent-usage", "coranto", "tokens"],
+      queryFn: () => apiClient.agentUsage("coranto", "tokens"),
+      retry: false,
       staleTime: 30000,
-    })),
+      gcTime: 1800000,
+    }),
   });
   const loading = queries.some((q) => q.isFetching);
   const reports = queries.flatMap((q) => (q.data ? [q.data] : []));
@@ -900,10 +926,13 @@ export function UsageSettings() {
             type="button"
             className={button + " flex items-center gap-1"}
             disabled={loading}
-            onClick={() => queries.forEach((q) => void q.refetch())}
+            onClick={() => {
+              if (limits) sources.forEach((id) => void refreshQuota(client, id));
+              else queries.forEach((q) => void q.refetch());
+            }}
           >
             <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-            {loading ? tr("读取中…") : limits && queries.some((q) => !q.data) ? tr("查询额度") : tr("刷新")}
+            {loading ? tr("读取中…") : tr("刷新")}
           </button>
         )}
       </header>
@@ -974,7 +1003,7 @@ export function UsageSettings() {
           <section key={sources[i]} className={card}>
             <ProviderMark id={sources[i]!} />
             {q.data ? (
-              <Limits report={q.data} now={now} failed={q.isError} />
+              <Limits provider={sources[i]!} report={q.data} now={now} failed={q.isError} />
             ) : (
               <p className="text-slate-500">{loading ? tr("读取中…") : tr("尚未查询")}</p>
             )}
@@ -1013,7 +1042,7 @@ export function UsageSettings() {
       <footer className="flex items-center gap-2 text-xs text-slate-500">
         <Info size={13} />
         {window.location.host} ·{" "}
-        {limits ? tr("查询将使用本机 CLI 联系提供方。") : tr("仅统计已结束且上报用量的单 Agent 会话。")}
+        {limits ? tr("额度通过本机 CLI 自动更新，5 分钟内复用缓存。切换账号后请手动刷新。") : tr("仅统计已结束且上报用量的单 Agent 会话。")}
       </footer>
     </div>
   );

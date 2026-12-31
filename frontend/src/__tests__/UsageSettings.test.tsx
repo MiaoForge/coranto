@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { apiClient } from "../api/client";
 import { decodeUsageReport } from "../api/decoders";
-import { UsageSettings } from "../components/UsageSettings";
+import { refreshQuota, seedQuota } from "../api/quota";
+import { UsageButton, UsageSettings } from "../components/UsageSettings";
 import { estimate, groupUsage, summarize, trend } from "../utils/usage";
 
 const now = 1800000000;
@@ -63,33 +64,88 @@ it("filters rolling hours and calendar periods before grouping models", () => {
   }
 });
 
-it("requires explicit reads, labels old quota and separates usage from unsupported limits", async () => {
+it("seeds without probing and revalidates only the expanded chat provider", async () => {
+  const client = new QueryClient();
+  const at = Math.floor(Date.now() / 1000);
+  const request = vi.spyOn(apiClient, "agentUsage").mockImplementation(async (_, __, mode) => ({
+    ...report, records: [], checked_at: at,
+    windows: [{ label: "weekly", remaining: mode === "cached" ? 42 : 31, resets_at: null }],
+  }));
+  await seedQuota(client, "codex");
+  const tree = (active: boolean) => (
+    <QueryClientProvider client={client}><UsageButton provider="codex" active={active} /></QueryClientProvider>
+  );
+  const view = render(tree(false));
+  expect(screen.getByText("42%")).toBeVisible();
+  expect(request.mock.calls).toEqual([["codex", "limits", "cached"]]);
+  view.rerender(tree(true));
+  expect(await screen.findByText("31%")).toBeVisible();
+  expect(request).toHaveBeenLastCalledWith("codex", "limits", "auto");
+  await act(async () => refreshQuota(client, "codex", at));
+  await refreshQuota(client, "omp", at);
+  expect(request).toHaveBeenCalledTimes(3);
+  expect(request).toHaveBeenLastCalledWith("codex", "limits", { completed: at });
+});
+
+it("updates the visible quota at reset without polling past resets", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(now * 1000);
+    const client = new QueryClient();
+    const data = {
+      ...report, records: [], checked_at: now,
+      windows: [{ label: "weekly", remaining: 55, resets_at: now + 10 }],
+    };
+    client.setQueryData(["agent-usage", "codex", "limits"], data);
+    const request = vi.spyOn(apiClient, "agentUsage").mockResolvedValue(data);
+    const view = render(
+      <QueryClientProvider client={client}><UsageButton provider="codex" active /></QueryClientProvider>,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(9999));
+    expect(request).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(request).toHaveBeenCalledTimes(2);
+    await act(() => vi.advanceTimersByTimeAsync(300000));
+    expect(request).toHaveBeenCalledTimes(2);
+    view.unmount();
+    client.clear();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows saved limits during automatic refresh and separates unsupported providers", async () => {
   const user = userEvent.setup();
-  const request = vi
-    .spyOn(apiClient, "agentUsage")
-    .mockResolvedValueOnce({
+  let resolve!: () => void;
+  const pending = new Promise<void>((done) => { resolve = done; });
+  const request = vi.spyOn(apiClient, "agentUsage").mockImplementation(async (id, scope, mode) => {
+    const at = Math.floor(Date.now() / 1000);
+    if (scope === "tokens") return {
       ...report,
-      records: [],
-      partial: true,
-      windows: [{ label: "weekly", remaining: 32, resets_at: null }],
-    })
-    .mockResolvedValueOnce({
-      ...report,
-      checked_at: Math.floor(Date.now() / 1000),
-      records: report.records.map((r) => ({
-        ...r,
-        sample: { ...r.sample, at: Math.floor(Date.now() / 1000) },
-      })),
-    });
+      checked_at: at,
+      records: report.records.map((r) => ({ ...r, sample: { ...r.sample, at } })),
+    };
+    if (mode === "auto") await pending;
+    return {
+      ...report, records: [], partial: mode === "cached", checked_at: at,
+      windows: [{ label: "weekly", remaining: id === "agy" ? 10 : mode === "cached" ? 32 : 29, resets_at: null }],
+    };
+  });
   render(
     <QueryClientProvider client={new QueryClient()}>
       <UsageSettings />
     </QueryClientProvider>,
   );
-  expect(request).not.toHaveBeenCalled();
+  expect(await screen.findByText("32%")).toBeVisible();
+  expect(request).toHaveBeenCalledWith("agy", "limits", "auto");
+  expect(request).toHaveBeenCalledWith("codex", "limits", "auto");
   await user.selectOptions(screen.getByLabelText("用量来源"), "codex");
-  await user.click(screen.getByText("查询额度"));
+
   expect(await screen.findByText(/上次读数已过期/)).toBeVisible();
+  resolve();
+  expect(await screen.findByText("29%")).toBeVisible();
+  await user.click(screen.getByText("刷新"));
+  await waitFor(() => expect(request).toHaveBeenLastCalledWith("codex", "limits", "manual"));
   await user.selectOptions(screen.getByLabelText("用量来源"), "pi");
   expect(screen.getByText(/此工具未提供订阅额度/)).toBeVisible();
   await user.click(screen.getByText("Tokens"));
@@ -141,7 +197,7 @@ it("shares Coranto usage across cost and token filters without counting ACP twic
   await user.click(screen.getByRole("button", { name: "Tokens" }));
   await user.click(screen.getByText("24 小时"));
   expect(screen.getByText("2,050", { selector: "output" })).toBeVisible();
-  expect(request.mock.calls.map((c) => c[0])).toEqual(["coranto"]);
+  expect(request.mock.calls.filter((c) => c[1] === "tokens").map((c) => c[0])).toEqual(["coranto"]);
 });
 
 it("ignores legacy native caches and refreshes only the Coranto ledger", async () => {
@@ -158,7 +214,7 @@ it("ignores legacy native caches and refreshes only the Coranto ledger", async (
   await user.click(screen.getByText("Tokens"));
   expect(await screen.findByText("此时段没有用量记录。")).toBeVisible();
   await user.click(screen.getByText("刷新"));
-  expect(scan.mock.calls).toEqual([
+  expect(scan.mock.calls.filter((c) => c[1] === "tokens")).toEqual([
     ["coranto", "tokens"],
     ["coranto", "tokens"],
   ]);

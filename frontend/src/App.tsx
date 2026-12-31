@@ -19,6 +19,7 @@ import type {
   UpdateBuildRecipeRequest,
   UpdateRepositoryRequest,
 } from "./generated";
+import { quotaProviders, refreshQuota, seedQuota } from "./api/quota";
 import { apiClient, CorantoApiError } from "./api/client";
 import {
   CorantoWsClient,
@@ -88,6 +89,12 @@ export function App() {
   const queueSort = useUiStore((s) => s.queueSort);
   const queueFilters = useUiStore((s) => s.queueFilters);
   const authenticated = useUiStore((s) => s.authenticated);
+  useEffect(() => {
+    if (!authenticated) return;
+    for (const provider of quotaProviders) {
+      void seedQuota(queryClient, provider).catch(() => undefined);
+    }
+  }, [authenticated, queryClient]);
   const deliverRefresh = useRefreshDelivery(authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
@@ -347,6 +354,7 @@ export function App() {
             message: event.payload.message,
           });
         } else if (event.type === "agent_run_completed") {
+          void refreshQuota(queryClient, event.payload.provider, event.payload.completed_at);
           void queryClient.invalidateQueries({queryKey:["agent-usage","coranto","tokens"]});
           clearAgentLiveProgress(event.payload.item_id, event.payload.run_id);
           const failed = event.payload.status === "failed";

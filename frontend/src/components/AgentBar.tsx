@@ -465,7 +465,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         <Plus className="w-4 h-4" />
       </button>
 
-      <UsageButton provider={provider} />
+      <UsageButton provider={provider} active={expanded} />
       <AgentProviderPicker
         triggerRef={picker}
         focusPrompt={focusPrompt}

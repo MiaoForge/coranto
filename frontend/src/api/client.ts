@@ -801,8 +801,8 @@ export class CorantoApiClient {
     );
   }
 
-  agentUsage(source: string, scope: "tokens" | "limits") {
-    return this.requestJson("POST", "/agent/usage", decodeUsageReport, {source, scope});
+  agentUsage(source: string, scope: "tokens" | "limits", mode?: "cached" | "auto" | "manual" | {completed: number}) {
+    return this.requestJson("POST", "/agent/usage", decodeUsageReport, {source, scope, mode: mode === "manual" ? undefined : mode});
   }
 
   listAgentProviders(): Promise<AgentProvidersResponse> {
