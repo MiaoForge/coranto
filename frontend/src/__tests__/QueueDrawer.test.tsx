@@ -2,7 +2,7 @@ import { useState } from "react";
 import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
 import {apiClient} from "../api/client";
 import { createMemoryStorage } from "./memoryStorage";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueueDrawer } from "../components/QueueDrawer";
@@ -262,13 +262,16 @@ describe("QueueDrawer rich PR inbox UX", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("renders grouped sections with counts and rich PR metadata while keeping mailing list rows clean", () => {
+  it("renders a single timeline with rich PR metadata while keeping mailing list rows clean", () => {
     render(<Harness />);
 
     const listbox = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
-    expect(within(listbox).getByText("待我评审")).toBeInTheDocument();
-    expect(within(listbox).getByText("我提交的")).toBeInTheDocument();
-    expect(within(listbox).getByText("关注")).toBeInTheDocument();
+    expect(within(listbox).queryByText(/^(待我评审|我提交的|关注)$/)).toBeNull();
+    const rows = within(listbox).getAllByRole("option");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent(ITEMS[0]!.title);
+    expect(rows[1]).toHaveTextContent(ITEMS[2]!.title);
+    expect(rows[2]).toHaveTextContent(ITEMS[1]!.title);
 
     // PR #70 rich row status
     const pr70 = within(listbox)
@@ -301,7 +304,7 @@ describe("QueueDrawer rich PR inbox UX", () => {
     expect(mlRow).not.toHaveTextContent("冲突");
   });
 
-  it("only labels repository PRs when there are multiple sections", () => {
+  it("keeps the server order when personal PRs appear in the all inbox", () => {
     const watching: InboxItemSummaryDto = {
       ...ITEMS[0]!, id: "watched-pr", role: "watching", review_requested_for_me: false,
     };
@@ -315,8 +318,11 @@ describe("QueueDrawer rich PR inbox UX", () => {
     const view = render(drawer([watching]));
     expect(within(screen.getByRole("listbox")).getByRole("option")).toHaveTextContent(watching.title);
     expect(screen.queryByText(/其他 PR|仓库 PR/)).toBeNull();
-    view.rerender(drawer([ITEMS[1]!, watching]));
-    expect(screen.getByText("仓库 PR")).toBeVisible();
+    const items = [watching, ITEMS[1]!];
+    expect(orderQueueItems(items, "active", "all")).toEqual(items);
+    view.rerender(drawer(items));
+    expect(screen.queryByText(/仓库 PR|我提交的/)).toBeNull();
+    expect(within(screen.getByRole("listbox")).getAllByRole("option")[0]).toHaveTextContent(watching.title);
   });
 
   it("filters with search qualifiers (label:, is:draft, checks:failing)", async () => {
@@ -458,6 +464,24 @@ describe("QueueDrawer rich PR inbox UX", () => {
     ]);
   });
 
+  it("uses each repository's cached label color without fetching GitHub", async () => {
+    const second = { ...REPOS[0]!, id: "other", slug: "acme/other" };
+    const items = [ITEMS[0]!, { ...ITEMS[0]!, id: "other-pr", repo_id: second.id }];
+    vi.mocked(apiClient.cachedPrLabels).mockImplementation(async id => [
+      { name: "backend", color: id === second.id ? "ffffff" : "123abc", local_count: 1 },
+    ]);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <QueueDrawer tiles={TILES} repos={[REPOS[0]!, second]} items={items} total={2}
+          isLoading={false} isSyncing={false} errorMessage={null} onTriage={vi.fn()} onRefresh={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    const badges = screen.getAllByTitle("backend");
+    await waitFor(() => expect(badges[0]?.firstElementChild).toHaveStyle({ backgroundColor: "#123abc" }));
+    expect(badges[1]?.firstElementChild).toHaveStyle({ backgroundColor: "#ffffff" });
+    expect(apiClient.prLabels).not.toHaveBeenCalled();
+  });
+
   it("prewarms SQLite and shows stale labels and totals while GitHub is pending", async () => {
     const user = userEvent.setup();
     vi.mocked(apiClient.cachedPrLabels).mockResolvedValue([{ name: "offline", color: "c0ffee", local_count: 9 }]);
@@ -493,7 +517,9 @@ describe("QueueDrawer rich PR inbox UX", () => {
     const menu = within(screen.getByRole("dialog", { name: "选择标签" }));
     expect(menu.queryByText("enhancement")).toBeNull();
     expect(menu.getByText("7")).toBeVisible();
+    expect(menu.getByText("backend").previousElementSibling).toHaveStyle({ backgroundColor: "#123abc" });
     await user.click(menu.getByText("backend"));
+    expect(screen.getByTitle("backend").firstElementChild).toHaveStyle({ backgroundColor: "#123abc" });
     await user.clear(search);
     await user.click(menu.getByText("enhancement"));
     expect(useUiStore.getState().queueFilters.labels).toEqual(["backend", "enhancement"]);

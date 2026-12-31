@@ -512,7 +512,7 @@ export function loadDiscussionDrafts(): Record<string,string> {
 }
 
 export const useUiStore = create<UiState>((set) => ({
-  selectedView: "all",
+  selectedView: "involved",
   triageFilter: "active",
   showArchived: false,
   selectedRepoId: null,

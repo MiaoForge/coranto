@@ -1,3 +1,4 @@
+import { LabelDot } from "./PrLabel";
 import { tr } from "../i18n";
 import type { PrLabelDto } from "../generated";
 import { queryKeys } from "../api/ws";
@@ -106,8 +107,11 @@ export function QueueFiltersMenu({ repoId, localLabels, pageSize, onPageSizeChan
         onClick={() => open ? closeLabels() : setOpen(true)}>
         <Tags size={15} className="text-slate-500" />
         {tr("标签")}
-        <span className={`ml-auto max-w-[55%] truncate text-xs ${selected.length ? "text-[#0058B3]" : "text-slate-500"}`}>
-          {selected.length > 1 ? tr("已选 {0} 个", selected.length) : selected[0] ?? tr("全部")}
+        <span className="ml-auto flex max-w-[55%] items-center gap-1.5 text-xs text-slate-600">
+          {selected.slice(0, 3).map(name => (
+            <LabelDot key={name} color={options.find(label => label.name === name)?.color} />
+          ))}
+          <span className="truncate">{selected.length > 1 ? tr("已选 {0} 个", selected.length) : selected[0] ?? tr("全部")}</span>
         </span>
         <ChevronRight size={14} className="text-slate-400" />
       </button>
@@ -132,9 +136,9 @@ export function QueueFiltersMenu({ repoId, localLabels, pageSize, onPageSizeChan
               <button key={label.name} type="button" aria-pressed={selected.includes(label.name)}
                 disabled={selected.length >= 10 && !selected.includes(label.name)}
                 onClick={() => toggle(label.name)}
-                className="flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-slate-100 aria-pressed:bg-blue-50 aria-pressed:text-[#0058B3] disabled:opacity-50">
+                className="flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-slate-100 aria-pressed:bg-blue-50 aria-pressed:font-medium text-slate-800 disabled:opacity-50">
                 <Check size={14} className={selected.includes(label.name) ? "shrink-0" : "invisible shrink-0"} />
-                <span className="size-2.5 shrink-0 rounded-full border border-black/10" style={{ backgroundColor: "#" + label.color }} />
+                <LabelDot color={label.color} />
                 <span className="min-w-0 flex-1 break-words">{label.name}</span>
                 {repoId && <span className="text-xs tabular-nums text-slate-500">{label.local_count}</span>}
               </button>

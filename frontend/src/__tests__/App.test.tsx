@@ -323,7 +323,7 @@ function installFetchMock(options?: {
         body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
       });
       return jsonResponse({
-        item: { ...SAMPLE_ITEMS[1]!, triage_state: "archived" },
+        item: { ...SAMPLE_ITEMS.find(item => url.includes(`/${item.id}/`))!, triage_state: "archived" },
       });
     }
 
@@ -487,14 +487,27 @@ describe("Coranto frontend shell (M1.5a)", () => {
     vi.unstubAllGlobals();
   });
 
+  it("opens the involved inbox on startup and allows switching to all", async () => {
+    useUiStore.setState(useUiStore.getInitialState());
+    const { inboxCalls } = installFetchMock();
+    renderApp();
+
+    await waitFor(() => expect(inboxCalls.length).toBeGreaterThan(0));
+    expect(inboxCalls[0]).toContain("view=involved");
+    expect(screen.getByRole("button", { name: "与我相关" })).toHaveAttribute("aria-pressed", "true");
+
+    await userEvent.setup().click(screen.getByRole("button", { name: "全部信箱" }));
+    await waitFor(() => expect(inboxCalls.at(-1)).toContain("view=all"));
+  });
+
   it("hydrates CSRF on reload via GET /api/v1/auth/session and succeeds on triage mutations", async () => {
     const user = userEvent.setup();
     const { inboxCalls, triageCalls } = installFetchMock();
     renderApp();
 
-    // First selected item follows visual order (`actionItems` before `watchingItems`).
+    // The newest item comes first even when it is only watched.
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
     expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
     expect(apiClient.getCsrfToken()).toBe("hydrated-csrf");
@@ -522,7 +535,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     });
     await user.click(within(filterTabs).getByRole("tab", { name: "活跃" }));
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
 
     // Hover Archive sends hydrated CSRF token without re-login!
@@ -544,7 +557,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
     expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
     expect(createSessionBodies).toEqual([{ bootstrap_secret: null }]);
@@ -567,7 +580,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
 
     await waitFor(() => {
       expect(screen.queryByLabelText("Bootstrap Secret")).not.toBeInTheDocument();
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
     expect(createSessionBodies).toEqual([
       { bootstrap_secret: null },
@@ -603,7 +616,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
 
     const tabs = within(screen.getByRole("navigation", { name: "主工作区标签" }));
@@ -611,7 +624,9 @@ describe("Coranto frontend shell (M1.5a)", () => {
     await user.click(tabs.getByRole("button", { name: "改动" }));
     expect(tabs.getByRole("button", { name: "改动", pressed: true })).toBeInTheDocument();
 
-    // j / k follow exact visual order: item-1 -> item-2 -> item-watch -> item-1.
+    // Follow the timeline and wrap: watched -> item-1 -> item-2 -> watched.
+    fireEvent.keyDown(window, { key: "j" });
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
     fireEvent.keyDown(window, { key: "j" });
     await waitFor(() => {
       expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[2]!.title })).toBeInTheDocument();
@@ -784,7 +799,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
   it("keeps progress visible until the repository finishes", async () => {
     installFetchMock();
     renderApp();
-    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
     const ws = MockWebSocket.instances.at(-1)!;
     act(() => ws.emitMessage({ type: "sync_progress", payload: {
       repo_id: "repo-llvm", stage: "pr_detail", message: "正在同步 #42 · 2/8",
@@ -815,7 +830,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
   it("uses the latest Ninja counter only during the matching local build", async () => {
     installFetchMock();
     renderApp();
-    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
     const ws = MockWebSocket.instances.at(-1)!;
     const live = {runId: "local", stage: "review_test", revision: "abc", message: "准备中"};
     act(() => useUiStore.getState().setAgentLiveProgress("test-item", live));
@@ -845,7 +860,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     const user = userEvent.setup();
     const { inboxCalls } = installFetchMock();
     renderApp();
-    await screen.findByRole("heading", { name: SAMPLE_ITEMS[1]!.title });
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
     await user.click(screen.getByLabelText("筛选"));
     await user.selectOptions(screen.getByLabelText("每页条数"), "5");
     await waitFor(() => expect(inboxCalls.at(-1)).toContain("limit=5"));
@@ -886,7 +901,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
     expect(createSessionBodies).toHaveLength(0);
 
@@ -916,7 +931,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
 
     const baseFetch = globalThis.fetch;
@@ -1085,7 +1100,7 @@ describe("Coranto frontend shell (M1.5a)", () => {
     renderApp();
 
     await waitFor(() => {
-      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[1]!.title })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: SAMPLE_ITEMS[0]!.title })).toBeInTheDocument();
     });
 
     await user.click(screen.getByRole("button", { name: "刷新" }));
