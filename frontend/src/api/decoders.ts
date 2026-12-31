@@ -1,4 +1,3 @@
-import type {WorkspaceSession} from "../generated";
 import type { IndexStatus } from "../generated";
 import type {
   TokenSample, UsageReport,
@@ -95,6 +94,7 @@ import type {
   ItemDiffResponse,
   SourceResponse,
   WorkbenchResponse,
+  WorkspaceSession,
   ItemDiscussionResponse,
   ItemRole,
   LocalGitRemoteDto,
@@ -3667,6 +3667,11 @@ export function decodeUsageReport(value: unknown): UsageReport {
   };
 }
 
+export function decodeWorkspaceSession(value: unknown, label = "WorkspaceSession"): WorkspaceSession {
+  const obj = asRecord(value, label);
+  return { full_access: reqBoolean(obj, "full_access", label), item_id: reqString(obj, "item_id", label), revision: reqString(obj, "revision", label) };
+}
+
 export function decodeWorkbench(value: unknown): WorkbenchResponse {
   const label = "WorkbenchResponse";
   const obj = asRecord(value, label);
@@ -3787,9 +3792,4 @@ export function decodeIndexStatus(value: unknown): IndexStatus {
       };
     }),
   };
-}
-
-export function decodeWorkspaceSession(value: unknown, label = "WorkspaceSession"): WorkspaceSession {
-  const obj = asRecord(value, label);
-  return { full_access: reqBoolean(obj, "full_access", label), item_id: reqString(obj, "item_id", label), revision: reqString(obj, "revision", label) };
 }

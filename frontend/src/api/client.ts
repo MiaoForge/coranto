@@ -1,4 +1,3 @@
-import type {WorkspaceChat, WorkspaceTurn} from "../generated";
 import { readPreview } from "./readPreview";
 import type { IndexAction } from "../generated";
 import { tr } from "../i18n";
@@ -51,6 +50,8 @@ import type {
   SourceRequest,
   SourceResponse,
   WorkbenchRequest,
+  WorkspaceChat,
+  WorkspaceTurn,
   ItemDiffResponse,
   ItemDiscussionResponse,
   LogListResponse,
