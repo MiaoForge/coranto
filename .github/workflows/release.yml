@@ -4,10 +4,16 @@ on:
   pull_request:
     branches: [main]
     types: [closed]
-  # Native auto-merge enabled by GITHUB_TOKEN may suppress the closed event.
+  # Native auto-merge by GITHUB_TOKEN can suppress both closed and push.
+  workflow_run:
+    workflows: [CI]
+    branches: ['release/**']
+    types: [completed]
+  push:
+    branches: [main]
+    paths: ['docs/release/releasenote-v*.md']
   schedule:
-    - cron: '17,47 * * * *'
-  workflow_dispatch:
+    - cron: '7,17,27,37,47,57 * * * *'
 
 permissions:
   contents: read
@@ -20,6 +26,10 @@ jobs:
   candidate:
     if: >-
       github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)) &&
       (github.event_name != 'pull_request' ||
        (github.event.pull_request.merged && startsWith(github.head_ref, 'release/')))
     runs-on: ubuntu-24.04
@@ -32,11 +42,27 @@ jobs:
       sha: ${{ steps.select.outputs.sha }}
       tag: ${{ steps.select.outputs.tag }}
     steps:
+      # CI can complete a few seconds before native auto-merge. Wait before
+      # checkout so that HEAD and origin/main include the merged revision.
+      - name: Wait for the release PR to land
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..12}; do
+            if gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" \
+              --jq '.[] | select(.base.ref == "main" and .merged_at != null) | .number' | grep -q .; then
+              break
+            fi
+            sleep 10
+          done
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: main
+          ref: refs/heads/main
       - id: select
         env:
           GH_TOKEN: ${{ github.token }}
@@ -81,5 +107,4 @@ jobs:
           (cd assets && sha256sum --check --strict SHA256SUMS)
           notes="docs/release/releasenote-$TAG.md"
           cmp "$notes" "assets/releasenote-$TAG.md"
-          gh release create "$TAG" --target "$(git rev-parse HEAD)" \
-            --title "Coranto $TAG" --notes-file "$notes" assets/*
+          python3 .github/scripts/publish_release.py "$TAG" "$(git rev-parse HEAD)"

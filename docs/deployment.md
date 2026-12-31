@@ -153,11 +153,17 @@ Open a PR from `release/vX.Y.Z` to `main` titled `chore: prepare vX.Y.Z release`
 Align the workspace, desktop, Tauri and frontend versions and include the user-facing
 changes in `docs/release/releasenote-vX.Y.Z.md`. Merging this PR authorizes publication.
 
-After CI and the packaging rehearsal pass, the release workflow rebuilds the exact
-merged revision and publishes it automatically once the package checks pass.
-The English notes become the release body. The downloads include the notes and
-matching translations such as `releasenote-vX.Y.Z-zh.md`. Existing tags are skipped.
-A half-hourly check covers missed merge events for the current version on `main`.
+The release PR starts CI and a packaging rehearsal. After review and merge, the
+workflow rebuilds the exact merged revision. It checks for the merge when CI finishes
+and when release notes land on `main`. A scheduled check every ten minutes covers
+delayed approvals and missed events. No manual workflow dispatch is required.
+
+Once package checks pass, the workflow creates a public, stable release with the
+English notes as its body. The release page is visible while assets upload. The
+workflow retries missing downloads and marks the release as Latest only after all
+remote SHA-256 digests match. Downloads include the notes and matching translations
+such as `releasenote-vX.Y.Z-zh.md`. Existing tags and drafts are never reused.
+Keep release immutability disabled because GitHub must accept uploads after publication.
 
 At runtime, the desktop shell resolves `corantod` from `CORANTO_DAEMON_BIN`,
 a sibling `corantod` or `corantod-<target>` sidecar, or `PATH`. It resolves
