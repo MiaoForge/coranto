@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-device-fonts"
+description = "List device font families and remember the two font choices on this device."
+commands.allow = ["device_fonts", "font_preferences"]

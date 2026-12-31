@@ -88,6 +88,19 @@ function formatDiffAnchorLabel(
 
 const llvmSummaryMarker = "<!--LLVM PR SUMMARY COMMENT-->";
 
+function premergeReportTitle(login: string | null | undefined, body: string) {
+  if (!/^github-actions(?:\[bot\])?$/i.test(login ?? "")) return undefined;
+  const title = body.trimStart().match(
+    /^<!--PREMERGE ADVISOR COMMENT:[^\n]*?-->\s*#+[ \t]+(?::[\w-]+:[ \t]+)?([^\r\n]+Test Results)/i,
+  )?.[1];
+  if (!title) return undefined;
+  // Only read the summary bullets, since the log can contain unrelated test counts.
+  const summary = body.split(/^##\s/m, 1)[0] ?? "";
+  const count = summary.match(/^\* (\d+ tests? failed)/im)?.[1]
+    ?? summary.match(/^\* (\d+ tests? passed)/im)?.[1];
+  return count ? `${title} · ${count}` : title;
+}
+
 function firstSnippetLine(body: string): string {
   const line = body
     .split("\n")
@@ -238,16 +251,28 @@ export function DiscussionTab({
     return description ? rows.filter((m) => m !== description) : rows;
   }, [discussion?.messages, description]);
 
+  const defaultSummaries = useMemo(() => {
+    const summaries = new Map<string, string>();
+    if (protocol !== "github_pr") return summaries;
+    for (const msg of messages) {
+      if (msg.author_login?.toLowerCase() === "llvmorg-github-actions"
+        && msg.body.trimStart().startsWith(llvmSummaryMarker)) {
+        summaries.set(msg.id, firstSnippetLine(msg.body));
+      } else {
+        const title = premergeReportTitle(msg.author_login, msg.body);
+        if (title) summaries.set(msg.id, title);
+      }
+    }
+    return summaries;
+  }, [messages, protocol]);
+
   const collapsedIds = useMemo(() => {
     const ids = new Set<string>();
     for (const msg of messages) {
-      const summary = protocol === "github_pr"
-        && msg.author_login?.toLowerCase() === "llvmorg-github-actions"
-        && msg.body.trimStart().startsWith(llvmSummaryMarker);
-      if (foldOverrides.get(msg.id) ?? summary) ids.add(msg.id);
+      if (foldOverrides.get(msg.id) ?? defaultSummaries.has(msg.id)) ids.add(msg.id);
     }
     return ids;
-  }, [messages, protocol, foldOverrides]);
+  }, [messages, defaultSummaries, foldOverrides]);
 
   const descendantCounts = useMemo(
     () =>
@@ -1171,7 +1196,7 @@ export function DiscussionTab({
 
                   {isCollapsed ? (
                     <div className="px-4 py-2 text-[12px] text-[#6E6E73] truncate">
-                      {statusTitle ?? firstSnippetLine(msg.body)}
+                      {statusTitle ?? defaultSummaries.get(msg.id) ?? firstSnippetLine(msg.body)}
                     </div>
                   ) : (
                     <div className="px-4 py-3 space-y-2.5">

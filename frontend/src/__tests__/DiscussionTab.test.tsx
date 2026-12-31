@@ -902,6 +902,37 @@ describe("Discussion tab (M1.5b)", () => {
     }
   });
 
+  it("folds marked Actions reports while keeping failure counts and human replies visible", async () => {
+    const user = userEvent.setup();
+    const [description] = PR_DISCUSSION.messages;
+    if (!description) throw new Error("Missing PR fixture");
+    const bot = { ...description, author_login: "github-actions" };
+    const body = "<!--PREMERGE ADVISOR COMMENT: Linux-->\n# :penguin: Linux x64 Test Results\n\n* 1 test failed\n\nFailure log";
+    installMock([PR_ITEM], { prDiscussion: {
+      ...PR_DISCUSSION,
+      messages: [
+        description,
+        { ...bot, id: "linux", body },
+        { ...bot, id: "windows", author_login: "github-actions[bot]",
+          body: "<!--PREMERGE ADVISOR COMMENT: Windows-->\n# :window: Windows x64 Test Results\n\n* 42 tests passed\n\nSuccess log" },
+        { ...bot, id: "other", body: "Other Actions message" },
+        { ...description, id: "human", body: body.replace("Failure log", "Human response") },
+      ],
+    }});
+    renderApp();
+    const list = await screen.findByLabelText("讨论楼层列表");
+    expect(list).toHaveTextContent("Linux x64 Test Results · 1 test failed");
+    expect(list).toHaveTextContent("Windows x64 Test Results · 42 tests passed");
+    expect(list).not.toHaveTextContent("Failure log");
+    expect(list).not.toHaveTextContent("Success log");
+    expect(list).toHaveTextContent("Human response");
+    expect(list).toHaveTextContent("Other Actions message");
+    await user.click(screen.getByRole("button", { name: "展开 @github-actions 的发言" }));
+    expect(list).toHaveTextContent("Failure log");
+    await user.click(screen.getByRole("button", { name: "展开全部" }));
+    expect(list).toHaveTextContent("Success log");
+  });
+
   it("folds only marked LLVM bot summaries and respects manual expansion", async () => {
     const user = userEvent.setup();
     const [description] = PR_DISCUSSION.messages;

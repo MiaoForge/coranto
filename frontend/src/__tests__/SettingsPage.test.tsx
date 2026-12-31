@@ -327,6 +327,62 @@ describe("SettingsPage and navigation entry points", () => {
     expect(screen.getByLabelText("当前 PR · CI 运行中")).toHaveValue("30");
   });
 
+  it("lists local families once, previews fuzzy matches and prioritizes mono fonts for code", async () => {
+    const user = userEvent.setup();
+    const query = vi.fn().mockResolvedValue([
+      { family: "A Serif" }, { family: "Z Mono" }, { family: "Z Mono" },
+    ]);
+    vi.stubGlobal("queryLocalFonts", query);
+    vi.stubGlobal("localStorage", createMemoryStorage());
+    installAppFetchMock();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "常规" }));
+    await user.click(screen.getByLabelText("界面字体"));
+    expect(query).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "读取本机字体" }));
+    const input = screen.getByPlaceholderText("搜索或输入字体名称");
+    await user.type(input, "asrf");
+    const preview = screen.getByText(/实时排版预览 · Aa/);
+    expect(preview.style.fontFamily).toContain("A Serif");
+    expect(document.documentElement.style.getPropertyValue("--font-sans")).not.toContain("A Serif");
+    await user.keyboard("{Enter}");
+    expect(document.documentElement.style.getPropertyValue("--font-sans")).toContain("A Serif");
+    await user.click(screen.getByLabelText("代码与 Diff 字体"));
+    const list = screen.getByRole("listbox", { name: "代码与 Diff 字体" });
+    expect(within(list).getAllByText("Z Mono")).toHaveLength(1);
+    expect(within(list).getAllByRole("option").slice(-2)[0]).toHaveTextContent("Z Mono");
+    await user.type(screen.getByPlaceholderText("搜索或输入字体名称"), "zm");
+    await user.keyboard("{Escape}");
+    expect(screen.getByLabelText("代码与 Diff 字体")).toHaveValue("jetbrains-mono");
+    await user.click(screen.getByLabelText("代码与 Diff 字体"));
+    await user.click(screen.getByText("Z Mono"));
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(document.documentElement.style.getPropertyValue("--font-mono")).toContain("Z Mono");
+    expect(JSON.parse(localStorage.getItem("coranto.preferences.v1") ?? "{}")).toMatchObject({
+      uiFontFamily: "local:A Serif", codeFontFamily: "local:Z Mono",
+    });
+    await user.click(screen.getByRole("button", {name: "恢复默认"}));
+  });
+
+  it("allows manual family names when the browser denies font access", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal("queryLocalFonts", vi.fn().mockRejectedValue(new Error("denied")));
+    installAppFetchMock();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "常规" }));
+    await user.click(screen.getByLabelText("界面字体"));
+    await user.click(screen.getByRole("button", { name: "读取本机字体" }));
+    expect(await screen.findByText(/无法列出字体/)).toBeVisible();
+    await user.type(screen.getByPlaceholderText("搜索或输入字体名称"), "自定义, Serif");
+    await user.keyboard("{Enter}");
+    expect(document.documentElement.style.getPropertyValue("--font-sans")).toMatch(/^"自定义, Serif",/);
+    await user.click(screen.getByRole("button", {name: "恢复默认"}));
+  });
+
   it("applies independent interface and code typography and restores the desktop defaults", async () => {
     const user = userEvent.setup();
     installAppFetchMock();

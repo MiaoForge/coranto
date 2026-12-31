@@ -1,3 +1,5 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { codeFontMap, uiFontMap, readFamily, type LocalFont } from "../utils/typography";
 import { tr } from "../i18n";
 import { defaultIntervals, readIntervals, type RefreshIntervals } from "../utils/prRefresh";
 import { create } from "zustand";
@@ -40,9 +42,9 @@ export type CodeFontFamilyPreset =
   | "system-mono";
 
 export interface UserPreferences {
-  uiFontFamily: UiFontFamilyPreset;
+  uiFontFamily: UiFontFamilyPreset | LocalFont;
   uiFontSize: 12 | 13 | 14 | 15;
-  codeFontFamily: CodeFontFamilyPreset;
+  codeFontFamily: CodeFontFamilyPreset | LocalFont;
   codeFontSize: 11 | 12 | 13 | 14;
   defaultDiffView: "unified" | "split";
   prCommentOrder: "newest" | "oldest";
@@ -80,10 +82,7 @@ function loadUserPreferences(): UserPreferences {
     }
     const rec = parsed as Record<string, unknown>;
     return {
-      uiFontFamily:
-        rec.uiFontFamily === "system" || rec.uiFontFamily === "inter" || rec.uiFontFamily === "noto-sans"
-          ? rec.uiFontFamily
-          : DEFAULT_USER_PREFERENCES.uiFontFamily,
+      uiFontFamily: readFamily(rec.uiFontFamily, uiFontMap, "inter"),
       uiFontSize:
         rec.uiFontSize === 12 ||
         rec.uiFontSize === 13 ||
@@ -91,13 +90,7 @@ function loadUserPreferences(): UserPreferences {
         rec.uiFontSize === 15
           ? rec.uiFontSize
           : DEFAULT_USER_PREFERENCES.uiFontSize,
-      codeFontFamily:
-        rec.codeFontFamily === "sf-mono" ||
-        rec.codeFontFamily === "jetbrains-mono" ||
-        rec.codeFontFamily === "fira-code" ||
-        rec.codeFontFamily === "system-mono"
-          ? rec.codeFontFamily
-          : DEFAULT_USER_PREFERENCES.codeFontFamily,
+      codeFontFamily: readFamily(rec.codeFontFamily, codeFontMap, "jetbrains-mono"),
       codeFontSize:
         rec.codeFontSize === 11 ||
         rec.codeFontSize === 12 ||
@@ -906,3 +899,26 @@ export const useUiStore = create<UiState>((set) => ({
       publishPlaceholderOpen: false,
     }),
 }));
+
+// A desktop WebView uses a new loopback origin on each launch. Keep the
+// selected families across ports without sending them to the daemon.
+export async function restoreDesktopFonts() {
+  if (!isTauri()) return;
+  const choices = await invoke<{ ui: string; code: string } | null>("font_preferences", { choices: null }).catch(() => null);
+  if (choices) {
+    useUiStore.setState(({ preferences }) => ({
+      preferences: {
+        ...preferences,
+        uiFontFamily: readFamily(choices.ui, uiFontMap, "inter"),
+        codeFontFamily: readFamily(choices.code, codeFontMap, "jetbrains-mono"),
+      },
+    }));
+  }
+  useUiStore.subscribe(({ preferences: next }, { preferences: prev }) => {
+    if (next.uiFontFamily === prev.uiFontFamily && next.codeFontFamily === prev.codeFontFamily) return;
+    const choices = { ui: next.uiFontFamily, code: next.codeFontFamily };
+    void invoke("font_preferences", { choices }).catch(() => {
+      // Browser storage remains available if the desktop config directory is read-only.
+    });
+  });
+}

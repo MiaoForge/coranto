@@ -21,6 +21,19 @@ lasts until reload.
 Coranto leaves PR content, email, code, drafts, and raw daemon and tool output in
 their original language.
 
+## Local fonts
+
+In **Settings → General**, open either font picker. Type part of a family name
+and use the arrow keys or pointer to preview it. Enter applies the choice and
+Escape cancels. The code picker lists fixed-width families first among local fonts.
+
+The desktop app reads family names from the local font system and remembers
+the two selections in its app configuration directory. In a browser, select
+**Load local fonts** to request access. If the browser cannot list fonts, type
+the complete family name and select the option to use it. Missing fonts fall
+back to the system stack. Browser choices are saved per origin. The font list
+stays on the viewing device, including when connecting over SSH.
+
 ## `corantod` CLI Flags & Environment Variables
 
 ### Network & Authentication
