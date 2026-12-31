@@ -1,3 +1,5 @@
+import { FontPicker, useDeviceFonts } from "./settings/FontPicker";
+import { codeFontCss, uiFontCss } from "../utils/typography";
 import { version as appVersion } from "../../package.json";
 import { GithubAvatar, GithubAvatarImage } from "./GithubAvatar";
 import { tr, currentLocale, useLocale, languages, setLocale, isLocale } from "../i18n";
@@ -269,6 +271,7 @@ export function SettingsPage({
   const setSettingsSection = useUiStore((s) => s.setSettingsSection);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const locale = useLocale();
+  const fonts = useDeviceFonts();
   const preferences = useUiStore((s) => s.preferences);
   const updatePreferences = useUiStore((s) => s.updatePreferences);
   const resetPreferences = useUiStore((s) => s.resetPreferences);
@@ -709,7 +712,7 @@ export function SettingsPage({
                 title={tr("外观与排版")}
                 description={tr("字体和字号会保存在本机，未安装所选字体时自动回退至可用替代字体。")}
               >
-                <SettingCard>
+                <SettingCard className="!overflow-visible">
                   <SettingRow
                     title={tr("界面语言")}
                     description={tr("选择界面语言，立即生效并保存在此设备上。")}
@@ -733,20 +736,18 @@ export function SettingsPage({
                     title={tr("界面字体")}
                     description={tr("用于导航、队列列表、讨论正文与设置页面的主要字体。")}
                     control={
-                      <SettingSelect
-                        aria-label={tr("界面字体")}
+                      <FontPicker<UiFontFamilyPreset>
+                        label={tr("界面字体")}
+                        fonts={fonts}
                         value={preferences.uiFontFamily}
-                        onChange={(e) =>
-                          updatePreferences({
-                            uiFontFamily: e.target.value as UiFontFamilyPreset,
-                          })
-                        }
-                        className="min-w-[168px]"
-                      >
-                        <option value="system">{tr("系统字体")}</option>
-                        <option value="inter">{tr("Inter（默认）")}</option>
-                        <option value="noto-sans">Noto Sans SC</option>
-                      </SettingSelect>
+                        onChange={uiFontFamily => updatePreferences({ uiFontFamily })}
+                        css={uiFontCss}
+                        presets={[
+                          { value: "system", label: tr("系统字体") },
+                          { value: "inter", label: tr("Inter（默认）") },
+                          { value: "noto-sans", label: "Noto Sans SC" },
+                        ]}
+                      />
                     }
                   />
                   <SettingRow
@@ -774,26 +775,19 @@ export function SettingsPage({
                     title={tr("代码与 Diff 字体")}
                     description={tr("用于 Unified / Split Diff、补丁代码片段与终端预览的等宽字体。")}
                     control={
-                      <SettingSelect
-                        aria-label={tr("代码与 Diff 字体")}
+                      <FontPicker<CodeFontFamilyPreset>
+                        label={tr("代码与 Diff 字体")}
+                        fonts={fonts} code
                         value={preferences.codeFontFamily}
-                        onChange={(e) =>
-                          updatePreferences({
-                            codeFontFamily: e.target
-                              .value as CodeFontFamilyPreset,
-                          })
-                        }
-                        className="min-w-[168px]"
-                      >
-                        <option value="sf-mono">SF Mono / JetBrains Mono</option>
-                        <option value="jetbrains-mono">
-                          {tr("JetBrains Mono（默认）")}
-                        </option>
-                        <option value="fira-code">Fira Code</option>
-                        <option value="system-mono">
-                          {tr("系统等宽 (ui-monospace)")}
-                        </option>
-                      </SettingSelect>
+                        onChange={codeFontFamily => updatePreferences({ codeFontFamily })}
+                        css={codeFontCss}
+                        presets={[
+                          { value: "sf-mono", label: "SF Mono / JetBrains Mono" },
+                          { value: "jetbrains-mono", label: tr("JetBrains Mono（默认）") },
+                          { value: "fira-code", label: "Fira Code" },
+                          { value: "system-mono", label: tr("系统等宽 (ui-monospace)") },
+                        ]}
+                      />
                     }
                   />
                   <SettingRow
@@ -817,7 +811,7 @@ export function SettingsPage({
                       />
                     }
                   />
-                  <div className="px-4 py-3 bg-[#FAFAFB] space-y-2">
+                  <div className="rounded-b-xl px-4 py-3 bg-[#FAFAFB] space-y-2">
                     <div className="text-[11px] font-medium text-[#86868B]">
                       {tr("实时排版预览")}
                     </div>

@@ -1,7 +1,7 @@
 import { tr, useLocale } from "./i18n";
 import { usePrRefresh, useRefreshDelivery } from "./hooks/usePrRefresh";
 import { useRepoSync, syncRepository } from "./store/repoSync";
-import { codeFontMap, uiFontMap } from "./utils/typography";
+import { codeFontCss, uiFontCss } from "./utils/typography";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   useMutation,
@@ -100,8 +100,8 @@ export function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    root.style.setProperty("--font-sans", uiFontMap[preferences.uiFontFamily]);
-    root.style.setProperty("--font-mono", codeFontMap[preferences.codeFontFamily]);
+    root.style.setProperty("--font-sans", uiFontCss(preferences.uiFontFamily));
+    root.style.setProperty("--font-mono", codeFontCss(preferences.codeFontFamily));
     root.style.setProperty("--ui-font-size", `${preferences.uiFontSize}px`);
     root.style.setProperty("--code-font-size", `${preferences.codeFontSize}px`);
     root.style.fontSize = `${preferences.uiFontSize}px`;

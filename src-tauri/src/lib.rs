@@ -1,4 +1,5 @@
 pub mod daemon;
+mod fonts;
 pub mod logging;
 pub mod shell_path;
 
@@ -242,6 +243,10 @@ fn prepare_daemon_config(
 /// debug builds), and tears down the daemon process group cleanly on exit.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            fonts::device_fonts,
+            fonts::font_preferences
+        ])
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
             let is_debug = cfg!(debug_assertions);
@@ -276,6 +281,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let target_url = selected
                 .parse()
                 .map_err(|err| ShellError::InvalidConfig(format!("invalid target URL: {err}")))?;
+            if let Some(capability) = fonts::capability(&target_url) {
+                app.add_capability(capability)?;
+            }
 
             tracing::info!(
                 component = "daemon",

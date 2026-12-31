@@ -6,7 +6,7 @@ import { ChevronDown, ChevronRight, RotateCw, TerminalSquare, Trash2, X } from "
 import { apiClient } from "../api/client";
 import { buildPtyWebSocketUrl, parsePtyServerFrame } from "../api/ws";
 import type { PtyClientFrame } from "../generated";
-import { codeFontMap } from "../utils/typography";
+import { codeFontCss } from "../utils/typography";
 import { useUiStore } from "../store/uiStore";
 
 const PRESET_DIAGNOSTIC_COMMANDS: ReadonlyArray<{
@@ -126,7 +126,7 @@ export function EmbeddedTerminal({
           cursorBlink: true,
           convertEol: false,
           fontSize: codeFontSize,
-          fontFamily: codeFontMap[codeFontFamily],
+          fontFamily: codeFontCss(codeFontFamily),
           theme: {
             background: "#181A1F",
             foreground: "#E6E8EE",
