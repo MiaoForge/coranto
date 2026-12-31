@@ -2,7 +2,7 @@ import { useState } from "react";
 import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
 import {apiClient} from "../api/client";
 import { createMemoryStorage } from "./memoryStorage";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueueDrawer } from "../components/QueueDrawer";
@@ -153,7 +153,7 @@ function resetStore() {
   });
 }
 
-function Harness({ onRefresh = vi.fn() }: { onRefresh?: () => void }) {
+function Harness({ onRefresh = vi.fn(), items = ITEMS }: { onRefresh?: () => void; items?: InboxItemSummaryDto[] }) {
   const [client]=useState(()=>new QueryClient());
   const searchQuery = useUiStore((s) => s.searchQuery);
   const queueFilters = useUiStore((s) => s.queueFilters);
@@ -161,8 +161,8 @@ function Harness({ onRefresh = vi.fn() }: { onRefresh?: () => void }) {
   const selectedRepoId = useUiStore((s) => s.selectedRepoId);
 
   const scoped = selectedRepoId
-    ? ITEMS.filter((i) => i.repo_id === selectedRepoId)
-    : ITEMS;
+    ? items.filter((i) => i.repo_id === selectedRepoId)
+    : items;
   const visible = filterAndSortInboxItems(
     scoped,
     searchQuery,
@@ -419,7 +419,7 @@ describe("QueueDrawer rich PR inbox UX", () => {
     const queue = within(screen.getByRole("region", { name: "补丁与 PR 队列" }));
     const groups = queue.getAllByRole("listbox");
     expect(groups.map(group => group.getAttribute("aria-label"))).toEqual([
-      "我创建的", "请求我评审", "我参与的",
+      "草稿", "请求我评审", "我参与的",
     ]);
     const rows = queue.getAllByRole("option");
     expect(rows).toHaveLength(3);
@@ -433,6 +433,42 @@ describe("QueueDrawer rich PR inbox UX", () => {
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     await user.click(toggle);
     expect(groups[0]).toBeVisible();
+  });
+
+  it("orders ready PRs first, remembers both folds and reveals a selected draft", async () => {
+    const user = userEvent.setup();
+    const ready = { ...ITEMS[0]!, id: "ready", role: "authored" as const, updated_at: NOW - 800 };
+    const items = [...ITEMS, ready];
+    useUiStore.setState({ selectedView: "involved" });
+    expect(orderQueueItems(items, "active", "involved").map(i => i.id)).toEqual([
+      "ready", "pr-authored-draft", "pr-review", "ml-watched",
+    ]);
+    const view = render(<Harness items={items} />);
+    const authored = () => within(screen.getByRole("group", { name: "我创建的" }));
+    const toggle = (name: RegExp) => authored().getByRole("button", { name });
+    const rows = authored().getAllByRole("option");
+    expect(rows[0]).toHaveTextContent(ready.title);
+    expect(rows[1]).not.toHaveTextContent("Draft");
+    await user.click(toggle(/草稿/));
+    expect(authored().getAllByRole("option")).toHaveLength(1);
+    await user.click(toggle(/已就绪/));
+    view.unmount();
+    render(<Harness items={items} />);
+    expect(authored().queryAllByRole("option")).toHaveLength(0);
+    act(() => useUiStore.getState().setSelectedItemId("pr-authored-draft"));
+    expect(toggle(/草稿/)).toHaveAttribute("aria-expanded", "true");
+    expect(toggle(/已就绪/)).toHaveAttribute("aria-expanded", "false");
+    expect(authored().getByRole("option")).toHaveTextContent(ITEMS[1]!.title);
+  });
+
+  it("keeps authored rows flat without drafts and preserves other groups' draft badges", () => {
+    useUiStore.setState({ selectedView: "involved" });
+    render(<Harness items={[
+      { ...ITEMS[0]!, role: "authored" },
+      { ...ITEMS[1]!, role: "to_review" },
+    ]} />);
+    expect(screen.getByRole("listbox", { name: "我创建的" })).toHaveTextContent(ITEMS[0]!.title);
+    expect(screen.getByRole("listbox", { name: "请求我评审" })).toHaveTextContent("Draft");
   });
 
   it("resizes adjacent personal groups, remembers the split and restores equal heights", async () => {
