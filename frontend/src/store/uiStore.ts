@@ -1,5 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { codeFontMap, uiFontMap, readFamily, type LocalFont } from "../utils/typography";
+import { codeFontMap, uiFontMap, readFamily, validFontSize, type LocalFont } from "../utils/typography";
 import { tr } from "../i18n";
 import { defaultIntervals, readIntervals, type RefreshIntervals } from "../utils/prRefresh";
 import { create } from "zustand";
@@ -44,9 +44,9 @@ export type CodeFontFamilyPreset =
 
 export interface UserPreferences {
   uiFontFamily: UiFontFamilyPreset | LocalFont;
-  uiFontSize: 12 | 13 | 14 | 15;
+  uiFontSize: number;
   codeFontFamily: CodeFontFamilyPreset | LocalFont;
-  codeFontSize: 11 | 12 | 13 | 14;
+  codeFontSize: number;
   defaultDiffView: "unified" | "split";
   prCommentOrder: "newest" | "oldest";
   autoRefresh: boolean;
@@ -84,21 +84,9 @@ function loadUserPreferences(): UserPreferences {
     const rec = parsed as Record<string, unknown>;
     return {
       uiFontFamily: readFamily(rec.uiFontFamily, uiFontMap, "inter"),
-      uiFontSize:
-        rec.uiFontSize === 12 ||
-        rec.uiFontSize === 13 ||
-        rec.uiFontSize === 14 ||
-        rec.uiFontSize === 15
-          ? rec.uiFontSize
-          : DEFAULT_USER_PREFERENCES.uiFontSize,
+      uiFontSize: validFontSize("ui", rec.uiFontSize) ? rec.uiFontSize : DEFAULT_USER_PREFERENCES.uiFontSize,
       codeFontFamily: readFamily(rec.codeFontFamily, codeFontMap, "jetbrains-mono"),
-      codeFontSize:
-        rec.codeFontSize === 11 ||
-        rec.codeFontSize === 12 ||
-        rec.codeFontSize === 13 ||
-        rec.codeFontSize === 14
-          ? rec.codeFontSize
-          : DEFAULT_USER_PREFERENCES.codeFontSize,
+      codeFontSize: validFontSize("code", rec.codeFontSize) ? rec.codeFontSize : DEFAULT_USER_PREFERENCES.codeFontSize,
       defaultDiffView: rec.defaultDiffView === "split" ? "split" : "unified",
       prCommentOrder: rec.prCommentOrder === "oldest" ? "oldest" : "newest",
       autoRefresh: rec.autoRefresh !== false,
@@ -903,22 +891,33 @@ export const useUiStore = create<UiState>((set) => ({
 }));
 
 // A desktop WebView uses a new loopback origin on each launch. Keep the
-// selected families across ports without sending them to the daemon.
+// selected families and sizes across ports without sending them to the daemon.
 export async function restoreDesktopFonts() {
   if (!isTauri()) return;
-  const choices = await invoke<{ ui: string; code: string } | null>("font_preferences", { choices: null }).catch(() => null);
+  const choices = await invoke<{
+    ui: string;
+    code: string;
+    uiSize?: number;
+    codeSize?: number;
+  } | null>("font_preferences", { choices: null }).catch(() => null);
   if (choices) {
     useUiStore.setState(({ preferences }) => ({
       preferences: {
         ...preferences,
         uiFontFamily: readFamily(choices.ui, uiFontMap, "inter"),
+        uiFontSize: validFontSize("ui", choices.uiSize) ? choices.uiSize : preferences.uiFontSize,
+        codeFontSize: validFontSize("code", choices.codeSize) ? choices.codeSize : preferences.codeFontSize,
         codeFontFamily: readFamily(choices.code, codeFontMap, "jetbrains-mono"),
       },
     }));
   }
-  useUiStore.subscribe(({ preferences: next }, { preferences: prev }) => {
-    if (next.uiFontFamily === prev.uiFontFamily && next.codeFontFamily === prev.codeFontFamily) return;
-    const choices = { ui: next.uiFontFamily, code: next.codeFontFamily };
+  return useUiStore.subscribe(({ preferences: next }, { preferences: prev }) => {
+    if (next.uiFontFamily === prev.uiFontFamily && next.codeFontFamily === prev.codeFontFamily &&
+        next.uiFontSize === prev.uiFontSize && next.codeFontSize === prev.codeFontSize) return;
+    const choices = {
+      ui: next.uiFontFamily, code: next.codeFontFamily,
+      uiSize: next.uiFontSize, codeSize: next.codeFontSize,
+    };
     void invoke("font_preferences", { choices }).catch(() => {
       // Browser storage remains available if the desktop config directory is read-only.
     });

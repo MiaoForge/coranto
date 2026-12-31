@@ -50,9 +50,15 @@ pub fn device_fonts(_window: tauri::WebviewWindow) -> Result<BTreeMap<String, bo
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Choices {
     ui: String,
     code: String,
+    // Versions through v0.1.3 saved families only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ui_size: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_size: Option<u8>,
 }
 
 fn preferences(dir: &Path, choices: Option<Choices>) -> std::io::Result<Option<Choices>> {
@@ -61,6 +67,10 @@ fn preferences(dir: &Path, choices: Option<Choices>) -> std::io::Result<Option<C
         if [&value.ui, &value.code]
             .iter()
             .any(|s| s.len() > 512 || s.chars().any(char::is_control))
+            || value.ui_size.is_some_and(|size| !(10..=24).contains(&size))
+            || value
+                .code_size
+                .is_some_and(|size| !(8..=36).contains(&size))
         {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
@@ -77,7 +87,7 @@ fn preferences(dir: &Path, choices: Option<Choices>) -> std::io::Result<Option<C
     }
 }
 
-// Persist just the selected families across WebView origin changes.
+// Persist the selected families and sizes across WebView origin changes.
 #[tauri::command]
 pub fn font_preferences(
     app: tauri::AppHandle,
@@ -102,26 +112,33 @@ mod tests {
         }
     }
     #[test]
-    fn saves_only_selected_families() -> std::io::Result<()> {
+    fn upgrades_family_only_settings_and_preserves_valid_choices() -> std::io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path();
         assert_eq!(preferences(dir, None)?, None);
-        let value = preferences(
-            dir,
-            Some(Choices {
-                ui: "local:宋体".into(),
-                code: "system-mono".into(),
-            }),
-        )?;
-        assert!(preferences(
-            dir,
-            Some(Choices {
-                ui: "x".repeat(513),
-                code: String::new()
-            })
-        )
-        .is_err());
-        assert_eq!(preferences(dir, None)?, value);
+        let legacy = br#"{"ui":"inter","code":"system-mono"}"#;
+        fs::write(dir.join("fonts.json"), legacy)?;
+        let mut value = preferences(dir, None)?.unwrap();
+        assert_eq!(value.ui, "inter");
+        assert_eq!(value.code, "system-mono");
+        assert_eq!((value.ui_size, value.code_size), (None, None));
+        value.code = "local:宋体".into();
+        value.ui_size = Some(16);
+        value.code_size = Some(18);
+        let saved = preferences(dir, Some(value))?;
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("fonts.json"))?)?;
+        assert_eq!(json["uiSize"], 16);
+        assert_eq!(json["codeSize"], 18);
+        for (ui_size, code_size) in [(9, 18), (25, 18), (14, 7), (14, 37)] {
+            let mut invalid = preferences(dir, None)?.unwrap();
+            invalid.ui_size = Some(ui_size);
+            invalid.code_size = Some(code_size);
+            assert!(preferences(dir, Some(invalid)).is_err());
+        }
+        let mut invalid = preferences(dir, None)?.unwrap();
+        invalid.ui = "x".repeat(513);
+        assert!(preferences(dir, Some(invalid)).is_err());
+        assert_eq!(preferences(dir, None)?, saved);
         Ok(())
     }
 }

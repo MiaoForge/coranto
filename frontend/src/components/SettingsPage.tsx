@@ -1,5 +1,6 @@
 import { UpdateSettings } from "./SoftwareUpdate";
 import { HelpTip } from "./HelpTip";
+import { FontSizeControl } from "./settings/FontSizeControl";
 import { FontPicker, useDeviceFonts } from "./settings/FontPicker";
 import { codeFontCss, uiFontCss } from "../utils/typography";
 import { version as appVersion } from "../../package.json";
@@ -764,20 +765,11 @@ export function SettingsPage({
                   <SettingRow
                     title={tr("界面字号")}
                     control={
-                      <SettingSegmented
-                        ariaLabel={tr("界面字号")}
-                        value={String(preferences.uiFontSize)}
-                        onChange={(val) =>
-                          updatePreferences({
-                            uiFontSize: Number(val) as 12 | 13 | 14 | 15,
-                          })
-                        }
-                        options={[
-                          { value: "12", label: "12" },
-                          { value: "13", label: "13" },
-                          { value: "14", label: "14" },
-                          { value: "15", label: "15" },
-                        ]}
+                      <FontSizeControl
+                        kind="ui"
+                        label={tr("界面字号")}
+                        value={preferences.uiFontSize}
+                        onChange={uiFontSize => updatePreferences({ uiFontSize })}
                       />
                     }
                   />
@@ -802,20 +794,11 @@ export function SettingsPage({
                   <SettingRow
                     title={tr("代码字号")}
                     control={
-                      <SettingSegmented
-                        ariaLabel={tr("代码字号")}
-                        value={String(preferences.codeFontSize)}
-                        onChange={(val) =>
-                          updatePreferences({
-                            codeFontSize: Number(val) as 11 | 12 | 13 | 14,
-                          })
-                        }
-                        options={[
-                          { value: "11", label: "11" },
-                          { value: "12", label: "12" },
-                          { value: "13", label: "13" },
-                          { value: "14", label: "14" },
-                        ]}
+                      <FontSizeControl
+                        kind="code"
+                        label={tr("代码字号")}
+                        value={preferences.codeFontSize}
+                        onChange={codeFontSize => updatePreferences({ codeFontSize })}
                       />
                     }
                   />

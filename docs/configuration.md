@@ -27,8 +27,13 @@ In **Settings → General**, open either font picker. Type part of a family name
 and use the arrow keys or pointer to preview it. Enter applies the choice and
 Escape cancels. The code picker lists fixed-width families first among local fonts.
 
-The desktop app reads family names from the local font system and remembers
-the two selections in its app configuration directory. In a browser, select
+Choose a preset or enter a whole number in pixels for the interface (10–24)
+and code including diffs (8–36). Valid changes preview immediately. Press Escape
+to undo an edit or Enter to finish. Invalid entries revert on blur.
+
+The desktop app stores both families and sizes in `fonts.json` in its app
+configuration directory, outside the installation. Settings survive restarts
+and upgrades. Older files with only family names still work. In a browser, select
 **Load local fonts** to request access. If the browser cannot list fonts, type
 the complete family name and select the option to use it. Missing fonts fall
 back to the system stack. Browser choices are saved per origin. The font list
