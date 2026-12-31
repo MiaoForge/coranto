@@ -433,7 +433,14 @@ export function filterAndSortInboxItems(
   );
 }
 
+export interface AuthoredGroup {
+  id: "ready" | "draft";
+  label: string;
+  items: InboxItemSummaryDto[];
+}
+
 export interface QueueSection {
+  groups?: AuthoredGroup[];
   id: string;
   label: string;
   items: InboxItemSummaryDto[];
@@ -464,11 +471,13 @@ export function buildQueueSections(
 
   const toReview: InboxItemSummaryDto[] = [];
   const authored: InboxItemSummaryDto[] = [];
+  const drafts: InboxItemSummaryDto[] = [];
   const watching: InboxItemSummaryDto[] = [];
 
   for (const item of items) {
     if (item.role === "authored") {
-      authored.push(item);
+      if (personal && item.protocol === "github_pr" && resolveItemDraft(item)) drafts.push(item);
+      else authored.push(item);
     } else if (item.role === "watching" && !(personal && item.review_requested_for_me)) {
       watching.push(item);
     } else {
@@ -477,8 +486,13 @@ export function buildQueueSections(
   }
 
   if (personal) {
+    // Keep the flat keyboard sequence in sync with the two visible groups.
+    const groups: AuthoredGroup[] | undefined = drafts.length ? [
+      { id: "ready", label: tr("已就绪"), items: authored },
+      { id: "draft", label: tr("草稿"), items: drafts },
+    ] : undefined;
     return [
-      { id: "authored", label: tr("我创建的"), items: authored },
+      { id: "authored", label: tr("我创建的"), items: groups?.flatMap(g => g.items) ?? authored, groups },
       { id: "to_review", label: tr("请求我评审"), items: toReview },
       { id: "watching", label: tr("我参与的"), items: watching },
     ];

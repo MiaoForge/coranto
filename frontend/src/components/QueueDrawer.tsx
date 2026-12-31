@@ -60,6 +60,18 @@ import {
   resolvePrNumber,
 } from "../utils/inboxFilter";
 
+const foldsKey = "coranto.authoredFolds.v1";
+
+function readFolds(): string[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(foldsKey) ?? "[]");
+    if (Array.isArray(saved)) return saved.filter(id => id === "ready" || id === "draft");
+  } catch {
+    // Storage may be unavailable in a private window.
+  }
+  return [];
+}
+
 interface QueueDrawerProps {
   tiles: ReadonlyArray<PinnedRepoTileDto>;
   repos: ReadonlyArray<RepositoryDto>;
@@ -327,7 +339,24 @@ export function QueueDrawer({
   const personal = selectedView === "involved";
   const sections = buildQueueSections(items, triageFilter, selectedView, queueSort);
   const layout = useQueueHeights();
-  const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
+  const [collapsedGroups, setCollapsedGroups] = useState(readFolds);
+  useEffect(() => {
+    try {
+      const folds = collapsedGroups.filter(id => id === "ready" || id === "draft");
+      localStorage.setItem(foldsKey, JSON.stringify(folds));
+    } catch {
+      // Keep folds in memory when persistence is unavailable.
+    }
+  }, [collapsedGroups]);
+
+  function toggleGroup(id: string) {
+    setCollapsedGroups(groups => groups.includes(id)
+      ? groups.filter(key => key !== id) : [...groups, id]);
+  }
+
+  const authoredGroups = sections.find(section => section.id === "authored")?.groups;
+  const selectedChild = authoredGroups?.find(group =>
+    group.items.some(item => item.id === selectedItemId))?.id;
   const selectedGroup = personal
     ? sections.find(section => section.items.some(item => item.id === selectedItemId))?.id
     : undefined;
@@ -335,12 +364,13 @@ export function QueueDrawer({
   // A keyboard or palette selection can land in a folded section.
   useEffect(() => {
     if (selectedGroup) {
-      setCollapsedGroups(groups => groups.includes(selectedGroup)
-        ? groups.filter(id => id !== selectedGroup) : groups);
+      setCollapsedGroups(groups => groups.some(id => id === selectedGroup || id === selectedChild)
+        ? groups.filter(id => id !== selectedGroup && id !== selectedChild) : groups);
     }
-  }, [selectedGroup, selectedItemId]);
+  }, [selectedGroup, selectedChild, selectedItemId]);
 
-  const selectionHidden = !!selectedGroup && collapsedGroups.includes(selectedGroup);
+  const selectionHidden = (!!selectedGroup && collapsedGroups.includes(selectedGroup)) ||
+    (!!selectedChild && collapsedGroups.includes(selectedChild));
   useEffect(() => {
     if (!selectedItemId || drawerCollapsed || selectionHidden) return;
     rowRefs.current.get(selectedItemId)?.scrollIntoView?.({ block: "nearest" });
@@ -529,7 +559,7 @@ export function QueueDrawer({
           hasDiffStats) && (
           <div className="mt-1 flex flex-wrap items-center gap-1">
             {relationship(item)}
-            {isDraft && (
+            {isDraft && !(authoredGroups && item.role === "authored") && (
               <span className="px-1.5 py-[1px] rounded bg-black/[0.06] text-[#424245] text-ui-meta font-medium">
                 Draft
               </span>
@@ -1057,8 +1087,7 @@ export function QueueDrawer({
               <button
                 type="button"
                 aria-expanded={!collapsed}
-                onClick={() => setCollapsedGroups(groups => groups.includes(section.id)
-                  ? groups.filter(id => id !== section.id) : [...groups, section.id])}
+                onClick={() => toggleGroup(section.id)}
                 className="flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-lg px-2.5 text-[12px] font-semibold text-[#27364D] transition-colors hover:bg-white/50"
               >
                 <Icon size={14} className={tone} />
@@ -1066,9 +1095,30 @@ export function QueueDrawer({
                 <span title={showPagination ? tr("本页条目数") : tr("条目数")} className="rounded-full bg-white/70 px-1.5 text-[11px] font-medium tabular-nums text-[#525E70]">{count}</span>
                 <ChevronRight size={14} className={`ml-auto text-[#64748B] ${collapsed ? "" : "rotate-90"}`} />
               </button>
-              <div role="listbox" aria-label={section.label} hidden={collapsed}
+              <div role={section.groups ? "group" : "listbox"} aria-label={section.label} hidden={collapsed}
                 className="min-h-0 space-y-1 overflow-y-auto rounded-b-xl px-1 pb-1">
-                {count ? section.items.map(renderRow) : (
+                {section.groups ? section.groups.map(group => {
+                  const folded = collapsedGroups.includes(group.id);
+                  if (!group.items.length) return null;
+                  return (
+                    <div key={group.id}>
+                      <button
+                        type="button"
+                        aria-expanded={!folded}
+                        onClick={() => toggleGroup(group.id)}
+                        className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs font-medium text-slate-600 hover:bg-white/50"
+                      >
+                        <ChevronRight size={12} className={folded ? "" : "rotate-90"} />
+                        {group.label}
+                        <span className="tabular-nums text-slate-500">{group.items.length}</span>
+                        <span className="ml-1 h-px flex-1 bg-slate-400/20" />
+                      </button>
+                      <div role="listbox" aria-label={group.label} hidden={folded} className="space-y-1">
+                        {group.items.map(renderRow)}
+                      </div>
+                    </div>
+                  );
+                }) : count ? section.items.map(renderRow) : (
                   <div className="px-2 pb-1 text-ui-meta text-[#606067]">{showPagination ? tr("本页暂无条目") : tr("暂无条目")}</div>
                 )}
               </div>
