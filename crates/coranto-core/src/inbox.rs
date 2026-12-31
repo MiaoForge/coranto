@@ -826,6 +826,8 @@ pub struct ProjectStorageDto {
     #[ts(type = "number")]
     pub cache_bytes: u64,
     #[ts(type = "number")]
+    pub index_bytes: u64,
+    #[ts(type = "number")]
     pub worktree_bytes: u64,
     #[ts(type = "number")]
     pub artifact_bytes: u64,

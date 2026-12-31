@@ -142,6 +142,7 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
+    pub(crate) clangd: crate::workbench::clangd::Service,
     pub(crate) quota: Arc<crate::usage::Quota>,
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
@@ -577,6 +578,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         }
     };
     let state = AppState {
+        clangd: Default::default(),
         bind_addr: local_addr,
         allowed_bind_ip,
         trusted_origins: Arc::new(trusted_origins),
@@ -618,6 +620,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     };
 
     let maintenance = tokio::spawn(crate::storage::manage::worker(state.clone()));
+    let indexer = tokio::spawn(crate::workbench::clangd::index::worker(state.clone()));
     let prewarm = tokio::spawn(crate::handlers_agent::review::cmake::warm::worker(
         state.clone(),
     ));
@@ -635,6 +638,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         server_shutdown.cancel();
         let _ = maintenance.await;
         let _ = prewarm.await;
+        let _ = indexer.await;
         result
     });
 
@@ -775,6 +779,15 @@ pub fn build_router(state: AppState) -> Router {
             "/repos/:repo_id/pr-refresh",
             post(crate::handlers::pr_refresh_handler),
         )
+        .route(
+            "/repos/:repo_id/workbench/source",
+            post(crate::workbench::source::handle),
+        )
+        .route(
+            "/repos/:repo_id/workbench/index",
+            post(crate::workbench::clangd::index::handle),
+        )
+        .route("/repos/:repo_id/workbench", post(crate::workbench::handle))
         .route("/repos/:repo_id/sync", post(sync_repo_handler))
         .route(
             "/repos/:repo_id/recipes",

@@ -34,6 +34,7 @@ pub mod session;
 mod storage;
 pub mod sync;
 mod usage;
+mod workbench;
 pub mod ws;
 
 pub use broadcast::EventBus;

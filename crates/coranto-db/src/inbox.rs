@@ -956,7 +956,7 @@ pub async fn list_pinned_repo_tiles(
             WHERE s.repo_id = r.id
           ) AS last_synced_at
         FROM repositories r
-        LEFT JOIN items i ON i.repo_id = r.id
+        LEFT JOIN items i ON i.repo_id = r.id AND i.status <> 'local_snapshot'
         WHERE r.pinned_slot IS NOT NULL
         GROUP BY r.id
         ORDER BY r.pinned_slot ASC
@@ -1001,6 +1001,8 @@ fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams
         }
     };
 
+    sep(qb);
+    qb.push("i.status <> 'local_snapshot'");
     match params.view {
         InboxView::All => {}
         InboxView::Involved => {

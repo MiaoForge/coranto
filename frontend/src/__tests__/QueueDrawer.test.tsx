@@ -199,7 +199,7 @@ describe("QueueDrawer rich PR inbox UX", () => {
     });
     resetStore();
     vi.spyOn(apiClient, "storage").mockResolvedValue(REPOS.map((repo, i) => ({
-      repo_id: repo.id, git_bytes: 1_000_000_000, cache_bytes: 250_000_000,
+      repo_id: repo.id, git_bytes: 1_000_000_000, cache_bytes: 250_000_000, index_bytes: 0,
       artifact_bytes: 100_000_000, worktree_bytes: 400_000_000, metadata_bytes: 500_000, worktree_count: i + 1,
       measured_at: 1000, partial: false,
     })));

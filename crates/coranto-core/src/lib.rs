@@ -17,6 +17,7 @@ pub mod sandbox;
 pub mod series;
 pub mod usage;
 pub mod utf8;
+pub mod workbench;
 pub mod worktree;
 pub mod ws;
 

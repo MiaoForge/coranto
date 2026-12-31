@@ -11,6 +11,128 @@ its own local login on the daemon host.
 > Bubblewrap or Landlock and strips local credentials from the subprocess environment.
 > See [Security & Safeguards](security.md).
 
+## Local self-review
+
+Open **Workbench** in the icon rail and connect a Git checkout on the daemon host.
+Use the branch menu at the foot of the file list to switch between registered
+worktrees. Choose a local branch and **Open in new worktree** to check it out
+separately, or **New workspace** to create a new branch from an existing ref.
+The last checkout is remembered per repository on this device. Ahead and behind
+counts use local tracking refs without fetching. Coranto creates these development
+checkouts under `~/.coranto/workspaces/` by default. Use Git to manage them.
+The checkout selector excludes isolated review worktrees.
+
+- **All changes** compares the working tree, including non-ignored new files,
+  against HEAD. Check the file list for secrets before preparing a snapshot.
+- **Unstaged** compares the working tree against the index. **Staged** compares
+  the index against HEAD. Stage or unstage whole files or individual text hunks
+  in these views. The daemon rejects an outdated selection. Refresh after edits.
+- **Commit** compares a recent commit with its first parent. **Branch** starts
+  at the merge base. **Merge preview** computes a local merge without checking
+  out either ref. Fetch upstream changes with Git before comparing remote refs.
+
+Select a file in either group to inspect its diff. The floating review bar
+follows the selected group. Choose **All changes** in its scope menu to include
+both groups. Use **Commits** for history and the branch menu for comparisons.
+
+**Self review** freezes the entire selected scope, including files hidden by the
+file filter. Coranto saves a local diff and prepares a detached worktree using
+Git objects in the repository. This leaves your branch and index in place.
+Inspect the prompt, choose a provider and send it to begin review. The build
+drawer shows recorded checks and supports the repository's build recipes. Full
+reviews use the same verification tools and eligible shared caches as PR reviews.
+Open **Review history** to revisit earlier worktrees and their conversations.
+Manage review worktree space in **Settings → Storage**.
+
+Use an initialized checkout with a commit and resolve index conflicts first.
+Git output is limited to 8 MiB per operation. The commit picker lists the most
+recent 50 commits. Review snapshots stay out of the inbox and have no upstream
+PR number. Creating a snapshot never publishes code or sends a review.
+
+### Editing a local checkout
+
+Open **Files** to browse one directory at a time. Use Ctrl+P (Cmd+P on macOS)
+to search by file name or path, optionally followed by `:line:column`. Quick
+open returns up to 100 tracked or non-ignored matches. **Edit** opens the
+current working copy even when the diff shows a commit or an older snapshot.
+The editor loads Monaco on demand. Tabs and unsaved text stay in memory per
+checkout until closed or the page is reloaded. Save with Ctrl+S or Cmd+S.
+Saving updates the working copy and refreshes the diff without staging it.
+The local audit log records the repository, checkout hash, relative path and
+before/after content hashes. The save event contains no source text.
+
+The daemon accepts existing UTF-8 source files up to 1 MiB. It rejects symlinks,
+Git metadata, ignored untracked files and common credential paths. The active
+file is checked periodically and on focus. If the disk version changes while you
+edit, compare the versions, reload or keep your draft and explicitly save again.
+External editor links resolve on the browser device, which may have different
+paths from an SSH-forwarded daemon.
+
+For C, C++ and Objective-C, opening a file starts analysis immediately. After an
+edit the editor waits 300 ms for typing to pause. Syntax colors are available
+independently of clangd. Switching back to a tab restores matching semantic colors
+while the daemon refreshes them. Hover over a symbol for its type, signature and
+available documentation. Press F8 to inspect the next diagnostic.
+
+The daemon retains up to four recent documents per active checkout, with a combined
+source budget of 2 MiB. At 3 GiB of resident memory it reduces the limit to two,
+and at 4 GiB to one. These are eviction thresholds, not a hard process limit.
+On the next analysis after 60 seconds it reopens an unchanged document to refresh
+dependencies. Only the active document can contain unsaved changes.
+
+The daemon runs `/usr/bin/clangd` in a network-isolated
+Linux bubblewrap sandbox with read-only project mounts.
+The daemon looks for `compile_commands.json` in the checkout root and `build/`,
+then tries the main checkout's `build/` for linked worktrees. Shared generated
+headers may differ from the current branch. Without a database clangd uses
+fallback flags. If clangd or bubblewrap is unavailable, syntax coloring remains
+available. Diff views always use TextMate syntax coloring.
+
+In an active C-family source file, type a member access operator or press
+Ctrl+Space for clangd completions. Tab accepts a suggestion and moves through
+argument placeholders. Use F12 or Ctrl+click to follow a definition. Shift+F12
+jumps to a single use or opens a list of references grouped by file. Double-click
+a result to open it in a workbench tab. These actions never save the draft.
+### Shared clangd index
+
+Click the clangd status below the editor to see the file state, background progress,
+mounted snapshot ID, compilation commands, reindexed files, failures and logs.
+**Restart server** reloads the editor service without saving the draft. **Check
+for updates** uses the local main commit and reuses compatible shards. **Rebuild
+from scratch** bypasses the previous shards. Cancelling a build preserves the
+last published generation.
+
+Every 24 hours the daemon checks main, using the LLVM compiler warmer's local
+upstream mirror when available. It extracts a separate source tree and runs
+low-priority clangd with the primary compilation database. Changing the database,
+its location or the installed clangd invalidates the baseline. Only translation
+units covered by the database and their included headers can be indexed. Fix
+missing generated headers in the primary build and rebuild if coverage is partial.
+
+Snapshots live under the repository's XDG data directory in `clangd-v1`. **Settings
+→ Storage** shows their revisions, sizes and timestamps. Automatic cleanup keeps
+one snapshot per UTC week for 30 days and protects the current and mounted copies.
+Removing history does not clear the compiler cache.
+
+Compatible worktrees map their own sources to the paths in the shared compilation
+database. Each clangd process checks the cached shards and writes changes to a
+private temporary overlay. Switching worktrees discards this overlay. An independent
+worktree compilation database takes precedence. Without a compatible snapshot or
+overlay support the editor uses the dynamic index. Results may be incomplete while
+loading, after compile errors or outside the configured build targets. Reindexed
+files and queued commands are different units, not a cache hit percentage.
+
+For compatible AI reviews the daemon can supply a few relative reference locations
+for changed symbols as untrusted hints. This is best effort and never substitutes
+for verification. Navigation stays within the selected checkout and excludes system
+headers and shared build outputs.
+
+Open a diagnostic in build logs or a new-side review finding to jump to source.
+**Preview edit** is available for structured suggestion blocks. Applying a
+suggestion requires matching original lines and updates only the editor draft.
+Use Undo to reverse it, or save and return to Diff for another review. Build
+and review actions operate on saved Git changes in an isolated snapshot.
+
 ## Supported Local Providers
 
 `corantod` concurrently probes the daemon's `PATH` for the following ACP

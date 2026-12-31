@@ -110,6 +110,9 @@ pub(crate) async fn get_storage(
                     }
                 }
             }
+            if let Some(dir) = crate::workbench::clangd::index::directory(&repo.id) {
+                row.index_bytes = scan.bytes(&dir, &mut row.partial);
+            }
             // Derive paths from IDs like WorktreeManager. A stale database
             // path or an external repository must never select another tree.
             for item in trees.remove(&repo.id).unwrap_or_default() {

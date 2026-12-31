@@ -327,7 +327,7 @@ async fn warm(
     Ok(seed)
 }
 
-fn git_spec(state: &AppState, path: &Path) -> CliSpec {
+pub(crate) fn git_spec(state: &AppState, path: &Path) -> CliSpec {
     CliSpec::new(&state.git_bin)
         .cwd(path)
         .env_clear()
