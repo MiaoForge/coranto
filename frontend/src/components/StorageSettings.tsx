@@ -1,3 +1,6 @@
+import { HelpTip } from "./HelpTip";
+import { IndexPanel } from "./ClangdIndex";
+import { useIndex } from "./useIndex";
 import { tr, currentLocale } from "../i18n";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -47,10 +50,9 @@ export function StorageSettings({
 
   if (!repo) {
     return (
-      <div className="space-y-6">
+      <div className="space-y-4">
         <SettingPageHeader
           title={tr("存储管理")}
-          description={tr("查看隔离工作树、构建产物与共享缓存占用，配置自动回收策略。")}
         />
         <SettingCard>
           <div className="px-5 py-10 text-center space-y-2">
@@ -82,6 +84,9 @@ function Project({
   onSelectRepo: (id: string) => void;
 }) {
   const id = repo.id;
+  const indexed = !!repo.local_git_path && !repo.managed;
+  const index = useIndex(id, indexed);
+  const indexBytes = index.data?.snapshots.reduce((sum, s) => sum + s.bytes, 0) ?? 0;
   const llvm = repo.slug.toLowerCase() === "llvm/llvm-project";
   const [outputInput, setOutputInput] = useState<string>();
   const [probe, setProbe] = useState<CompilationStatsDto[]>([]);
@@ -153,7 +158,6 @@ function Project({
   const header = (
     <SettingPageHeader
       title={tr("存储管理")}
-      description={tr("查看隔离工作树、构建产物与共享缓存占用，配置自动回收策略。")}
       actions={
         <>
           <SettingSelect
@@ -191,7 +195,7 @@ function Project({
 
   if (!data) {
     return (
-      <div className="space-y-6">
+      <div className="space-y-4">
         {header}
         <SettingCard>
           <div className="px-5 py-8 flex items-center justify-center gap-2.5 text-[13px] text-[#6B7280]">
@@ -251,7 +255,7 @@ function Project({
 
   const worktreeBytes = data.trees.reduce((n, t) => n + t.bytes, 0);
   const artifactBytes = outputs.reduce((n, t) => n + t.artifact_bytes, 0);
-  const grandTotal = worktreeBytes + artifactBytes + cacheTotal;
+  const grandTotal = worktreeBytes + artifactBytes + cacheTotal + indexBytes;
   const pct = (bytes: number) =>
     grandTotal > 0 ? Math.max(bytes > 0 ? 1.5 : 0, (bytes / grandTotal) * 100) : 0;
 
@@ -320,7 +324,7 @@ function Project({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {header}
 
       <SettingCard>
@@ -346,6 +350,7 @@ function Project({
                 style={{ width: `${pct(artifactBytes)}%` }}
               />
             )}
+            {indexBytes > 0 && <div className="h-full bg-[#5282DB]" style={{width: pct(indexBytes) + "%"}}/>}
             {cacheTotal > 0 && (
               <div
                 className="h-full bg-[#D97706] first:rounded-l-full last:rounded-r-full transition-all"
@@ -358,6 +363,7 @@ function Project({
               <span className="w-2 h-2 rounded-full bg-[#0D9488]" />
               {tr("工作树源码")} {formatSize(worktreeBytes)}
             </span>
+            {indexBytes > 0 && <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-[#5282DB]"/>{tr("共享索引")} {formatSize(indexBytes)}</span>}
             {sharedCache && (
               <>
                 <span className="inline-flex items-center gap-1.5">
@@ -374,7 +380,7 @@ function Project({
             )}
           </div>
         </div>
-        <div
+        {(mutation.isError || pending || query.isError || mutation.isSuccess) && <div
           role="status"
           className="px-4 py-2.5 bg-[#FAFAFB] text-[12px] text-[#6B7280]"
         >
@@ -394,10 +400,8 @@ function Project({
             ) : (
               tr("存储设置已更新")
             )
-          ) : (
-            tr("移除工作树、清理构建产物和回收共享缓存相互独立。")
-          )}
-        </div>
+          ) : null}
+        </div>}
       </SettingCard>
 
       <SettingSection
@@ -418,7 +422,7 @@ function Project({
             data.trees.map((t) => (
               <div
                 key={t.id}
-                className="px-4 py-3.5 flex flex-wrap items-center gap-3"
+                className="px-4 py-2.5 flex flex-wrap items-center gap-3"
               >
                 <div className="min-w-0 flex-[1_1_280px] space-y-1">
                   <div
@@ -486,7 +490,7 @@ function Project({
             }
           >
             <SettingCard>
-              <div className="px-4 py-3.5 space-y-2.5">
+              <div className="px-4 py-2.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <label className="inline-flex items-center gap-2 text-[13px] font-medium text-[#111827]">
                     {tr("产物上限")}
@@ -598,6 +602,7 @@ function Project({
           </SettingSection>
 
       )}
+      {indexed && <SettingSection title={"clangd · " + tr("共享索引")} description={tr("每 24 小时检查 main，每周保留一份索引，历史保留 30 天。")}><SettingCard><IndexPanel index={index}/></SettingCard></SettingSection>}
       {sharedCache ? (
           <SettingSection
             title={tr("共享缓存")}
@@ -614,7 +619,7 @@ function Project({
             }
           >
             <SettingCard>
-              <div className="px-4 py-3.5 space-y-2.5">
+              <div className="px-4 py-2.5 space-y-2.5">
                 {data.limit_mb > 0 && (
                   <div className="h-1.5 overflow-hidden rounded-full bg-[#F1F3F6]">
                     <div
@@ -644,6 +649,7 @@ function Project({
                       MB
                     </span>
                   </label>
+                  <HelpTip label={tr("缓存上限")}>{tr("设为 0 关闭自动回收。")}</HelpTip>
                   {action(
                     "budget",
                     tr("保存"),
@@ -654,15 +660,11 @@ function Project({
                       : tr("启用后立即按此上限回收，之后每 5 分钟检查一次。"),
                   )}
                 </div>
-                <p className="text-[12px] text-[#6B7280]">
-                  {data.busy
-                    ? tr("正在使用缓存，请稍后刷新。")
-                    : !valid
-                      ? tr("请输入 0 至 1000000 的整数。")
-                      : mb === 0
-                        ? tr("设为 0 关闭自动回收。")
-                        : tr("优先回收最早发布的缓存。")}
-                </p>
+                {(data.busy || !valid) && (
+                  <p className="text-[12px] text-[#6B7280]">
+                    {data.busy ? tr("正在使用缓存，请稍后刷新。") : tr("请输入 0 至 1000000 的整数。")}
+                  </p>
+                )}
                 {count > 0 && (
                   <p className="rounded-[8px] bg-[#FFFBEB] border border-[#FDE68A] px-3 py-2 text-[12px] text-[#92400E]">
                     {tr("预计回收最早的")} {count} {tr("项，共")} {formatSize(removed)}
@@ -673,9 +675,10 @@ function Project({
                   tree &&
                   data.caches.some((e) => e.key.startsWith("cmake/")) && (
                     <div className="pt-2 border-t border-black/[0.05] space-y-2 text-[12px] text-[#6B7280]">
-                      <p>
-                        {tr("验证复用会在断网沙箱内用选定工作树试编 LLVMDemangle 并检查热缓存和跨代复用，不写入共享缓存。")}
-                      </p>
+                      <span className="inline-flex items-center text-ui-sm">
+                        {tr("验证复用")}
+                        <HelpTip label={tr("验证复用")}>{tr("验证复用会在断网沙箱内用选定工作树试编 LLVMDemangle 并检查热缓存和跨代复用，不写入共享缓存。")}</HelpTip>
+                      </span>
                       {data.trees.length > 1 && (
                         <SettingSelect
                           disabled={pending}

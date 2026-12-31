@@ -232,7 +232,7 @@ describe("Terminal (Worktree/build) rail button", () => {
     expect(railBtn).toHaveAttribute("aria-pressed", "true");
     expect(within(overview).getByText("当前尚无已准备的本地 Worktree")).toBeInTheDocument();
     expect(
-      within(overview).getByText(/从左侧队列选择一条补丁系列或 PR 即可准备隔离 Worktree/),
+      within(overview).getByText("选择补丁或 PR 后可准备工作树。"),
     ).toBeInTheDocument();
   });
 

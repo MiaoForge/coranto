@@ -522,8 +522,8 @@ function RangeDiffView({
       {queryEnabled && fromRevision === toRevision && !fromBase && !fromHead && !toBase && !toHead && (
         <p className="text-[12px] text-[#606067]">
           {availableRevisions.length === 1
-            ? tr("目前仅有一个版本。可指定基线与提交进行比较，或等待新版本。")
-            : tr("新旧版本相同。请选择不同版本或指定基线与提交进行比较。")}
+            ? tr("只有一个版本，请指定基线与提交。")
+            : tr("请选择不同版本或指定基线与提交。")}
         </p>
       )}
 
@@ -2892,7 +2892,7 @@ export function DiffTab({
             >
               {flattened.rows.length === 0 ? (
                 <div className="px-5 py-10 text-center text-[12.5px] text-[#6E6E73]">
-                  {tr("当前版本暂无可显示的 Diff 内容。")}
+                  {tr("此版本暂无改动")}
                 </div>
               ) : useFallbackRender ? (
                 <div className="pb-[76px]">
@@ -2986,7 +2986,7 @@ export function DiffTab({
                     style={{ minHeight: `${railMinHeight}px` }}
                   >
                     {railVisible && !hasVisibleCards && (
-                      <p className="p-4 text-[12px] text-[#606067]">{tr("当前代码区域暂无批注。滚动到带标记的行查看讨论。")}</p>
+                      <p className="p-4 text-[12px] text-[#606067]">{tr("此处暂无批注")}</p>
                     )}
                     {marginCards
                       .filter((card) => card.id in cardTops)

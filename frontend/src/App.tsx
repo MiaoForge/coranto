@@ -31,6 +31,7 @@ import { BrandAppIcon } from "./components/BrandMark";
 import { CommandPalette } from "./components/CommandPalette";
 import { IconRail, type WorktreeBuildStatus } from "./components/IconRail";
 import { CachedPrPreview } from "./components/CachedPrPreview";
+import { Workbench } from "./components/Workbench";
 import { MainCanvas } from "./components/MainCanvas";
 import { QueueDrawer } from "./components/QueueDrawer";
 import { SeriesPrepModal } from "./components/SeriesPrepModal";
@@ -97,6 +98,7 @@ export function App() {
   }, [authenticated, queryClient]);
   const deliverRefresh = useRefreshDelivery(authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
+  const workbenchOpen = useUiStore((s) => s.workbenchOpen);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
   const preferences = useUiStore((s) => s.preferences);
   const publishPlaceholderOpen = useUiStore((s) => s.publishPlaceholderOpen);
@@ -1375,7 +1377,7 @@ export function App() {
           onDeleteSubscription={handleDeleteSubscription}
           onExportJson={handleExportJson}
         />
-      ) : (
+      ) : workbenchOpen ? <Workbench repos={repos} /> : (
         <>
           <QueueDrawer
             tiles={tiles}

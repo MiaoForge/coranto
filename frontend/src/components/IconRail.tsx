@@ -1,6 +1,7 @@
 import { tr } from "../i18n";
 import {
   Archive,
+  PanelsTopLeft,
   Inbox,
   MessagesSquare,
   Keyboard,
@@ -33,6 +34,7 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
   const selectedView = useUiStore((s) => s.selectedView);
   const showArchived = useUiStore((s) => s.showArchived);
   const activeTab = useUiStore((s) => s.activeTab);
+  const workbench = useUiStore((s) => s.workbenchOpen);
   const settingsOpen = useUiStore((s) => s.settingsOpen);
   const setSelectedView = useUiStore((s) => s.setSelectedView);
   const toggleShowArchived = useUiStore((s) => s.toggleShowArchived);
@@ -50,7 +52,7 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
         : worktreeBuildStatus === "ready"
           ? "bg-[#34C759]"
           : null;
-  const buildRailActive = !settingsOpen && activeTab === "build";
+  const buildRailActive = !settingsOpen && !workbench && activeTab === "build";
 
   return (
     <nav
@@ -65,7 +67,7 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
         />
 
         {VIEW_ITEMS.map(({ view, label, Icon }) => {
-          const active = !settingsOpen && !showArchived && selectedView === view;
+          const active = !settingsOpen && !workbench && !showArchived && selectedView === view;
           return (
             <button
               key={view}
@@ -81,11 +83,17 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
           );
         })}
 
+        <button type="button" title={tr("工作台")} aria-label={tr("工作台")}
+          aria-pressed={workbench && !settingsOpen}
+          className={`rail-btn ${workbench && !settingsOpen ? "active" : ""}`}
+          onClick={() => useUiStore.setState({workbenchOpen:true, settingsOpen:false})}>
+          <PanelsTopLeft size={16} />
+        </button>
         <button
           type="button"
-          className={`rail-btn ${!settingsOpen && showArchived ? "active" : ""}`}
+          className={`rail-btn ${!settingsOpen && !workbench && showArchived ? "active" : ""}`}
           aria-label={tr("已归档")}
-          aria-pressed={!settingsOpen && showArchived}
+          aria-pressed={!settingsOpen && !workbench && showArchived}
           title={tr("已归档条目")}
           onClick={toggleShowArchived}
         >
@@ -125,6 +133,7 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
           title={tr("本地 Worktree 与构建状态")}
           onClick={() => {
             setSettingsOpen(false);
+            useUiStore.setState({workbenchOpen:false});
             setActiveTab("build");
           }}
         >

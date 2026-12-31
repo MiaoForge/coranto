@@ -152,8 +152,8 @@ export function FontPicker<K extends string>({ label, value, presets, css, code,
           setOpen(true);
           if (fonts.desktop && fonts.state === "idle") void fonts.load();
         }}
-        className="flex h-8 w-52 max-w-[55vw] items-center justify-between gap-2 rounded-lg border border-black/10 bg-[#F8F9FB] px-3 text-[12.5px] hover:bg-[#F3F4F6] aria-expanded:border-[#0071E3]">
-        <span className="truncate">{selected}</span><ChevronDown size={14} className="shrink-0 text-slate-500" />
+        className="flex h-8 w-64 max-w-[55vw] items-center justify-between gap-2 rounded-lg border border-black/10 bg-[#F8F9FB] px-3 text-[12.5px] hover:bg-[#F3F4F6] aria-expanded:border-[#0071E3]">
+        <span className="truncate" title={selected}>{selected}</span><ChevronDown size={14} className="shrink-0 text-slate-500" />
       </button>
       {open && <div role="dialog" aria-label={label} className="absolute right-0 top-full z-30 mt-1 w-[330px] max-w-[80vw] rounded-xl border border-black/10 bg-white p-1.5 text-ui-sm shadow-xl">
         <div className="flex items-center gap-2 border-b border-black/10 px-2 py-2">

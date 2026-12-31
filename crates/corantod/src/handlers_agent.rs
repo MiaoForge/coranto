@@ -991,7 +991,7 @@ pub async fn start_agent_run_handler(
 
     let intent = review::intent(&req.prompt);
     let mut contexts = req.contexts;
-    if intent.is_some() {
+    if intent.is_some() || item.status == "local_snapshot" {
         // Independent review must not inherit the previous session's findings.
         contexts.retain(|c| *c != AgentContextAttachment::WorktreeLogs);
         if !contexts.contains(&AgentContextAttachment::CurrentDiff) {

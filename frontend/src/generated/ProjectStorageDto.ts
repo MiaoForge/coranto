@@ -3,4 +3,4 @@
 /**
  * Estimated logical bytes attributable to a connected project, excluding external clones.
  */
-export type ProjectStorageDto = { repo_id: string, git_bytes: number, cache_bytes: number, worktree_bytes: number, artifact_bytes: number, metadata_bytes: number, worktree_count: number, partial: boolean, measured_at: number, };
+export type ProjectStorageDto = { repo_id: string, git_bytes: number, cache_bytes: number, index_bytes: number, worktree_bytes: number, artifact_bytes: number, metadata_bytes: number, worktree_count: number, partial: boolean, measured_at: number, };

@@ -1,3 +1,5 @@
+import { readPreview } from "./readPreview";
+import type { IndexAction } from "../generated";
 import { tr } from "../i18n";
 import type {StorageAction} from "../generated";
 import type {PrRefreshRequest, PrRefreshStatus, PrLabelDto, PrPageRequest, PrPageResponse} from "../generated";
@@ -45,6 +47,9 @@ import type {
   IssueApprovalTokenRequest,
   IssueApprovalTokenResponse,
   ItemDetailResponse,
+  SourceRequest,
+  SourceResponse,
+  WorkbenchRequest,
   ItemDiffResponse,
   ItemDiscussionResponse,
   LogListResponse,
@@ -129,6 +134,9 @@ import {
   decodeInspectLocalRepoResponse,
   decodeIssueApprovalTokenResponse,
   decodeItemDetailResponse,
+  decodeSource,
+  decodeIndexStatus,
+  decodeWorkbench,
   decodeItemDiffResponse,
   decodeItemDiscussionResponse,
   decodeLogListResponse,
@@ -312,13 +320,14 @@ export class CorantoApiClient {
     body?: unknown,
     options?: {
       signal?: AbortSignal;
+      preview?: (value: T) => void;
       skipUnauthorizedEvent?: boolean;
       skipErrorLog?: boolean;
       csrfRetried?: boolean;
     },
   ): Promise<T> {
     const headers = new Headers({
-      Accept: "application/json",
+      Accept: options?.preview ? "application/x-ndjson" : "application/json",
     });
     if (body !== undefined) {
       headers.set("Content-Type", "application/json");
@@ -348,6 +357,9 @@ export class CorantoApiClient {
     }
 
     if (response.ok) {
+      if (options?.preview && response.body && response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
+        return readPreview(response.body, decode, options.preview);
+      }
       let payload: unknown;
       try {
         payload = await response.json();
@@ -694,6 +706,18 @@ export class CorantoApiClient {
 
   storage(signal?: AbortSignal) {
     return this.requestJson("GET", "/storage", decodeStorage, undefined, {signal});
+  }
+
+  clangdIndex(repo: string, action: IndexAction, signal?: AbortSignal) {
+    return this.requestJson("POST", "/repos/" + encodeURIComponent(repo) + "/workbench/index", decodeIndexStatus, action, {signal});
+  }
+
+  source(repo: string, payload: SourceRequest, signal?: AbortSignal, preview?: (value: SourceResponse) => void) {
+    return this.requestJson("POST", `/repos/${encodeURIComponent(repo)}/workbench/source`, decodeSource, payload, {signal, preview});
+  }
+
+  workbench(repo: string, payload: WorkbenchRequest) {
+    return this.requestJson("POST", `/repos/${encodeURIComponent(repo)}/workbench`, decodeWorkbench, payload);
   }
 
   listRepos(): Promise<RepositoryDto[]> {

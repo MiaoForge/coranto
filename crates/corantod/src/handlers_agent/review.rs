@@ -254,6 +254,16 @@ pub(super) struct Review {
 }
 
 impl Review {
+    async fn local_base(&self) -> Result<String, String> {
+        self.state
+            .db
+            .get_pr_diff(&self.item.id, &self.revision)
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|diff| diff.base_sha)
+            .ok_or_else(|| "Local snapshot missing".to_owned())
+    }
+
     pub fn task(self) -> ReviewPreparation {
         Box::new(move |cancel, progress| Box::pin(self.prepare(cancel, progress)))
     }
@@ -275,7 +285,9 @@ impl Review {
         };
         check()?;
         let pr = item.protocol == ProtocolKind::GithubPr;
-        let base = if pr {
+        let base = if item.status == "local_snapshot" {
+            self.local_base().await?
+        } else if pr {
             let record = state
                 .db
                 .get_pr_record(&item.id)
@@ -347,7 +359,30 @@ impl Review {
         check()?;
         let contexts =
             resolve_mounted_contexts(state, item, revision, Some(&path), &self.contexts).await;
-        let instructions = review_instructions(pr, &item.title, &base, revision, &evidence);
+        let mut instructions = review_instructions(pr, &item.title, &base, revision, &evidence);
+        if crate::workbench::clangd::index::directory(&item.repo_id)
+            .is_some_and(|d| d.join("current").is_file())
+        {
+            if let Ok(Some(diff)) = state.db.get_pr_diff(&item.id, revision).await {
+                let hints = crate::workbench::clangd::review::context(
+                    state,
+                    &item.repo_id,
+                    &path,
+                    &base,
+                    &diff.raw_diff,
+                );
+                tokio::select! {
+                    _=cancel.cancelled()=>check()?,
+                    result=tokio::time::timeout(std::time::Duration::from_secs(40),hints)=>if let Ok(Some(text))=result {
+                        progress("review_cache","已复用 clangd 共享索引，提供跨文件引用线索".into());
+                        instructions.push_str(&text);
+                    }
+                }
+            }
+        }
+        if item.status == "local_snapshot" {
+            instructions.push_str("\nThis is a local self-review, not a published PR. Refer to HEAD as the local snapshot. Report actionable findings to the author. When a new-side finding has an exact, self-contained fix, include one fenced ```suggestion block in suggested_comment containing only the complete replacement for the reported lines. Copy those complete lines verbatim into evidence_snippet. Do not publish anything.");
+        }
         progress("review_analyze", "检查改动、调用路径和边界条件".into());
         let verification =
             (pr && self.intent == Intent::Full).then(|| self.verification(cancel, progress));
@@ -461,7 +496,12 @@ impl Review {
         if !pr || cancel.is_cancelled() {
             return Ok(head);
         }
-        progress("review_merge", "检查目标分支与 PR 的合并结果".into());
+        let message = if self.item.status == "local_snapshot" {
+            "验证本地快照与基线的合并结果"
+        } else {
+            "检查目标分支与 PR 的合并结果"
+        };
+        progress("review_merge", message.into());
         let integration = self
             .integrate(&steps, selected.is_none(), cancel, progress)
             .await

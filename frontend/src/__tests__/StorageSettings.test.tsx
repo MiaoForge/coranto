@@ -69,7 +69,17 @@ it("allows an attached LLVM repository to manage shared caches without granting 
       local_git_path: "/src/llvm", created_at: 10, updated_at: 10,
     }]}/>
   </QueryClientProvider>);
-  expect(await screen.findByText(/每 24 小时检查上游 main.*每周保留最新一份，历史缓存保留 30 天/)).toBeVisible();
+  const user = userEvent.setup();
+  const help = await screen.findByRole("button", {name: "共享缓存说明"});
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  await user.hover(help);
+  expect(screen.getByRole("tooltip")).toHaveTextContent(/每 24 小时检查上游 main.*每周保留最新一份，历史缓存保留 30 天/);
+  await user.unhover(help);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  await user.click(help);
+  expect(help).toHaveAccessibleDescription(/每 24 小时检查上游 main/);
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("tooltip")).toBeNull();
   expect(screen.getByRole("spinbutton", {name: /缓存上限/})).toBeEnabled();
   expect(screen.queryByRole("spinbutton", {name: /产物上限/})).toBeNull();
 });

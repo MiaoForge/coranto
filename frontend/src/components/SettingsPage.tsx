@@ -1,3 +1,4 @@
+import { HelpTip } from "./HelpTip";
 import { FontPicker, useDeviceFonts } from "./settings/FontPicker";
 import { codeFontCss, uiFontCss } from "../utils/typography";
 import { version as appVersion } from "../../package.json";
@@ -684,17 +685,16 @@ export function SettingsPage({
         </div>
       </nav>
 
-      <div className="flex-1 overflow-y-auto px-6 py-7 lg:px-10 lg:py-8 bg-[#F8F9FB]">
+      <div className="flex-1 overflow-y-auto px-5 py-5 lg:px-8 bg-[#F8F9FB]">
         <div
-          className={`w-full mx-auto space-y-6 ${
+          className={`w-full mx-auto space-y-4 ${
             section === "logs" || section === "usage" ? "max-w-[1040px]" : "max-w-[740px]"
           }`}
         >
           {section === "general" && (
-            <section aria-label={tr("常规设置")} className="space-y-6">
+            <section aria-label={tr("常规设置")} className="space-y-4">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
                 actions={
                   <button
                     type="button"
@@ -710,12 +710,10 @@ export function SettingsPage({
 
               <SettingSection
                 title={tr("外观与排版")}
-                description={tr("字体和字号会保存在本机，未安装所选字体时自动回退至可用替代字体。")}
               >
                 <SettingCard className="!overflow-visible">
                   <SettingRow
                     title={tr("界面语言")}
-                    description={tr("选择界面语言，立即生效并保存在此设备上。")}
                     control={
                       <SettingSelect
                         aria-label={tr("界面语言")}
@@ -734,7 +732,6 @@ export function SettingsPage({
                   />
                   <SettingRow
                     title={tr("界面字体")}
-                    description={tr("用于导航、队列列表、讨论正文与设置页面的主要字体。")}
                     control={
                       <FontPicker<UiFontFamilyPreset>
                         label={tr("界面字体")}
@@ -752,7 +749,6 @@ export function SettingsPage({
                   />
                   <SettingRow
                     title={tr("界面字号")}
-                    description={tr("控制应用全局基础排版缩放比例（px）。")}
                     control={
                       <SettingSegmented
                         ariaLabel={tr("界面字号")}
@@ -773,7 +769,6 @@ export function SettingsPage({
                   />
                   <SettingRow
                     title={tr("代码与 Diff 字体")}
-                    description={tr("用于 Unified / Split Diff、补丁代码片段与终端预览的等宽字体。")}
                     control={
                       <FontPicker<CodeFontFamilyPreset>
                         label={tr("代码与 Diff 字体")}
@@ -792,7 +787,6 @@ export function SettingsPage({
                   />
                   <SettingRow
                     title={tr("代码字号")}
-                    description={tr("控制代码 Diff 行与邮件等宽预览的字号大小（px）。")}
                     control={
                       <SettingSegmented
                         ariaLabel={tr("代码字号")}
@@ -830,12 +824,10 @@ export function SettingsPage({
 
               <SettingSection
                 title={tr("工作台与刷新")}
-                description={tr("定制默认 Diff 视图、收件箱密度以及 GitHub PR 后台轮询策略。")}
               >
                 <SettingCard>
                   <SettingRow
                     title={tr("默认 Diff 视图模式")}
-                    description={tr("切换进入改动标签页时默认采用的对比模式。")}
                     control={
                       <SettingSegmented
                         ariaLabel={tr("默认 Diff 视图模式")}
@@ -852,7 +844,6 @@ export function SettingsPage({
                   />
                   <SettingRow
                     title={tr("紧凑队列列表")}
-                    description={tr("减小左侧收件箱条目的上下间距，在一屏内显示更多待评审 PR 与补丁。")}
                     control={
                       <SettingSwitch
                         label={tr("紧凑队列列表")}
@@ -863,15 +854,13 @@ export function SettingsPage({
                       />
                     }
                   />
-                  <div className="px-4 py-3.5 space-y-2.5">
+                  <div className="px-4 py-2.5 space-y-2.5">
                     <div className="flex items-center justify-between gap-4">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-ui font-medium text-[#111827]">
-                          {tr("GitHub PR 自动刷新")}
-                        </div>
-                        <p className="text-ui-sm text-[#6B7280] leading-[1.45]">
+                      <div className="flex items-center gap-1 text-ui font-medium text-[#111827]">
+                        {tr("GitHub PR 自动刷新")}
+                        <HelpTip label={tr("GitHub PR 自动刷新")}>
                           {tr("仅更新 GitHub 评审数据，不拉取 Git 主线。空闲 6 分钟后自动暂停，额度不足时降频。")}
-                        </p>
+                        </HelpTip>
                       </div>
                       <SettingSwitch
                         label={tr("自动刷新")}
@@ -930,8 +919,7 @@ export function SettingsPage({
                     refreshFields.map(({ key, title, description, values }) => (
                       <SettingRow
                         key={key}
-                        title={title}
-                        description={description}
+                        title={<span className="inline-flex items-center gap-1">{title}<HelpTip label={title}>{description}</HelpTip></span>}
                         control={
                           <SettingSelect
                             aria-label={title}
@@ -961,10 +949,9 @@ export function SettingsPage({
           )}
 
           {section === "accounts" && (
-            <section aria-label={tr("账号与认证")} className="space-y-6">
+            <section aria-label={tr("账号与认证")} className="space-y-4">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
                 actions={
                   <button
                     type="button"
@@ -984,7 +971,6 @@ export function SettingsPage({
 
               <SettingSection
                 title={tr("GitHub CLI 账号")}
-                description={tr("Coranto 通过本机系统 gh CLI 读取 GitHub PR 与提交批量评审。")}
               >
                 <SettingCard>
                   <div className="px-4 py-3 flex items-center justify-between gap-3 bg-[#FAFAFB]">
@@ -1048,7 +1034,7 @@ export function SettingsPage({
                   {(githubAuthQuery.data?.accounts ?? []).map((acct) => (
                     <div
                       key={`${acct.host}:${acct.username}`}
-                      className="px-4 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4"
+                      className="px-4 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-4"
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <GithubAvatar name={acct.username} account={acct} />
@@ -1102,10 +1088,9 @@ export function SettingsPage({
           )}
 
           {section === "repositories" && (
-            <section aria-label={tr("仓库接入")} className="space-y-6">
+            <section aria-label={tr("仓库接入")} className="space-y-4">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
                 actions={
                   <button
                     type="button"
@@ -1120,17 +1105,12 @@ export function SettingsPage({
 
               {repos.length === 0 ? (
                 <SettingCard>
-                  <div className="px-6 py-12 text-center space-y-3">
+                  <div className="px-6 py-6 text-center space-y-2">
                     <div className="w-10 h-10 rounded-[10px] bg-[#EFF6FF] text-[#0071E3] flex items-center justify-center mx-auto">
                       <FolderGit2 className="w-5 h-5" />
                     </div>
-                    <div className="space-y-1">
-                      <div className="text-[14px] font-semibold text-[#111827]">
-                        {tr("尚未接入任何仓库")}
-                      </div>
-                      <p className="text-[12.5px] text-[#6B7280] max-w-[380px] mx-auto">
-                        {tr("连接 GitHub 仓库或本地 Git / 邮件列表项目，即可在工作台同步待评审 PR 与补丁。")}
-                      </p>
+                    <div className="text-[14px] font-semibold text-[#111827]">
+                      {tr("尚未接入任何仓库")}
                     </div>
                     <div className="pt-1">
                       <button
@@ -1232,7 +1212,7 @@ export function SettingsPage({
                       return (
                         <div
                           key={repo.id}
-                          className="px-4 py-3.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 text-[12.5px]"
+                          className="px-4 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 text-[12.5px]"
                         >
                           <div className="flex items-center gap-3 min-w-0 flex-1">
                             <div className="relative shrink-0 w-9 h-9 rounded-[9px] bg-[#F1F3F6] text-[#374151] flex items-center justify-center">
@@ -1420,10 +1400,9 @@ export function SettingsPage({
           )}
 
           {section === "subscriptions" && (
-            <section aria-label={tr("订阅规则")} className="space-y-6">
+            <section aria-label={tr("订阅规则")} className="space-y-4">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
               />
 
               <SettingSection title={tr("当前订阅 ({0})", subscriptions.length)}>
@@ -1497,18 +1476,15 @@ export function SettingsPage({
               {repos.length > 0 ? (
                 <>
                   {!isMail ? (
-                    <div className="p-4 rounded-[12px] bg-[#EFF6FF]/75 border border-[#0071E3]/15 text-[12.5px] space-y-1">
-                      <h3 className="font-semibold text-[#111827]">
-                        {tr("GitHub PR 同步范围")}
-                      </h3>
-                      <p className="text-[#4B5563] leading-[1.5]">
+                    <div className="flex items-center gap-1 text-ui-sm font-medium">
+                      <span>{tr("GitHub PR 同步范围")}</span>
+                      <HelpTip label={tr("GitHub PR 同步范围")}>
                         {tr("自动同步个人相关的开放 PR，其余按需加载。可在收件箱按作者、路径、标签和 CI 筛选，或在这里补充跟踪已关闭的 PR。")}
-                      </p>
+                      </HelpTip>
                     </div>
                   ) : (
                     <SettingSection
                       title={tr("发现的邮件列表（可选订阅）")}
-                      description={tr("勾选后才会创建订阅。")}
                     >
                       <SettingCard>
                         {mailingListsQuery.isLoading ? (
@@ -1646,7 +1622,6 @@ export function SettingsPage({
                 <SettingCard>
                   <SettingRow
                     title={tr("尚未接入仓库")}
-                    description={tr("添加订阅规则前请先接入至少一个仓库。")}
                     control={
                       <button
                         type="button"
@@ -1666,13 +1641,12 @@ export function SettingsPage({
           {section === "storage" && <StorageSettings repos={repos} />}
 
           {section === "data" && (
-            <section aria-label={tr("数据与备份")} className="space-y-6">
+            <section aria-label={tr("数据与备份")} className="space-y-4">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
               />
 
-              <SettingSection title={tr("本地状态备份")}>
+              <SettingSection>
                 <SettingCard>
                   <SettingRow
                     align="start"
@@ -1697,10 +1671,9 @@ export function SettingsPage({
           )}
 
           {section === "system" && (
-            <section aria-label={tr("守护进程与环境")} className="space-y-6">
+            <section aria-label={tr("守护进程与环境")} className="space-y-4">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
               />
 
               <SettingSection title={tr("运行时状态")}>
@@ -1773,7 +1746,6 @@ export function SettingsPage({
             <section aria-label={tr("运行日志与诊断")} className="space-y-5">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
                 actions={
                   <>
                     <button
@@ -1966,10 +1938,9 @@ export function SettingsPage({
           )}
 
           {section === "shortcuts" && (
-            <section aria-label={tr("快捷键")} className="space-y-6">
+            <section aria-label={tr("快捷键")} className="space-y-4">
               <SettingPageHeader
                 title={activeNav.label}
-                description={activeNav.description}
               />
 
               <SettingCard>

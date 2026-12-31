@@ -12,6 +12,7 @@ const groups = () => [
   ["worktree_bytes", tr("工作树源码"), "bg-[#139D85]"],
   ["artifact_bytes", tr("构建产物"), "bg-[#8864D9]"],
   ["cache_bytes", tr("共享缓存"), "bg-[#E79539]"],
+  ["index_bytes", tr("共享索引"), "bg-[#5282DB]"],
   ["metadata_bytes", tr("元数据"), "bg-[#77839B]"],
 ] as const;
 

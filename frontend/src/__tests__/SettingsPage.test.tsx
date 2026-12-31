@@ -314,6 +314,14 @@ describe("SettingsPage and navigation entry points", () => {
     await user.click(screen.getByRole("button", { name: "常规" }));
     const toggle = screen.getByRole("switch", { name: "自动刷新" });
     expect(toggle).toBeChecked();
+    expect(screen.queryByText(/用于导航、队列列表/)).toBeNull();
+    expect(screen.queryByText(/空闲 6 分钟/)).toBeNull();
+    const tip = screen.getByRole("button", { name: "GitHub PR 自动刷新说明" });
+    act(() => tip.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent("空闲 6 分钟");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(tip).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "高级频率设置" }));
     expect(screen.getByLabelText("当前 PR · CI 运行中")).toHaveValue("30");
     await user.selectOptions(screen.getByLabelText("当前 PR · CI 运行中"), "60");
@@ -499,6 +507,11 @@ describe("SettingsPage and navigation entry points", () => {
     const dialog = screen.getByRole("dialog", {name:"接入新仓库"});
     await user.type(within(dialog).getByLabelText("仓库标识"), "https://github.com/team/playground.git");
     expect(within(dialog).getByRole("switch", {name:"由 Coranto 自动克隆并同步主线"})).toBeChecked();
+    await user.click(within(dialog).getByRole("button", {name:"由 Coranto 自动克隆并同步主线说明"}));
+    expect(screen.getByRole("tooltip")).toHaveTextContent("首次准备工作树");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(dialog).toBeVisible();
     await user.click(within(dialog).getByRole("button", {name:"添加仓库"}));
     expect(await screen.findByText("同步失败")).toBeInTheDocument();
     expect(apiClient.createRepo).toHaveBeenCalledWith(expect.objectContaining({
@@ -552,7 +565,7 @@ describe("SettingsPage and navigation entry points", () => {
     // Open ConnectRepoModal and verify Escape closes only the modal.
     await user.click(screen.getByRole("button", { name: "接入仓库" }));
     expect(screen.getByRole("dialog", { name: "接入新仓库" })).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: "Escape" });
+    await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog", { name: "接入新仓库" })).not.toBeInTheDocument();
     expect(screen.getByRole("main", { name: "设置页面" })).toBeInTheDocument();
 

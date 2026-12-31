@@ -2384,3 +2384,195 @@ async fn prepare_worktree_reuse_preserves_ml_base_commit_and_reconciles_existing
 
     handle.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn workbench_keeps_index_and_snapshots_separate() {
+    use serde_json::{json, Value};
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, repo, _, base, head) = seeded_review_items(&tmp).await;
+    let (origin, cookie, csrf) = login(&handle).await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let addr = handle.addr();
+    let call = |body: Value, status| async move {
+        let r = send_http(
+            addr,
+            "POST",
+            "/api/v1/repos/repo-gh/workbench",
+            &headers,
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(r.status, status, "{}", r.body);
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    let inspect = |scope: &str| json!({"scope":scope,"operation":{"action":"inspect"}});
+    git(&repo, &["branch", "--set-upstream-to=pr-42", "main"]);
+    let status = call(inspect("staged"), 200).await;
+    assert_eq!(status["upstream"], "pr-42");
+    assert_eq!(status["ahead"], 0);
+    assert_eq!(status["behind"], 1);
+    assert!(status["local_branches"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("pr-42")));
+    let mut branch = inspect("branch");
+    branch["target"] = json!("pr-42");
+    branch["base"] = json!("main");
+    assert_eq!(call(branch.clone(), 200).await["target"], head);
+    branch["scope"] = json!("merge");
+    assert_eq!(call(branch, 200).await["files"][0]["display_path"], "app.c");
+    let mut commit = inspect("commit");
+    commit["target"] = json!(head);
+    assert_eq!(call(commit, 200).await["base"], base);
+    fs::write(repo.join("app.c"), "int main(void) { return 2; }\n").unwrap();
+    let counts = handle.db().list_pinned_repo_tiles(200).await.unwrap();
+    let old = call(inspect("unstaged"), 200).await;
+    let stage = json!({"scope":"unstaged","operation":{"action":"stage","file":0,"hunk":0,"fingerprint":old["fingerprint"]}});
+    call(stage.clone(), 200).await;
+    call(stage, 409).await;
+    let staged = call(inspect("staged"), 200).await;
+    fs::write(repo.join("app.c"), "int main(void) { return 3; }\n").unwrap();
+    fs::write(repo.join("new file.c"), "// hello\n").unwrap();
+    let pending = call(inspect("unstaged"), 200).await;
+    assert_eq!(pending["files"].as_array().unwrap().len(), 2);
+    let snap=call(json!({"scope":"unstaged","operation":{"action":"snapshot","fingerprint":pending["fingerprint"]}}),200).await;
+    let id = snap["item_id"].as_str().unwrap();
+    let sha = snap["revision"].as_str().unwrap();
+    assert!(git(&repo, &["show", &format!("{sha}^:app.c")]).contains("return 2"));
+    assert!(git(&repo, &["show", &format!("{sha}:app.c")]).contains("return 3"));
+    assert_eq!(
+        git(&repo, &["show", &format!("{sha}:new file.c")]),
+        "// hello"
+    );
+    assert_eq!(
+        handle.db().list_pinned_repo_tiles(200).await.unwrap(),
+        counts
+    );
+    assert!(handle.db().get_pr_record(id).await.unwrap().is_none());
+    run_local_review(&handle, id, "Review this patch", sha).await;
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+    assert!(git(&repo, &["show", ":app.c"]).contains("return 2"));
+    call(json!({"scope":"staged","operation":{"action":"unstage","file":0,"hunk":null,"fingerprint":staged["fingerprint"]}}),200).await;
+    assert!(git(&repo, &["diff", "--cached"]).is_empty());
+    assert!(fs::read_to_string(repo.join("app.c"))
+        .unwrap()
+        .contains("return 3"));
+    let open =
+        |name: &str| json!({"scope":"working","operation":{"action":"open_branch","name":name}});
+    call(open("missing"), 400).await;
+    call(open("main"), 400).await;
+    let linked = call(open("pr-42"), 200).await;
+    assert_eq!(linked["head"], head);
+    assert_eq!(
+        git(
+            Path::new(linked["checkout"].as_str().unwrap()),
+            &["branch", "--show-current"]
+        ),
+        "pr-42"
+    );
+    assert!(fs::read_to_string(repo.join("app.c"))
+        .unwrap()
+        .contains("return 3"));
+    let made = call(
+        json!({"scope":"working","operation":{"action":"create","name":"test/check"}}),
+        200,
+    )
+    .await;
+    assert!(Path::new(made["checkout"].as_str().unwrap())
+        .join("app.c")
+        .exists());
+    assert_eq!(git(&repo, &["branch", "--show-current"]), "main");
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn workbench_source_edits_are_scoped_and_versioned() {
+    use serde_json::{json, Value};
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, repo, _, _, _) = seeded_review_items(&tmp).await;
+    let (origin, cookie, csrf) = login(&handle).await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let addr = handle.addr();
+    let call = |path: &str, operation: Value, status| {
+        let body = json!({"checkout":null,"path":path,"operation":operation}).to_string();
+        async move {
+            let r = send_http(
+                addr,
+                "POST",
+                "/api/v1/repos/repo-gh/workbench/source",
+                &headers,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(r.status, status, "{}", r.body);
+            serde_json::from_str::<Value>(&r.body).unwrap()
+        }
+    };
+    let read = json!({"action":"read","known_version":null});
+    let list = json!({"action":"list"});
+    fs::create_dir(repo.join("src")).unwrap();
+    fs::write(repo.join("src/new file.c"), "int x;\r\n").unwrap();
+    fs::write(repo.join(".env"), "dummy").unwrap();
+    fs::write(repo.join("binary"), [0u8]).unwrap();
+    let root = call("", list.clone(), 200).await;
+    assert_eq!(root["directories"], json!(["src"]));
+    assert_eq!(root["files"], json!(["app.c", "binary"]));
+    assert_eq!(
+        call("NEW FILE", json!({"action":"find"}), 200).await["files"],
+        json!(["src/new file.c"])
+    );
+    for name in [
+        "../outside",
+        ".git/config",
+        ".env",
+        "binary",
+        "/absolute",
+        "src/../../app.c",
+    ] {
+        call(name, read.clone(), 400).await;
+        call(name, json!({"action":"analyze","content":"int x;"}), 400).await;
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(repo.join("app.c"), repo.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&repo, repo.join("linked_dir")).unwrap();
+        call("linked", read.clone(), 400).await;
+        call("linked_dir", list, 400).await;
+    }
+    let old = call("src/new file.c", read, 200).await;
+    assert_eq!(old["content"], "int x;\r\n");
+    let version = old["version"].clone();
+    assert!(call(
+        "src/new file.c",
+        json!({"action":"read","known_version":version}),
+        200
+    )
+    .await["content"]
+        .is_null());
+    let save = json!({"action":"write","version":version,"content":"int y;\r\n"});
+    call("src/new file.c", save.clone(), 200).await;
+    assert_eq!(
+        fs::read_to_string(repo.join("src/new file.c")).unwrap(),
+        "int y;\r\n"
+    );
+    fs::write(repo.join("src/new file.c"), "external").unwrap();
+    call("src/new file.c", save, 409).await;
+    assert_eq!(
+        fs::read_to_string(repo.join("src/new file.c")).unwrap(),
+        "external"
+    );
+    assert!(git(&repo, &["diff", "--cached"]).is_empty());
+    let records:Vec<String>=sqlx::query_scalar("SELECT payload_json FROM audit_log WHERE json_extract(payload_json, '$.operation')='source_save'").fetch_all(handle.db().pool()).await.unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].contains("src/new file.c"));
+    assert!(!records[0].contains("int y"));
+    handle.shutdown().await.unwrap();
+}

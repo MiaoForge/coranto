@@ -90,38 +90,43 @@ impl Review {
             .await
             .map_err(|e| e.to_string())?
             .ok_or("找不到仓库")?;
-        let pr = state
-            .db
-            .get_pr_record(&self.item.id)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("找不到 PR")?;
-        if self.revision != pr.head_sha || !is_valid_commit_sha_40(&self.revision) {
-            return Err("评审版本变化，请刷新".into());
-        }
-        let managed = ManagedGit::for_repo(
-            &repo,
-            &state.cli_runner,
-            &state.git_bin,
-            state.cli_timeout,
-            cancel.child_token(),
-        )
-        .map_err(|e| e.to_string())?;
-        let (base, label) = if let Some(git) = managed {
-            (
-                git.target_tip(&pr.base_ref)
-                    .await
-                    .map_err(|e| e.to_string())?,
-                "目标分支",
-            )
+        let (base, label, reference) = if self.item.status == "local_snapshot" {
+            (self.local_base().await?, "本地快照", "HEAD".to_owned())
         } else {
-            // A reused worktree may predate a newer synchronized base.
-            if !self.create {
-                ManagedGit::ensure_attached(state, &repo, &pr, cancel.child_token())
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let pr = state
+                .db
+                .get_pr_record(&self.item.id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("找不到 PR")?;
+            if self.revision != pr.head_sha || !is_valid_commit_sha_40(&self.revision) {
+                return Err("评审版本变化，请刷新".into());
             }
-            (pr.base_sha, "同步快照")
+            let managed = ManagedGit::for_repo(
+                &repo,
+                &state.cli_runner,
+                &state.git_bin,
+                state.cli_timeout,
+                cancel.child_token(),
+            )
+            .map_err(|e| e.to_string())?;
+            let (base, label) = if let Some(git) = managed {
+                (
+                    git.target_tip(&pr.base_ref)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    "目标分支",
+                )
+            } else {
+                // A reused worktree may predate a newer synchronized base.
+                if !self.create {
+                    ManagedGit::ensure_attached(state, &repo, &pr, cancel.child_token())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                (pr.base_sha, "同步快照")
+            };
+            (base, label, pr.base_ref)
         };
         if !is_valid_commit_sha_40(&base) {
             return Err("目标提交无效".into());
@@ -136,7 +141,7 @@ impl Review {
         if !is_valid_commit_sha_40(&ancestor) {
             return Err("无法确定共同祖先".into());
         }
-        let evidence = format!("{label} {} @ {base} · 共同祖先 {ancestor}", pr.base_ref);
+        let evidence = format!("{label} {reference} @ {base} · 共同祖先 {ancestor}");
         progress("review_base", evidence.clone());
         let merge = self
             .git(

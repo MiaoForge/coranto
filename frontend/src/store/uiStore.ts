@@ -408,6 +408,7 @@ export interface UiState {
   drawerCollapsed: boolean;
   commandPaletteOpen: boolean;
   shortcutsOpen: boolean;
+  workbenchOpen: boolean;
   settingsOpen: boolean;
   settingsSection: SettingsSection;
   preferences: UserPreferences;
@@ -544,7 +545,7 @@ export const useUiStore = create<UiState>((set) => ({
   drawerCollapsed: false,
   commandPaletteOpen: false,
   shortcutsOpen: false,
-  settingsOpen: false,
+  workbenchOpen: false, settingsOpen: false,
   settingsSection: "repositories",
   preferences: loadUserPreferences(),
   publishPlaceholderOpen: false,
@@ -565,19 +566,19 @@ export const useUiStore = create<UiState>((set) => ({
       selectedView: view,
       triageFilter: "active",
       showArchived: false,
-      settingsOpen: false,
+      workbenchOpen: false, settingsOpen: false,
     }),
   setTriageFilter: (filter) =>
     set({
       triageFilter: filter,
       showArchived: filter === "archived",
-      settingsOpen: false,
+      workbenchOpen: false, settingsOpen: false,
     }),
   setShowArchived: (show) =>
     set({
       showArchived: show,
       triageFilter: show ? "archived" : "active",
-      settingsOpen: false,
+      workbenchOpen: false, settingsOpen: false,
     }),
   toggleShowArchived: () =>
     set((state) => {
@@ -585,7 +586,7 @@ export const useUiStore = create<UiState>((set) => ({
       return {
         showArchived: next,
         triageFilter: next ? "archived" : "active",
-        settingsOpen: false,
+        workbenchOpen: false, settingsOpen: false,
       };
     }),
   toggleRepoFilter: (repoId) =>
@@ -817,7 +818,7 @@ export const useUiStore = create<UiState>((set) => ({
       queueSort: view.sortField,
       queueFilters: { ...view.filters },
       activeSavedViewId: view.id,
-      settingsOpen: false,
+      workbenchOpen: false, settingsOpen: false,
     }),
   pushToast: (input) => {
     const item = createToastItem(input);
@@ -895,7 +896,7 @@ export const useUiStore = create<UiState>((set) => ({
     set({
       commandPaletteOpen: false,
       shortcutsOpen: false,
-      settingsOpen: false,
+      workbenchOpen: false, settingsOpen: false,
       publishPlaceholderOpen: false,
     }),
 }));

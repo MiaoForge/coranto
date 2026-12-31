@@ -36,7 +36,7 @@ pub fn validate_repo_relative_path(raw: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
-fn read_only_git_spec(git_bin: &Path, repo_path: &Path, timeout: Duration) -> CliSpec {
+pub(crate) fn read_only_git_spec(git_bin: &Path, repo_path: &Path, timeout: Duration) -> CliSpec {
     CliSpec::new(git_bin)
         .arg("-C")
         .arg(repo_path)

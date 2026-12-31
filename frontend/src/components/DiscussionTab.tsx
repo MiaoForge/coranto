@@ -642,7 +642,7 @@ export function DiscussionTab({
     (selectedCount > 0 || extraInstruction.trim().length > 0);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       {description && (
         <article aria-label={tr("PR 描述")} className="space-y-2">
           <header className="flex items-center gap-2 text-ui-sm text-[#62626B]">
@@ -700,7 +700,7 @@ export function DiscussionTab({
 
           {checklist.entries.length === 0 ? (
             <div className="px-4 py-4 text-[12.5px] text-[#6E6E73]">
-              {tr("当前暂无未处理的审稿意见或失败 CI 检查。")}
+              {tr("暂无待处理意见或失败的 CI 检查")}
             </div>
           ) : (
             <ul className="divide-y divide-black/[0.05]">
@@ -1059,7 +1059,7 @@ export function DiscussionTab({
       {!isLoading && !errorMessage && messages.length === 0 && (
         <div className="rounded-[10px] bg-[#F7F7F9] border border-black/[0.06] px-5 py-8 text-center text-[13px] text-[#6E6E73]">
           <MessageSquare className="w-4 h-4 mx-auto mb-2 text-[#86868B]" />
-          {tr("当前条目暂无讨论记录。")}
+          {tr("暂无讨论")}
         </div>
       )}
 
@@ -1199,7 +1199,7 @@ export function DiscussionTab({
                       {statusTitle ?? defaultSummaries.get(msg.id) ?? firstSnippetLine(msg.body)}
                     </div>
                   ) : (
-                    <div className="px-4 py-3 space-y-2.5">
+                    <div className="px-4 py-2.5 space-y-2">
                       {msg.subject && msg.depth === 0 && (
                         <div className="text-[12px] font-medium text-[#6E6E73]">
                           {msg.subject}
