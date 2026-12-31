@@ -28,6 +28,7 @@ export type SettingsSection =
   | "repositories"
   | "subscriptions"
   | "data"
+  | "providers"
   | "usage"
   | "storage"
   | "system"

@@ -12,6 +12,7 @@ interface Props {
   models: readonly AgentModelDto[];
   selection: AgentModelSelection | undefined;
   onModel: (choice: AgentModelSelection | null) => void;
+  disabled?: readonly AgentProviderChoice[];
   statuses: ReadonlyMap<AgentProviderChoice, ProviderStatusDto>;
   live?: boolean;
   contexts: readonly AgentContextAttachment[];
@@ -24,14 +25,14 @@ function effortName(value: string) {
   return value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
-export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models, selection, onModel, statuses, live, contexts, onToggleContext, onOpen, onSelect }: Props) {
+export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models, selection, onModel, statuses, disabled, live, contexts, onToggleContext, onOpen, onSelect }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState<string>(provider);
   const [modelView, setModelView] = useState(false);
   const selected = models.find(m => m.id === selection?.model);
-  const hasModels = provider === "codex" && (models.length > 0 || !!selection);
+  const hasModels = models.length > 0 || !!selection;
   const showModels = hasModels && modelView;
   const active = PROVIDER_OPTIONS.find(option => option.id === highlight);
   const status = active && statuses.get(active.id);
@@ -96,7 +97,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
         }}>
         <Icon size={15} />
         <span className="max-w-[32vw] truncate">{selection
-          ? `${selected?.name ?? selection.model} · ${effortName(selection.reasoning_effort)}`
+          ? `${selected?.name ?? selection.model}${selection.reasoning_effort ? " · " + effortName(selection.reasoning_effort) : ""}`
           : providerDisplayName(provider)}</span>
         <ChevronUp size={13} className={open ? "rotate-180" : ""} />
       </button>
@@ -111,7 +112,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
                 {view ? tr("模型") : "Agent"}
               </button>
             ))}
-            <span className="ml-auto mr-2 text-xs text-slate-500">Codex</span>
+            <span className="ml-auto mr-2 text-xs text-slate-500">{providerDisplayName(provider)}</span>
           </div>}
           {showModels ? <ModelOptions models={models} selection={selection} onModel={onModel} close={close} /> :
           <div className={live ? "" : "grid grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]"}>
@@ -124,7 +125,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
               </div>
               <Command.List>
                 <Command.Empty className="py-5 text-center text-slate-500">{tr("没有匹配的 Agent")}</Command.Empty>
-                {PROVIDER_OPTIONS.filter(p => !live || p.id !== "ensemble").map(({id, label, icon: Glyph}) => {
+                {PROVIDER_OPTIONS.filter(p => (!live || p.id !== "ensemble") && !disabled?.includes(p.id)).map(({id, label, icon: Glyph}) => {
                   const info = providerStatusBadge(statuses.get(id), true);
                   return (
                     <Command.Item key={id} value={id} keywords={[label]} title={info?.title}
@@ -198,6 +199,7 @@ function ModelOptions({ models, selection, onModel, close }: Pick<Props, "models
           <span className="shrink-0">{tr("推理强度")}</span>
           <span className="ml-auto truncate text-xs">{model?.name}</span>
         </div>
+        {model && !model.efforts.length && <span className="p-2 text-slate-500">{tr("跟随 CLI 默认设置")}</span>}
         {model?.efforts.map(level => (
           <button type="button" key={level} aria-pressed={effort === level}
             onClick={() => { onModel({model: model.id, reasoning_effort: level}); close(); }}

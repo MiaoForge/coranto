@@ -234,6 +234,10 @@ pub struct SessionNewParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionNewResult {
+    #[serde(default)]
+    pub config_options: Vec<Value>,
+    #[serde(default)]
+    pub models: Value,
     pub session_id: String,
 }
 

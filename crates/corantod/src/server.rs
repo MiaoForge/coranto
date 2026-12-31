@@ -165,6 +165,7 @@ pub struct AppState {
     pub build_tasks: BuildTaskTracker,
     pub github_review_submitter: GithubReviewSubmitter,
     pub mcp_server: Arc<McpServer>,
+    pub(crate) provider_transport: Arc<dyn coranto_mcp::AgentTransportFactory>,
     pub agent_coordinator: Arc<AgentSessionCoordinator>,
     pub ensemble_mcp: Arc<crate::ensemble_acp::EnsembleMcpRegistry>,
     pub ensemble_providers: EnsembleProviderRegistry,
@@ -538,7 +539,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sandbox_config.coranto_home.clone(),
         db.clone(),
         events.clone(),
-        Some(agent_transport_factory),
+        Some(agent_transport_factory.clone()),
         Arc::clone(&ensemble_mcp),
     );
     agent_coordinator.set_mcp_url(format!("http://{local_addr}/api/v1/mcp/rpc"));
@@ -613,6 +614,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         build_tasks: build_tasks.clone(),
         github_review_submitter,
         mcp_server,
+        provider_transport: agent_transport_factory,
         agent_coordinator: Arc::clone(&agent_coordinator),
         ensemble_mcp: Arc::clone(&ensemble_mcp),
         ensemble_providers,
@@ -871,6 +873,8 @@ pub fn build_router(state: AppState) -> Router {
             post(translate_draft_handler),
         )
         .route("/agent/usage", post(crate::usage::report))
+        .route("/agent/providers/preferences", post(crate::providers::save))
+        .route("/agent/providers/probe", post(crate::providers::probe))
         .route("/agent/providers", get(list_agent_providers_handler))
         .route("/agent/runs/:run_id/stop", post(stop_agent_run_handler))
         .route(

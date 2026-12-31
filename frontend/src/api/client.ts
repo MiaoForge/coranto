@@ -1,3 +1,4 @@
+import type { ProviderPreferences, ProviderProbe } from "../generated";
 import type { UpdateCheck } from "../generated";
 import { readPreview } from "./readPreview";
 import type { IndexAction } from "../generated";
@@ -108,6 +109,7 @@ import type {
   WorktreeListResponse,
 } from "../generated";
 import {
+  decodePreferences, decodeProbe,
   decodeAgentProvidersResponse,
   decodeUsageReport,
   decodeWorkspaceSession,
@@ -857,6 +859,14 @@ export class CorantoApiClient {
 
   agentUsage(source: string, scope: "tokens" | "limits", mode?: "cached" | "auto" | "manual" | {completed: number}) {
     return this.requestJson("POST", "/agent/usage", decodeUsageReport, {source, scope, mode: mode === "manual" ? undefined : mode});
+  }
+
+  saveProviderPreferences(value: ProviderPreferences) {
+    return this.requestJson("POST", "/agent/providers/preferences", decodePreferences, value);
+  }
+
+  probeProvider(request: ProviderProbe) {
+    return this.requestJson("POST", "/agent/providers/probe", decodeProbe, request);
   }
 
   listAgentProviders(): Promise<AgentProvidersResponse> {

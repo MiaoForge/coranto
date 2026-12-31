@@ -648,6 +648,9 @@ pub async fn start_ensemble_run_handler(
 
     let (provider_names, selected_providers) =
         validate_and_resolve_providers(&state, &req.providers)?;
+    for provider in &provider_names {
+        crate::providers::check_enabled(&state, provider).await?;
+    }
     let default_timeout = validate_timeout_secs(req.timeout_secs)?;
     let (revision, diff_text) =
         resolve_and_validate_revision(&state, &item, req.revision.as_deref()).await?;

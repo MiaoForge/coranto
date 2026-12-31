@@ -167,6 +167,21 @@ providers:
 | `agy` | `agy` | Must be installed and signed in locally on the daemon's `PATH` |
 | `generic_acp` | Configured via `--generic-acp-bin <path>` or `CORANTO_GENERIC_ACP_BIN` | Any compatible stdio ACP adapter binary |
 
+### Provider settings
+
+Open **Settings → AI providers** to inspect executable paths and versions, rescan
+after signing in, or select the default provider for new chats. Choose another
+default before disabling the current one. Model and reasoning defaults apply to
+new chats and Ensemble reviews. Existing threads retain their own selections.
+The daemon stores preferences in `providers.json` in its data directory.
+
+Expanding a provider can start an ACP session to list models without sending a
+prompt. **Test connection** sends a short message in an empty, isolated directory
+and may use quota. A successful check requires a visible `CORANTO_OK` reply.
+An unknown CLI login status alone does not indicate a failed connection.
+OMP uses a separate session directory for reviews. Models that depend on the
+interactive CLI's private credential store may be absent from the isolated list.
+
 ### Setting up Codex
 
 Install both the Codex CLI and its ACP adapter on the daemon host, then sign

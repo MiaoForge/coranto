@@ -334,17 +334,14 @@ impl ProviderDriver for AgyDriver {
         "agy"
     }
 
+    // AGY has interactive login but no auth status command. Its ACP
+    // subcommand accepts neither --mode nor --model. Use negotiated options.
     fn auth_probe_args(&self) -> Option<&[&str]> {
-        Some(&["auth", "status"])
+        None
     }
 
-    fn map_permission_mode(&self, mode: PermissionMode) -> Vec<OsString> {
-        let flag = match mode {
-            PermissionMode::ReadOnly => "read-only",
-            PermissionMode::WorkspaceWrite => "workspace-write",
-            PermissionMode::SandboxAutoApprove => "sandbox-auto",
-        };
-        vec![OsString::from("--mode"), OsString::from(flag)]
+    fn map_permission_mode(&self, _mode: PermissionMode) -> Vec<OsString> {
+        Vec::new()
     }
 
     fn build_acp_launch(
@@ -358,11 +355,6 @@ impl ProviderDriver for AgyDriver {
             .unwrap_or_else(|| OsString::from(self.executable()));
 
         let mut args = vec![OsString::from("acp")];
-        args.extend(self.map_permission_mode(req.permission_mode));
-        if let Some(model) = &req.model {
-            args.push(OsString::from("--model"));
-            args.push(OsString::from(model));
-        }
         args.extend(req.extra_args.iter().cloned());
 
         Ok(ProviderLaunchSpec {

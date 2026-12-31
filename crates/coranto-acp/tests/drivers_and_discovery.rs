@@ -50,6 +50,11 @@ fn driver_launch_specs_and_permission_modes_are_safe() {
             assert!(config.contains("sandbox_mode"));
             continue;
         }
+        if driver.kind() == ProviderKind::Agy {
+            assert_eq!(joined, ["acp"]);
+            assert!(driver.auth_probe_args().is_none());
+            continue;
+        }
         if driver.kind() == ProviderKind::Omp {
             assert!(!joined.contains(&"--permission-mode".to_owned()));
         }

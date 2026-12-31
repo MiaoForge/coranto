@@ -16,6 +16,7 @@ import {
   Download,
   FolderGit2,
   HardDrive,
+  Blocks,
   ChartNoAxesCombined,
   Keyboard,
   Loader2,
@@ -58,6 +59,7 @@ import {
 import { logger } from "../utils/logger";
 import { refreshFields } from "../utils/prRefresh";
 import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
+import { ProviderSettings } from "./ProviderSettings";
 import { UsageSettings } from "./UsageSettings";
 import { StorageSettings } from "./StorageSettings";
 import { ConnectRepoModal } from "./settings/ConnectRepoModal";
@@ -195,6 +197,15 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     get description() { return tr("配置 lei 查询、b4 mbox 与 GitHub PR 同步订阅。"); },
     get keywords() { return ["subscription", "lei", "b4", "mbox", "pr", tr("订阅"), tr("邮件列表")]; },
     Icon: Radio,
+  },
+  {
+    id: "providers",
+    group: "workspace",
+    get groupLabel() { return tr("工作区"); },
+    get label() { return tr("AI 提供商"); },
+    get description() { return tr("默认模型"); },
+    get keywords() { return ["provider", "codex", "omp", "agy", "antigravity", "acp", tr("模型"), tr("推理强度")]; },
+    Icon: Blocks,
   },
   {
     id: "usage",
@@ -1640,6 +1651,7 @@ export function SettingsPage({
             </section>
           )}
 
+          {section === "providers" && <ProviderSettings />}
           {section === "usage" && <UsageSettings />}
           {section === "storage" && <StorageSettings repos={repos} />}
 
