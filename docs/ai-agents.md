@@ -74,12 +74,15 @@ It does not import unrelated CLI conversations, login files or configuration.
 Open **Settings → AI usage**, click the chart in the composer or type `/usage`.
 The environment is the connected daemon, including when using an SSH tunnel.
 
-- **Limits** — choose Codex, Antigravity or both and click **Check limits**. This
-  runs the signed-in CLI on the daemon host and can contact the provider. Refresh
-  manually after switching accounts. Windows are separate, and readings older than
-  five minutes or past their reset need a refresh. Codex shows a shortened account
-  fingerprint when available. Antigravity can omit account identity. Pi and OMP
-  have no supported subscription probe.
+- **Limits** shows the last saved readings first. Startup only reads local data.
+  Opening Limits or expanding chat checks for missing or five-minute-old readings
+  using the signed-in CLI on the daemon host. Chat only checks its selected provider.
+  A visible window reset or an agent completion received by a connected client also
+  triggers a check. These checks can contact the provider. Concurrent clients share
+  probes. After a failure the last reading is marked stale and automatic retries
+  wait one minute. Choose **Refresh** after switching accounts to bypass the cooldown.
+  Codex shows a shortened account fingerprint when available. Antigravity can omit
+  account identity. Pi and OMP have no supported subscription probe.
 - **Tokens** reads Coranto single-agent runs from SQLite. The daemon uses the
   isolated Codex or OMP ledger when it covers all per-call ACP counters, including
   anonymous calls. Otherwise it keeps the ACP counters. It excludes earlier turns, repeated

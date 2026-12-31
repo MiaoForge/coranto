@@ -406,6 +406,7 @@ describe("AgentBar", () => {
       if (url.includes("/agent/suggestions")) return jsonResponse({
         item_id: "item-1", revision: "v3", comments: [], build_notes: [], active_runs: [run],
       });
+      if (url.endsWith("/agent/usage")) return jsonResponse({ records: [], windows: [], partial: false });
       if (typeof init?.body === "string") calls.push(JSON.parse(init.body));
       return jsonResponse({...run, run_id: "next"}, 202);
     });

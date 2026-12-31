@@ -236,6 +236,9 @@ function installFetchMock(
     const path = url.pathname;
     const method = init?.method ?? "GET";
 
+    if (path === "/api/v1/agent/usage") {
+      return makeJsonResponse({ records: [], windows: [], partial: false });
+    }
     if (path === "/api/v1/auth/session") {
       return makeJsonResponse({ csrf_token: "csrf-1", expires_at_unix_secs: 9999999999 });
     }
@@ -472,7 +475,10 @@ describe("Dual Build UI (Issue #17)", () => {
         init?.method === "POST" &&
         !String(url).startsWith("/api/v1/logs/frontend"),
     );
-    expect(postCalls).toHaveLength(0);
+    expect(postCalls.map(([url, init]) => [String(url), JSON.parse(String(init?.body))])).toEqual([
+      ["/api/v1/agent/usage", { source: "codex", scope: "limits", mode: "cached" }],
+      ["/api/v1/agent/usage", { source: "agy", scope: "limits", mode: "cached" }],
+    ]);
   });
 
   it("persists verified summary into Mailing List PUT /draft preserving headers and trailers", async () => {

@@ -197,17 +197,11 @@
     "zh-TW": "未知模型",
     "zh-HK": "未知模型"
   },
-  "查询将使用本机 CLI 联系提供方。": {
-    "en": "Checking limits contacts providers via local CLIs.",
-    "ja": "ローカル CLI 経由でプロバイダーに問い合わせます。",
-    "zh-TW": "查詢將使用本機 CLI 聯絡提供方。",
-    "zh-HK": "查詢將使用本機 CLI 聯繫提供方。"
-  },
-  "查询额度": {
-    "en": "Check limits",
-    "ja": "利用枠を確認",
-    "zh-TW": "查詢額度",
-    "zh-HK": "查詢額度"
+  "额度通过本机 CLI 自动更新，5 分钟内复用缓存。切换账号后请手动刷新。": {
+    "en": "Limits update automatically via local CLIs. Readings are cached for 5 minutes. Refresh after switching accounts.",
+    "ja": "ローカル CLI で利用枠を自動更新し、5 分間キャッシュします。アカウントの切り替え後は手動で更新してください。",
+    "zh-TW": "額度透過本機 CLI 自動更新，5 分鐘內沿用快取。切換帳號後請手動重新整理。",
+    "zh-HK": "額度透過本機 CLI 自動更新，5 分鐘內沿用快取。切換帳戶後請手動重新整理。"
   },
   "此工具未提供订阅额度。": {
     "en": "This tool does not report limits.",

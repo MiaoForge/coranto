@@ -1,4 +1,4 @@
-//! Authenticated, explicit reads. Never accept a filesystem path or command from a browser.
+//! Authenticated usage reads. Never accept a filesystem path or command from a browser.
 
 mod history;
 mod limits;
@@ -29,6 +29,133 @@ fn safe_label(value: &str) -> String {
 pub(crate) struct Request {
     source: String,
     scope: String,
+    #[serde(default)]
+    mode: Mode,
+}
+
+#[derive(Default, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    Cached,
+    Auto,
+    Completed(i64),
+    // Older clients only sent explicit requests.
+    #[default]
+    Manual,
+}
+
+#[derive(Default)]
+pub(crate) struct Quota {
+    codex: Slot,
+    agy: Slot,
+}
+
+#[derive(Default)]
+struct Slot {
+    snapshot: tokio::sync::RwLock<Option<UsageReport>>,
+    probe: tokio::sync::Mutex<Refresh>,
+}
+
+#[derive(Default)]
+struct Refresh {
+    last_manual: Option<std::time::Instant>,
+    failed_at: Option<i64>,
+    completed: i64,
+}
+
+impl Slot {
+    async fn snapshot(
+        &self,
+        pool: &sqlx::SqlitePool,
+        provider: &str,
+    ) -> Result<UsageReport, HttpError> {
+        if let Some(report) = self.snapshot.read().await.as_ref() {
+            return Ok(report.clone());
+        }
+        let mut slot = self.snapshot.write().await;
+        if let Some(report) = slot.as_ref() {
+            return Ok(report.clone());
+        }
+        let key = format!("limits:{provider}");
+        let json: Option<String> = sqlx::query_scalar(
+            "SELECT report FROM provider_usage WHERE scope='limits' AND (source=? OR source GLOB ?)
+             ORDER BY checked_at DESC,rowid DESC LIMIT 1",
+        )
+        .bind(&key)
+        .bind(format!("{key}:*"))
+        .fetch_optional(pool)
+        .await
+        .map_err(failure)?;
+        let report: UsageReport = json
+            .map(|j| serde_json::from_str(&j))
+            .transpose()
+            .map_err(failure)?
+            .unwrap_or_default();
+        *slot = Some(report.clone());
+        Ok(report)
+    }
+
+    async fn read(
+        &self,
+        pool: &sqlx::SqlitePool,
+        provider: &str,
+        mode: Mode,
+        clock: impl Fn() -> i64,
+        probe: impl std::future::Future<Output = Option<UsageReport>>,
+    ) -> Result<UsageReport, HttpError> {
+        // Cached readers never queue behind the CLI. Other clients share one probe per provider.
+        if mode == Mode::Cached {
+            return self.snapshot(pool, provider).await;
+        }
+        let requested = std::time::Instant::now();
+        let mut state = self.probe.lock().await;
+        let mut previous = self.snapshot(pool, provider).await?;
+        let now = clock();
+        let checked = previous.checked_at.unwrap_or_default();
+        let reset = previous
+            .windows
+            .iter()
+            .filter_map(|w| w.resets_at)
+            .any(|at| at > checked.max(state.failed_at.unwrap_or_default()) && at <= now);
+        let skip = match mode {
+            Mode::Auto => {
+                !reset
+                    && state.failed_at.map_or_else(
+                        || previous.checked_at.is_some() && (0..300).contains(&(now - checked)),
+                        |at| (0..60).contains(&(now - at)),
+                    )
+            }
+            Mode::Completed(at) => at <= state.completed,
+            Mode::Manual => state.last_manual.is_some_and(|at| at >= requested),
+            Mode::Cached => true,
+        };
+        if skip {
+            return Ok(previous);
+        }
+        let result = probe.await;
+        let now = clock();
+        let failed = result.as_ref().is_none_or(|r| r.windows.is_empty());
+        let report = if result.is_none() {
+            // No identity available. Keep the last historical reading visibly stale.
+            previous.partial = true;
+            previous
+        } else {
+            let mut key = format!("limits:{provider}");
+            if let Some(account) = result.as_ref().and_then(|r| r.account.as_ref()) {
+                key.push(':');
+                key.push_str(account);
+            }
+            cache(pool, &key, "limits", now, result.filter(|_| !failed)).await?
+        };
+        *self.snapshot.write().await = Some(report.clone());
+        state.failed_at = failed.then_some(now);
+        match mode {
+            Mode::Completed(at) => state.completed = at.min(now),
+            Mode::Manual => state.last_manual = Some(std::time::Instant::now()),
+            _ => {}
+        }
+        Ok(report)
+    }
 }
 
 fn failure(_: impl std::fmt::Display) -> HttpError {
@@ -55,15 +182,20 @@ pub(crate) async fn report(
             "Unsupported source or scope",
         ));
     }
-    let source = format!("limits:{provider}");
-    let result = limits::read(&state.cli_runner, provider).await;
-    let source = match result.as_ref().and_then(|r| r.account.as_deref()) {
-        Some(account) => format!("{source}:{account}"),
-        None => source,
+    let slot = if provider == "codex" {
+        &state.quota.codex
+    } else {
+        &state.quota.agy
     };
-    let result = result.filter(|r| !r.windows.is_empty());
-    let response = cache(pool, &source, &req.scope, now, result).await?;
-    Ok(Json(response))
+    slot.read(
+        pool,
+        provider,
+        req.mode,
+        || crate::session::unix_secs_now() as i64,
+        limits::read(&state.cli_runner, provider),
+    )
+    .await
+    .map(Json)
 }
 
 // A failed limits probe can only show a marked reading from the same account.
@@ -293,6 +425,67 @@ mod tests {
                 13
             );
         }
+    }
+
+    #[tokio::test]
+    async fn quota_reads_cache_first_and_coalesces_refreshes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = coranto_db::Database::open(&tmp.path().join("usage.db"))
+            .await
+            .unwrap();
+        let pool = db.pool();
+        let slot = Slot::default();
+        let calls = std::cell::Cell::new(0);
+        let read = |mode, now| {
+            slot.read(pool, "codex", mode, move || now, async {
+                calls.set(calls.get() + 1);
+                Some(UsageReport {
+                    account: Some("A".into()),
+                    windows: vec![QuotaWindow {
+                        label: "weekly".into(),
+                        remaining: 40.,
+                        resets_at: Some(150),
+                    }],
+                    ..Default::default()
+                })
+            })
+        };
+        assert!(read(Mode::Cached, 100).await.unwrap().windows.is_empty());
+        assert_eq!(calls.get(), 0);
+        let (a, b) = tokio::join!(read(Mode::Auto, 100), read(Mode::Auto, 100));
+        assert_eq!(a.unwrap().checked_at, b.unwrap().checked_at);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(read(Mode::Auto, 149).await.unwrap().checked_at, Some(100));
+        assert_eq!(read(Mode::Auto, 150).await.unwrap().checked_at, Some(150));
+        assert_eq!(read(Mode::Auto, 449).await.unwrap().checked_at, Some(150));
+        assert_eq!(read(Mode::Auto, 450).await.unwrap().checked_at, Some(450));
+        read(Mode::Completed(451), 451).await.unwrap();
+        read(Mode::Completed(451), 452).await.unwrap();
+        read(Mode::Manual, 453).await.unwrap();
+        assert_eq!(calls.get(), 5);
+        let restarted = Slot::default();
+        assert_eq!(
+            restarted.snapshot(pool, "codex").await.unwrap().checked_at,
+            Some(453)
+        );
+        let stale = slot
+            .read(pool, "codex", Mode::Manual, || 454, async { None })
+            .await
+            .unwrap();
+        assert!(stale.partial);
+        assert_eq!(stale.checked_at, Some(453));
+        assert!(read(Mode::Auto, 513).await.unwrap().partial);
+        assert!(!read(Mode::Auto, 514).await.unwrap().partial);
+        let other = slot
+            .read(pool, "codex", Mode::Manual, || 515, async {
+                Some(UsageReport {
+                    account: Some("B".into()),
+                    ..Default::default()
+                })
+            })
+            .await
+            .unwrap();
+        assert!(other.partial && other.windows.is_empty());
     }
 
     #[tokio::test]
