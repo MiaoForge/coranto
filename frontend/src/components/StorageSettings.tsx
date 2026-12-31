@@ -1,3 +1,5 @@
+import { IndexPanel } from "./ClangdIndex";
+import { useIndex } from "./useIndex";
 import { tr, currentLocale } from "../i18n";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -82,6 +84,9 @@ function Project({
   onSelectRepo: (id: string) => void;
 }) {
   const id = repo.id;
+  const indexed = !!repo.local_git_path && !repo.managed;
+  const index = useIndex(id, indexed);
+  const indexBytes = index.data?.snapshots.reduce((sum, s) => sum + s.bytes, 0) ?? 0;
   const llvm = repo.slug.toLowerCase() === "llvm/llvm-project";
   const [outputInput, setOutputInput] = useState<string>();
   const [probe, setProbe] = useState<CompilationStatsDto[]>([]);
@@ -251,7 +256,7 @@ function Project({
 
   const worktreeBytes = data.trees.reduce((n, t) => n + t.bytes, 0);
   const artifactBytes = outputs.reduce((n, t) => n + t.artifact_bytes, 0);
-  const grandTotal = worktreeBytes + artifactBytes + cacheTotal;
+  const grandTotal = worktreeBytes + artifactBytes + cacheTotal + indexBytes;
   const pct = (bytes: number) =>
     grandTotal > 0 ? Math.max(bytes > 0 ? 1.5 : 0, (bytes / grandTotal) * 100) : 0;
 
@@ -346,6 +351,7 @@ function Project({
                 style={{ width: `${pct(artifactBytes)}%` }}
               />
             )}
+            {indexBytes > 0 && <div className="h-full bg-[#5282DB]" style={{width: pct(indexBytes) + "%"}}/>}
             {cacheTotal > 0 && (
               <div
                 className="h-full bg-[#D97706] first:rounded-l-full last:rounded-r-full transition-all"
@@ -358,6 +364,7 @@ function Project({
               <span className="w-2 h-2 rounded-full bg-[#0D9488]" />
               {tr("工作树源码")} {formatSize(worktreeBytes)}
             </span>
+            {indexBytes > 0 && <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full bg-[#5282DB]"/>{tr("共享索引")} {formatSize(indexBytes)}</span>}
             {sharedCache && (
               <>
                 <span className="inline-flex items-center gap-1.5">
@@ -598,6 +605,7 @@ function Project({
           </SettingSection>
 
       )}
+      {indexed && <SettingSection title={"clangd · " + tr("共享索引")} description={tr("每 24 小时检查 main，每周保留一份索引，历史保留 30 天。")}><SettingCard><IndexPanel index={index}/></SettingCard></SettingSection>}
       {sharedCache ? (
           <SettingSection
             title={tr("共享缓存")}

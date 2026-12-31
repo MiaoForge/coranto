@@ -42,7 +42,7 @@ export function useKeyboardShortcuts({
         store.authPromptOpen ||
         store.shortcutsOpen ||
         store.publishPlaceholderOpen;
-      const nonCmdOverlayOpen = blockingModalOpen || store.settingsOpen;
+      const nonCmdOverlayOpen = blockingModalOpen || store.settingsOpen || store.workbenchOpen;
 
       if (event.key === "Escape") {
         if (store.commandPaletteOpen) {

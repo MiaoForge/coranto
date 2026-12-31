@@ -1,3 +1,5 @@
+import { SourceLog } from "./SourceLog";
+import type { SourceLocation } from "../store/sourceBuffers";
 import { tr } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -49,6 +51,7 @@ interface BuildTabProps {
   deletingWorktreeId?: string | null;
   isAttachingToReplyDraft?: boolean;
   errorMessage: string | null;
+  onSource?: (where: SourceLocation) => void;
   onClearPendingJump: () => void;
   onPrepareWorktree: () => void;
   onDeleteWorktree?: (worktreeId: string) => void;
@@ -60,7 +63,7 @@ interface BuildTabProps {
     payload: UpdateBuildRecipeRequest,
   ) => Promise<void>;
   onDeleteRecipe: (recipeId: string) => Promise<void>;
-  onAttachToReplyDraft: (text: string, label: string) => Promise<void> | void;
+  onAttachToReplyDraft?: (text: string, label: string) => Promise<void> | void;
 }
 
 interface RecipeStepDraft {
@@ -288,6 +291,7 @@ export function BuildTab({
   deletingWorktreeId = null,
   isAttachingToReplyDraft = false,
   errorMessage,
+  onSource,
   onClearPendingJump,
   onPrepareWorktree,
   onDeleteWorktree,
@@ -988,7 +992,7 @@ export function BuildTab({
                 </select>
               )}
 
-              {activeRun.status === "passed" ? (
+              {!onAttachToReplyDraft ? null : activeRun.status === "passed" ? (
                 <button
                   type="button"
                   disabled={isAttachingToReplyDraft}
@@ -1164,12 +1168,12 @@ export function BuildTab({
                       </div>
                       {step.stdout && (
                         <pre className="whitespace-pre-wrap break-words text-[#E5E5EA]">
-                          {step.stdout}
+                          <SourceLog text={step.stdout} root={worktree?.path} open={onSource} />
                         </pre>
                       )}
                       {step.stderr && (
                         <pre className="whitespace-pre-wrap break-words text-[#FF8A80]">
-                          {step.stderr}
+                          <SourceLog text={step.stderr} root={worktree?.path} open={onSource} />
                         </pre>
                       )}
                       {!step.stdout && !step.stderr && (

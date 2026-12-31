@@ -58,6 +58,8 @@ interface AgentBarProps {
   buildRuns?: readonly VerificationRunDto[];
   minimized?: boolean;
   modeSwitch?: ReactNode;
+  onDockClose?: () => void;
+  onLocalFinding?: (comment: AgentReviewCommentDto) => void;
   itemId: string;
   revision: string;
   protocol: ProtocolKind;
@@ -105,7 +107,7 @@ function isRunActive(run: AgentRunDto): boolean {
   return run.status === "pending" || run.status === "running";
 }
 
-export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, minimized = false, modeSwitch }: AgentBarProps) {
+export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, minimized = false, modeSwitch, onLocalFinding, onDockClose }: AgentBarProps) {
   const queryClient = useQueryClient();
   const authenticated = useUiStore((s) => s.authenticated);
   const notifyInfo = useUiStore((s) => s.notifyInfo);
@@ -442,7 +444,8 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     setCtxMenuOpen(false);
     setTranslateOpen(false);
     setPanel("chat");
-    setCollapsed(true);
+    if (onDockClose) onDockClose();
+    else setCollapsed(true);
   }
   function expand() {
     setCollapsed(false);
@@ -502,7 +505,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
     <div
       ref={shell}
       data-testid="agent-bar"
-      className={`pointer-events-none flex min-h-0 max-h-[62vh] flex-col items-center [&>*]:pointer-events-auto [&>div]:shrink-0 ${expanded ? "raycast-glass discussion-composer rounded-[18px]" : ""}`}
+      className={onDockClose ? "flex flex-col h-full min-h-0 [&>section:first-child]:flex-1" : `pointer-events-none flex min-h-0 max-h-[62vh] flex-col items-center [&>*]:pointer-events-auto [&>div]:shrink-0 ${expanded ? "raycast-glass discussion-composer rounded-[18px]" : ""}`}
     >
       {expanded && (
         <section
@@ -758,6 +761,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                         <button type="button" className="font-mono-code text-ui-sm text-[#0062C4] hover:underline"
                           aria-label={tr("定位到 {0}:{1}", comment.file_path, comment.line_start)}
                           onClick={() => {
+                            if (onLocalFinding) return onLocalFinding(comment);
                             collapse();
                             useUiStore.getState().jumpToCodeAnchor({
                               suggestionId: comment.status === "open" ? comment.suggestion_id : undefined,
@@ -779,7 +783,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                     </div>
 
                     {comment.status === "submitted" ? <SubmittedComment comment={comment} onExpand={revealEvidence} /> : (
-                      <SuggestionText impact={comment.body} draft={comment.suggested_comment || comment.body} />
+                      onLocalFinding ? <ReviewText text={comment.body} /> : <SuggestionText impact={comment.body} draft={comment.suggested_comment || comment.body} />
                     )}
 
                     <div className="flex items-center justify-end gap-1.5 pt-0.5">
@@ -801,7 +805,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                             comment.suggestion_id;
                         return comment.status === "open" ? (
                           <>
-                            <AdoptSuggestionButton
+                            {onLocalFinding && comment.side==="new" && comment.suggested_comment.includes("```suggestion") && (
+                              <button type="button" className="text-blue-700 text-xs hover:underline" onClick={() => onLocalFinding(comment)}>{tr("预览修改")}</button>
+                            )}
+                            {!onLocalFinding && <AdoptSuggestionButton
                               suggestion={agentCommentToMarginSuggestion(comment)}
                               disabled={isMutatingThis}
                               className="px-2 py-0.5 rounded-[5px] text-[11.5px] font-medium bg-[#0071E3] text-white hover:bg-[#005BB5] disabled:opacity-50 cursor-pointer"
@@ -812,7 +819,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                                   comment,
                                 })
                               }
-                            />
+                            />}
                             <button
                               type="button"
                               disabled={isMutatingThis}

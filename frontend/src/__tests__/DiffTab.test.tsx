@@ -218,6 +218,9 @@ describe("Diff utilities and decoders", () => {
 
     expect(detectShikiLanguage("crates/core/src/lib.rs")).toBe("rust");
     expect(detectShikiLanguage("arch/riscv/tlbflush.c")).toBe("c");
+    expect(detectShikiLanguage("llvm/test/tools/llubi/controlflow.ll")).toBe("llvm");
+    expect(detectShikiLanguage("llvm/test/MC/test.s")).toBe("asm");
+    expect(detectShikiLanguage("llvm/CMakeLists.txt")).toBe("cmake");
     expect(detectShikiLanguage("README.unknownext")).toBeNull();
   });
 });
@@ -385,7 +388,10 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
 
     // Viewed file `docs/notes.md` starts collapsed; `lib.rs` is expanded.
     expect(screen.queryByText("New note")).not.toBeInTheDocument();
-    expect(screen.getByText("old_call();")).toBeInTheDocument();
+    // Syntax highlighting splits each source line across token spans.
+    const hasCode = (text: string) => (_: string, node: Element | null) =>
+      node?.tagName === "SPAN" && node.textContent?.trim() === text && node.childElementCount > 0;
+    expect(screen.getByText(hasCode("old_call();"))).toBeInTheDocument();
 
     // Top context expansion is capped to lines 1..9 (9 lines above hunk starting at 10);
     // bottom context shows inline unavailable notice.
@@ -400,7 +406,7 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     expect(screen.getByLabelText("队列抽屉")).toBeInTheDocument();
     const modeGroup = screen.getByRole("group", { name: "Diff 视图模式" });
     await user.click(within(modeGroup).getByRole("button", { name: "Split" }));
-    expect(screen.getByText("extra_call();")).toBeInTheDocument();
+    expect(screen.getByText(hasCode("extra_call();"))).toBeInTheDocument();
     expect(screen.queryByLabelText("队列抽屉")).not.toBeInTheDocument();
     await user.click(within(modeGroup).getByRole("button", { name: "Unified" }));
 
@@ -1498,7 +1504,7 @@ describe("DiffTab virtualized viewer (M1.6b)", () => {
     const { createHighlighter, createJavaScriptRegexEngine } = await import("shiki");
     shiki.clearShikiBlockCache();
     const hl = await createHighlighter({
-      themes: ["github-light"],
+      themes: [shiki.SHIKI_THEME],
       langs: ["c"],
       engine: createJavaScriptRegexEngine(),
     });

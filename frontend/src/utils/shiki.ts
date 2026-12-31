@@ -1,21 +1,32 @@
 import { useEffect, useMemo, useState } from "react";
-import { createHighlighter, type BundledLanguage, type Highlighter } from "shiki";
+import { createHighlighter, createJavaScriptRegexEngine, type BundledLanguage, type Highlighter } from "shiki";
 
 export interface HighlightToken {
   content: string;
   color?: string;
 }
 
-const SHIKI_THEME = "github-light";
+export const SHIKI_THEME = "light-plus";
 
 const EXTENSION_TO_LANG: Readonly<Record<string, BundledLanguage>> = {
   rs: "rust",
   c: "c",
-  h: "c",
+  h: "cpp",
   cc: "cpp",
   cpp: "cpp",
   cxx: "cpp",
   hpp: "cpp",
+  hh: "cpp",
+  hxx: "cpp",
+  inc: "cpp",
+  ll: "llvm",
+  s: "asm",
+  asm: "asm",
+  m: "objective-c",
+  mm: "objective-cpp",
+  cmake: "cmake",
+  diff: "diff",
+  patch: "diff",
   ts: "typescript",
   tsx: "tsx",
   js: "javascript",
@@ -43,19 +54,35 @@ const blockTokenCache = new Map<string, ReadonlyArray<ReadonlyArray<HighlightTok
 
 export function detectShikiLanguage(filePath: string): BundledLanguage | null {
   const base = filePath.split("/").pop() ?? filePath;
+  if (base === "CMakeLists.txt") return "cmake";
+  if (base === "Makefile" || base === "GNUmakefile") return "makefile";
   const dotIdx = base.lastIndexOf(".");
   if (dotIdx <= 0 || dotIdx === base.length - 1) {
     return null;
   }
+  if (base.endsWith(".C")) return "cpp";
   const ext = base.slice(dotIdx + 1).toLowerCase();
   return EXTENSION_TO_LANG[ext] ?? null;
 }
 
-function getHighlighterInstance(): Promise<Highlighter> {
+async function loadHighlighter(): Promise<Highlighter> {
+  const options = { themes: [SHIKI_THEME], langs: [] };
+  // The bundled Oniguruma loader needs Blob streams to inflate its WASM.
+  if (typeof Blob !== "undefined" && typeof Blob.prototype.stream === "function") {
+    try {
+      return await createHighlighter(options);
+    } catch {
+      // Some embedded browsers restrict WASM. Keep the same theme and grammars.
+    }
+  }
+  return createHighlighter({ ...options, engine: createJavaScriptRegexEngine() });
+}
+
+export function getHighlighterInstance(): Promise<Highlighter> {
   if (!highlighterPromise) {
-    highlighterPromise = createHighlighter({
-      themes: [SHIKI_THEME],
-      langs: [],
+    highlighterPromise = loadHighlighter().catch((error: unknown) => {
+      highlighterPromise = null;
+      throw error;
     });
   }
   return highlighterPromise;
@@ -75,7 +102,12 @@ export async function ensureLanguageLoaded(
       }
       return true;
     })
-    .catch(() => false);
+    .catch((error: unknown) => {
+      // A failed lazy import must not disable highlighting for the whole session.
+      loadedLangPromises.delete(lang);
+      console.warn("Shiki grammar unavailable", lang, error);
+      return false;
+    });
   loadedLangPromises.set(lang, promise);
   return promise;
 }
