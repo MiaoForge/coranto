@@ -90,6 +90,8 @@ fn export_ts_bindings() {
 
     type ExportFn = fn(&Config) -> Result<(), ts_rs::ExportError>;
     let exports: Vec<(&str, ExportFn)> = vec![
+        ("UpdateStatus", crate::update::UpdateStatus::export_all),
+        ("UpdateCheck", crate::update::UpdateCheck::export_all),
         ("TokenCounts", crate::usage::TokenCounts::export_all),
         ("TokenSample", crate::usage::TokenSample::export_all),
         ("SessionUsage", crate::usage::SessionUsage::export_all),

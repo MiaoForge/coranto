@@ -18,7 +18,13 @@ for root in "$tmp"/{deb,rpm,squashfs-root}; do
   done
   find "$root/usr" -path '*/dist/index.html' -size +0c -print | grep .
 done
-tar -xzf ./*.tar.gz -C "$tmp/server"
+mkdir "$tmp/portable"
+tar -xzf ./coranto-v*.tar.gz -C "$tmp/portable"
+test -s "$tmp/portable/usr/lib/Coranto/dist/index.html"
+for bin in coranto-desktop corantod coranto-mcp-stdio coranto-landlock-exec; do
+  test -x "$tmp/portable/usr/bin/$bin"
+done
+tar -xzf ./coranto-server-*.tar.gz -C "$tmp/server"
 cd "$tmp"/server/coranto-server-*
 export HOME="$tmp/home" PATH="$PWD:$PATH"
 mkdir -p "$HOME"

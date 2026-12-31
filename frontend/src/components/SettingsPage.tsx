@@ -1,3 +1,4 @@
+import { UpdateSettings } from "./SoftwareUpdate";
 import { HelpTip } from "./HelpTip";
 import { FontPicker, useDeviceFonts } from "./settings/FontPicker";
 import { codeFontCss, uiFontCss } from "../utils/typography";
@@ -707,6 +708,8 @@ export function SettingsPage({
                   </button>
                 }
               />
+
+              <UpdateSettings />
 
               <SettingSection
                 title={tr("外观与排版")}

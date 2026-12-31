@@ -407,6 +407,7 @@ fn launch(
     fresh: bool,
     scheduled: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
+    let permit = state.updates.admit().ok()?;
     let monitor = Monitor::new(IndexProgress {
         phase: "preparing".into(),
         ..Default::default()
@@ -422,6 +423,7 @@ fn launch(
         job.publisher = Some(monitor.clone());
     }
     Some(tokio::spawn(async move {
+        let _permit = permit;
         let result = tokio::select! {
             _=stop.cancelled()=>Err("Cancelled".into()),
             result=timeout(Duration::from_secs(7200),publish(&state,&id,&dir,fresh,scheduled,monitor.clone()))=>result.unwrap_or_else(|_|Err("Indexing timed out".into())),

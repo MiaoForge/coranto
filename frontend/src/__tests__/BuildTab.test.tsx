@@ -236,6 +236,9 @@ function installFetchMock(
     const path = url.pathname;
     const method = init?.method ?? "GET";
 
+    if (path === "/api/v1/updates/check") {
+      return makeJsonResponse({ current: "0.1.2", latest: "0.1.2", signed: false, notes: "", checked_at: 1800000000, stale: false });
+    }
     if (path === "/api/v1/agent/usage") {
       return makeJsonResponse({ records: [], windows: [], partial: false });
     }
@@ -478,6 +481,7 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(postCalls.map(([url, init]) => [String(url), JSON.parse(String(init?.body))])).toEqual([
       ["/api/v1/agent/usage", { source: "codex", scope: "limits", mode: "cached" }],
       ["/api/v1/agent/usage", { source: "agy", scope: "limits", mode: "cached" }],
+      ["/api/v1/updates/check", { force: false }],
     ]);
   });
 

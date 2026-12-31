@@ -1,3 +1,4 @@
+import type { UpdateCheck } from "../generated";
 import { readPreview } from "./readPreview";
 import type { IndexAction } from "../generated";
 import { tr } from "../i18n";
@@ -120,6 +121,7 @@ import {
   decodeCancelEnsembleRunResponse,
   decodeDaemonHealth,
   decodeDaemonInfo,
+  decodeUpdateStatus,
   decodeDeleteReplyDraftResponse,
   decodeDiagnosticLogBundle,
   decodeDiffContextResponse,
@@ -526,6 +528,23 @@ export class CorantoApiClient {
     );
     this.csrfToken = info.csrf_token;
     return info;
+  }
+
+  checkUpdate(force: boolean) {
+    return this.requestJson("POST", "/updates/check", decodeUpdateStatus, { force } satisfies UpdateCheck);
+  }
+
+  prepareUpdate() {
+    return this.requestJson("POST", "/updates/prepare", (ticket) => {
+      if (typeof ticket !== "string" || !ticket) throw new Error("Invalid installation ticket");
+      return ticket;
+    });
+  }
+
+  cancelUpdate(ticket: string) {
+    return this.requestJson("POST", "/updates/cancel", (ok) => {
+      if (ok !== true) throw new Error("Failed to resume daemon");
+    }, ticket);
   }
 
   getInfo(): Promise<DaemonInfo> {

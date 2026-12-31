@@ -175,6 +175,9 @@ pub(crate) async fn worker(state: AppState) {
         .await
         {
             for id in ids {
+                let Ok(_permit) = state.updates.admit() else {
+                    break;
+                };
                 if state.shutdown.is_cancelled() {
                     return;
                 }
@@ -194,6 +197,9 @@ pub(crate) async fn worker(state: AppState) {
             continue;
         };
         for (id, mb) in rows {
+            let Ok(_permit) = state.updates.admit() else {
+                break;
+            };
             if state.shutdown.is_cancelled() {
                 return;
             }

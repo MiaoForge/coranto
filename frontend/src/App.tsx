@@ -29,6 +29,7 @@ import {
 import { AuthGate } from "./components/AuthGate";
 import { BrandAppIcon } from "./components/BrandMark";
 import { CommandPalette } from "./components/CommandPalette";
+import { UpdateProvider } from "./components/SoftwareUpdate";
 import { IconRail, type WorktreeBuildStatus } from "./components/IconRail";
 import { CachedPrPreview } from "./components/CachedPrPreview";
 import { Workbench } from "./components/Workbench";
@@ -1358,6 +1359,7 @@ export function App() {
     <div className="viewport-notice">
       {tr("建议将窗口扩大至至少 1024 × 640，或缩小浏览器缩放比例，以完整显示工作台。")}
     </div>
+    <UpdateProvider enabled={authenticated}>
     <div className="ambient-wash flex flex-1 min-h-0 w-full overflow-hidden p-2 gap-2">
       <IconRail
         worktreeBuildStatus={worktreeBuildStatus}
@@ -1544,6 +1546,7 @@ export function App() {
         {authenticated && <TaskProgress repos={repos} items={orderedItems} opening={openQuery.isFetching ? selectedItem : undefined} />}
       </Toast>
     </div>
+    </UpdateProvider>
     </>
   );
 }

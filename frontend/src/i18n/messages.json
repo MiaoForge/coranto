@@ -9700,5 +9700,143 @@
     "ja": "変更をビルド",
     "zh-TW": "建置目前的變更",
     "zh-HK": "建置目前的變更"
+  },
+  "无法保存更新偏好": {
+    "en": "Could not save update preferences",
+    "ja": "更新設定を保存できませんでした",
+    "zh-TW": "無法儲存更新偏好",
+    "zh-HK": "無法儲存更新偏好"
+  },
+  "检查更新失败": {
+    "en": "Update check failed",
+    "ja": "更新を確認できませんでした",
+    "zh-TW": "檢查更新失敗",
+    "zh-HK": "檢查更新失敗"
+  },
+  "签名或校验失败，已阻止安装": {
+    "en": "Verification failed. Installation blocked.",
+    "ja": "検証に失敗したためインストールを中止しました",
+    "zh-TW": "簽章或校驗失敗，已阻止安裝",
+    "zh-HK": "簽名或校驗失敗，已阻止安裝"
+  },
+  "下载失败，请重试": {
+    "en": "Download failed. Try again.",
+    "ja": "ダウンロードに失敗しました。再試行してください",
+    "zh-TW": "下載失敗，請重試",
+    "zh-HK": "下載失敗，請重試"
+  },
+  "请先保存工作台的改动": {
+    "en": "Save your workbench edits first",
+    "ja": "先にワークベンチの変更を保存してください",
+    "zh-TW": "請先儲存工作台的變更",
+    "zh-HK": "請先儲存工作台的變更"
+  },
+  "请先结束运行中的任务和终端": {
+    "en": "Finish running tasks and close terminals first",
+    "ja": "実行中のタスクとターミナルを終了してください",
+    "zh-TW": "請先結束執行中的工作和終端機",
+    "zh-HK": "請先結束執行中的工作和終端機"
+  },
+  "请手动重启": {
+    "en": "Restart Coranto manually.",
+    "ja": "手動で再起動してください",
+    "zh-TW": "請手動重新啟動",
+    "zh-HK": "請手動重新啟動"
+  },
+  "安装完成，请手动重启": {
+    "en": "Installed. Restart Coranto manually.",
+    "ja": "インストール完了。手動で再起動してください",
+    "zh-TW": "安裝完成，請手動重新啟動",
+    "zh-HK": "安裝完成，請手動重新啟動"
+  },
+  "备份或安装失败，请重试": {
+    "en": "Backup or installation failed. Try again.",
+    "ja": "バックアップまたはインストールに失敗しました。再試行してください",
+    "zh-TW": "備份或安裝失敗，請重試",
+    "zh-HK": "備份或安裝失敗，請重試"
+  },
+  "发现新版本": {
+    "en": "Update available",
+    "ja": "新しいバージョンがあります",
+    "zh-TW": "發現新版本",
+    "zh-HK": "發現新版本"
+  },
+  "软件更新": {
+    "en": "Software updates",
+    "ja": "ソフトウェア更新",
+    "zh-TW": "軟體更新",
+    "zh-HK": "軟件更新"
+  },
+  "自动检查更新": {
+    "en": "Check automatically",
+    "ja": "更新を自動確認",
+    "zh-TW": "自動檢查更新",
+    "zh-HK": "自動檢查更新"
+  },
+  "已跳过此版本": {
+    "en": "Version skipped",
+    "ja": "このバージョンはスキップ済み",
+    "zh-TW": "已略過此版本",
+    "zh-HK": "已跳過此版本"
+  },
+  "已是最新版本": {
+    "en": "Up to date",
+    "ja": "最新です",
+    "zh-TW": "已是最新版本",
+    "zh-HK": "已是最新版本"
+  },
+  "上次检查": {
+    "en": "Last checked",
+    "ja": "前回の確認",
+    "zh-TW": "上次檢查",
+    "zh-HK": "上次檢查"
+  },
+  "更新说明": {
+    "en": "Release notes",
+    "ja": "リリースノート",
+    "zh-TW": "更新說明",
+    "zh-HK": "更新說明"
+  },
+  "正在验证签名": {
+    "en": "Verifying signature",
+    "ja": "署名を検証中",
+    "zh-TW": "正在驗證簽章",
+    "zh-HK": "正在驗證簽名"
+  },
+  "正在安装": {
+    "en": "Installing",
+    "ja": "インストール中",
+    "zh-TW": "正在安裝",
+    "zh-HK": "正在安裝"
+  },
+  "安装并重启": {
+    "en": "Install and restart",
+    "ja": "インストールして再起動",
+    "zh-TW": "安裝並重新啟動",
+    "zh-HK": "安裝並重新啟動"
+  },
+  "下载更新": {
+    "en": "Download update",
+    "ja": "更新をダウンロード",
+    "zh-TW": "下載更新",
+    "zh-HK": "下載更新"
+  },
+  "此版本缺少签名，无法自动安装": {
+    "en": "Unsigned release. Automatic installation unavailable.",
+    "ja": "署名がないため自動インストールできません",
+    "zh-TW": "此版本缺少簽章，無法自動安裝",
+    "zh-HK": "此版本缺少簽名，無法自動安裝"
+  },
+  "查看发布页": {
+    "en": "View release",
+    "ja": "リリースを見る",
+    "zh-TW": "查看發佈頁面",
+    "zh-HK": "查看發佈頁面"
+  },
+  "跳过此版本": {
+    "en": "Skip this version",
+    "ja": "このバージョンをスキップ",
+    "zh-TW": "略過此版本",
+    "zh-HK": "跳過此版本"
   }
 }

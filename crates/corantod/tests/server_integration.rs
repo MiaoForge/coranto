@@ -1458,3 +1458,55 @@ async fn ready_file_and_auto_secret_file_are_written_and_cleaned_on_sigterm() {
         "auto-generated bootstrap secret file must be removed on graceful shutdown"
     );
 }
+
+#[tokio::test]
+async fn update_holds_admission_until_matching_install_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = start_test_daemon(dir.path().into()).await;
+    let addr = daemon.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+    let (cookie, session) = create_session(addr, &host, &origin).await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", session.csrf_token.as_str()),
+    ];
+    let prepare = "/api/v1/updates/prepare";
+    let cancel = "/api/v1/updates/cancel";
+    let ready = send_http(addr, "POST", prepare, &headers, None).await;
+    assert_eq!(ready.status, 200, "{}", ready.body);
+    for (method, path) in [
+        ("GET", "/api/v1/pty/ws"),
+        ("POST", "/api/v1/outbound/mail/send"),
+        ("POST", prepare),
+    ] {
+        let blocked = send_http(addr, method, path, &headers, None).await;
+        assert_eq!(blocked.status, 409, "{path}: {}", blocked.body);
+    }
+    assert_eq!(
+        send_http(addr, "POST", cancel, &headers, Some("\"stale\""))
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        send_http(addr, "POST", prepare, &headers, None)
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        send_http(addr, "POST", cancel, &headers, Some(&ready.body))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        send_http(addr, "GET", "/api/v1/info", &headers, None)
+            .await
+            .status,
+        200
+    );
+    daemon.shutdown().await.unwrap();
+}

@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop-updates"
+description = "Check installation support and apply only verified Coranto desktop packages."
+commands.allow = ["update_supported", "update_preferences", "download_update", "cancel_update", "install_update"]

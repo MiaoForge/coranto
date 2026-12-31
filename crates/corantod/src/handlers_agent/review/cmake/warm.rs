@@ -163,6 +163,9 @@ pub(crate) async fn worker(state: AppState) {
             _ = state.shutdown.cancelled() => return,
             _ = timer.tick() => {}
         }
+        let Ok(_permit) = state.updates.admit() else {
+            continue;
+        };
         let Ok(repos) = state.db.list_repositories().await else {
             continue;
         };

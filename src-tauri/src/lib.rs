@@ -2,6 +2,8 @@ pub mod daemon;
 mod fonts;
 pub mod logging;
 pub mod shell_path;
+#[cfg(target_os = "linux")]
+mod update;
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -242,11 +244,24 @@ fn prepare_daemon_config(
 /// `corantod` on loopback, navigates the webview to it (or preserves Vite HMR in
 /// debug builds), and tears down the daemon process group cleanly on exit.
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let app = tauri::Builder::default()
+    #[cfg(target_os = "linux")]
+    let builder = tauri::Builder::default()
+        .manage(update::Updater::default())
         .invoke_handler(tauri::generate_handler![
             fonts::device_fonts,
-            fonts::font_preferences
-        ])
+            fonts::font_preferences,
+            update::update_supported,
+            update::update_preferences,
+            update::download_update,
+            update::install_update,
+            update::cancel_update
+        ]);
+    #[cfg(not(target_os = "linux"))]
+    let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
+        fonts::device_fonts,
+        fonts::font_preferences
+    ]);
+    let app = builder
         .setup(|app| {
             let resource_dir = app.path().resource_dir().ok();
             let is_debug = cfg!(debug_assertions);
@@ -281,6 +296,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let target_url = selected
                 .parse()
                 .map_err(|err| ShellError::InvalidConfig(format!("invalid target URL: {err}")))?;
+            #[cfg(target_os = "linux")]
+            if selected == daemon_url && !is_debug {
+                app.add_capability(
+                    tauri::ipc::CapabilityBuilder::new("desktop-updates")
+                        .local(false)
+                        .remote(
+                            tauri::Url::parse(&daemon_url)?
+                                .origin()
+                                .ascii_serialization(),
+                        )
+                        .window("main")
+                        .permission("allow-desktop-updates"),
+                )?;
+            }
             if let Some(capability) = fonts::capability(&target_url) {
                 app.add_capability(capability)?;
             }

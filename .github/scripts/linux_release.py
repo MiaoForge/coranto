@@ -83,6 +83,15 @@ def stage(root: Path, out: Path, tag: str) -> None:
         archive.add(required(root / "LICENSE"), f"{server}/LICENSE")
         archive.add(required(root / "docs/deployment.md"), f"{server}/deployment.md")
 
+    # Match the user-local Linux layout, including the daemon and bundled UI.
+    with tarfile.open(out / f"{prefix}.tar.gz", "w:gz") as archive:
+        shell = required(desktop / "target/release/coranto-desktop")
+        archive.add(shell, "usr/bin/coranto-desktop")
+        for binary in PROGRAMS:
+            archive.add(desktop / "binaries" / f"{binary}-{TARGET}", f"usr/bin/{binary}")
+        archive.add(dist, "usr/lib/Coranto/dist")
+        archive.add(root / "LICENSE", "usr/share/licenses/coranto/LICENSE")
+
     checksums = []
     for asset in sorted(out.iterdir()):
         with asset.open("rb") as stream:
