@@ -7,9 +7,31 @@ its own local login on the daemon host.
 
 > **Privacy & sandbox note:** Running a local coding agent still sends prompts
 > and code context to that provider's configured model backend. Locally,
-> Coranto confines agent execution to an isolated worktree using macOS Seatbelt, Linux
+> By default, Coranto confines agent writes to permitted directories using macOS Seatbelt, Linux
 > Bubblewrap or Landlock and strips local credentials from the subprocess environment.
 > See [Security & Safeguards](security.md).
+
+## Workbench chat
+
+Open **AI** in the Workbench toolbar while browsing files, changes or commits.
+The primary checkout (including `main`) works even with no changes. You can also
+select an existing development worktree. No PR or extra checkout is required.
+
+Ask about code, make edits or request a review in the same conversation. Save
+editor changes before sending. The agent reads the current checkout and can run
+commands there. Use **+** to include a file reference, selection, diff or pasted
+terminal output. Click a file reference like `llvm/include/llvm/IR/Instruction.h:64`
+in a reply to open the editor at that line. Check the resulting edits under **Changes**.
+
+The optional [full access setting](security.md#optional-full-access-development)
+allows the agent to use files and local login stores outside the repository.
+Code navigation stays inside the selected checkout. For a separate snapshot,
+use **Self-review** from the changes view or reopen a review from its history.
+
+Coranto keeps separate threads per repository, checkout and branch
+(or commit for detached HEAD). Switch back to resume a conversation. A checkout
+change invalidates a pending send for the previous branch. Avoid switching the
+branch externally during an active run.
 
 ## Local self-review
 

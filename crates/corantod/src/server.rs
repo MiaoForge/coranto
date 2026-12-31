@@ -788,6 +788,14 @@ pub fn build_router(state: AppState) -> Router {
             post(crate::workbench::clangd::index::handle),
         )
         .route("/repos/:repo_id/workbench", post(crate::workbench::handle))
+        .route(
+            "/repos/:repo_id/workbench/chat",
+            post(crate::workbench::chat::open),
+        )
+        .route(
+            "/repos/:repo_id/workbench/chat/run",
+            post(crate::workbench::chat::run),
+        )
         .route("/repos/:repo_id/sync", post(sync_repo_handler))
         .route(
             "/repos/:repo_id/recipes",

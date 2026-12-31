@@ -28,15 +28,16 @@ function matches(cmd: Command, query: string, label: string) {
   return true;
 }
 
-export function useAgentCommands(prompt: string, choose: (cmd: Command) => void, busy: boolean) {
+export function useAgentCommands(prompt: string, choose: (cmd: Command) => void, busy: boolean, live = false) {
   const [index, setIndex] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const selected = useRef<HTMLButtonElement>(null);
   const id = useId();
   const labels = descriptions();
+  const available = commands.filter(cmd => !live || !cmd.startsWith("/review"));
   const query = prompt.slice(1).toLowerCase();
   const items = !dismissed && /^\/[^\n]*$/.test(prompt)
-    ? commands.filter(cmd => !(busy && cmd === "/new") && matches(cmd, query, labels[cmd]))
+    ? available.filter(cmd => !(busy && cmd === "/new") && matches(cmd, query, labels[cmd]))
       .sort((a, b) => Number(b.startsWith(prompt)) - Number(a.startsWith(prompt))) : [];
   const current = items[index];
   useLayoutEffect(() => {
@@ -76,7 +77,7 @@ export function useAgentCommands(prompt: string, choose: (cmd: Command) => void,
     reset, keyDown,
     help: (
       <div className="space-y-2 text-ui-sm">
-        {commands.map(cmd => <div className="flex gap-2" key={cmd}>
+        {available.map(cmd => <div className="flex gap-2" key={cmd}>
           <code className="w-32 shrink-0">{cmd}</code><span>{labels[cmd]}</span>
         </div>)}
         <p className="text-slate-500">{tr("追问优先恢复同一版本的原生会话。旧版记录、历史分支或缓存失效时，最多带入最近八轮公开问答。新会话不带入之前的问答。")}</p>

@@ -100,3 +100,6 @@ export function replacement(text: string, comment: AgentReviewCommentDto) {
     ].join(eol),
   };
 }
+
+// Read on explicit attachment only. Do not copy selections on every cursor event.
+export const sourceSelections = new Map<string, () => string | undefined>();

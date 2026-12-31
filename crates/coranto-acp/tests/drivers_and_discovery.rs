@@ -520,3 +520,26 @@ fn omp_unknown_auth_command_is_not_evidence_of_logout() {
     );
     assert_eq!(status, ProviderAuthState::Unknown);
 }
+
+#[test]
+fn local_review_preapproves_only_the_draft_comment_tool() {
+    let request = |local_review| {
+        let mut req = ProviderLaunchRequest::new("/tmp/worktree");
+        req.local_review = local_review;
+        let spec = CodexDriver::new().build_acp_launch(&req).unwrap();
+        serde_json::from_str::<serde_json::Value>(
+            spec.env_set[std::ffi::OsStr::new("CODEX_CONFIG")]
+                .to_str()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert!(request(false).get("mcp_servers").is_none());
+    let local = request(true);
+    assert_eq!(local["approval_policy"], "on-request");
+    assert_eq!(local["sandbox_mode"], "read-only");
+    assert_eq!(
+        local["mcp_servers"],
+        serde_json::json!({"coranto":{"tools":{"emit_review_comment":{"approval_mode":"approve"}}}})
+    );
+}

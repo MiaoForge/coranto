@@ -1,7 +1,8 @@
+import { useUiStore } from "../store/uiStore";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, onTestFinished, expect, it, vi } from "vitest";
 import { apiClient } from "../api/client";
 import { WorkbenchDiff } from "../components/WorkbenchDiff";
 import { Workbench } from "../components/Workbench";
@@ -224,4 +225,67 @@ it("colors LLVM IR tokens in unified and split diffs", async () => {
   );
   expect(colors().size).toBeGreaterThan(1);
   expect(view.container.textContent).toContain(line);
+});
+
+it("opens one development chat and sends a diff without a snapshot", async () => {
+  const { authenticated } = useUiStore.getState();
+  useUiStore.setState({ authenticated: true });
+  onTestFinished(() => {
+    useUiStore.setState({ authenticated });
+  });
+  const user = userEvent.setup();
+  const open = vi
+    .spyOn(apiClient, "openWorkspaceChat")
+    .mockResolvedValue({
+      full_access: true,
+      item_id: "workspace-agent",
+      revision: "agent",
+    });
+  vi.spyOn(apiClient, "listAgentProviders").mockResolvedValue({
+    providers: [],
+    codex_models: [],
+  });
+  vi.spyOn(apiClient, "listAgentSuggestions").mockImplementation(
+    async (item_id, revision) => ({
+      item_id,
+      revision: revision ?? "",
+      comments: [],
+      build_notes: [],
+      active_runs: [],
+    }),
+  );
+  const send = vi
+    .spyOn(apiClient, "startWorkspaceRun")
+    .mockRejectedValue(new Error("offline"));
+  const request = setup();
+  await screen.findByText("int demo;");
+  await user.click(screen.getByRole("button", { name: "AI 助手" }));
+  expect(await screen.findByText(/完全访问/)).toBeInTheDocument();
+  expect(open).toHaveBeenCalledWith("project", { checkout: "/project" });
+  expect(screen.queryByRole("button", { name: /^(Ask|Review)$/ })).toBeNull();
+  await user.click(await screen.findByRole("button", { name: "附加上下文" }));
+  await user.click(screen.getByRole("button", { name: "Diff" }));
+  expect(
+    await screen.findByRole("textbox", { name: "Coding Agent 指令输入" }),
+  ).toHaveDisplayValue(/int demo/);
+  const sendButton = () =>
+    screen.getByRole("button", { name: "发送给 Coding Agent" });
+  await waitFor(() => expect(sendButton()).toBeEnabled());
+  await user.click(sendButton());
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      "project",
+      expect.objectContaining({
+        workspace: { checkout: "/project" },
+        run: expect.objectContaining({
+          prompt: expect.stringContaining("+int demo;"),
+          contexts: [],
+          revision: "agent",
+        }),
+      }),
+    ),
+  );
+  expect(
+    request.mock.calls.every(([, req]) => req.operation.action === "inspect"),
+  ).toBe(true);
 });

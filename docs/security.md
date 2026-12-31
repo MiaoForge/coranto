@@ -1,8 +1,21 @@
 # Security & Safeguards
 
-Coranto is designed so that **no agent or automated workflow can silently push
-code, publish comments, send email, or forge community trailers**, and so that
-your local daemon is protected against cross-origin browser attacks.
+Coranto protects the review workflow and its outbound actions with the gates below.
+
+## Optional full-access development
+
+Starting the daemon with `CORANTO_WORKBENCH_FULL_ACCESS=1` grants **Workbench → Agent**
+the daemon user's filesystem, command and local login access. Only enable this on a
+trusted personal host. Every authenticated browser connected to that daemon, including
+over SSH, can start such a session. A local tool can act outside Coranto, including
+publishing directly without Coranto's outbound checks. Untrusted repository content
+can influence the agent. Browser requests cannot enable this option.
+
+This mode still strips sensitive environment variables from the child process. It
+does not mask files in the user's home directory. Native providers may impose their
+own restrictions. Unset the variable and restart the daemon to revoke the option.
+Full-access threads have separate histories. Local self-review, PR and mailing list
+sessions retain their normal sandbox and approval rules.
 
 ## Local Daemon & Browser Security
 

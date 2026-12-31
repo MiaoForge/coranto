@@ -1,3 +1,4 @@
+import { SourceLinks } from "../utils/sourceLinks";
 import { Directory, QuickOpen } from "./SourceFiles";
 import { warmSource } from "../utils/warmSource";
 import { SourceTabs, SourcePane } from "./SourcePane";
@@ -7,7 +8,6 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
   PanelLeft,
-  PanelRight,
   GitCompareArrows,
   Hammer,
   Search,
@@ -231,6 +231,7 @@ function LocalPanel({
   const [filter, setFilter] = useState("");
   const [search, showSearch] = useState(false);
   const [tree, setTree] = useState<WorktreeDto | null>(null);
+  const [showReview, setShowReview] = useState(false);
   const [dock, setDock] = useState(false);
   const [building, setBuilding] = useState(false);
   const [archive, setArchive] = useState(false);
@@ -269,7 +270,6 @@ function LocalPanel({
     if (location) {
       select(location.path);
       if (!changes || scope !== "unstaged") setParams({ ...initial, checkout });
-      setDock(false);
       setBuilding(false);
     }
     setFilter("");
@@ -381,7 +381,10 @@ function LocalPanel({
         setReviewLabel(scopeName(source.scope));
         if (!buildOnly) setPrompt("");
         setTree(prepared);
-        setDock(!buildOnly);
+        if (!buildOnly) {
+          setShowReview(true);
+          setDock(true);
+        }
         setBuilding(!!buildOnly);
         setArchive(false);
         void client.invalidateQueries({ queryKey: queryKeys.worktrees });
@@ -403,9 +406,9 @@ function LocalPanel({
     if (next.checkout !== checkout) {
       layout({ checkouts: { ...checkouts, [repo.id]: next.checkout ?? "" } });
       setTree(null);
+      setShowReview(false);
       setPrompt("");
     }
-    setDock(false);
     setBuilding(false);
     setParams(next);
     select("");
@@ -454,7 +457,19 @@ function LocalPanel({
     current?.branch === "HEAD"
       ? "HEAD · " + menu?.head.slice(0, 8)
       : current?.branch;
-  const panel = dock && tree;
+  const chat = showReview && tree ? undefined : { checkout: root };
+  const session = useQuery({
+    queryKey: [
+      "workspace-chat",
+      repo.id,
+      root,
+      current?.branch,
+      current?.branch === "HEAD" ? menu?.head : null,
+    ],
+    enabled: dock && !!chat && !!current && menu?.checkout === root,
+    retry: false,
+    queryFn: () => (chat ? apiClient.openWorkspaceChat(repo.id, chat) : null),
+  });
   const buildLabel = run
     ? {
         passed: tr("通过"),
@@ -772,7 +787,7 @@ function LocalPanel({
                 className={button + " text-blue-600 shrink-0"}
                 onClick={() => {
                   setArchive(false);
-                  setDock(false);
+                  if (showReview) setDock(false);
                   setBuilding(false);
                   select("");
                   setFilter("");
@@ -825,19 +840,21 @@ function LocalPanel({
                   {tr("编辑")}
                 </button>
               )}
-            {tree && (
-              <button
-                className={
-                  button + " aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
-                }
-                aria-pressed={dock}
-                title={tr("自我评审")}
-                aria-label={tr("切换评审面板")}
-                onClick={() => setDock(!dock)}
-              >
-                <PanelRight size={16} />
-              </button>
-            )}
+
+            <button
+              className={
+                button + " aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
+              }
+              aria-pressed={dock && !showReview}
+              title={tr("AI 助手")}
+              aria-label={tr("AI 助手")}
+              onClick={() => {
+                setShowReview(false);
+                setDock(!dock || showReview);
+              }}
+            >
+              <Sparkles size={15} /> AI
+            </button>
           </header>
           <SourceTabs
             root={root}
@@ -1079,6 +1096,7 @@ function LocalPanel({
                       className={button + " w-full !justify-between"}
                       onClick={() => {
                         setTree(t);
+                        setShowReview(true);
                         setReviewLabel(tr("评审历史"));
                         setDock(true);
                         setBuilding(false);
@@ -1100,70 +1118,118 @@ function LocalPanel({
             </Menu>
           </footer>
         </div>
-        {panel && (
+        {dock && (
           <aside
             style={{ width: right }}
             className="relative shrink-0 flex flex-col border-l border-black/10 bg-white max-w-[52%] max-lg:absolute max-lg:inset-y-0 max-lg:right-0 max-lg:max-w-full max-lg:shadow-xl z-30"
           >
             <Resize side="right" />
-            <div className="flex items-center px-3 gap-2 h-12 shrink-0 border-b border-black/10">
-              <Sparkles size={15} className="text-blue-600" />
-              <strong>{tr("自我评审")}</strong>
-              <span className="text-xs text-slate-500 truncate">
-                {reviewLabel} · {tree.applied_revision.slice(0, 8)}
-              </span>
-              <button
-                className={button + " ml-auto"}
-                aria-label={tr("关闭")}
-                onClick={() => setDock(false)}
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <div className="min-h-0 flex-1">
-              <AgentBar
-                key={tree.item_id}
-                itemId={tree.item_id}
-                revision={tree.applied_revision}
-                protocol="github_pr"
-                buildRuns={builds.data?.runs}
-                onDockClose={() => setDock(false)}
-                onLocalFinding={(comment) => {
-                  if (comment.side === "new") {
-                    openSource({
-                      path: comment.file_path,
-                      line: comment.line_start,
-                      suggestion: comment.suggested_comment.includes(
-                        "```suggestion",
-                      )
-                        ? comment
-                        : undefined,
-                    });
-                    return;
-                  }
-                  setFilter("");
-                  edit(null);
-                  showBrowser(false);
-                  setArchive(true);
-                  select(comment.file_path);
-                  const jump = () =>
-                    requestAnimationFrame(() => {
-                      const row = document.getElementById(
-                        "local-" + comment.side + "-" + comment.line_start,
-                      );
-                      row?.scrollIntoView({ block: "center" });
-                      row?.parentElement?.parentElement?.animate(
-                        [
-                          { backgroundColor: "#ffeb99" },
-                          { backgroundColor: "transparent" },
-                        ],
-                        { duration: 1800 },
-                      );
-                    });
-                  void saved.refetch().then(jump);
-                }}
-              />
-            </div>
+            {(!chat ||
+              !session.data ||
+              !current ||
+              menu?.checkout !== root) && (
+              <div className="flex items-center px-3 gap-2 h-11 border-b border-black/10">
+                <Sparkles size={15} className="text-blue-600" />
+                <strong>{chat ? tr("AI 助手") : tr("自我评审")}</strong>
+                {!chat && tree && (
+                  <span className="text-xs text-slate-500">
+                    {reviewLabel} · {tree.applied_revision.slice(0, 8)}
+                  </span>
+                )}
+                <button
+                  className={button + " ml-auto"}
+                  aria-label={tr("关闭")}
+                  onClick={() => setDock(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            )}
+            <SourceLinks.Provider value={{ root, open: openSource }}>
+              <div className="min-h-0 flex-1">
+                {chat ? (
+                  session.data && current && menu?.checkout === root ? (
+                    <AgentBar
+                      key={session.data.item_id}
+                      itemId={session.data.item_id}
+                      revision={session.data.revision}
+                      protocol="github_pr"
+                      onDockClose={() => setDock(false)}
+                      workspace={{
+                        repo: repo.id,
+                        chat,
+                        blocked: unsaved,
+                        branch,
+                        fullAccess: session.data.full_access,
+                        file:
+                          location?.path ??
+                          (archive ? undefined : active?.display_path),
+                        diff:
+                          archive ||
+                          (location && location.path !== active?.display_path)
+                            ? undefined
+                            : active,
+                      }}
+                    />
+                  ) : (
+                    <div className="p-4 text-ui-sm">
+                      {session.error?.message ?? (error ? String(error) : "…")}
+                      {session.error && (
+                        <button
+                          className={button}
+                          onClick={() => void session.refetch()}
+                        >
+                          {tr("重试")}
+                        </button>
+                      )}
+                    </div>
+                  )
+                ) : tree ? (
+                  <AgentBar
+                    key={tree.item_id}
+                    itemId={tree.item_id}
+                    revision={tree.applied_revision}
+                    protocol="github_pr"
+                    buildRuns={builds.data?.runs}
+                    onDockClose={() => setDock(false)}
+                    onLocalFinding={(comment) => {
+                      if (comment.side === "new") {
+                        openSource({
+                          path: comment.file_path,
+                          line: comment.line_start,
+                          suggestion: comment.suggested_comment.includes(
+                            "```suggestion",
+                          )
+                            ? comment
+                            : undefined,
+                        });
+                        return;
+                      }
+                      setFilter("");
+                      edit(null);
+                      showBrowser(false);
+                      setArchive(true);
+                      select(comment.file_path);
+                      const jump = () =>
+                        requestAnimationFrame(() => {
+                          const row = document.getElementById(
+                            "local-" + comment.side + "-" + comment.line_start,
+                          );
+                          row?.scrollIntoView({ block: "center" });
+                          row?.parentElement?.parentElement?.animate(
+                            [
+                              { backgroundColor: "#ffeb99" },
+                              { backgroundColor: "transparent" },
+                            ],
+                            { duration: 1800 },
+                          );
+                        });
+                      void saved.refetch().then(jump);
+                    }}
+                  />
+                ) : null}
+              </div>
+            </SourceLinks.Provider>
           </aside>
         )}
       </main>

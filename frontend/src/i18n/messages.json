@@ -1337,6 +1337,66 @@
     "zh-TW": "返回會話",
     "zh-HK": "返回會話"
   },
+  "AI 助手": {
+    "en": "AI assistant",
+    "ja": "AI アシスタント",
+    "zh-TW": "AI 助理",
+    "zh-HK": "AI 助理"
+  },
+  "当前文件": {
+    "en": "Current file",
+    "ja": "現在のファイル",
+    "zh-TW": "目前檔案",
+    "zh-HK": "目前檔案"
+  },
+  "选中代码": {
+    "en": "Selection",
+    "ja": "選択したコード",
+    "zh-TW": "選取的程式碼",
+    "zh-HK": "選取的程式碼"
+  },
+  "请先选择代码": {
+    "en": "Select code first",
+    "ja": "先にコードを選択してください",
+    "zh-TW": "請先選取程式碼",
+    "zh-HK": "請先選取程式碼"
+  },
+  "终端输出": {
+    "en": "Terminal output",
+    "ja": "端末出力",
+    "zh-TW": "終端機輸出",
+    "zh-HK": "終端機輸出"
+  },
+  "粘贴终端输出": {
+    "en": "Paste terminal output",
+    "ja": "端末出力を貼り付け",
+    "zh-TW": "貼上終端機輸出",
+    "zh-HK": "貼上終端機輸出"
+  },
+  "正在启动会话…": {
+    "en": "Starting session…",
+    "ja": "セッションを開始中…",
+    "zh-TW": "正在啟動工作階段…",
+    "zh-HK": "正在啟動工作階段…"
+  },
+  "询问代码、查找定义或解释改动": {
+    "en": "Ask about code, find a definition or explain a change",
+    "ja": "コードに関する質問、定義の検索、変更の説明",
+    "zh-TW": "詢問程式碼、尋找定義或解釋變更",
+    "zh-HK": "詢問程式碼、尋找定義或解釋改動"
+  },
+  "完全访问": {
+    "en": "Full access",
+    "ja": "フルアクセス",
+    "zh-TW": "完整存取",
+    "zh-HK": "完整存取"
+  },
+  "可访问仓库外文件和本机登录的工具": {
+    "en": "Can access files outside the repository and tools signed in on this host",
+    "ja": "リポジトリ外のファイルやログイン済みのローカルツールにアクセスできます",
+    "zh-TW": "可存取儲存庫外的檔案和本機已登入的工具",
+    "zh-HK": "可存取儲存庫外的檔案及本機已登入的工具"
+  },
   "新会话": {
     "en": "New session",
     "ja": "新規セッション",

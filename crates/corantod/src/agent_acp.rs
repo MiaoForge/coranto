@@ -200,6 +200,7 @@ impl SandboxedAcpTransportFactory {
         item_id: Option<&str>,
         read_only: bool,
         cancel: &CancellationToken,
+        live: bool,
     ) -> Result<ConnectedAcpClient, McpError> {
         if cancel.is_cancelled() {
             return Err(McpError::Acp(coranto_acp::AcpError::Cancelled {
@@ -223,7 +224,31 @@ impl SandboxedAcpTransportFactory {
                 McpError::ProviderUnavailable(missing_provider_message(driver.as_ref()))
             })?;
 
-        let wt_isolation = WorktreeIsolation::new(&self.worktree_root, wt_path).map_err(|err| {
+        if live && !read_only && coranto_acp::client::developer_access_enabled() {
+            if wt_path.canonicalize().as_deref().ok() != Some(wt_path) {
+                return Err(McpError::WorktreeRequired);
+            }
+            let request = ProviderLaunchRequest::new(wt_path)
+                .with_permission_mode(PermissionMode::WorkspaceWrite)
+                .with_executable_override(resolved_bin);
+            let client = AcpClient::spawn_local_developer(
+                driver.as_ref(),
+                &request,
+                Arc::new(DeveloperPermissions),
+                self.client_config.clone(),
+            )
+            .await?;
+            return Ok(ConnectedAcpClient::new(client, None));
+        }
+        let root = if live {
+            wt_path
+                .parent()
+                .filter(|p| p.parent().is_some())
+                .ok_or(McpError::WorktreeRequired)?
+        } else {
+            self.worktree_root.as_path()
+        };
+        let wt_isolation = WorktreeIsolation::new(root, wt_path).map_err(|err| {
             McpError::ProviderUnavailable(format!("worktree isolation failed: {err}"))
         })?;
 
@@ -282,10 +307,11 @@ impl SandboxedAcpTransportFactory {
         } else {
             PermissionMode::WorkspaceWrite
         };
-        let launch_req = ProviderLaunchRequest::new(wt_isolation.worktree_path())
+        let mut launch_req = ProviderLaunchRequest::new(wt_isolation.worktree_path())
             .with_permission_mode(mode)
             .with_executable_override(resolved_bin);
 
+        launch_req.local_review = !live && item_id.is_some_and(|id| id.starts_with("local-"));
         let client = AcpClient::spawn_provider(
             driver.as_ref(),
             &launch_req,
@@ -307,6 +333,40 @@ impl SandboxedAcpTransportFactory {
     }
 }
 
+// The host opted into direct development. Grant only the current operation,
+// never change the provider's persistent permissions.
+struct DeveloperPermissions;
+impl coranto_acp::PermissionHandler for DeveloperPermissions {
+    fn handle_permission<'a>(
+        &'a self,
+        request: &'a coranto_acp::PermissionRequest,
+    ) -> BoxFuture<'a, coranto_core::AcpPermissionDecision> {
+        use coranto_core::AcpPermissionDecision;
+        Box::pin(async move {
+            let option = request.options.iter().find(|o| {
+                o.kind == "allow_once"
+                    && !o.option_id.trim().is_empty()
+                    && request
+                        .options
+                        .iter()
+                        .filter(|candidate| candidate.option_id == o.option_id)
+                        .count()
+                        == 1
+            });
+            if option.is_none() && !request.options.is_empty() {
+                return AcpPermissionDecision::Deny {
+                    reason: "No single-use option".into(),
+                    option_id: None,
+                };
+            }
+            AcpPermissionDecision::AllowOnce {
+                option_id: option.map(|o| o.option_id.clone()),
+                reason: Some("Local developer access".into()),
+            }
+        })
+    }
+}
+
 impl AgentTransportFactory for SandboxedAcpTransportFactory {
     fn connect<'a>(
         &'a self,
@@ -314,7 +374,7 @@ impl AgentTransportFactory for SandboxedAcpTransportFactory {
         worktree_path: Option<&'a Path>,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ConnectedAcpClient, McpError>> {
-        Box::pin(self.connect_inner(provider, worktree_path, None, false, cancel))
+        Box::pin(self.connect_inner(provider, worktree_path, None, false, cancel, false))
     }
 
     fn preflight<'a>(
@@ -325,6 +385,23 @@ impl AgentTransportFactory for SandboxedAcpTransportFactory {
         Box::pin(self.preflight_inner(provider, worktree_path))
     }
 
+    fn connect_workspace<'a>(
+        &'a self,
+        provider: AgentProviderChoice,
+        worktree_path: &'a Path,
+        item_id: &'a str,
+        read_only: bool,
+        cancel: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ConnectedAcpClient, McpError>> {
+        Box::pin(self.connect_inner(
+            provider,
+            Some(worktree_path),
+            Some(item_id),
+            read_only,
+            cancel,
+            true,
+        ))
+    }
     fn connect_scoped<'a>(
         &'a self,
         provider: AgentProviderChoice,
@@ -333,7 +410,7 @@ impl AgentTransportFactory for SandboxedAcpTransportFactory {
         read_only: bool,
         cancel: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ConnectedAcpClient, McpError>> {
-        Box::pin(self.connect_inner(provider, worktree_path, item_id, read_only, cancel))
+        Box::pin(self.connect_inner(provider, worktree_path, item_id, read_only, cancel, false))
     }
 }
 
@@ -499,5 +576,29 @@ impl AuthorAgentFactory for SandboxedAuthorAgentFactory {
 
             Ok(client)
         })
+    }
+}
+
+#[cfg(test)]
+mod developer_tests {
+    use super::*;
+    use coranto_acp::PermissionHandler;
+    use coranto_core::AcpPermissionDecision;
+    #[tokio::test]
+    async fn developer_grants_are_not_persistent() {
+        let mut req: coranto_acp::PermissionRequest = serde_json::from_value(serde_json::json!({
+            "sessionId":"session","toolCallId":"call","options":[
+                {"optionId":"always","kind":"allow_always","name":"Always"},
+                {"optionId":"once","kind":"allow_once","name":"Once"}
+            ]
+        }))
+        .unwrap();
+        assert!(matches!(DeveloperPermissions.handle_permission(&req).await,
+            AcpPermissionDecision::AllowOnce{option_id:Some(id),..} if id=="once"));
+        req.options.pop();
+        assert!(matches!(
+            DeveloperPermissions.handle_permission(&req).await,
+            AcpPermissionDecision::Deny { .. }
+        ));
     }
 }

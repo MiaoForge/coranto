@@ -2576,3 +2576,40 @@ async fn workbench_source_edits_are_scoped_and_versioned() {
     assert!(!records[0].contains("int y"));
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn workbench_live_chat_binds_checkout_and_branch() {
+    use serde_json::{json, Value};
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, repo, _, _, _) = seeded_review_items(&tmp).await;
+    let (origin, cookie, csrf) = login(&handle).await;
+    let headers = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let addr = handle.addr();
+    let call = |suffix: &'static str, body: Value, status| async move {
+        let r = send_http(
+            addr,
+            "POST",
+            &format!("/api/v1/repos/repo-gh/workbench/chat{suffix}"),
+            &headers,
+            Some(&body.to_string()),
+        )
+        .await;
+        assert_eq!(r.status, status, "{}", r.body);
+        serde_json::from_str::<Value>(&r.body).unwrap()
+    };
+    let agent = json!({"checkout":repo});
+    let session = call("", agent.clone(), 200).await;
+    assert_eq!(session, call("", agent.clone(), 200).await);
+    call("", json!({"checkout":tmp.path()}), 400).await;
+    let run = json!({"revision":session["revision"],"provider":"codex","prompt":"Review this PR","contexts":[]});
+    let turn = json!({"workspace":agent,"run":run});
+    let result = call("/run", turn.clone(), 202).await;
+    assert_eq!(result["worktree_path"], json!(repo));
+    git(&repo, &["switch", "-c", "new-branch"]);
+    call("/run", turn, 409).await;
+    handle.shutdown().await.unwrap();
+}

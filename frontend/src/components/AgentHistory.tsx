@@ -1,3 +1,6 @@
+import { useContext } from "react";
+import { SourceLinks, linkSourceFiles } from "../utils/sourceLinks";
+import type { Root } from "hast";
 import { tr, currentLocale } from "../i18n";
 import { AgentTimeline } from "./AgentTimeline";
 import { CircleCheck, CircleAlert, Loader2, CornerDownRight, Sparkles } from "lucide-react";
@@ -35,6 +38,15 @@ function ReviewProgress({run}: {run: AgentRunDto}) {
   );
 }
 
+// Prompts stay plain text, even when they contain Markdown or pasted code.
+function UserMessage({ text }: { text: string }) {
+  const source = useContext(SourceLinks);
+  if (!source) return text;
+  const tree: Root = {type:"root",children:[{type:"text",value:text}]};
+  linkSourceFiles()(tree);
+  return <ReviewText text={text} tree={tree}/>;
+}
+
 export function AgentHistory({ comments, runs, disabled, restore, follow, builds, openLog, reading, pause }: {
   reading: boolean;
   pause: () => void;
@@ -46,17 +58,18 @@ export function AgentHistory({ comments, runs, disabled, restore, follow, builds
   restore: (run: AgentRunDto) => void;
   follow: (run: AgentRunDto) => void;
 }) {
+  const inWorkbench = useContext(SourceLinks);
   return (
     <div aria-label={tr("任务记录")} role="group" className="space-y-5 px-1 py-2">
       {runs.map((run) => (
         <article key={run.run_id} className="space-y-3 text-ui [overflow-wrap:anywhere]">
-          <div className="ml-auto w-fit max-w-[88%] rounded-2xl rounded-br-md bg-[#EBF2FC] px-4 py-2.5 whitespace-pre-wrap leading-relaxed">{run.prompt}</div>
+          <div className="ml-auto w-fit max-w-[88%] rounded-2xl rounded-br-md bg-[#EBF2FC] px-4 py-2.5 whitespace-pre-wrap leading-relaxed"><UserMessage text={run.prompt}/></div>
           <header className="flex items-center gap-2 text-ui-sm text-[#666672]">
             <span className="rounded-lg bg-[#18243A] p-1.5 text-white"><Sparkles size={14}/></span>
             <strong className="capitalize text-[#20212A]">{run.provider}</strong>
             <span className={run.status === "failed" ? "text-[#B42318]" : ""}>{labels[run.status]}</span>
             {!run.activity?.length && run.completed_at != null && <span>· {Math.max(0, run.completed_at - run.started_at)} {tr("秒")}</span>}
-            {run.session_mode && (
+            {!inWorkbench && run.session_mode && (
               <span title={run.session_mode} className={run.session_mode === "history"
                 ? "rounded-md bg-amber-50 px-2 py-0.5 text-xs text-amber-800"
                 : "rounded-md bg-blue-50 px-2 py-0.5 text-xs text-blue-800"}>
@@ -64,7 +77,9 @@ export function AgentHistory({ comments, runs, disabled, restore, follow, builds
                   run.session_mode === "session/new" ? tr("新建会话") : tr("原生会话已恢复")}
               </span>
             )}
-            <time className="ml-auto text-xs">{new Date(run.started_at * 1000).toLocaleString(currentLocale())}</time>
+            <time className="ml-auto text-xs" title={new Date(run.started_at * 1000).toLocaleString(currentLocale())}>
+              {new Date(run.started_at * 1000).toLocaleString(currentLocale(),inWorkbench ? {hour:"2-digit",minute:"2-digit"}:undefined)}
+            </time>
           </header>
           <ReviewProgress run={run}/>
           <AgentTimeline run={run} builds={builds} openLog={openLog} reading={reading} pause={pause}/>

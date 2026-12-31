@@ -123,6 +123,12 @@ fn export_ts_bindings() {
             "SourceResponse",
             crate::workbench::SourceResponse::export_all,
         ),
+        ("WorkspaceChat", crate::workbench::WorkspaceChat::export_all),
+        (
+            "WorkspaceSession",
+            crate::workbench::WorkspaceSession::export_all,
+        ),
+        ("WorkspaceTurn", crate::workbench::WorkspaceTurn::export_all),
         ("LocalScope", crate::workbench::LocalScope::export_all),
         ("LocalAction", crate::workbench::LocalAction::export_all),
         (

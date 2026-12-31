@@ -13,6 +13,7 @@ interface Props {
   selection: AgentModelSelection | undefined;
   onModel: (choice: AgentModelSelection | null) => void;
   statuses: ReadonlyMap<AgentProviderChoice, ProviderStatusDto>;
+  live?: boolean;
   contexts: readonly AgentContextAttachment[];
   onToggleContext: (id: AgentContextAttachment) => void;
   onOpen: () => void;
@@ -23,7 +24,7 @@ function effortName(value: string) {
   return value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
-export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models, selection, onModel, statuses, contexts, onToggleContext, onOpen, onSelect }: Props) {
+export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models, selection, onModel, statuses, live, contexts, onToggleContext, onOpen, onSelect }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -113,7 +114,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
             <span className="ml-auto mr-2 text-xs text-slate-500">Codex</span>
           </div>}
           {showModels ? <ModelOptions models={models} selection={selection} onModel={onModel} close={close} /> :
-          <div className="grid grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
+          <div className={live ? "" : "grid grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]"}>
             <Command label={tr("选择 Coding Agent Provider")} value={highlight} onValueChange={setHighlight} loop
               className="min-w-0 px-1.5 pb-1.5">
               <div className="mx-1.5 mb-1 flex h-10 items-center gap-1.5 border-b border-black/10 text-slate-500 focus-within:border-[#0071E3]">
@@ -123,7 +124,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
               </div>
               <Command.List>
                 <Command.Empty className="py-5 text-center text-slate-500">{tr("没有匹配的 Agent")}</Command.Empty>
-                {PROVIDER_OPTIONS.map(({id, label, icon: Glyph}) => {
+                {PROVIDER_OPTIONS.filter(p => !live || p.id !== "ensemble").map(({id, label, icon: Glyph}) => {
                   const info = providerStatusBadge(statuses.get(id), true);
                   return (
                     <Command.Item key={id} value={id} keywords={[label]} title={info?.title}
@@ -137,7 +138,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
                 })}
               </Command.List>
             </Command>
-            <div className="border-l border-black/[0.07] bg-slate-50/70 px-1.5 pb-1.5">
+            {!live && <div className="border-l border-black/[0.07] bg-slate-50/70 px-1.5 pb-1.5">
               <div className="mx-1.5 mb-1 flex h-10 items-center justify-between border-b border-black/10 text-slate-500">
                 {tr("附加上下文")}<span className="text-xs">{contexts.length}</span>
               </div>
@@ -148,7 +149,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
                   {contexts.includes(id) && <Check size={14} className="ml-auto shrink-0" />}
                 </button>
               ))}
-            </div>
+            </div>}
           </div>}
           <div className="flex h-9 items-center gap-2 border-t border-black/[0.07] px-3 text-xs text-slate-500">
             {showModels && <button type="button" aria-pressed={!selection} onClick={() => { onModel(null); close(); }}
