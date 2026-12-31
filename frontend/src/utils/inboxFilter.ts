@@ -456,7 +456,9 @@ export function buildQueueSections(
     return items.length > 0 ? [{ id: triageFilter, label, items: [...items] }] : [];
   }
 
-  if (!personal && (sort === "attention" || sort === "readiness")) {
+  // The daemon sorts before pagination. Keep the all-inbox page intact
+  // so relationship groups cannot move older items ahead of newer ones.
+  if (view === "all" || (!personal && (sort === "attention" || sort === "readiness"))) {
     return items.length ? [{ id: "ranked", label: "", items: [...items] }] : [];
   }
 

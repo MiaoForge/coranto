@@ -1,5 +1,6 @@
 import { tr } from "../i18n";
-import { useQuery } from "@tanstack/react-query";
+import { PrLabel } from "./PrLabel";
+import { useQueries } from "@tanstack/react-query";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import { QueueDivider, useQueueHeights } from "./QueueDivider";
@@ -40,6 +41,7 @@ import {
 } from "lucide-react";
 import type {
   InboxItemSummaryDto,
+  PrLabelDto,
   PinnedRepoTileDto,
   RepositoryDto,
   SyncStatus,
@@ -205,6 +207,10 @@ function renderReviewBadge(item: InboxItemSummaryDto) {
   return null;
 }
 
+function indexLabels(rows: PrLabelDto[]) {
+  return { rows, colors: new Map(rows.map(label => [label.name, label.color])) };
+}
+
 export function QueueDrawer({
   tiles,
   repos,
@@ -227,15 +233,22 @@ export function QueueDrawer({
   const selectedRepoId = useUiStore((s) => s.selectedRepoId);
   const repoScope = selectedRepoId ? repos.find(r=>r.id===selectedRepoId) : repos.length===1 ? repos[0] : undefined;
   const githubId = repoScope?.protocol==="github_pr"?repoScope.id:undefined;
-  // Prewarm only SQLite. Browsing a queue never downloads the GitHub label catalog.
-  const localLabels = useQuery({
-    queryKey: queryKeys.localLabels(githubId ?? ""),
-    enabled: !!githubId,
-    queryFn: ({ signal }) => apiClient.cachedPrLabels(githubId ?? "", signal),
-    staleTime: 60_000,
-    gcTime: 24 * 60 * 60_000,
-    retry: false,
+  // Label names are repository-local. Only read SQLite for the current
+  // scope or repositories with visible labels, never GitHub on queue render.
+  const labelRepos = githubId ? [githubId] : [...new Set(items
+    .filter(item => item.protocol === "github_pr" && item.labels?.length)
+    .map(item => item.repo_id))];
+  const catalogs = useQueries({
+    queries: labelRepos.map(id => ({
+      queryKey: queryKeys.localLabels(id),
+      queryFn: ({ signal }: { signal: AbortSignal }) => apiClient.cachedPrLabels(id, signal),
+      select: indexLabels,
+      staleTime: 60_000,
+      gcTime: 24 * 60 * 60_000,
+      retry: false,
+    })),
   });
+  const labelsByRepo = new Map(labelRepos.map((id, i) => [id, catalogs[i]?.data]));
   const selectedItemId = useUiStore((s) => s.selectedItemId);
   const drawerCollapsed = useUiStore((s) => s.drawerCollapsed);
   const searchQuery = useUiStore((s) => s.searchQuery);
@@ -542,13 +555,7 @@ export function QueueDrawer({
             {labels.length > 0 && (
               <div className="flex w-full min-w-0 items-center gap-1 leading-[1.25]">
                 {labels.slice(0, 3).map((label) => (
-                  <span
-                    key={label}
-                    className="px-1.5 py-[1px] rounded-full bg-[#0071E3]/8 text-[#0058B3] text-ui-meta font-medium max-w-[116px] truncate"
-                    title={label}
-                  >
-                    {label}
-                  </span>
+                  <PrLabel key={label} name={label} color={labelsByRepo.get(item.repo_id)?.colors.get(label)} />
                 ))}
                 {labels.length > 3 && (
                   <span className="shrink-0 text-ui-meta text-[#606067] tabular-nums" title={labels.slice(3).join(", ")}>
@@ -958,7 +965,7 @@ export function QueueDrawer({
             <QueueFiltersMenu
               key={githubId ?? "all"}
               repoId={githubId}
-              localLabels={localLabels.data}
+              localLabels={githubId ? labelsByRepo.get(githubId)?.rows : undefined}
               pageSize={pageSize}
               onPageSizeChange={onPageSizeChange}
             />
