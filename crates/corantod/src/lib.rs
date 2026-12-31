@@ -60,3 +60,4 @@ pub use secret_file::{
 };
 pub use server::{build_router, start_server, AppState, DaemonHandle};
 pub use sync::{SyncCliPaths, SyncManager};
+mod update;

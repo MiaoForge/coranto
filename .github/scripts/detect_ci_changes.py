@@ -79,6 +79,8 @@ def classify_changes(paths: Iterable[str]) -> dict[str, bool]:
             ".github/workflows/linux-packages.yml",
             ".github/workflows/release.yml",
             ".github/scripts/linux_release.py",
+            ".github/scripts/sign_updates.sh",
+            "src-tauri/update-key.hex",
             ".github/scripts/release_candidate.py",
             ".github/scripts/check_linux_packages.sh",
             "src-tauri/scripts/prepare-sidecars.sh",

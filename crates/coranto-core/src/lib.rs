@@ -124,3 +124,4 @@ pub use worktree::{
     WorktreeStatus,
 };
 pub use ws::{PtyClientFrame, PtyServerFrame, WsClientMessage, WsServerEvent};
+pub mod update;

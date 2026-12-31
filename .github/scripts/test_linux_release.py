@@ -1,4 +1,6 @@
 import hashlib
+import os
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -23,6 +25,7 @@ class LinuxReleaseTest(unittest.TestCase):
         for binary in release.PROGRAMS:
             self.write(f"src-tauri/binaries/{binary}-{release.TARGET}").chmod(0o755)
         self.notes = self.write("docs/release/releasenote-v1.2.3.md", "# Release")
+        self.write("src-tauri/target/release/coranto-desktop").chmod(0o755)
         self.bundle = "src-tauri/target/release/bundle/"
         self.deb = self.write(self.bundle + "deb/Coranto_1.2.3_amd64.deb")
         self.write(self.bundle + "rpm/Coranto-1.2.3-1.x86_64.rpm")
@@ -40,7 +43,10 @@ class LinuxReleaseTest(unittest.TestCase):
     def test_assets_and_server_contents(self):
         self.stage()
         sums = (self.out / "SHA256SUMS").read_text().splitlines()
-        self.assertEqual(len(sums), 5)
+        self.assertEqual(len(sums), 6)
+        with tarfile.open(self.out / "coranto-v1.2.3-linux-x86_64.tar.gz") as archive:
+            self.assertIn("usr/bin/coranto-desktop", archive.getnames())
+            self.assertIn("usr/lib/Coranto/dist/index.html", archive.getnames())
         self.assertEqual((self.out / self.notes.name).read_bytes(), self.notes.read_bytes())
         for line in sums:
             digest, name = line.split()
@@ -52,6 +58,30 @@ class LinuxReleaseTest(unittest.TestCase):
             self.assertIn(f"{prefix}/dist/assets/app.js", archive.getnames())
         with self.assertRaisesRegex(ValueError, "mix artifacts"):
             self.stage()
+
+    def test_signing_requires_a_matching_key_and_unchanged_assets(self):
+        self.stage()
+        key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "Ed25519"])
+        public = self.root / "public"
+        der = subprocess.check_output(
+            ["openssl", "pkey", "-pubout", "-outform", "DER"], input=key
+        )
+        script = Path(__file__).with_name("sign_updates.sh").resolve()
+
+        def sign():
+            return subprocess.run(
+                [script, self.out, public],
+                env={**os.environ, "CORANTO_UPDATE_SIGNING_KEY": key.decode()},
+                capture_output=True, timeout=10,
+            ).returncode
+
+        public.write_text("00" * 32)
+        self.assertNotEqual(sign(), 0)
+        public.write_text(der[-32:].hex())
+        self.assertEqual(sign(), 0)
+        self.assertEqual((self.out / "SHA256SUMS.sig").stat().st_size, 64)
+        (self.out / self.notes.name).write_text("changed")
+        self.assertNotEqual(sign(), 0)
 
     def test_only_matching_notes_and_translations_are_staged(self):
         translation = self.write("docs/release/releasenote-v1.2.3-zh.md", "说明")

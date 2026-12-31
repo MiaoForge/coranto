@@ -1,3 +1,4 @@
+import type { UpdateCheck } from "../generated";
 import { readPreview } from "./readPreview";
 import type { IndexAction } from "../generated";
 import { tr } from "../i18n";
@@ -117,6 +118,7 @@ import {
   decodeCancelEnsembleRunResponse,
   decodeDaemonHealth,
   decodeDaemonInfo,
+  decodeUpdateStatus,
   decodeDeleteReplyDraftResponse,
   decodeDiagnosticLogBundle,
   decodeDiffContextResponse,
@@ -523,6 +525,14 @@ export class CorantoApiClient {
     );
     this.csrfToken = info.csrf_token;
     return info;
+  }
+
+  checkUpdate(force: boolean) {
+    return this.requestJson("POST", "/updates/check", decodeUpdateStatus, { force } satisfies UpdateCheck);
+  }
+
+  prepareUpdate() {
+    return this.requestVoid("POST", "/updates/prepare");
   }
 
   getInfo(): Promise<DaemonInfo> {

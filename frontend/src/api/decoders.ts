@@ -1,4 +1,4 @@
-import type { IndexStatus } from "../generated";
+import type { IndexStatus, UpdateStatus } from "../generated";
 import type {
   TokenSample, UsageReport,
   AgentBuildNoteDto,
@@ -3785,5 +3785,23 @@ export function decodeIndexStatus(value: unknown): IndexStatus {
         bytes: num("bytes"), published: num("published"),
       };
     }),
+  };
+}
+
+export function decodeUpdateStatus(value: unknown): UpdateStatus {
+  const label = "UpdateStatus";
+  const obj = asRecord(value, label);
+  const version = (key: string) => {
+    const text = reqString(obj, key, label);
+    if (!/^\d+\.\d+\.\d+$/.test(text)) throw new Error("Invalid release version");
+    return text;
+  };
+  return {
+    current: version("current"),
+    latest: version("latest"),
+    notes: reqString(obj, "notes", label),
+    signed: reqBoolean(obj, "signed", label),
+    stale: reqBoolean(obj, "stale", label),
+    checked_at: reqNumber(obj, "checked_at", label),
   };
 }

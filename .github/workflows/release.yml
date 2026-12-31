@@ -66,6 +66,10 @@ jobs:
         with:
           name: linux-x86_64
           path: assets
+      - name: Sign the installer checksums
+        env:
+          CORANTO_UPDATE_SIGNING_KEY: ${{ secrets.CORANTO_UPDATE_SIGNING_KEY }}
+        run: .github/scripts/sign_updates.sh assets src-tauri/update-key.hex
       - name: Publish checked assets at the merged revision
         env:
           GH_TOKEN: ${{ github.token }}

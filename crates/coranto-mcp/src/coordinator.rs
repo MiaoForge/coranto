@@ -905,6 +905,15 @@ impl AgentSessionCoordinator {
         state.runs.get(run_id).map(|e| e.dto.clone())
     }
 
+    pub fn has_active_runs(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .runs
+            .values()
+            .any(|run| !is_terminal_status(run.dto.status))
+    }
+
     /// Returns the total number of runs currently retained in memory.
     pub fn retained_run_count(&self) -> usize {
         self.state

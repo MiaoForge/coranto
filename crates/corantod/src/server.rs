@@ -143,6 +143,7 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
     pub(crate) clangd: crate::workbench::clangd::Service,
+    pub(crate) updates: Arc<crate::update::Updates>,
     pub(crate) quota: Arc<crate::usage::Quota>,
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
@@ -579,6 +580,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     };
     let state = AppState {
         clangd: Default::default(),
+        updates: Arc::new(crate::update::Updates::new(db_path.clone())),
         bind_addr: local_addr,
         allowed_bind_ip,
         trusted_origins: Arc::new(trusted_origins),
@@ -735,6 +737,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/github", get(get_github_auth_status_handler))
         .route("/auth/github/switch", post(switch_github_account_handler))
         .route("/info", get(info_handler))
+        .route("/updates/check", post(crate::update::check))
+        .route("/updates/prepare", post(crate::update::prepare))
         .route("/confirm/check", post(confirm_check_handler))
         .route("/inbox", get(list_inbox_handler))
         .route("/repos/pinned", get(list_pinned_repos_handler))

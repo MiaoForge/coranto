@@ -1,3 +1,4 @@
+import { UpdateRail, UpdateDot } from "./SoftwareUpdate";
 import { tr } from "../i18n";
 import {
   Archive,
@@ -147,15 +148,17 @@ export function IconRail({ worktreeBuildStatus, canPrepareSeries }: IconRailProp
           )}
         </button>
 
+        <UpdateRail />
         <button
           type="button"
-          className={`rail-btn ${settingsOpen ? "active" : ""}`}
+          className={`rail-btn relative ${settingsOpen ? "active" : ""}`}
           aria-label={tr("设置")}
           aria-pressed={settingsOpen}
           title={tr("设置 (⌘,)")}
           onClick={() => setSettingsOpen(!settingsOpen)}
         >
           <Settings className="w-[16px] h-[16px]" />
+          <UpdateDot />
         </button>
 
         <button

@@ -164,6 +164,36 @@ a sibling `corantod` or `corantod-<target>` sidecar, or `PATH`. It resolves
 static assets from `CORANTO_STATIC_DIR`, `<resource_dir>/dist`, or
 `frontend/dist`.
 
+### Software updates
+
+Open **Settings → General → Software updates**. By default the UI checks the latest
+stable GitHub release on startup and every six hours while connected. The daemon
+shares a six-hour cache across clients and keeps the last result on network errors.
+Manual checks bypass the cache and show skipped versions again. Browser and SSH
+clients report the daemon version and link to the release for manual upgrades.
+
+On Linux x86_64, packaged desktop builds offer **Download update** and then
+**Install and restart**. Save workbench files, finish jobs and close terminals first.
+Coranto snapshots the SQLite database beside the original as
+`*.before-update.sqlite`. The updater verifies the Ed25519 signature over
+`SHA256SUMS` and the SHA-256 digest for the exact version and package format.
+Unsigned releases cannot be installed through this flow. Versions without the
+updater require a one-time manual upgrade.
+
+AppImages and installations unpacked under `~/.local/opt/coranto-*/usr` use an
+atomic exchange on the same filesystem. The previous file or tree is retained
+beside the installation under `.coranto-previous-*` for manual recovery. Stop
+Coranto before restoring it. DEB and RPM updates require authorization through
+`pkexec` and the system package manager (APT or DNF). Other layouts use manual
+upgrades. Incomplete downloads can resume during the same process lifetime.
+
+Maintainers must configure the repository Actions secret `CORANTO_UPDATE_SIGNING_KEY`
+with the Ed25519 private key in PEM format. Only the raw public key in hexadecimal
+belongs in `src-tauri/update-key.hex`. The publish job checks the key pair and all
+assets before signing. Keep the private key out of source control, artifacts and logs.
+Changing the embedded public key requires a transition release trusted by existing
+installations or a manual upgrade.
+
 ## Access-Mode Parity Summary
 
 | Capability | Local Browser | SSH Port-Forward | Tauri v2 Desktop |
