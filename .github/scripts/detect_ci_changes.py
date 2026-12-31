@@ -78,6 +78,7 @@ def classify_changes(paths: Iterable[str]) -> dict[str, bool]:
         if path.startswith("docs/release/releasenote-") or path in {
             ".github/workflows/linux-packages.yml",
             ".github/workflows/release.yml",
+            ".github/scripts/publish_release.py",
             ".github/scripts/linux_release.py",
             ".github/scripts/sign_updates.sh",
             "src-tauri/update-key.hex",

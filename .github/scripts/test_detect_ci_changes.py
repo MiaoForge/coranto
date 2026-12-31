@@ -57,6 +57,7 @@ class ClassifyChangesTest(unittest.TestCase):
     def test_packages_on_release_changes(self):
         for path in ["docs/release/releasenote-v1.2.3.md",
                      ".github/workflows/linux-packages.yml", ".github/workflows/release.yml",
+                     ".github/scripts/publish_release.py",
                      ".github/scripts/linux_release.py", ".github/scripts/check_linux_packages.sh",
                      "src-tauri/scripts/prepare-sidecars.sh", "src-tauri/tauri.linux.conf.json"]:
             self.assertTrue(detect.classify_changes([path])["run_packages"], path)

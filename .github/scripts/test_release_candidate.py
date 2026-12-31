@@ -26,3 +26,24 @@ class ReleaseCandidateTest(unittest.TestCase):
         self.assertFalse(release.checks_passed([ci]))
         for status in ["failure", "skipped", None]:
             self.assertFalse(release.checks_passed([ci | dict(conclusion=status), ci, packages]))
+
+    def test_auto_merge_selects_merged_revision_using_pr_head_checks(self):
+        import json
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        pr = dict(merged_at="now", merge_commit_sha="merged", base={"ref": "main"},
+                  head={"ref": "release/v1.2.3", "sha": "reviewed"},
+                  title="chore: prepare v1.2.3 release")
+        runs = [dict(name=name, conclusion="success", app={"slug": "github-actions"})
+                for name in ("Build, Test & Lint", "packages / Linux x86_64 installers and server")]
+        result = StringIO()
+        with patch.object(release, "version", return_value="v1.2.3"), \
+                patch.object(release, "output", side_effect=[
+                    "", json.dumps([pr]), "docs/release/releasenote-v1.2.3.md",
+                    json.dumps({"check_runs": runs}),
+                ]) as output, patch.object(release.subprocess, "run") as git, redirect_stdout(result):
+            release.select()
+        git.assert_called_once_with(["git", "merge-base", "--is-ancestor", "merged", "HEAD"], check=True)
+        self.assertIn("/commits/reviewed/check-runs", output.call_args.args[-1])
+        self.assertEqual(result.getvalue(), "sha=merged\ntag=v1.2.3\n")
