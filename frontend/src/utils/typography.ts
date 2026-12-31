@@ -1,5 +1,15 @@
 import type { CodeFontFamilyPreset, UiFontFamilyPreset } from "../store/uiStore";
 
+export const fontSizes = {
+  ui: { min: 10, max: 24, presets: [12, 13, 14, 15] },
+  code: { min: 8, max: 36, presets: [11, 12, 13, 14] },
+};
+
+export function validFontSize(kind: keyof typeof fontSizes, value: unknown): value is number {
+  const { min, max } = fontSizes[kind];
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
 // Local fonts only. Keep Simplified Chinese fallback ahead of generic CJK fonts.
 const chinese = '"PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", "Noto Sans CJK SC"';
 const mono = 'ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
