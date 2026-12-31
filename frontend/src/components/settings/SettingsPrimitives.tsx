@@ -1,3 +1,4 @@
+import { HelpTip } from "../HelpTip";
 import type { ReactNode, SelectHTMLAttributes } from "react";
 import { ChevronDown } from "lucide-react";
 
@@ -17,27 +18,17 @@ export const SETTING_INPUT_CLASS =
   "h-[34px] px-3 rounded-[8px] bg-[#F8F9FB] focus:bg-white border border-black/[0.09] text-[13px] text-[#1D1D1F] placeholder:text-[#86868B] outline-none focus:border-[#0071E3] focus:ring-2 focus:ring-[#0071E3]/15 transition-all disabled:opacity-50";
 
 export function SettingPageHeader({
-  title,
-  description,
-  actions,
+  title, actions,
 }: {
   title: string;
-  description: string;
   actions?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-black/[0.06]">
-      <div className="min-w-0 space-y-1">
-        <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[#111827]">
-          {title}
-        </h1>
-        <p className="text-[13px] text-[#6B7280] leading-[1.5]">
-          {description}
-        </p>
-      </div>
-      {actions && (
-        <div className="flex items-center gap-2 shrink-0">{actions}</div>
-      )}
+    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-black/[0.06]">
+      <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[#111827]">
+        {title}
+      </h1>
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
 }
@@ -54,21 +45,15 @@ export function SettingSection({
   children: ReactNode;
 }) {
   return (
-    <div className="space-y-2.5">
-      {(title || description || action) && (
-        <div className="flex items-end justify-between gap-3 px-0.5">
-          <div className="min-w-0 space-y-0.5">
-            {title && (
-              <h2 className="text-[12.5px] font-semibold text-[#4B5563]">
-                {title}
-              </h2>
-            )}
-            {description && (
-              <p className="text-[12px] text-[#6B7280] leading-[1.45]">
-                {description}
-              </p>
-            )}
-          </div>
+    <div className="space-y-1.5">
+      {(title || action) && (
+        <div className="flex items-center justify-between gap-3 px-0.5">
+          {title && (
+            <div className="flex items-center gap-0.5 min-h-6">
+              <h2 className="text-ui-sm font-semibold text-[#4B5563]">{title}</h2>
+              {description && <HelpTip label={title}>{description}</HelpTip>}
+            </div>
+          )}
           {action && <div className="shrink-0">{action}</div>}
         </div>
       )}
@@ -106,7 +91,7 @@ export function SettingRow({
 }) {
   return (
     <div
-      className={`px-4 py-3.5 flex flex-wrap sm:flex-nowrap justify-between gap-4 ${
+      className={`px-4 py-2.5 min-h-12 flex flex-wrap justify-between gap-x-4 gap-y-2 ${
         align === "start" ? "items-start" : "items-center"
       }`}
     >

@@ -1704,7 +1704,7 @@ export function ReplyTab({
             aria-label={tr("邮件头与校验面板")}
             className="bg-[#FAFAFB] border-t lg:border-t-0 lg:border-l border-black/[0.07] p-5 flex flex-col justify-between gap-5"
           >
-            <div className="space-y-5">
+            <div className="space-y-4">
               <div className="space-y-2">
                 <div className="text-[11.5px] font-medium text-[#86868B]">
                   {tr("邮件头")}
@@ -1946,9 +1946,8 @@ export function ReplyTab({
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-ui font-semibold">{tr("评审总结")}</h3>
-              <span className="text-ui-meta text-[#62626B]">{tr("支持 Markdown")}</span>
             </div>
-            {sentAndEmpty && <p role="status" className="mb-2 text-ui-sm text-[#1A7F37]">{tr("上次评审已发送。填写新总结或添加行内评论即可开始下一次评审。")}</p>}
+            {sentAndEmpty && <p role="status" className="mb-2 text-ui-sm text-[#1A7F37]">{tr("上次评审已发送")}</p>}
             <ReviewEditor summary label={tr("PR Review 总结")} value={prSummary}
               onChange={setPrSummary} placeholder={tr("总结本次改动，说明你的建议或疑问…")} />
           </div>
@@ -1970,7 +1969,7 @@ export function ReplyTab({
             )}
             {prInlineComments.length === 0 ? (
               <div className="rounded-[8px] border border-dashed border-black/[0.12] px-4 py-3 text-[12px] text-[#606067]">
-                {tr("暂无行内评论。在「改动」中点击行号旁的「+」添加评论，或采纳 AI 建议。")}
+                {tr("在「改动」中点行号旁的「+」添加评论。")}
               </div>
             ) : (
               <ul className="space-y-2">

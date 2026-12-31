@@ -363,7 +363,7 @@ export function MainCanvas({
           {!selectedItem && activeTab === "build" ? (
             <section
               aria-label={tr("本地 Worktree 与构建总览")}
-              className="w-full max-w-[1160px] mx-auto space-y-6 pt-2"
+              className="w-full max-w-[1160px] mx-auto space-y-4"
             >
               <div className="pb-4 hairline-b flex items-start justify-between gap-4">
                 <div>
@@ -371,9 +371,6 @@ export function MainCanvas({
                     <Terminal className="w-5 h-5 text-[#6E6E73]" />
                     {tr("本地 Worktree 与构建总览")}
                   </h1>
-                  <p className="mt-1 text-[12.5px] text-[#6E6E73]">
-                    {tr("查看已准备的隔离 detached worktree 与磁盘占用汇总；选择具体条目即可运行构建配方与内嵌终端。")}
-                  </p>
                 </div>
               </div>
 
@@ -408,7 +405,7 @@ export function MainCanvas({
                     {tr("当前尚无已准备的本地 Worktree")}
                   </p>
                   <p className="text-[12.5px] text-[#6E6E73] max-w-[460px] mx-auto leading-[1.6]">
-                    {tr("从左侧队列选择一条补丁系列或 PR 即可准备隔离 Worktree、运行构建验证并打开内嵌调试终端。")}
+                    {tr("选择补丁或 PR 后可准备工作树。")}
                   </p>
                   <div className="pt-1">
                     <button
@@ -512,7 +509,7 @@ export function MainCanvas({
             </section>
           ) : !selectedItem ? (
             <div className="min-h-[60vh] flex flex-col items-center justify-center text-center">
-              <BrandLogo className="h-9 w-auto mx-auto mb-5 opacity-95" />
+              <BrandLogo className="h-9 w-auto mx-auto mb-3 opacity-95" />
               <p className="text-[15px] font-medium text-[#1D1D1F]">
                 {!emptyState ? tr("从左侧队列选择一条补丁系列或 PR")
                   : emptyState === "setup" ? tr("接入你的第一个仓库")
@@ -520,16 +517,14 @@ export function MainCanvas({
                   : emptyState === "failed" ? tr("最近一次仓库同步失败")
                   : emptyState === "github" ? tr("当前视图暂无 PR") : tr("当前视图暂无条目")}
               </p>
-              <p className="mt-2 text-[12.5px] text-[#6E6E73]">
-                {!emptyState ? tr("使用 j / k 切换条目，或打开命令面板。")
-                  : emptyState === "setup" ? tr("添加 GitHub 仓库或邮件列表，开始接收评审。")
-                  : isSyncing ? tr("匹配的条目会陆续出现在左侧队列。")
-                  : emptyState === "failed" ? tr("请检查账号权限和网络连接，然后重试。")
-                  : emptyState === "github" ? tr("普通 PR 按需加载，个人队列单独同步。请检查仓库范围、个人视图和筛选条件。")
-                  : tr("请检查当前筛选条件和仓库订阅规则。")}
-              </p>
+              {emptyState && emptyState !== "setup" && !isSyncing && (
+                <p className="mt-1.5 text-ui-sm text-[#6E6E73]">
+                  {emptyState === "failed" ? tr("请检查账号权限和网络连接，然后重试。")
+                    : tr("请检查当前筛选条件和仓库订阅规则。")}
+                </p>
+              )}
               {emptyState && (
-                <div className="mt-5 flex items-center gap-3 text-[13px]">
+                <div className="mt-3 flex items-center gap-2 text-[13px]">
                   {emptyState !== "setup" && (
                     <button type="button" disabled={isSyncing} onClick={onRefresh}
                       className="px-4 py-2 rounded-lg bg-[#0071E3] text-white disabled:opacity-50 cursor-pointer">

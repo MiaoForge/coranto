@@ -1,3 +1,4 @@
+import { HelpTip } from "../HelpTip";
 import { tr, currentLocale } from "../../i18n";
 import { useEffect, useState, type FormEvent } from "react";
 import {
@@ -75,14 +76,15 @@ export function ConnectRepoModal({
       return;
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.isComposing) {
         event.preventDefault();
         event.stopImmediatePropagation();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
+    // Nested help handles Escape in capture before the dialog or settings.
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
   }, [open, onClose]);
 
   if (!open) {
@@ -399,14 +401,13 @@ export function ConnectRepoModal({
                 {!repoLocalPath.trim() && (
                   <div className="flex items-center justify-between gap-3 py-1">
                     <div className="min-w-0 space-y-0.5">
-                      <div className="text-[13px] font-medium text-[#111827]">
+                      <div className="flex items-center gap-1 text-[13px] font-medium text-[#111827]">
                         {tr("由 Coranto 自动克隆并同步主线")}
-                      </div>
-                      <p className="text-[11.5px] text-[#6B7280]">
-                        {autoClone
+                        <HelpTip label={tr("由 Coranto 自动克隆并同步主线")}>{autoClone
                           ? tr("共享一份默认分支的 Git 对象库，首次准备工作树时按需拉取 PR 提交。")
-                          : tr("仅同步 PR 元数据，后续可再绑定本地路径。")}
-                      </p>
+                          : tr("仅同步 PR 元数据，后续可再绑定本地路径。")}</HelpTip>
+                      </div>
+
                     </div>
                     <SettingSwitch
                       label={tr("由 Coranto 自动克隆并同步主线")}
@@ -707,12 +708,7 @@ export function ConnectRepoModal({
             )}
           </fieldset>
 
-          <div className="px-5 py-3.5 bg-[#FAFAFB] border-t border-black/[0.06] flex items-center justify-between gap-3">
-            <p className="text-[11.5px] text-[#6B7280] leading-[1.4]">
-              {repoProtocol === "github_pr"
-                ? tr("同步个人相关的开放 PR 及最近更新，其余按需加载。")
-                : tr("添加后可前往订阅规则选择邮件列表。")}
-            </p>
+          <div className="px-5 py-3 bg-[#FAFAFB] border-t border-black/[0.06] flex items-center justify-end">
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"

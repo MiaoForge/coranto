@@ -522,9 +522,9 @@ export function BuildTab({
   const worktreeReady = worktree?.status === "ready";
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-3">
       {/* Control bar: recipe selector, run/cancel, worktree status, recipe config */}
-      <section className="rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-4">
+      <section className="rounded-[12px] border border-black/[0.08] bg-white p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
             <Cpu className="w-4 h-4 text-[#1D1D1F] shrink-0" />
@@ -643,11 +643,7 @@ export function BuildTab({
               <div className="text-[12px] font-semibold text-[#1D1D1F]">
                 {tr("已配置的仓库配方（")}{recipes.length}）
               </div>
-              {recipes.length === 0 ? (
-                <p className="text-[12px] text-[#86868B]">
-                  {tr("暂无配方，可在下方添加结构化 argv 命令配方。")}
-                </p>
-              ) : (
+              {recipes.length > 0 && (
                 <ul className="divide-y divide-black/[0.06] rounded-[8px] border border-black/[0.07] bg-[#FAFAFC]">
                   {recipes.map((recipe) => (
                     <li
@@ -936,24 +932,19 @@ export function BuildTab({
         </div>
       )}
 
-      {!isLoading && !activeRun && (
-        <div className="rounded-[12px] border border-dashed border-black/[0.12] bg-[#FAFAFB] px-6 py-12 text-center space-y-2.5">
+      {!isLoading && !activeRun && !recipeDrawerOpen && (
+        <div className="rounded-[12px] border border-dashed border-black/[0.12] bg-[#FAFAFB] px-4 py-6 text-center space-y-2">
           <div className="w-10 h-10 rounded-full bg-white border border-black/[0.08] mx-auto flex items-center justify-center text-[#1D1D1F]">
             <Cpu className="w-4 h-4" />
           </div>
           <div className="text-[14px] font-semibold text-[#1D1D1F]">
-            {tr("尚未运行构建与实机验证")}
+            {tr("暂无构建记录")}
           </div>
-          <p className="text-[12.5px] text-[#6E6E73] max-w-[440px] mx-auto leading-[1.6]">
-            {enabledRecipes.length === 0
-              ? tr("请先在「配置配方」中添加或启用构建配方，再运行构建。")
-              : tr("选择配方并点击「运行构建」，即可在隔离的 Worktree 中执行验证并查看实时日志。")}
-          </p>
         </div>
       )}
 
       {!isLoading && activeRun && (
-        <section className="rounded-[12px] border border-black/[0.08] bg-white p-5 space-y-4">
+        <section className="rounded-[12px] border border-black/[0.08] bg-white p-4 space-y-3">
           {/* Run selector if multiple runs exist */}
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1.5 min-w-0">

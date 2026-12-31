@@ -1,3 +1,4 @@
+import { HelpTip } from "./HelpTip";
 import { tr } from "../i18n";
 import { useDialogFocus } from "../hooks/useDialogFocus";
 import { X } from "lucide-react";
@@ -31,7 +32,10 @@ export function ShortcutsModal() {
         className="raycast-glass animate-pop w-full max-w-[440px] rounded-[14px] max-h-[80vh] overflow-y-auto"
       >
         <div className="px-5 py-3.5 hairline-b flex items-center justify-between">
-          <h2 className="text-[14px] font-semibold text-[#1D1D1F]">{tr("键盘快捷键")}</h2>
+          <div className="flex items-center gap-1">
+            <h2 className="text-[14px] font-semibold text-[#1D1D1F]">{tr("键盘快捷键")}</h2>
+            <HelpTip label={tr("键盘快捷键")}>{tr("单键快捷键在输入框、文本框、下拉框、可编辑区域或弹窗打开时自动禁用。")}</HelpTip>
+          </div>
           <button
             type="button"
             aria-label={tr("关闭快捷键弹窗")}
@@ -46,17 +50,13 @@ export function ShortcutsModal() {
           {KEYBOARD_SHORTCUTS.map((entry) => (
             <li
               key={entry.keys}
-              className="py-2.5 flex items-center justify-between gap-4 text-[12.5px]"
+              className="py-2 flex items-center justify-between gap-4 text-[12.5px]"
             >
               <span className="text-[#1D1D1F]">{entry.desc}</span>
               <kbd className="kbd-hint shrink-0">{entry.keys}</kbd>
             </li>
           ))}
         </ul>
-
-        <div className="px-5 py-2.5 hairline-t bg-black/[0.02] text-[11px] text-[#86868B]">
-          {tr("单键快捷键在输入框、文本框、下拉框、可编辑区域或弹窗打开时自动禁用。")}
-        </div>
       </div>
     </div>
   );

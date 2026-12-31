@@ -664,6 +664,8 @@ export function QueueDrawer({
             <div className="relative inline-flex items-center">
               <select
                 aria-label={tr("仓库范围")}
+                title={!githubId && selectedView === "all" && repos.length > 1 && repos.some(r => r.protocol === "github_pr")
+                  ? tr("当前为本地队列，选择单个仓库可查询远端") : undefined}
                 value={selectedRepoId ?? ""}
                 onChange={(e) => {
                   const value = e.target.value;
@@ -992,12 +994,9 @@ export function QueueDrawer({
         </div>
       </div>
 
-      {selectedView === "all" && triageFilter === "active" && (githubId
-        ? <PrBrowser repoId={githubId} busy={isSyncing} />
-        : repos.length > 1 && repos.some(r => r.protocol === "github_pr") && (
-          <p className="mx-2 mb-2 text-ui-meta text-[#545963]">{tr("当前为本地队列，选择单个仓库可查询远端")}</p>
-        ))}
-
+      {selectedView === "all" && triageFilter === "active" && githubId && (
+        <PrBrowser repoId={githubId} busy={isSyncing} />
+      )}
 
       <div
         key={page}

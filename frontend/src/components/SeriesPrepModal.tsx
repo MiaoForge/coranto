@@ -1,3 +1,4 @@
+import { HelpTip } from "./HelpTip";
 import { tr } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1045,9 +1046,7 @@ export function SeriesPrepModal({
               {section === "reorder" && (
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="text-[12.5px] text-[#6E6E73]">
-                      {tr("在隔离 Worktree 内通过受校验的顺序重放调整补丁顺序（严格校验 Commit 集合排列与最终树一致）。")}
-                    </p>
+                    <HelpTip label={tr("调序 (↑/↓)")}>{tr("在隔离 Worktree 内通过受校验的顺序重放调整补丁顺序（严格校验 Commit 集合排列与最终树一致）。")}</HelpTip>
                     <button
                       type="button"
                       disabled={
@@ -1140,7 +1139,7 @@ export function SeriesPrepModal({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
-                      {tr("仅运行 Worktree 内的")} <code className="font-mono-code">scripts/get_maintainer.pl</code> {tr("并去重解析 To / Cc。")}
+                      <code className="font-mono-code">scripts/get_maintainer.pl</code>
                     </p>
                     <div className="flex items-center gap-2 shrink-0">
                       {maintainers?.available && (
@@ -1237,7 +1236,7 @@ export function SeriesPrepModal({
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
-                      {tr("仅运行 Worktree 内的")} <code className="font-mono-code">scripts/checkpatch.pl --strict --no-tree</code>。
+                      <code className="font-mono-code">scripts/checkpatch.pl --strict --no-tree</code>
                     </p>
                     <button
                       type="button"
@@ -1332,8 +1331,7 @@ export function SeriesPrepModal({
                 <div className="space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[12.5px] text-[#6E6E73]">
-                      {tr("生成不可变")} <code className="font-mono-code">OutboundPayloadDto::MailingListSeries</code>{" "}
-                      {tr("快照与 SHA-256 摘要并写入")} <code className="font-mono-code">audit_log</code>{tr("，通过后可进入 Gate 3 确认发信。")}
+                      {tr("预检不会发信，发送前需确认。")}
                     </p>
                     <div className="flex items-center gap-2 shrink-0">
                       <button

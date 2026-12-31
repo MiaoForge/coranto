@@ -1,4 +1,76 @@
 {
+  "{0}说明": {
+    "en": "About {0}",
+    "ja": "{0}の説明",
+    "zh-TW": "{0}說明",
+    "zh-HK": "{0}說明"
+  },
+  "选择补丁或 PR 后可准备工作树。": {
+    "en": "Select a patch or PR to prepare a worktree.",
+    "ja": "パッチまたは PR を選択して作業ツリーを準備します。",
+    "zh-TW": "選擇修補程式或 PR 後即可準備工作樹。",
+    "zh-HK": "選擇補丁或 PR 後即可準備工作樹。"
+  },
+  "暂无构建记录": {
+    "en": "No builds yet",
+    "ja": "ビルド履歴はありません",
+    "zh-TW": "尚無建置記錄",
+    "zh-HK": "暫無建置記錄"
+  },
+  "暂无讨论": {
+    "en": "No discussion yet",
+    "ja": "まだコメントはありません",
+    "zh-TW": "尚無討論",
+    "zh-HK": "暫無討論"
+  },
+  "暂无待处理意见或失败的 CI 检查": {
+    "en": "No pending feedback or failed CI checks",
+    "ja": "未対応のコメントや失敗した CI チェックはありません",
+    "zh-TW": "尚無待處理意見或失敗的 CI 檢查",
+    "zh-HK": "暫無待處理意見或失敗的 CI 檢查"
+  },
+  "此处暂无批注": {
+    "en": "No comments here",
+    "ja": "この範囲にコメントはありません",
+    "zh-TW": "此處尚無註解",
+    "zh-HK": "此處暫無批註"
+  },
+  "此版本暂无改动": {
+    "en": "No changes in this revision",
+    "ja": "このリビジョンに変更はありません",
+    "zh-TW": "此版本尚無變更",
+    "zh-HK": "此版本暫無改動"
+  },
+  "只有一个版本，请指定基线与提交。": {
+    "en": "Only one revision. Select a base and commit.",
+    "ja": "リビジョンが 1 つだけです。ベースとコミットを指定してください。",
+    "zh-TW": "只有一個版本，請指定基準與提交。",
+    "zh-HK": "只有一個版本，請指定基線與提交。"
+  },
+  "请选择不同版本或指定基线与提交。": {
+    "en": "Choose different revisions or specify a base and commit.",
+    "ja": "異なるリビジョンか、ベースとコミットを指定してください。",
+    "zh-TW": "請選擇不同版本或指定基準與提交。",
+    "zh-HK": "請選擇不同版本或指定基線與提交。"
+  },
+  "上次评审已发送": {
+    "en": "Previous review sent",
+    "ja": "前回のレビューを送信しました",
+    "zh-TW": "上次審查已送出",
+    "zh-HK": "上次評審已傳送"
+  },
+  "在「改动」中点行号旁的「+」添加评论。": {
+    "en": "In Changes, click + next to a line number to comment.",
+    "ja": "「変更」で行番号の横の「+」からコメントを追加できます。",
+    "zh-TW": "在「變更」中按行號旁的「+」新增留言。",
+    "zh-HK": "在「改動」中按行號旁的「+」新增評論。"
+  },
+  "预检不会发信，发送前需确认。": {
+    "en": "Preflight sends no mail. Confirm before sending.",
+    "ja": "事前チェックでは送信されません。送信前に確認が必要です。",
+    "zh-TW": "預檢不會寄信，寄出前需確認。",
+    "zh-HK": "預檢不會發信，傳送前需確認。"
+  },
   "载入索引": {
     "en": "Loading index",
     "ja": "インデックスを読込中",
@@ -1409,18 +1481,6 @@
     "zh-TW": "當前",
     "zh-HK": "當前"
   },
-  "新会话 · 输入 /help 查看指令": {
-    "en": "New session · Type /help for commands",
-    "ja": "新規セッション · /help でコマンド一覧",
-    "zh-TW": "新會話 · 輸入 /help 檢視指令",
-    "zh-HK": "新會話 · 輸入 /help 查看指令"
-  },
-  "暂无 AI 评审建议或构建观察。输入指令即可在隔离 Worktree 中启动本地 Agent。": {
-    "en": "No AI suggestions or build notes yet. Enter a command to start a local agent in an isolated worktree.",
-    "ja": "AI の提案やビルドメモはまだありません。コマンドを入力すると分離作業ツリーでエージェントが起動します。",
-    "zh-TW": "暫無 AI 評審建議或建置觀察。輸入指令即可在隔離 Worktree 中啟動本地 Agent。",
-    "zh-HK": "暫無 AI 評審建議或構建觀察。輸入指令即可在隔離 Worktree 中啓動本地 Agent。"
-  },
   "定位到 {0}:{1}": {
     "en": "Go to {0}:{1}",
     "ja": "{0}:{1} に移動",
@@ -1480,12 +1540,6 @@
     "ja": "エージェントへの添付情報",
     "zh-TW": "附加給 Agent 的上下文",
     "zh-HK": "附加給 Agent 的上下文"
-  },
-  "附加给 Agent 的上下文：": {
-    "en": "Attached context",
-    "ja": "添付情報",
-    "zh-TW": "附加給 Agent 的上下文：",
-    "zh-HK": "附加給 Agent 的上下文："
   },
   "停止": {
     "en": "Stop",
@@ -2063,12 +2117,6 @@
     "zh-TW": "已配置的儲存庫配方（",
     "zh-HK": "已配置的儲存庫配方（"
   },
-  "暂无配方，可在下方添加结构化 argv 命令配方。": {
-    "en": "No recipes yet. Add a structured command with arguments below.",
-    "ja": "下でコマンドと引数を指定してレシピを追加できます。",
-    "zh-TW": "暫無配方，可在下方新增結構化 argv 命令配方。",
-    "zh-HK": "暫無配方，可在下方添加結構化 argv 命令配方。"
-  },
   "步": {
     "en": " steps",
     "ja": "ステップ",
@@ -2284,24 +2332,6 @@
     "ja": "ビルド履歴を読み込み中…",
     "zh-TW": "正在載入建置記錄…",
     "zh-HK": "正在載入構建記錄…"
-  },
-  "尚未运行构建与实机验证": {
-    "en": "No builds or hardware checks yet",
-    "ja": "ビルドと実機検証は未実行です",
-    "zh-TW": "尚未執行建置與實機驗證",
-    "zh-HK": "尚未運行構建與實機驗證"
-  },
-  "请先在「配置配方」中添加或启用构建配方，再运行构建。": {
-    "en": "Add or enable a recipe under Configure recipes before building.",
-    "ja": "「レシピ設定」でレシピを追加または有効にしてください。",
-    "zh-TW": "請先在「配置配方」中新增或啟用建置配方，再執行建置。",
-    "zh-HK": "請先在「配置配方」中添加或啓用構建配方，再運行構建。"
-  },
-  "选择配方并点击「运行构建」，即可在隔离的 Worktree 中执行验证并查看实时日志。": {
-    "en": "Select a recipe and click Run build to run checks in an isolated worktree and view live logs.",
-    "ja": "レシピを選び「ビルド実行」を押すと、分離作業ツリーで検証しログを表示します。",
-    "zh-TW": "選擇配方並點選「執行建置」，即可在隔離的 Worktree 中執行驗證並檢視即時記錄。",
-    "zh-HK": "選擇配方並點擊「運行構建」，即可在隔離的 Worktree 中執行驗證並查看實時日誌。"
   },
   "守护进程执行": {
     "en": "Run by daemon",
@@ -2657,18 +2687,6 @@
     "zh-TW": "顯式基線 / Commit 覆蓋（Mailing List 可選）",
     "zh-HK": "顯式基線 / Commit 覆蓋（Mailing List 可選）"
   },
-  "目前仅有一个版本。可指定基线与提交进行比较，或等待新版本。": {
-    "en": "Only one revision. Specify a base and commit or wait for another revision.",
-    "ja": "版が 1 つだけです。基点とコミットを指定するか、新版をお待ちください。",
-    "zh-TW": "目前僅有一個版本。可指定基線與提交進行比較，或等待新版本。",
-    "zh-HK": "目前僅有一個版本。可指定基線與提交進行比較，或等待新版本。"
-  },
-  "新旧版本相同。请选择不同版本或指定基线与提交进行比较。": {
-    "en": "Same revision selected. Choose different revisions or specify a base and commit.",
-    "ja": "同じ版です。異なる版を選ぶか基点とコミットを指定してください。",
-    "zh-TW": "新舊版本相同。請選擇不同版本或指定基線與提交進行比較。",
-    "zh-HK": "新舊版本相同。請選擇不同版本或指定基線與提交進行比較。"
-  },
   "需要至少一个可用版本才能计算 git range-diff。": {
     "en": "git range-diff requires at least one revision.",
     "ja": "git range-diff には最低 1 つの版が必要です。",
@@ -2963,12 +2981,6 @@
     "zh-TW": "Diff 程式碼區",
     "zh-HK": "Diff 代碼區"
   },
-  "当前版本暂无可显示的 Diff 内容。": {
-    "en": "No diff available for this revision.",
-    "ja": "この版には表示できる差分がありません。",
-    "zh-TW": "當前版本暫無可顯示的 Diff 內容。",
-    "zh-HK": "當前版本暫無可顯示的 Diff 內容。"
-  },
   "批注连线": {
     "en": "Comment connectors",
     "ja": "注釈の接続線",
@@ -2980,12 +2992,6 @@
     "ja": "行ごとの議論と AI 提案",
     "zh-TW": "行間討論與 AI 建議",
     "zh-HK": "行間討論與 AI 建議"
-  },
-  "当前代码区域暂无批注。滚动到带标记的行查看讨论。": {
-    "en": "No notes here. Scroll to a marked line to see the discussion.",
-    "ja": "この範囲に注釈はありません。印の付いた行までスクロールしてください。",
-    "zh-TW": "當前程式碼區域暫無批註。滾動到帶標記的行檢視討論。",
-    "zh-HK": "當前代碼區域暫無批註。滾動到帶標記的行查看討論。"
   },
   "CI 失败": {
     "en": "CI failed",
@@ -3106,12 +3112,6 @@
     "ja": "ローカルのみ変更し、自動でプッシュやメール送信はしません",
     "zh-TW": "僅在本地修改，不會自動推送或發信",
     "zh-HK": "僅在本地修改，不會自動推送或發信"
-  },
-  "当前暂无未处理的审稿意见或失败 CI 检查。": {
-    "en": "No outstanding review feedback or failed CI checks.",
-    "ja": "未対応の指摘や CI 失敗はありません。",
-    "zh-TW": "當前暫無未處理的審稿意見或失敗 CI 檢查。",
-    "zh-HK": "當前暫無未處理的審稿意見或失敗 CI 檢查。"
   },
   "选择意见：{0}": {
     "en": "Select feedback — {0}",
@@ -3286,12 +3286,6 @@
     "ja": "議論を読み込み中…",
     "zh-TW": "正在載入討論執行緒…",
     "zh-HK": "正在載入討論線程…"
-  },
-  "当前条目暂无讨论记录。": {
-    "en": "No discussion yet.",
-    "ja": "まだ議論はありません。",
-    "zh-TW": "當前條目暫無討論記錄。",
-    "zh-HK": "當前條目暫無討論記錄。"
   },
   "讨论楼层列表": {
     "en": "Discussion posts",
@@ -3562,12 +3556,6 @@
     "ja": "統合レビュー履歴を読み込み中…",
     "zh-TW": "正在載入聚合評審記錄…",
     "zh-HK": "正在載入聚合評審記錄…"
-  },
-  "尚无聚合评审结果。选择 Agent 后点击「运行聚合评审」发起并发扇出与空间聚类。": {
-    "en": "No results yet. Choose agents and run an ensemble review to group their findings.",
-    "ja": "結果はまだありません。エージェントを選び統合レビューを実行すると、各指摘をまとめます。",
-    "zh-TW": "尚無聚合評審結果。選擇 Agent 後點擊「執行聚合評審」發起併發扇出與空間聚類。",
-    "zh-HK": "尚無聚合評審結果。選擇 Agent 後點擊「運行聚合評審」發起併發扇出與空間聚類。"
   },
   "部分 Diff 提示": {
     "en": "Partial diff warning",
@@ -4121,12 +4109,6 @@
     "zh-TW": "本地 Worktree 與建置總覽",
     "zh-HK": "本地 Worktree 與構建總覽"
   },
-  "查看已准备的隔离 detached worktree 与磁盘占用汇总；选择具体条目即可运行构建配方与内嵌终端。": {
-    "en": "View isolated detached worktrees and disk usage. Select an item to run builds or open a terminal.",
-    "ja": "分離した作業ツリーとディスク使用量を表示します。項目を選択するとビルドや端末を利用できます。",
-    "zh-TW": "檢視已準備的隔離 detached worktree 與磁碟佔用彙總；選擇具體條目即可執行建置配方與內嵌終端。",
-    "zh-HK": "查看已準備的隔離 detached worktree 與磁盤佔用彙總；選擇具體條目即可運行構建配方與內嵌終端。"
-  },
   "已准备 Worktree": {
     "en": "Prepared worktrees",
     "ja": "準備済み作業ツリー",
@@ -4144,12 +4126,6 @@
     "ja": "準備済みの作業ツリーはありません",
     "zh-TW": "當前尚無已準備的本地 Worktree",
     "zh-HK": "當前尚無已準備的本地 Worktree"
-  },
-  "从左侧队列选择一条补丁系列或 PR 即可准备隔离 Worktree、运行构建验证并打开内嵌调试终端。": {
-    "en": "Select a patch series or PR to prepare a worktree, run checks or open a terminal.",
-    "ja": "左からパッチシリーズか PR を選ぶと、作業ツリーの準備、ビルド検証、端末の起動ができます。",
-    "zh-TW": "從左側佇列選擇一條補丁系列或 PR 即可準備隔離 Worktree、執行建置驗證並開啟內嵌除錯終端。",
-    "zh-HK": "從左側隊列選擇一條補丁系列或 PR 即可準備隔離 Worktree、運行構建驗證並打開內嵌調試終端。"
   },
   "配置仓库与订阅": {
     "en": "Configure repositories and subscriptions",
@@ -4235,35 +4211,11 @@
     "zh-TW": "當前檢視暫無條目",
     "zh-HK": "當前視圖暫無條目"
   },
-  "使用 j / k 切换条目，或打开命令面板。": {
-    "en": "Use j / k to navigate or open the command palette.",
-    "ja": "j / k で移動するか、コマンドパレットを開いてください。",
-    "zh-TW": "使用 j / k 切換條目，或開啟命令面板。",
-    "zh-HK": "使用 j / k 切換條目，或打開命令面板。"
-  },
-  "添加 GitHub 仓库或邮件列表，开始接收评审。": {
-    "en": "Add a GitHub repository or mailing list to start reviewing.",
-    "ja": "GitHub リポジトリかメーリングリストを追加してレビューを始めましょう。",
-    "zh-TW": "新增 GitHub 儲存庫或郵件列表，開始接收評審。",
-    "zh-HK": "添加 GitHub 儲存庫或郵件列表，開始接收評審。"
-  },
-  "匹配的条目会陆续出现在左侧队列。": {
-    "en": "Matching items will appear in the queue on the left.",
-    "ja": "該当する項目が左のキューに順次表示されます。",
-    "zh-TW": "匹配的條目會陸續出現在左側佇列。",
-    "zh-HK": "匹配的條目會陸續出現在左側隊列。"
-  },
   "请检查账号权限和网络连接，然后重试。": {
     "en": "Check account permissions and network connectivity, then retry.",
     "ja": "アカウントの権限と接続を確認し、再試行してください。",
     "zh-TW": "請檢查帳號許可權和網路連線，然後重試。",
     "zh-HK": "請檢查賬號權限和網絡連接，然後重試。"
-  },
-  "普通 PR 按需加载，个人队列单独同步。请检查仓库范围、个人视图和筛选条件。": {
-    "en": "PRs load on demand. Your personal queue syncs separately. Check the repository, view and filters.",
-    "ja": "PR は必要に応じて読み込み、個人キューは別に同期します。リポジトリ、ビュー、絞り込みをご確認ください。",
-    "zh-TW": "普通 PR 按需載入，個人佇列單獨同步。請檢查儲存庫範圍、個人檢視和篩選條件。",
-    "zh-HK": "普通 PR 按需載入，個人隊列單獨同步。請檢查儲存庫範圍、個人視圖和篩選條件。"
   },
   "请检查当前筛选条件和仓库订阅规则。": {
     "en": "Check filters and repository subscriptions.",
@@ -5873,12 +5825,6 @@
     "zh-TW": "支援 Markdown",
     "zh-HK": "支持 Markdown"
   },
-  "上次评审已发送。填写新总结或添加行内评论即可开始下一次评审。": {
-    "en": "Previous review sent. Write a new summary or add inline comments to start another review.",
-    "ja": "前回のレビューは送信済みです。新しい概要か行コメントを入力してください。",
-    "zh-TW": "上次評審已傳送。填寫新總結或新增行內評論即可開始下一次評審。",
-    "zh-HK": "上次評審已發送。填寫新總結或添加行內評論即可開始下一次評審。"
-  },
   "PR Review 总结": {
     "en": "PR review summary",
     "ja": "PR レビュー概要",
@@ -5908,12 +5854,6 @@
     "ja": "件の行コメントは新しい HEAD で位置不明またはコード変更があります。本文は保持しています。位置を確認するか削除してから予行演習してください。",
     "zh-TW": "條行內評論在新版本 HEAD 中位置不確定或程式碼已變化；已保留評論正文，請核對行號、點選「確認位置無誤」或刪除後再執行 Dry-Run 校驗。",
     "zh-HK": "條行內評論在新版本 HEAD 中位置不確定或代碼已變化；已保留評論正文，請核對行號、點擊「確認位置無誤」或刪除後再執行 Dry-Run 校驗。"
-  },
-  "暂无行内评论。在「改动」中点击行号旁的「+」添加评论，或采纳 AI 建议。": {
-    "en": "No inline comments. Use + next to a line in Changes or accept an AI suggestion.",
-    "ja": "行コメントはありません。「変更」で行番号横の＋を押すか AI 提案を採用してください。",
-    "zh-TW": "暫無行內評論。在「變更」中點選行號旁的「+」新增評論，或採納 AI 建議。",
-    "zh-HK": "暫無行內評論。在「改動」中點擊行號旁的「+」添加評論，或採納 AI 建議。"
   },
   "位置待确认": {
     "en": "Check position",
@@ -6527,18 +6467,6 @@
     "zh-TW": "下移補丁 {0}",
     "zh-HK": "下移補丁 {0}"
   },
-  "仅运行 Worktree 内的": {
-    "en": "Run only the worktree copy of ",
-    "ja": "作業ツリー内の",
-    "zh-TW": "僅執行 Worktree 內的",
-    "zh-HK": "僅運行 Worktree 內的"
-  },
-  "并去重解析 To / Cc。": {
-    "en": " and deduplicate To/Cc recipients.",
-    "ja": "のみを実行し、To/Cc の重複を除きます。",
-    "zh-TW": "並去重解析 To / Cc。",
-    "zh-HK": "並去重解析 To / Cc。"
-  },
   "合并到 Cover Letter": {
     "en": "Merge into cover letter",
     "ja": "カバーレターに追加",
@@ -6616,24 +6544,6 @@
     "ja": "スタイルの問題はありません。",
     "zh-TW": "未發現 style 診斷問題。",
     "zh-HK": "未發現 style 診斷問題。"
-  },
-  "生成不可变": {
-    "en": "Create an immutable ",
-    "ja": "変更不可の",
-    "zh-TW": "生成不可變",
-    "zh-HK": "生成不可變"
-  },
-  "快照与 SHA-256 摘要并写入": {
-    "en": " snapshot and SHA-256 digest in ",
-    "ja": "のスナップショットと SHA-256 ダイジェストを生成し、保存先は ",
-    "zh-TW": "快照與 SHA-256 摘要並寫入",
-    "zh-HK": "快照與 SHA-256 摘要並寫入"
-  },
-  "，通过后可进入 Gate 3 确认发信。": {
-    "en": ". On success, proceed to Gate 3 to confirm delivery.",
-    "ja": "。合格後は Gate 3 で送信を確認できます。",
-    "zh-TW": "，通過後可進入 Gate 3 確認發信。",
-    "zh-HK": "，通過後可進入 Gate 3 確認發信。"
   },
   "保存并运行预检 Dry-Run": {
     "en": "Save and run preflight",
@@ -7139,23 +7049,11 @@
     "zh-TW": "外觀與排版",
     "zh-HK": "外觀與排版"
   },
-  "字体和字号会保存在本机，未安装所选字体时自动回退至可用替代字体。": {
-    "en": "Fonts and sizes are saved on this device. If a font is missing, an available alternative is used.",
-    "ja": "フォントとサイズはこの端末に保存します。未インストールのフォントは利用可能なもので代用します。",
-    "zh-TW": "字型和字號會儲存在本機，未安裝所選字型時自動回退至可用替代字型。",
-    "zh-HK": "字體和字號會保存在本機，未安裝所選字體時自動回退至可用替代字體。"
-  },
   "界面字体": {
     "en": "Interface font",
     "ja": "画面のフォント",
     "zh-TW": "介面字型",
     "zh-HK": "介面字體"
-  },
-  "用于导航、队列列表、讨论正文与设置页面的主要字体。": {
-    "en": "Used for navigation, queues, discussions and settings.",
-    "ja": "ナビゲーション、キュー、議論、設定で使用します。",
-    "zh-TW": "用於導航、佇列列表、討論正文與設定頁面的主要字型。",
-    "zh-HK": "用於導航、隊列列表、討論正文與設置頁面的主要字體。"
   },
   "系统字体": {
     "en": "System font",
@@ -7175,23 +7073,11 @@
     "zh-TW": "介面字號",
     "zh-HK": "介面字號"
   },
-  "控制应用全局基础排版缩放比例（px）。": {
-    "en": "Base font size for the app in pixels.",
-    "ja": "アプリ全体の基本文字サイズ（px）です。",
-    "zh-TW": "控制應用全域性基礎排版縮放比例（px）。",
-    "zh-HK": "控制應用全局基礎排版縮放比例（px）。"
-  },
   "代码与 Diff 字体": {
     "en": "Code & diff font",
     "ja": "コードと差分のフォント",
     "zh-TW": "程式碼與 Diff 字型",
     "zh-HK": "代碼與 Diff 字體"
-  },
-  "用于 Unified / Split Diff、补丁代码片段与终端预览的等宽字体。": {
-    "en": "Monospace font for unified and split diffs, patches and terminal previews.",
-    "ja": "統合・分割差分、パッチ、ターミナルのプレビューで使う等幅フォントです。",
-    "zh-TW": "用於 Unified / Split Diff、補丁程式碼片段與終端預覽的等寬字型。",
-    "zh-HK": "用於 Unified / Split Diff、補丁代碼片段與終端預覽的等寬字體。"
   },
   "JetBrains Mono（默认）": {
     "en": "JetBrains Mono (default)",
@@ -7211,12 +7097,6 @@
     "zh-TW": "程式碼字號",
     "zh-HK": "代碼字號"
   },
-  "控制代码 Diff 行与邮件等宽预览的字号大小（px）。": {
-    "en": "Font size in pixels for diffs and monospace email previews.",
-    "ja": "差分と等幅メールプレビューの文字サイズ（px）です。",
-    "zh-TW": "控制程式碼 Diff 行與郵件等寬預覽的字號大小（px）。",
-    "zh-HK": "控制代碼 Diff 行與郵件等寬預覽的字號大小（px）。"
-  },
   "实时排版预览": {
     "en": "Live preview",
     "ja": "ライブプレビュー",
@@ -7235,35 +7115,17 @@
     "zh-TW": "工作臺與重新整理",
     "zh-HK": "工作台與重新整理"
   },
-  "定制默认 Diff 视图、收件箱密度以及 GitHub PR 后台轮询策略。": {
-    "en": "Choose the default diff view, inbox density and GitHub PR polling schedule.",
-    "ja": "既定の差分表示、受信箱の密度、GitHub PR の更新間隔を設定します。",
-    "zh-TW": "定製預設 Diff 檢視、收件箱密度以及 GitHub PR 後臺輪詢策略。",
-    "zh-HK": "定製默認 Diff 視圖、收件箱密度以及 GitHub PR 後台輪詢策略。"
-  },
   "默认 Diff 视图模式": {
     "en": "Default diff view",
     "ja": "既定の差分表示",
     "zh-TW": "預設 Diff 檢視模式",
     "zh-HK": "默認 Diff 視圖模式"
   },
-  "切换进入改动标签页时默认采用的对比模式。": {
-    "en": "Comparison mode when you open Changes.",
-    "ja": "変更タブを開いたときの比較モードです。",
-    "zh-TW": "切換進入變更標籤頁時預設採用的對比模式。",
-    "zh-HK": "切換進入改動標籤頁時默認採用的對比模式。"
-  },
   "紧凑队列列表": {
     "en": "Compact queue",
     "ja": "コンパクトなキュー",
     "zh-TW": "緊湊佇列列表",
     "zh-HK": "緊湊隊列列表"
-  },
-  "减小左侧收件箱条目的上下间距，在一屏内显示更多待评审 PR 与补丁。": {
-    "en": "Reduce vertical spacing to fit more PRs and patches on screen.",
-    "ja": "項目の上下の間隔を狭めて、より多くの PR とパッチを表示します。",
-    "zh-TW": "減小左側收件箱條目的上下間距，在一屏內顯示更多待評審 PR 與補丁。",
-    "zh-HK": "減小左側收件箱條目的上下間距，在一屏內顯示更多待評審 PR 與補丁。"
   },
   "GitHub PR 自动刷新": {
     "en": "Auto-refresh GitHub PRs",
@@ -7324,12 +7186,6 @@
     "ja": "GitHub CLI アカウント",
     "zh-TW": "GitHub CLI 帳號",
     "zh-HK": "GitHub CLI 賬號"
-  },
-  "Coranto 通过本机系统 gh CLI 读取 GitHub PR 与提交批量评审。": {
-    "en": "Coranto uses the local gh CLI to read PRs and submit batched reviews.",
-    "ja": "Coranto はローカルの gh CLI で PR を取得し、レビューをまとめて送信します。",
-    "zh-TW": "Coranto 通過本機系統 gh CLI 讀取 GitHub PR 與提交批次評審。",
-    "zh-HK": "Coranto 通過本機系統 gh CLI 讀取 GitHub PR 與提交批量評審。"
   },
   "正在检测": {
     "en": "Checking",
@@ -7408,12 +7264,6 @@
     "ja": "接続済みのリポジトリはありません",
     "zh-TW": "尚未接入任何儲存庫",
     "zh-HK": "尚未接入任何儲存庫"
-  },
-  "连接 GitHub 仓库或本地 Git / 邮件列表项目，即可在工作台同步待评审 PR 与补丁。": {
-    "en": "Connect a GitHub repository or local Git / mailing list project to sync PRs and patches for review.",
-    "ja": "GitHub リポジトリまたはローカルの Git・メーリングリストのプロジェクトを接続して、レビュー対象の PR とパッチを同期します。",
-    "zh-TW": "連線 GitHub 儲存庫或本地 Git / 郵件列表專案，即可在工作臺同步待評審 PR 與補丁。",
-    "zh-HK": "連接 GitHub 儲存庫或本地 Git / 郵件列表項目，即可在工作台同步待評審 PR 與補丁。"
   },
   "接入第一个仓库": {
     "en": "Connect your first repository",
@@ -7667,12 +7517,6 @@
     "zh-TW": "發現的郵件列表（可選訂閱）",
     "zh-HK": "發現的郵件列表（可選訂閲）"
   },
-  "勾选后才会创建订阅。": {
-    "en": "Only checked lists will be added.",
-    "ja": "チェックしたリストのみ購読します。",
-    "zh-TW": "勾選後才會建立訂閱。",
-    "zh-HK": "勾選後才會創建訂閲。"
-  },
   "正在检测邮件列表…": {
     "en": "Looking for mailing lists…",
     "ja": "メーリングリストを検索中…",
@@ -7738,12 +7582,6 @@
     "ja": "接続済みのリポジトリなし",
     "zh-TW": "尚未連接儲存庫",
     "zh-HK": "尚未連接儲存庫"
-  },
-  "添加订阅规则前请先接入至少一个仓库。": {
-    "en": "Connect a repository before adding subscription rules.",
-    "ja": "購読ルールを追加する前にリポジトリを接続してください。",
-    "zh-TW": "新增訂閱規則前請先接入至少一個儲存庫。",
-    "zh-HK": "添加訂閲規則前請先接入至少一個儲存庫。"
   },
   "前往仓库接入": {
     "en": "Go to repositories",
@@ -8093,12 +7931,6 @@
     "zh-TW": "管理儲存",
     "zh-HK": "管理儲存"
   },
-  "查看隔离工作树、构建产物与共享缓存占用，配置自动回收策略。": {
-    "en": "Check space used by isolated worktrees, build artifacts and shared caches. Configure automatic cleanup.",
-    "ja": "隔離された作業ツリー、ビルド成果物、共有キャッシュの使用量を確認し、自動削除を設定します。",
-    "zh-TW": "檢視隔離工作樹、建置產物與共享快取佔用，配置自動回收策略。",
-    "zh-HK": "查看隔離工作樹、構建產物與共享緩存佔用，配置自動回收策略。"
-  },
   "接入仓库后可管理存储。": {
     "en": "Connect a repository to manage storage.",
     "ja": "リポジトリを接続するとストレージを管理できます。",
@@ -8176,12 +8008,6 @@
     "ja": "ストレージ設定を更新しました",
     "zh-TW": "儲存設定已更新",
     "zh-HK": "儲存設置已更新"
-  },
-  "移除工作树、清理构建产物和回收共享缓存相互独立。": {
-    "en": "Worktrees, build artifacts and shared caches can be removed independently.",
-    "ja": "作業ツリー、ビルド成果物、共有キャッシュは個別に削除できます。",
-    "zh-TW": "移除工作樹、清理建置產物和回收共享快取相互獨立。",
-    "zh-HK": "移除工作樹、清理構建產物和回收共享緩存相互獨立。"
   },
   "工作树源码 · {0}": {
     "en": "Worktree sources · {0}",
@@ -8374,12 +8200,6 @@
     "ja": "0 で自動削除を無効にします。",
     "zh-TW": "設為 0 關閉自動回收。",
     "zh-HK": "設為 0 關閉自動回收。"
-  },
-  "优先回收最早发布的缓存。": {
-    "en": "Oldest published caches go first.",
-    "ja": "公開日の古いキャッシュから削除します。",
-    "zh-TW": "優先回收最早釋出的快取。",
-    "zh-HK": "優先回收最早發佈的緩存。"
   },
   "预计回收最早的": {
     "en": "Estimated removal, oldest first: ",
@@ -8939,18 +8759,6 @@
     "zh-TW": "儲存庫協議",
     "zh-HK": "儲存庫協議"
   },
-  "同步个人相关的开放 PR 及最近更新，其余按需加载。": {
-    "en": "Sync open PRs involving you and recent updates. Load others on demand.",
-    "ja": "自分に関連する未完了の PR と最近の更新を同期し、その他は必要に応じて読み込みます。",
-    "zh-TW": "同步個人相關的開放 PR 及最近更新，其餘按需載入。",
-    "zh-HK": "同步個人相關的開放 PR 及最近更新，其餘按需載入。"
-  },
-  "添加后可前往订阅规则选择邮件列表。": {
-    "en": "Choose mailing lists under Subscriptions after adding the repository.",
-    "ja": "追加後に購読ルールでメーリングリストを選択できます。",
-    "zh-TW": "新增後可前往訂閱規則選擇郵件列表。",
-    "zh-HK": "添加後可前往訂閲規則選擇郵件列表。"
-  },
   "添加中…": {
     "en": "Adding…",
     "ja": "追加中…",
@@ -9466,12 +9274,6 @@
     "ja": "言語",
     "zh-TW": "語言",
     "zh-HK": "語言"
-  },
-  "选择界面语言，立即生效并保存在此设备上。": {
-    "en": "Changes apply immediately and are saved on this device.",
-    "ja": "変更はすぐに反映され、この端末に保存されます。",
-    "zh-TW": "選擇介面語言，立即生效並儲存在此裝置上。",
-    "zh-HK": "選擇介面語言，立即生效並保存在此設備上。"
   },
   "此仓库不支持共享缓存管理。仅托管仓库支持移除工作树。": {
     "en": "Shared cache management is unavailable for this repository. Only managed repositories support worktree removal.",

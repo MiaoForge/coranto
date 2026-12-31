@@ -581,7 +581,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
             </div>
           </div>
 
-          <div className="px-4 py-3 space-y-3 text-[12.5px]">
+          <div className="px-4 py-2 space-y-2.5 text-[12.5px] empty:hidden">
             {errorMessage && (
               <div
                 role="alert"
@@ -718,7 +718,6 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 );
               })}
             </div>}
-            {panel === "chat" && !leaf && !activeRun && !errorMessage && runs.length > 0 && <p className="p-3 text-ui-sm text-[#62626B]">{tr("新会话 · 输入 /help 查看指令")}</p>}
             {panel === "chat" && leaf && (
               <AgentHistory reading={reading} pause={() => followTail(false)} builds={buildRuns} openLog={(id) => {
                   collapse();
@@ -734,12 +733,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                   setErrorMessage(null);
                 }} />
             )}
-            {panel === "chat" && (comments.length === 0 && buildNotes.length === 0 ? (
-              !runs.length && !errorMessage && !runningBanner &&
-              <p className="text-[12px] text-[#6E6E73] py-2 text-center">
-                {tr("暂无 AI 评审建议或构建观察。输入指令即可在隔离 Worktree 中启动本地 Agent。")}
-              </p>
-            ) : (
+            {panel === "chat" && (comments.length > 0 || buildNotes.length > 0) && (
               <div className="space-y-2.5">
                 {comments.map((comment) => (
                   <article
@@ -884,7 +878,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                   </article>
                 ))}
               </div>
-            ))}
+            )}
           </div>
         </section>
       )}
@@ -895,7 +889,6 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
           aria-label={tr("附加给 Agent 的上下文")}
           className="w-full border-t border-black/[0.06] px-3 py-2 flex flex-wrap items-center gap-1.5 text-[12px]"
         >
-          <span className="text-[#86868B] mr-1">{tr("附加给 Agent 的上下文：")}</span>
           {CONTEXT_OPTIONS.map((option) => {
             const selected = contexts.includes(option.id);
             return (

@@ -689,7 +689,7 @@ export function EnsemblePanel({
 
         {!isLoading && !latestRun && !errorMessage && (
           <div className="py-6 text-center text-[12.5px] text-[#6E6E73]">
-            {tr("尚无聚合评审结果。选择 Agent 后点击「运行聚合评审」发起并发扇出与空间聚类。")}
+            {tr("暂无评审记录")}
           </div>
         )}
 

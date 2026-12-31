@@ -1,3 +1,4 @@
+import { HelpTip } from "./HelpTip";
 import { type ReactNode, useLayoutEffect, useEffect, useState, useRef } from "react";
 import { quotaProviders, quotaQuery, refreshQuota } from "../api/quota";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -6,7 +7,6 @@ import {
   RefreshCw,
   ChevronDown,
   Clock3,
-  Info,
   Terminal,
   Monitor,
   CircleAlert,
@@ -903,8 +903,11 @@ export function UsageSettings() {
   const checked = reports.flatMap((r) => (r.checked_at == null ? [] : [r.checked_at]));
   return (
     <div className="space-y-4 text-ui-sm tabular-nums text-slate-800">
-      <header className="flex flex-wrap items-center gap-4 border-b border-black/[.08] pb-4">
-        <h1 className="text-xl font-semibold tracking-tight">{tr("AI 用量")}</h1>
+      <header className="flex flex-wrap items-center gap-3 border-b border-black/[.08] pb-3">
+        <div className="flex items-center gap-1">
+          <h1 className="text-xl font-semibold tracking-tight">{tr("AI 用量")}</h1>
+          <HelpTip label={tr("AI 用量")}>{limits ? tr("额度通过本机 CLI 自动更新，5 分钟内复用缓存。切换账号后请手动刷新。") : tr("仅统计已结束且上报用量的单 Agent 会话。")}</HelpTip>
+        </div>
         <Segments
           choices={[
             ["limits", tr("额度")],
@@ -1039,11 +1042,6 @@ export function UsageSettings() {
           {!reports.length && <div className={card}>{loading ? tr("读取中…") : tr("尚未查询")}</div>}
         </>
       )}
-      <footer className="flex items-center gap-2 text-xs text-slate-500">
-        <Info size={13} />
-        {window.location.host} ·{" "}
-        {limits ? tr("额度通过本机 CLI 自动更新，5 分钟内复用缓存。切换账号后请手动刷新。") : tr("仅统计已结束且上报用量的单 Agent 会话。")}
-      </footer>
     </div>
   );
 }
