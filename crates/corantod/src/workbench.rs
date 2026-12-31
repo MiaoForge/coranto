@@ -14,6 +14,7 @@ use coranto_core::{workbench::*, ItemRole, ProtocolKind, TriageState};
 use coranto_db::{sha256_hex, ItemRecord, PrDiffRecord};
 use std::path::{Path as FsPath, PathBuf};
 
+pub(crate) mod chat;
 pub(crate) mod clangd;
 pub(crate) mod source;
 

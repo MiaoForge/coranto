@@ -231,3 +231,23 @@ pub struct IndexStatus {
     #[ts(type = "number")]
     pub checked: u64,
 }
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceChat {
+    pub checkout: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+pub struct WorkspaceSession {
+    pub full_access: bool,
+    pub item_id: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceTurn {
+    pub workspace: WorkspaceChat,
+    pub run: crate::StartAgentRunRequest,
+}

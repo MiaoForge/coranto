@@ -1,3 +1,4 @@
+import type {WorkspaceChat, WorkspaceTurn} from "../generated";
 import { readPreview } from "./readPreview";
 import type { IndexAction } from "../generated";
 import { tr } from "../i18n";
@@ -107,6 +108,7 @@ import type {
 import {
   decodeAgentProvidersResponse,
   decodeUsageReport,
+  decodeWorkspaceSession,
   decodeAgentRun,
   decodeAgentSuggestionsResponse,
   decodeAuthorIterationResult,
@@ -714,6 +716,14 @@ export class CorantoApiClient {
 
   source(repo: string, payload: SourceRequest, signal?: AbortSignal, preview?: (value: SourceResponse) => void) {
     return this.requestJson("POST", `/repos/${encodeURIComponent(repo)}/workbench/source`, decodeSource, payload, {signal, preview});
+  }
+
+  openWorkspaceChat(repo: string, chat: WorkspaceChat) {
+    return this.requestJson("POST", `/repos/${encodeURIComponent(repo)}/workbench/chat`, decodeWorkspaceSession, chat);
+  }
+
+  startWorkspaceRun(repo: string, turn: WorkspaceTurn) {
+    return this.requestJson("POST", `/repos/${encodeURIComponent(repo)}/workbench/chat/run`, decodeAgentRun, turn);
   }
 
   workbench(repo: string, payload: WorkbenchRequest) {

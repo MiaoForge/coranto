@@ -958,6 +958,22 @@ pub async fn start_agent_run_handler(
 ) -> Result<(StatusCode, Json<AgentRunDto>), HttpError> {
     require_mutation_auth(&state, &headers)?;
 
+    if item_id.starts_with("workspace-") {
+        return Err(HttpError::bad_request(
+            "workspace_required",
+            "Use the workspace chat route",
+        ));
+    }
+    start_run(state, item_id, req, None).await
+}
+
+pub(crate) async fn start_run(
+    state: AppState,
+    item_id: String,
+    req: StartAgentRunRequest,
+    workspace: Option<crate::workbench::chat::LiveCheckout>,
+) -> Result<(StatusCode, Json<AgentRunDto>), HttpError> {
+    let live = workspace.is_some();
     if let Some(selection) = &req.model_selection {
         if req.provider != AgentProviderChoice::Codex
             || !crate::agent_models::supports(&crate::agent_models::catalog().await, selection)
@@ -976,7 +992,9 @@ pub async fn start_agent_run_handler(
         ));
     }
 
-    crate::handlers::ensure_pr_detail(&state, &item_id).await?;
+    if !live {
+        crate::handlers::ensure_pr_detail(&state, &item_id).await?;
+    }
     let item = state
         .db
         .get_item(&item_id)
@@ -989,9 +1007,15 @@ pub async fn start_agent_run_handler(
     let revision =
         resolve_item_revision(&state.db, &item, req.revision.as_deref(), false, false).await?;
 
-    let intent = review::intent(&req.prompt);
+    let intent = if live {
+        None
+    } else {
+        review::intent(&req.prompt)
+    };
     let mut contexts = req.contexts;
-    if intent.is_some() || item.status == "local_snapshot" {
+    if live {
+        contexts.clear();
+    } else if intent.is_some() || item.status == "local_snapshot" {
         // Independent review must not inherit the previous session's findings.
         contexts.retain(|c| *c != AgentContextAttachment::WorktreeLogs);
         if !contexts.contains(&AgentContextAttachment::CurrentDiff) {
@@ -1025,48 +1049,64 @@ pub async fn start_agent_run_handler(
         }
         history.reverse();
     }
-    let leased_worktree =
-        acquire_verified_worktree_lease(&state, &item.id, Some(&revision), false).await?;
+    let leased_worktree = if live {
+        None
+    } else {
+        acquire_verified_worktree_lease(&state, &item.id, Some(&revision), false).await?
+    };
 
     let create = leased_worktree.is_none() && intent.is_some();
     let (worktree_path, read_only, resource_guard): (
         PathBuf,
         bool,
         Box<dyn std::any::Any + Send + Sync>,
-    ) = match leased_worktree {
-        Some((wt_path, lease)) => (
-            wt_path,
-            intent == Some(review::Intent::Static),
-            Box::new(lease),
-        ),
-        None if create => {
-            let repo = state
-                .db
-                .get_repository(&item.repo_id)
-                .await
-                .map_err(|e| HttpError::internal("db_error", e.to_string()))?
-                .ok_or_else(|| {
-                    HttpError::not_found("repository_not_found", "未找到仓库".to_owned())
-                })?;
-            // The lease acquired after checkout uses a canonical path, even
-            // when the configured root is under an OS alias such as /var.
-            let planned = coranto_worktree::path::ensure_worktree_root(state.worktrees.root())
-                .and_then(|root| coranto_worktree::build_worktree_path(&root, &repo.slug, &item.id))
-                .map_err(|e| HttpError::bad_request("worktree_path", e.to_string()))?;
-            (
-                planned,
+    ) = if let Some(checkout) = workspace {
+        (checkout.path, false, Box::new(()))
+    } else {
+        match leased_worktree {
+            Some((wt_path, lease)) => (
+                wt_path,
                 intent == Some(review::Intent::Static),
-                Box::new(()),
-            )
-        }
-        None => {
-            let (dir, path) = create_ephemeral_agent_workspace(state.worktrees.root())?;
-            (path, true, Box::new(dir))
+                Box::new(lease),
+            ),
+            None if create => {
+                let repo = state
+                    .db
+                    .get_repository(&item.repo_id)
+                    .await
+                    .map_err(|e| HttpError::internal("db_error", e.to_string()))?
+                    .ok_or_else(|| {
+                        HttpError::not_found("repository_not_found", "未找到仓库".to_owned())
+                    })?;
+                // The lease acquired after checkout uses a canonical path, even
+                // when the configured root is under an OS alias such as /var.
+                let planned = coranto_worktree::path::ensure_worktree_root(state.worktrees.root())
+                    .and_then(|root| {
+                        coranto_worktree::build_worktree_path(&root, &repo.slug, &item.id)
+                    })
+                    .map_err(|e| HttpError::bad_request("worktree_path", e.to_string()))?;
+                (
+                    planned,
+                    intent == Some(review::Intent::Static),
+                    Box::new(()),
+                )
+            }
+            None => {
+                let (dir, path) = create_ephemeral_agent_workspace(state.worktrees.root())?;
+                (path, true, Box::new(dir))
+            }
         }
     };
-    if let Some(factory) = state.agent_coordinator.transport_factory() {
+    if let Some(factory) = state
+        .agent_coordinator
+        .transport_factory()
+        .filter(|_| !(live && !read_only && coranto_acp::client::developer_access_enabled()))
+    {
         factory
-            .preflight(req.provider, (!create).then_some(worktree_path.as_path()))
+            .preflight(
+                req.provider,
+                (!create && !live).then_some(worktree_path.as_path()),
+            )
             .await
             .map_err(map_mcp_error)?;
     }
@@ -1087,7 +1127,7 @@ pub async fn start_agent_run_handler(
         }
         .task()
     });
-    let context_contents = if review.is_some() {
+    let context_contents = if live || review.is_some() {
         Vec::new()
     } else {
         resolve_mounted_contexts(
@@ -1128,7 +1168,7 @@ pub async fn start_agent_run_handler(
 
     let run = state
         .agent_coordinator
-        .start_with_history(
+        .start_scoped(
             StartAgentSessionInput {
                 model_selection: req.model_selection,
                 run_id,
@@ -1148,6 +1188,7 @@ pub async fn start_agent_run_handler(
             &history,
             native,
             review,
+            live,
         )
         .map_err(map_mcp_error)?;
 

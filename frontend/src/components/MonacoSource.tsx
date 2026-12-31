@@ -1,3 +1,4 @@
+import { sourceSelections } from "../store/sourceBuffers";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import * as monaco from "monaco-editor/editor/editor.api";
 import "monaco-editor/editor/contrib/semanticTokens/browser/documentSemanticTokens.js";
@@ -194,6 +195,11 @@ export default function MonacoSource({
     }
     if (supportsClangd(buffer.path)) prepareAnalysis(entry.model);
     ed.setModel(entry.model);
+    sourceSelections.set(id, () => {
+      const range = ed.getSelection();
+      if (!range || range.isEmpty()) return;
+      return ed.getModel()?.getValueInRange(range);
+    });
     const detach = supportsClangd(buffer.path)
       ? attachSymbols(entry.model, repo, buffer.root, buffer.path, (where) =>
           navigate.current(where),
@@ -212,6 +218,7 @@ export default function MonacoSource({
     return () => {
       if (entry && !entry.model.isDisposed() && ed.getModel() === entry.model)
         entry.view = ed.saveViewState();
+      sourceSelections.delete(id);
       changed.dispose();
       detach?.();
     };

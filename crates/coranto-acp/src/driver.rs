@@ -57,6 +57,7 @@ pub enum PermissionMode {
 pub struct ProviderLaunchRequest {
     pub worktree: PathBuf,
     pub permission_mode: PermissionMode,
+    pub local_review: bool,
     pub model: Option<String>,
     pub extra_args: Vec<OsString>,
     /// Optional explicit executable path (e.g. discovered via `discover_providers`
@@ -69,6 +70,7 @@ impl ProviderLaunchRequest {
         Self {
             worktree: worktree.into(),
             permission_mode: PermissionMode::ReadOnly,
+            local_review: false,
             model: None,
             extra_args: Vec::new(),
             executable_override: None,
@@ -209,6 +211,11 @@ impl ProviderDriver for CodexDriver {
         };
         let mut config =
             serde_json::json!({"sandbox_mode": sandbox, "approval_policy": "on-request"});
+        // Only the session-bound tool for local draft findings. No shell,
+        // verification or outbound tools receive this permission.
+        if req.local_review {
+            config["mcp_servers"] = serde_json::json!({"coranto":{"tools":{"emit_review_comment":{"approval_mode":"approve"}}}});
+        }
         if let Some(model) = &req.model {
             config["model"] = serde_json::Value::String(model.clone());
         }

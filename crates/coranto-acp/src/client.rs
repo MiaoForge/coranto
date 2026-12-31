@@ -225,6 +225,64 @@ impl AcpClient {
             cmd.env_remove(key);
         }
 
+        Self::spawn_transport(
+            cmd,
+            sandboxed.program.to_string_lossy().into_owned(),
+            validated.permission_policy().handler(),
+            driver.kind(),
+            config,
+            lifetime_guards,
+        )
+        .await
+    }
+
+    /// Only for a host-enabled developer session. No review tools, sandbox
+    /// claims or detached review paths can be supplied through this interface.
+    pub async fn spawn_local_developer(
+        driver: &dyn ProviderDriver,
+        request: &ProviderLaunchRequest,
+        handler: Arc<dyn PermissionHandler>,
+        config: AcpClientConfig,
+    ) -> Result<Self, AcpError> {
+        if !developer_access_enabled() {
+            return Err(AcpError::ExecutionGateBlocked {
+                missing: vec!["developer_access".into()],
+                reason: "Local developer access is disabled".into(),
+            });
+        }
+        let launch = driver.build_acp_launch(request)?;
+        let mut cmd = Command::new(&launch.program);
+        cmd.current_dir(&request.worktree)
+            .args(launch.args)
+            .envs(launch.env_set);
+        // Local tools can use their normal home directory and login stores.
+        // Do not export daemon auth tokens or SMTP settings into the provider.
+        scrub_agent_env(&mut cmd);
+        if driver.kind() == coranto_core::ProviderKind::Codex {
+            cmd.env(
+                "CODEX_CONFIG",
+                json!({"sandbox_mode":"danger-full-access","approval_policy":"never"}).to_string(),
+            );
+        }
+        Self::spawn_transport(
+            cmd,
+            launch.program.to_string_lossy().into_owned(),
+            handler,
+            driver.kind(),
+            config,
+            vec![],
+        )
+        .await
+    }
+
+    async fn spawn_transport(
+        mut cmd: Command,
+        program_display: String,
+        handler: Arc<dyn PermissionHandler>,
+        kind: coranto_core::ProviderKind,
+        config: AcpClientConfig,
+        lifetime_guards: Vec<Box<dyn std::any::Any + Send + Sync>>,
+    ) -> Result<Self, AcpError> {
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -232,7 +290,6 @@ impl AcpClient {
         cmd.kill_on_drop(false);
         configure_process_group(&mut cmd);
 
-        let program_display = sandboxed.program.to_string_lossy().into_owned();
         let mut child = cmd.spawn().map_err(|source| AcpError::Spawn {
             program: program_display,
             source,
@@ -258,15 +315,8 @@ impl AcpClient {
         let stderr_task = stderr.spawn_reader(stderr_pipe);
         let guard = AcpProcessGuard::new(child, config.kill_grace, stderr_task, lifetime_guards);
 
-        let mut client = Self::from_streams(
-            stdout,
-            stdin,
-            validated.permission_policy().handler(),
-            stderr,
-            Some(guard),
-            config,
-        );
-        client.codex_adapter = driver.kind() == coranto_core::ProviderKind::Codex;
+        let mut client = Self::from_streams(stdout, stdin, handler, stderr, Some(guard), config);
+        client.codex_adapter = kind == coranto_core::ProviderKind::Codex;
         Ok(client)
     }
 
@@ -1112,4 +1162,9 @@ pub fn text_chunk_notification(session_id: &str, text: &str, is_thought: bool) -
             }
         }
     })
+}
+
+/// The browser cannot turn this on. Changing policy requires restarting the daemon.
+pub fn developer_access_enabled() -> bool {
+    std::env::var_os("CORANTO_WORKBENCH_FULL_ACCESS").as_deref() == Some(std::ffi::OsStr::new("1"))
 }

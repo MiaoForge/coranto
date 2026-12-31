@@ -1,3 +1,4 @@
+import { WorkspaceAttachments, type LiveWorkspace } from "./WorkspaceAttachments";
 import { useAgentCommands } from "./useAgentCommands";
 import { useAgentDraft } from "../store/useAgentDraft";
 import { UsageButton } from "./UsageSettings";
@@ -13,10 +14,15 @@ import { AgentHistory } from "./AgentHistory";
 import { SuggestionText } from "./SuggestionText";
 import { ReviewText } from "./ReviewText";
 import { ReviewEditor } from "./ReviewEditor";
-import { useImperativeHandle, useRef, useLayoutEffect, useMemo, useState, type ReactNode, type Ref } from "react";
+import { useImperativeHandle, useRef, useEffect, useLayoutEffect, useMemo, useState, type ReactNode, type Ref } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
+  History,
+  PlusCircle,
+  Sparkles,
+  GitBranch,
+  ShieldCheck,
   ChevronDown,
   Languages,
   Loader2,
@@ -58,6 +64,7 @@ interface AgentBarProps {
   buildRuns?: readonly VerificationRunDto[];
   minimized?: boolean;
   modeSwitch?: ReactNode;
+  workspace?: LiveWorkspace;
   onDockClose?: () => void;
   onLocalFinding?: (comment: AgentReviewCommentDto) => void;
   itemId: string;
@@ -107,7 +114,7 @@ function isRunActive(run: AgentRunDto): boolean {
   return run.status === "pending" || run.status === "running";
 }
 
-export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, minimized = false, modeSwitch, onLocalFinding, onDockClose }: AgentBarProps) {
+export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, minimized = false, modeSwitch, onLocalFinding, onDockClose, workspace }: AgentBarProps) {
   const queryClient = useQueryClient();
   const authenticated = useUiStore((s) => s.authenticated);
   const notifyInfo = useUiStore((s) => s.notifyInfo);
@@ -254,16 +261,27 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const currentProgress = runs.some(r => r.run_id === liveProgress?.runId && !isRunActive(r))
     ? null : liveProgress;
 
+  const editingRepo = workspace?.repo;
+  useEffect(() => {
+    if (!editingRepo || !leaf?.run_id || leaf.status === "running" || leaf.status === "pending") return;
+    for (const key of ["local-changes", "source-content", "source-list", "source-find"]) {
+      void queryClient.invalidateQueries({ queryKey: [key, editingRepo] });
+    }
+  }, [editingRepo, leaf?.run_id, leaf?.status, queryClient]);
+
   const startRunMutation = useMutation({
-    mutationFn: (trimmedPrompt: string) =>
-      apiClient.startAgentRun(itemId, {
+    mutationFn: (trimmedPrompt: string) => {
+      const run = {
         prompt: trimmedPrompt,
         parent_run_id: parent?.run_id,
         model_selection: modelSelection,
         provider,
-        contexts,
+        contexts: workspace ? [] : contexts,
         revision,
-      }),
+      };
+      return workspace ? apiClient.startWorkspaceRun(workspace.repo, {workspace: workspace.chat, run})
+        : apiClient.startAgentRun(itemId, run);
+    },
     onSuccess: (run) => {
       setErrorMessage(null);
       selectRun(run.run_id);
@@ -399,11 +417,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       setPrompt(cmd);
       focusPrompt();
     } else localCommand(cmd);
-  }, Boolean(activeRun || startRunMutation.isPending));
+  }, Boolean(activeRun || startRunMutation.isPending), !!workspace);
   const trimmed = prompt.trim();
   const canSubmit = trimmed.length > 0 && trimmed !== "/" && (commands.isLocal(trimmed)
     ? trimmed !== "/new" || !(activeRun || startRunMutation.isPending)
-    : !startRunMutation.isPending && !activeRun && !suggestionsQuery.isPending);
+    : !workspace?.blocked && !startRunMutation.isPending && !activeRun && !suggestionsQuery.isPending);
   const handleSubmit = () => {
     if (!canSubmit) return;
     if (commands.isLocal(trimmed)) {
@@ -462,7 +480,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         aria-label={tr("附加上下文")}
         aria-expanded={ctxMenuOpen}
         className="w-8 h-8 rounded-full flex items-center justify-center text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] transition-colors shrink-0 cursor-pointer"
-        title={tr("附加 Diff / Worktree 上下文")}
+        title={workspace ? tr("附加上下文") : tr("附加 Diff / Worktree 上下文")}
         onClick={() => { commands.reset(true); setCtxMenuOpen(prev => !prev); focusPrompt(); }}
       >
         <Plus className="w-4 h-4" />
@@ -470,6 +488,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
 
       <UsageButton provider={provider} active={expanded} />
       <AgentProviderPicker
+        live={!!workspace}
         triggerRef={picker}
         focusPrompt={focusPrompt}
         provider={provider}
@@ -517,7 +536,15 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
           aria-label={tr("Coding Agent 建议与构建观察")}
           className="agent-transcript w-full rounded-t-[18px] min-h-0 overflow-y-auto overscroll-contain"
         >
-          <div className="sticky top-0 z-10 px-4 py-2.5 hairline-b flex items-center justify-between gap-2 text-[12px] bg-white">
+          {workspace ? <div className="sticky top-0 z-10 flex items-center px-3 h-11 gap-2 border-b border-black/[0.07] bg-white/95 backdrop-blur">
+            <Sparkles size={15} className="text-blue-600 shrink-0"/>
+            <strong className="text-ui-sm">Agent</strong>
+            <span className="flex items-center gap-1 min-w-0 mr-auto text-xs text-slate-500"><GitBranch size={13} className="shrink-0"/><span className="truncate">{workspace.branch}</span></span>
+            {reading && <button type="button" className="text-xs text-blue-700" onClick={()=>{followTail(true);if(sheet.current)sheet.current.scrollTop=sheet.current.scrollHeight;}}>{tr("跳至最新")}</button>}
+            <button type="button" className="p-1.5 rounded-lg hover:bg-slate-100 aria-pressed:bg-blue-50 aria-pressed:text-blue-700" title={panel==="history"?tr("返回会话"):tr("历史会话")} aria-pressed={panel==="history"} onClick={()=>setPanel(panel==="history"?"chat":"history")}><History size={16}/></button>
+            <button type="button" className="p-1.5 rounded-lg hover:bg-slate-100 disabled:opacity-40" title={tr("新会话")} disabled={!!activeRun||startRunMutation.isPending} onClick={()=>switchSession()}><PlusCircle size={16}/></button>
+            <button type="button" className="p-1.5 rounded-lg hover:bg-slate-100" title={tr("关闭")} onClick={collapse}><X size={16}/></button>
+          </div> : (          <div className="sticky top-0 z-10 px-4 py-2.5 hairline-b flex items-center justify-between gap-2 text-[12px] bg-white">
             <div className="flex items-center gap-2 min-w-0">
               <span
                 className={`w-[6px] h-[6px] rounded-full shrink-0 ${
@@ -581,6 +608,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
             </div>
           </div>
 
+)}
           <div className="px-4 py-2 space-y-2.5 text-[12.5px] empty:hidden">
             {errorMessage && (
               <div
@@ -718,6 +746,12 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
                 );
               })}
             </div>}
+            {workspace && !leaf && panel === "chat" && !suggestionsQuery.isPending && (
+              <div className="px-4 py-12 flex flex-col items-center gap-3 text-slate-500 text-ui-sm">
+                <Sparkles size={23} className="text-slate-400"/>
+                <span>{tr("询问代码、查找定义或解释改动")}</span>
+              </div>
+            )}
             {panel === "chat" && leaf && (
               <AgentHistory reading={reading} pause={() => followTail(false)} builds={buildRuns} openLog={(id) => {
                   collapse();
@@ -889,7 +923,11 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
           aria-label={tr("附加给 Agent 的上下文")}
           className="w-full border-t border-black/[0.06] px-3 py-2 flex flex-wrap items-center gap-1.5 text-[12px]"
         >
-          {CONTEXT_OPTIONS.map((option) => {
+          {workspace ? <WorkspaceAttachments workspace={workspace} append={text => {
+            setPrompt([prompt, text].filter(Boolean).join("\n"));
+            setCtxMenuOpen(false);
+            focusPrompt();
+          }} /> : CONTEXT_OPTIONS.map((option) => {
             const selected = contexts.includes(option.id);
             return (
               <button
@@ -919,7 +957,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
           <div className="flex items-center gap-2.5 min-w-0">
             <Loader2 className="w-3.5 h-3.5 text-[#0071E3] animate-spin shrink-0" />
             <span className="text-[#1D1D1F] font-medium truncate">
-              {agentPhase(runningBanner)}
+              {agentPhase(runningBanner, !!workspace)}
             </span>
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
@@ -937,7 +975,12 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       )}
 
       {!minimized && (
-        <section data-agent-prompt aria-label={tr("Agent 指令")} className={`relative w-full shrink-0 px-3 py-2 ${collapsed ? "raycast-glass discussion-composer rounded-[18px]" : "border-t border-black/[0.08] rounded-b-[18px] bg-white"}`}>
+        <section data-agent-prompt aria-label={tr("Agent 指令")} className={`relative shrink-0 px-3 py-2 ${workspace ? "mx-3 mb-3 border border-slate-200 rounded-2xl shadow-sm focus-within:border-blue-300" : collapsed ? "raycast-glass discussion-composer rounded-[18px]" : "border-t border-black/[0.08] rounded-b-[18px] bg-white"}`}>
+          {workspace && <div className="flex items-center gap-2 text-xs mb-2 text-slate-500">
+            {workspace.file && <button className="truncate text-left hover:text-blue-600" title={workspace.file} onClick={()=>{setPrompt([prompt,"@"+workspace.file+" "].filter(Boolean).join(" "));focusPrompt();}}>{workspace.file.split("/").pop()}</button>}
+            <span className="ml-auto flex items-center gap-1 whitespace-nowrap" title={workspace.fullAccess?tr("可访问仓库外文件和本机登录的工具"):workspace.chat.checkout}><ShieldCheck size={13}/>{workspace.fullAccess?tr("完全访问"):tr("工作区")}</span>
+          </div>}
+          {workspace?.blocked && <p className="text-xs text-amber-700">{tr("请先保存修改")}</p>}
           {!collapsed && commands.menu}
           {collapsed ? (
             <div className="flex items-center gap-3 text-ui-sm">

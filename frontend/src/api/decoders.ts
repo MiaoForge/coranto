@@ -1,3 +1,4 @@
+import type {WorkspaceSession} from "../generated";
 import type { IndexStatus } from "../generated";
 import type {
   TokenSample, UsageReport,
@@ -3786,4 +3787,9 @@ export function decodeIndexStatus(value: unknown): IndexStatus {
       };
     }),
   };
+}
+
+export function decodeWorkspaceSession(value: unknown, label = "WorkspaceSession"): WorkspaceSession {
+  const obj = asRecord(value, label);
+  return { full_access: reqBoolean(obj, "full_access", label), item_id: reqString(obj, "item_id", label), revision: reqString(obj, "revision", label) };
 }

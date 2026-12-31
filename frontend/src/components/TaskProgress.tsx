@@ -124,7 +124,7 @@ export function TaskProgress({
     });
   for (const [id, run] of Object.entries(agents)) {
     const item = items.find((i) => i.id === id);
-    const phase = agentPhase(run);
+    const phase = agentPhase(run, id.startsWith("workspace-"));
     const build = run.stage === "review_test" && / · (\d+)\/(\d+)$/.exec(phase);
     tasks.push({
       stop: () => apiClient.stopAgentRun(run.runId),

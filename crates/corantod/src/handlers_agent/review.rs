@@ -381,6 +381,9 @@ impl Review {
             }
         }
         if item.status == "local_snapshot" {
+            if self.intent == Intent::Static {
+                instructions.push_str("\nFor this quick local review the mounted diff is authoritative. Review it directly. Do not run shell commands or use git. Use emit_review_comment for findings.");
+            }
             instructions.push_str("\nThis is a local self-review, not a published PR. Refer to HEAD as the local snapshot. Report actionable findings to the author. When a new-side finding has an exact, self-contained fix, include one fenced ```suggestion block in suggested_comment containing only the complete replacement for the reported lines. Copy those complete lines verbatim into evidence_snippet. Do not publish anything.");
         }
         progress("review_analyze", "检查改动、调用路径和边界条件".into());

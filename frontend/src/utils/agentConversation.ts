@@ -21,8 +21,8 @@ export function activityLabel(label: string) {
     .replace(" · completed", tr(" · 完成")).replace(" · failed", tr(" · 失败"));
 }
 
-export function agentPhase(run: { stage: string; message: string }) {
-  return run.stage === "initializing" ? tr("正在启动隔离会话…") :
+export function agentPhase(run: { stage: string; message: string }, live = false) {
+  return run.stage === "initializing" ? (live ? tr("正在启动会话…") : tr("正在启动隔离会话…")) :
     run.stage === "thinking" ? tr("正在分析…") :
     run.stage === "streaming" ? tr("正在接收回复…") :
     run.stage === "tool_call" ? activityLabel(run.message) :
