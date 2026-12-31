@@ -1,3 +1,4 @@
+import type { ProviderPreferences, ProviderProbeResult } from "../generated";
 import type { IndexStatus, UpdateStatus } from "../generated";
 import type {
   TokenSample, UsageReport,
@@ -1758,6 +1759,43 @@ function decodeProviderStatus(
   };
 }
 
+function decodeModel(value: unknown, path: string) {
+  const model = asRecord(value, path);
+  return {
+    id: reqString(model, "id", path),
+    name: reqString(model, "name", path),
+    efforts: reqStringArray(model.efforts, path + ".efforts"),
+    default_effort: reqString(model, "default_effort", path),
+  };
+}
+
+function decodeSelection(value: unknown, path: string) {
+  const model = asRecord(value, path);
+  return { model: reqString(model, "model", path), reasoning_effort: reqString(model, "reasoning_effort", path) };
+}
+
+export function decodePreferences(value: unknown): ProviderPreferences {
+  const obj = asRecord(value, "preferences");
+  const models: ProviderPreferences["models"] = {};
+  for (const [key, selection] of Object.entries(asRecord(obj.models, "models"))) {
+    models[decodeProviderKind(key, "models")] = decodeSelection(selection, key);
+  }
+  return {
+    primary: decodeProviderKind(obj.primary, "primary"),
+    disabled: reqArray(obj.disabled, "disabled", decodeProviderKind),
+    models,
+  };
+}
+
+export function decodeProbe(value: unknown): ProviderProbeResult {
+  const obj = asRecord(value, "probe");
+  return {
+    models: reqArray(obj.models, "models", decodeModel),
+    current: obj.current == null ? null : decodeSelection(obj.current, "current"),
+    reply: optString(obj,"reply","probe") ?? null,
+  };
+}
+
 export function decodeAgentProvidersResponse(
   value: unknown,
 ): AgentProvidersResponse {
@@ -1765,15 +1803,8 @@ export function decodeAgentProvidersResponse(
   const obj = asRecord(value, label);
   return {
     providers: reqArray(obj.providers, `${label}.providers`, decodeProviderStatus),
-    codex_models: reqArray(obj.codex_models ?? [], `${label}.codex_models`, (entry, path) => {
-      const model = asRecord(entry, path);
-      return {
-        id: reqString(model, "id", path),
-        name: reqString(model, "name", path),
-        efforts: reqStringArray(model.efforts, `${path}.efforts`),
-        default_effort: reqString(model, "default_effort", path),
-      };
-    }),
+    preferences: obj.preferences ? decodePreferences(obj.preferences) : undefined,
+    codex_models: reqArray(obj.codex_models ?? [], label + ".codex_models", decodeModel),
   };
 }
 

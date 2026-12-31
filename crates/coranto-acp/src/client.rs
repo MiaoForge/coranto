@@ -128,6 +128,13 @@ pub struct AcpClient {
     tasks: Mutex<ClientTasks>,
 }
 
+pub fn effort_key(options: &[Value]) -> Option<&str> {
+    options
+        .iter()
+        .filter_map(|x| x["id"].as_str())
+        .find(|id| matches!(*id, "reasoning_effort" | "thinking" | "thought_level"))
+}
+
 impl AcpClient {
     /// Spawns a real (non-mock) ACP provider through the fail-closed [`LiveExecutionGate`].
     ///
@@ -529,27 +536,39 @@ impl AcpClient {
         session_id: &str,
         choice: &coranto_core::AgentModelSelection,
     ) -> Result<(), AcpError> {
-        for (key, value) in [
-            ("model", &choice.model),
-            ("reasoning_effort", &choice.reasoning_effort),
-        ] {
-            let result: Value = self
-                .send_request(
-                    methods::SESSION_SET_CONFIG_OPTION,
-                    json!({"sessionId": session_id, "configId": key, "value": value}),
-                    self.config.request_timeout,
-                )
+        let options = self.set_option(session_id, "model", &choice.model).await?;
+        if !choice.reasoning_effort.is_empty() {
+            // Model switches can change the effort field and its accepted values.
+            let key = effort_key(&options).unwrap_or("reasoning_effort");
+            self.set_option(session_id, key, &choice.reasoning_effort)
                 .await?;
-            let confirmed = result["configOptions"].as_array().is_some_and(|options| {
-                options.iter().any(|option| {
-                    option["id"] == key && option["currentValue"].as_str() == Some(value.as_str())
-                })
-            });
-            if !confirmed {
-                return Err(AcpError::Protocol(format!("Agent did not confirm {key}")));
-            }
         }
         Ok(())
+    }
+
+    async fn set_option(
+        &self,
+        session_id: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<Vec<Value>, AcpError> {
+        let result: Value = self
+            .send_request(
+                methods::SESSION_SET_CONFIG_OPTION,
+                json!({"sessionId": session_id, "configId": key, "value": value}),
+                self.config.request_timeout,
+            )
+            .await?;
+        let options = result["configOptions"]
+            .as_array()
+            .ok_or_else(|| AcpError::Protocol("Missing configOptions".into()))?;
+        if !options
+            .iter()
+            .any(|o| o["id"] == key && o["currentValue"] == value)
+        {
+            return Err(AcpError::Protocol(format!("Agent did not confirm {key}")));
+        }
+        Ok(options.clone())
     }
 
     /// Prefer non-replaying resume. Older agents only implement session/load.

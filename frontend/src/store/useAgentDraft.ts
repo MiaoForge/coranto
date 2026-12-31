@@ -20,7 +20,7 @@ export function useAgentDraft(itemId: string, revision: string) {
   }
   return {
     prompt: draft?.text ?? "",
-    chosenProvider: draft?.provider ?? "codex",
+    chosenProvider: draft?.provider,
     chosenModel: draft?.model,
     chosenContexts: draft?.contexts,
     setPrompt: (text: string) => update({ text }),

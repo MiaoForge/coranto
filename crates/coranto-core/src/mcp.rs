@@ -59,9 +59,45 @@ pub struct AgentModelSelection {
     pub reasoning_effort: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderPreferences {
+    pub primary: crate::ProviderKind,
+    pub disabled: Vec<crate::ProviderKind>,
+    pub models: std::collections::HashMap<crate::ProviderKind, AgentModelSelection>,
+}
+
+impl Default for ProviderPreferences {
+    fn default() -> Self {
+        Self {
+            primary: crate::ProviderKind::Codex,
+            disabled: vec![],
+            models: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ProviderProbe {
+    pub provider: crate::ProviderKind,
+    pub test: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub selection: Option<AgentModelSelection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ProviderProbeResult {
+    pub models: Vec<AgentModelDto>,
+    pub current: Option<AgentModelSelection>,
+    pub reply: Option<String>,
+}
+
 /// Response payload for `GET /api/v1/agent/providers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct AgentProvidersResponse {
+    #[serde(default)]
+    #[ts(optional)]
+    pub preferences: Option<ProviderPreferences>,
     #[serde(default)]
     pub codex_models: Vec<AgentModelDto>,
     pub providers: Vec<crate::acp::ProviderStatusDto>,

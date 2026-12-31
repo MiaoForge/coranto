@@ -1,3 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
+import { queryKeys } from "../api/ws";
+import { apiClient } from "../api/client";
 import { tr, currentLocale } from "../i18n";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -15,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  ProviderKind,
   EnsembleClusterDecisionKind,
   EnsembleClusterDto,
   EnsembleFindingCategory,
@@ -37,9 +41,10 @@ import { ensembleSuggestionId } from "../utils/ensemble";
 
 const EMPTY_DRAFTS: MarginCommentDraft[] = [];
 
-const KNOWN_PROVIDERS: ReadonlyArray<{ id: string; label: string }> = [
+const KNOWN_PROVIDERS: ReadonlyArray<{ id: ProviderKind; label: string }> = [
   { id: "codex", label: "Codex" },
   { id: "omp", label: "OMP" },
+  { id: "generic_acp", label: "Generic ACP" },
   { id: "agy", label: "AGY" },
 ];
 
@@ -322,6 +327,10 @@ export function EnsemblePanel({
     "omp",
     "agy",
   ]);
+  const directory = useQuery({queryKey: queryKeys.agentProviders, queryFn: () => apiClient.listAgentProviders(), staleTime: 30_000, retry: false});
+  const enabledProviders = KNOWN_PROVIDERS.filter(({id}) => !directory.data?.preferences?.disabled.includes(id)
+    && (directory.data?.providers.find(p => p.kind === id)?.acp_capable ?? id !== "generic_acp"));
+  const participating = selectedProviders.filter(id => enabledProviders.some(p => p.id === id));
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
   const [expandedDisagreements, setExpandedDisagreements] = useState<Set<string>>(
     () => new Set(),
@@ -625,7 +634,7 @@ export function EnsemblePanel({
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1" role="group" aria-label={tr("选择聚合 Agent")}>
-            {KNOWN_PROVIDERS.map((provider) => {
+            {enabledProviders.map((provider) => {
               const active = selectedProviders.includes(provider.id);
               return (
                 <button
@@ -659,8 +668,8 @@ export function EnsemblePanel({
             onStartRun && (
               <button
                 type="button"
-                disabled={activeRunning || selectedProviders.length === 0}
-                onClick={() => onStartRun(selectedProviders)}
+                disabled={activeRunning || participating.length === 0}
+                onClick={() => onStartRun(participating)}
                 className="inline-flex items-center gap-1.5 px-3 py-1 rounded-[7px] text-[12px] font-medium text-white bg-[#1D1D1F] hover:bg-[#323236] cursor-pointer disabled:opacity-50"
               >
                 <Play className="w-3 h-3" />

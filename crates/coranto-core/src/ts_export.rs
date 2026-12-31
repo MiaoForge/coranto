@@ -150,6 +150,15 @@ fn export_ts_bindings() {
         ("AgentProviderChoice", AgentProviderChoice::export_all),
         ("AgentModelDto", AgentModelDto::export_all),
         ("AgentModelSelection", AgentModelSelection::export_all),
+        (
+            "ProviderPreferences",
+            crate::mcp::ProviderPreferences::export_all,
+        ),
+        ("ProviderProbe", crate::mcp::ProviderProbe::export_all),
+        (
+            "ProviderProbeResult",
+            crate::mcp::ProviderProbeResult::export_all,
+        ),
         ("AgentProvidersResponse", AgentProvidersResponse::export_all),
         ("AgentReviewCommentDto", AgentReviewCommentDto::export_all),
         ("AgentReviewSeverity", AgentReviewSeverity::export_all),

@@ -1055,6 +1055,21 @@ impl SandboxWrapper for CorantoSandboxWrapper {
             // ACP uses SessionManager.list(cwd) under getAgentDir(), unlike the interactive CLI.
             let runtime = self.canon_temp.join("omp");
             std::fs::create_dir(&runtime)?;
+            // Keep sessions and caches private while the sandbox exposes the
+            // user's model definitions and selection as read-only inputs.
+            #[cfg(unix)]
+            if let Some(home) = std::env::var_os("PI_CODING_AGENT_DIR")
+                .map(PathBuf::from)
+                .or_else(|| self.config.home_dir.as_ref().map(|h| h.join(".omp/agent")))
+                .filter(|p| p.is_absolute())
+            {
+                for name in ["config.yml", "models.yml"] {
+                    let source = home.join(name);
+                    if source.is_file() {
+                        std::os::unix::fs::symlink(source, runtime.join(name))?;
+                    }
+                }
+            }
             extra_env_set.push((
                 "PI_CODING_AGENT_DIR".into(),
                 runtime.clone().into_os_string(),
@@ -1310,6 +1325,11 @@ impl AcpEnsembleProvider {
             _ => (Vec::new(), None),
         };
 
+        let preferences = crate::providers::load(&self.sandbox_config)
+            .await
+            .map_err(|_| {
+                EnsembleProviderError::Unavailable("Cannot read provider preferences".into())
+            })?;
         let session_result = execute_review_session_with_mcp(
             &mut client,
             self.driver.kind(),
@@ -1317,6 +1337,7 @@ impl AcpEnsembleProvider {
             request,
             mcp_servers,
             mcp_guard,
+            preferences.models.get(&self.driver.kind()),
         )
         .await;
         client.shutdown().await;
@@ -1415,7 +1436,8 @@ pub async fn execute_review_session(
     cwd: &Path,
     request: &EnsembleReviewRequest,
 ) -> Result<Vec<RawEnsembleFinding>, EnsembleProviderError> {
-    execute_review_session_with_mcp(client, provider_kind, cwd, request, Vec::new(), None).await
+    execute_review_session_with_mcp(client, provider_kind, cwd, request, Vec::new(), None, None)
+        .await
 }
 
 /// Runs a single Ensemble review session with optional Coranto MCP stdio bridge
@@ -1430,6 +1452,7 @@ pub async fn execute_review_session_with_mcp(
     request: &EnsembleReviewRequest,
     mcp_servers: Vec<McpServerSpec>,
     mcp_guard: Option<EnsembleMcpSessionGuard>,
+    selection: Option<&coranto_core::AgentModelSelection>,
 ) -> Result<Vec<RawEnsembleFinding>, EnsembleProviderError> {
     let has_mcp = !mcp_servers.is_empty();
     let mut event_rx = client.take_event_receiver();
@@ -1468,6 +1491,12 @@ pub async fn execute_review_session_with_mcp(
             EnsembleProviderError::ExecutionFailed(format!("session/new failed: {err}"))
         })?;
 
+    if let Some(choice) = selection {
+        client
+            .configure_model(&session.session_id, choice)
+            .await
+            .map_err(|e| EnsembleProviderError::ExecutionFailed(e.to_string()))?;
+    }
     let prompt = build_review_prompt_with_mcp(request, has_mcp);
     client
         .session_prompt(SessionPromptParams::text(session.session_id, prompt))
@@ -2519,6 +2548,7 @@ mod tests {
                 env: Vec::new(),
             }],
             Some(guard),
+            None,
         )
         .await
         .expect("mcp findings returned despite prose final message");

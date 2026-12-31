@@ -25,6 +25,7 @@ pub mod handlers_series;
 pub mod handlers_worktree;
 pub mod logging;
 mod managed_git;
+mod providers;
 pub mod pty_ws;
 pub mod revision;
 pub mod secret_file;

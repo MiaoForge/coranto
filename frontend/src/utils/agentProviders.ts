@@ -51,7 +51,7 @@ export function providerStatusBadge(status: ProviderStatusDto | undefined, compa
       title: detail,
     };
   }
-  if (status.kind === "omp" && status.auth_state === "unknown") {
+  if (status.kind !== "generic_acp" && status.auth_state === "unknown") {
     return {
       label: tr("登录状态未知"),
       dotClass: "bg-[#86868B]",
@@ -66,7 +66,9 @@ export function providerStatusBadge(status: ProviderStatusDto | undefined, compa
     };
   }
   return {
-    label: status.kind === "codex" ? (status.auth_state === "authenticated" ? tr("CLI 已登录") : tr("登录状态未知")) : !compact && status.version ? tr("就绪 · {0}", status.version) : tr("就绪"),
+    label: status.kind === "generic_acp"
+      ? (!compact && status.version ? tr("就绪 · {0}", status.version) : tr("就绪"))
+      : tr("CLI 已登录"),
     dotClass: "bg-[#34C759]",
     title: detail,
   };

@@ -1,6 +1,7 @@
 import { WorkspaceAttachments, type LiveWorkspace } from "./WorkspaceAttachments";
 import { useAgentCommands } from "./useAgentCommands";
 import { useAgentDraft } from "../store/useAgentDraft";
+import { useProviderCatalog } from "../api/providerCatalog";
 import { UsageButton } from "./UsageSettings";
 import { AgentProviderPicker } from "./AgentProviderPicker";
 import { CONTEXT_OPTIONS, providerDisplayName, providerStatusBadge } from "../utils/agentProviders";
@@ -200,9 +201,14 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const [panel, setPanel] = useState<"chat" | "history" | "help">("chat");
   const sheet = useRef<HTMLElement>(null);
   const shell = useRef<HTMLDivElement>(null);
-  const provider = leaf?.provider ?? chosenProvider;
-  const modelSelection = provider === "codex"
-    ? (chosenModel === undefined ? leaf?.model_selection : chosenModel ?? undefined) : undefined;
+  const prefs = providersQuery.data?.preferences;
+  const primary = prefs?.primary ?? "codex";
+  const available = chosenProvider && (chosenProvider === "ensemble" || !prefs?.disabled.includes(chosenProvider));
+  const provider = leaf?.provider ?? (available ? chosenProvider : primary);
+  const disabled = provider !== "ensemble" && prefs?.disabled.includes(provider);
+  const catalog = useProviderCatalog(provider, !!providerStatusById.get(provider)?.acp_capable && !disabled);
+  const modelSelection = provider === "ensemble" ? undefined : chosenModel === undefined || (chosenProvider !== undefined && !available && !leaf)
+    ? (leaf ? leaf.model_selection : prefs?.models[provider]) : chosenModel ?? undefined;
   const contexts: AgentContextAttachment[] = chosenContexts ?? leaf?.contexts ?? ["current_diff"];
   const selectedProviderStatus = providerStatusById.get(provider);
   const selectedStatusBadge = providerStatusBadge(selectedProviderStatus);
@@ -223,8 +229,8 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       clearPendingCodeJump();
     }
     selectRun(run?.run_id ?? null);
-    setProvider(run?.provider ?? provider);
-    setModel(run ? undefined : modelSelection);
+    setProvider(run?.provider ?? primary);
+    setModel(undefined);
     setContexts(run?.contexts ?? ["current_diff"]);
     setPanel("chat");
     setCtxMenuOpen(false);
@@ -428,6 +434,10 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       localCommand(trimmed);
       return;
     }
+    if (disabled || (provider !== "codex" && selectedProviderStatus && !selectedProviderStatus.acp_capable)) {
+      setErrorMessage(tr("请在 AI 提供商中检查配置"));
+      return;
+    }
     if (provider === "codex" && selectedProviderStatus && !selectedProviderStatus.acp_capable) {
       setErrorMessage(tr("Codex 需要可用的 codex 和 codex-acp。请检查 PATH 并安装 @agentclientprotocol/codex-acp。"));
       return;
@@ -493,7 +503,8 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         focusPrompt={focusPrompt}
         provider={provider}
         statuses={providerStatusById}
-        models={providersQuery.data?.codex_models ?? []}
+        disabled={prefs?.disabled}
+        models={provider === "codex" ? providersQuery.data?.codex_models ?? [] : catalog.data?.models ?? []}
         selection={modelSelection}
         onModel={setModel}
         contexts={contexts}

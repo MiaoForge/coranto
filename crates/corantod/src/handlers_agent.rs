@@ -974,9 +974,11 @@ pub(crate) async fn start_run(
     workspace: Option<crate::workbench::chat::LiveCheckout>,
 ) -> Result<(StatusCode, Json<AgentRunDto>), HttpError> {
     let live = workspace.is_some();
+    crate::providers::check_enabled(&state, req.provider.as_str()).await?;
     if let Some(selection) = &req.model_selection {
-        if req.provider != AgentProviderChoice::Codex
-            || !crate::agent_models::supports(&crate::agent_models::catalog().await, selection)
+        if !crate::providers::valid(selection)
+            || (req.provider == AgentProviderChoice::Codex
+                && !crate::agent_models::supports(&crate::agent_models::catalog().await, selection))
         {
             return Err(HttpError::bad_request(
                 "invalid_model_selection",
@@ -1221,6 +1223,7 @@ pub async fn list_agent_providers_handler(
     let providers = discover_providers(&cfg).await;
     Ok(Json(AgentProvidersResponse {
         providers,
+        preferences: Some(crate::providers::load(&state.sandbox_config).await?),
         codex_models: crate::agent_models::catalog().await,
     }))
 }
