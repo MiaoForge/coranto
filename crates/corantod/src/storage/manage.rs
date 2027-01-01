@@ -167,18 +167,19 @@ async fn limit(state: &AppState, id: &str) -> Result<u32, HttpError> {
 /// cached long-term and stay fresh via background auto-refresh.
 pub(crate) const CLOSED_PR_CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
-/// Expires cached PR diffs for GitHub PRs that have been `merged` or `closed`
-/// for at least `CLOSED_PR_CACHE_TTL_SECS`, resetting `pr_list_cache.detail_pending`
-/// to `1` so reopening them still fetches on demand while preserving item
-/// summaries, read state, drafts, and audit logs.
+/// Expires the recoverable current-head PR diff cache for GitHub PRs that have
+/// been `merged` or `closed` for at least `CLOSED_PR_CACHE_TTL_SECS`, resetting
+/// `pr_list_cache.detail_pending` to `1` so reopening them fetches the current
+/// head on demand. Historical revision diffs (`head_sha <> latest_revision`),
+/// item summaries, read state, drafts, and audit logs are always preserved.
 pub(crate) async fn expire_closed_pr_caches(
     pool: &sqlx::SqlitePool,
     now: i64,
 ) -> Result<u64, sqlx::Error> {
     let cutoff = now.saturating_sub(CLOSED_PR_CACHE_TTL_SECS);
     let mut tx = pool.begin().await?;
-    let expired_ids: Vec<String> = sqlx::query_scalar(
-        "SELECT i.id
+    let expired: Vec<(String, String)> = sqlx::query_as(
+        "SELECT i.id, i.latest_revision
          FROM items i
          INNER JOIN pr_list_cache lc ON lc.item_id = i.id
          WHERE i.protocol = 'github_pr'
@@ -186,21 +187,25 @@ pub(crate) async fn expire_closed_pr_caches(
            AND i.updated_at <= ?1
            AND (
              lc.detail_pending = 0
-             OR EXISTS (SELECT 1 FROM pr_diffs d WHERE d.item_id = i.id)
+             OR EXISTS (
+               SELECT 1 FROM pr_diffs d
+               WHERE d.item_id = i.id AND d.head_sha = i.latest_revision
+             )
            )",
     )
     .bind(cutoff)
     .fetch_all(&mut *tx)
     .await?;
 
-    if expired_ids.is_empty() {
+    if expired.is_empty() {
         tx.commit().await?;
         return Ok(0);
     }
 
-    for id in &expired_ids {
-        sqlx::query("DELETE FROM pr_diffs WHERE item_id = ?1")
+    for (id, head_sha) in &expired {
+        sqlx::query("DELETE FROM pr_diffs WHERE item_id = ?1 AND head_sha = ?2")
             .bind(id)
+            .bind(head_sha)
             .execute(&mut *tx)
             .await?;
         sqlx::query("UPDATE pr_list_cache SET detail_pending = 1 WHERE item_id = ?1")
@@ -209,7 +214,7 @@ pub(crate) async fn expire_closed_pr_caches(
             .await?;
     }
     tx.commit().await?;
-    Ok(expired_ids.len() as u64)
+    Ok(expired.len() as u64)
 }
 
 pub(crate) async fn worker(state: AppState) {
@@ -757,10 +762,21 @@ mod tests {
         seed("pr-merged-old", "merged", old).await;
         seed("pr-closed-old", "closed", old).await;
 
+        // Add a historical revision snapshot on `pr-merged-old` that cannot be
+        // restored by reopening and must be preserved across cache expiration.
+        sqlx::query(
+            "INSERT INTO pr_diffs(item_id, head_sha, base_sha, base_ref, raw_diff, updated_at)
+             VALUES('pr-merged-old', 'sha0-historical', 'base', 'main', 'diff --git a/old b/old\n', ?)",
+        )
+        .bind(old - 3600)
+        .execute(pool)
+        .await
+        .unwrap();
+
         let expired = expire_closed_pr_caches(pool, now).await.expect("expire");
         assert_eq!(expired, 2);
 
-        for (id, expect_pending, expect_diffs) in [
+        for (id, expect_pending, expect_head_diffs) in [
             ("pr-open-old", 0i64, 1i64),
             ("pr-merged-recent", 0i64, 1i64),
             ("pr-merged-old", 1i64, 0i64),
@@ -772,13 +788,32 @@ mod tests {
                     .fetch_one(pool)
                     .await
                     .unwrap();
-            let diffs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pr_diffs WHERE item_id = ?1")
-                .bind(id)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+            let head_diffs: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pr_diffs WHERE item_id = ?1 AND head_sha = 'sha1'",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
             assert_eq!(pending, expect_pending, "detail_pending mismatch for {id}");
-            assert_eq!(diffs, expect_diffs, "pr_diffs mismatch for {id}");
+            assert_eq!(
+                head_diffs, expect_head_diffs,
+                "current head diff mismatch for {id}"
+            );
         }
+
+        let historical_diffs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pr_diffs WHERE item_id = 'pr-merged-old' AND head_sha = 'sha0-historical'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(historical_diffs, 1);
+
+        // Running expiration again is a no-op once only historical snapshots remain.
+        let second_pass = expire_closed_pr_caches(pool, now)
+            .await
+            .expect("second expire");
+        assert_eq!(second_pass, 0);
     }
 }
