@@ -546,6 +546,12 @@ export function App() {
   } | null>(null);
   const manuallyUnreadRef = useRef<Set<string>>(new Set());
   const autoMarkedReadKeyRef = useRef<string | null>(null);
+  // When the unread-only filter is active, defer automatic mark-as-read until
+  // the user leaves the active item so invalidating the inbox neither closes
+  // the active PR nor cascades through subsequent mailing-list items.
+  const deferredReadRef = useRef<{ itemId: string; markKey: string } | null>(
+    null,
+  );
 
   useEffect(() => {
     if (!selectedItem) {
@@ -577,6 +583,9 @@ export function App() {
 
   const handleSetReadState = useCallback(
     (itemId: string, read: boolean) => {
+      if (deferredReadRef.current?.itemId === itemId) {
+        deferredReadRef.current = null;
+      }
       if (!read) {
         manuallyUnreadRef.current.add(itemId);
       } else {
@@ -589,6 +598,24 @@ export function App() {
     },
     [readStateMutation],
   );
+
+  useEffect(() => {
+    const pending = deferredReadRef.current;
+    if (
+      pending &&
+      (pending.itemId !== selectedItemId || queueFilters.unread !== "unread")
+    ) {
+      deferredReadRef.current = null;
+      if (
+        authenticated &&
+        !manuallyUnreadRef.current.has(pending.itemId) &&
+        autoMarkedReadKeyRef.current !== pending.markKey
+      ) {
+        autoMarkedReadKeyRef.current = pending.markKey;
+        readStateMutation.mutate({ itemId: pending.itemId, read: true });
+      }
+    }
+  }, [authenticated, selectedItemId, queueFilters.unread, readStateMutation]);
 
   useEffect(() => {
     if (!authenticated || !selectedItem || pendingDetail || !detailQuery.isSuccess) {
@@ -604,9 +631,20 @@ export function App() {
     if (autoMarkedReadKeyRef.current === markKey) {
       return;
     }
+    if (queueFilters.unread === "unread") {
+      deferredReadRef.current = { itemId: selectedItem.id, markKey };
+      return;
+    }
     autoMarkedReadKeyRef.current = markKey;
     readStateMutation.mutate({ itemId: selectedItem.id, read: true });
-  }, [authenticated, selectedItem, pendingDetail, detailQuery.isSuccess, readStateMutation]);
+  }, [
+    authenticated,
+    selectedItem,
+    pendingDetail,
+    detailQuery.isSuccess,
+    queueFilters.unread,
+    readStateMutation,
+  ]);
 
   const discussionQuery = useQuery({
     queryKey: queryKeys.itemDiscussion(selectedItemId ?? ""),
