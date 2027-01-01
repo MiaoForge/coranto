@@ -33,6 +33,7 @@ export type SettingsSection =
   | "storage"
   | "system"
   | "logs"
+  | "updates"
   | "shortcuts";
 
 export type UiFontFamilyPreset = "system" | "inter" | "noto-sans";

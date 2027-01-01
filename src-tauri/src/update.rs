@@ -29,7 +29,7 @@ enum Target {
 
 impl Target {
     fn detect() -> Option<Self> {
-        if !cfg!(all(target_arch = "x86_64", feature = "custom-protocol")) {
+        if !cfg!(all(target_arch = "x86_64", not(debug_assertions))) {
             return None;
         }
         let exe = std::env::current_exe().ok()?;

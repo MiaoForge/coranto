@@ -1,7 +1,17 @@
 import { createContext, useContext, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, useMutation } from "@tanstack/react-query";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
-import { CircleArrowUp, LoaderCircle, RefreshCw } from "lucide-react";
+import {
+  CircleArrowUp,
+  Download,
+  ExternalLink,
+  LoaderCircle,
+  RefreshCw,
+  RotateCw,
+  Sparkles,
+} from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { apiClient, CorantoApiError } from "../api/client";
 import { tr } from "../i18n";
 import { dirty, useBuffers } from "../store/sourceBuffers";
@@ -28,8 +38,49 @@ function webPrefs() {
     return { auto: true, skipped: "" };
   }
 }
+
+function CircularProgressIcon({ percent }: { percent: number }) {
+  const clamped = Math.max(0, Math.min(100, percent));
+  const radius = 8;
+  const circumference = 2 * Math.PI * radius;
+  const offset = circumference * (1 - clamped / 100);
+  return (
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+      className="text-blue-600"
+    >
+      <circle
+        cx="10"
+        cy="10"
+        r={radius}
+        fill="none"
+        stroke="currentColor"
+        strokeOpacity="0.18"
+        strokeWidth="2.2"
+      />
+      <circle
+        cx="10"
+        cy="10"
+        r={radius}
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeDasharray={circumference}
+        strokeDashoffset={offset}
+        transform="rotate(-90 10 10)"
+        className="transition-[stroke-dashoffset] duration-150 ease-out"
+      />
+    </svg>
+  );
+}
+
 function useUpdate(enabled: boolean) {
   const client = useQueryClient();
+  const notifyError = useUiStore((s) => s.notifyError);
   const prefs = useQuery({
     queryKey: ["update-preferences"],
     queryFn: async () =>
@@ -99,7 +150,8 @@ function useUpdate(enabled: boolean) {
     setError("");
     setProgress(0);
     const channel = new Channel<number>();
-    channel.onmessage = (value) => setProgress((old) => old === null ? null : value);
+    channel.onmessage = (value) =>
+      setProgress((old) => (old === null ? null : value));
     try {
       await invoke("download_update", {
         version: data.latest,
@@ -107,12 +159,14 @@ function useUpdate(enabled: boolean) {
       });
       setReady(data.latest);
     } catch (e) {
-      if (e !== "cancelled")
-        setError(
+      if (e !== "cancelled") {
+        const message =
           e === "signature" || e === "missing"
             ? tr("签名或校验失败，已阻止安装")
-            : tr("下载失败，请重试"),
-        );
+            : tr("下载失败，请重试");
+        setError(message);
+        notifyError(message);
+      }
     } finally {
       setProgress(null);
     }
@@ -120,7 +174,9 @@ function useUpdate(enabled: boolean) {
   const install = async () => {
     if (!ready || ready !== data?.latest || busy) return;
     if (Object.values(useBuffers.getState().tabs).some(dirty)) {
-      setError(tr("请先保存工作台的改动"));
+      const message = tr("请先保存工作台的改动");
+      setError(message);
+      notifyError(message);
       return;
     }
     setInstalling(true);
@@ -136,20 +192,23 @@ function useUpdate(enabled: boolean) {
           await apiClient.cancelUpdate(ticket);
         } catch {
           setInstalling(false);
-          setError(tr("请手动重启"));
+          const message = tr("请手动重启");
+          setError(message);
+          notifyError(message);
           return;
         }
       }
       setInstalling(false);
-      setError(
+      const message =
         e instanceof CorantoApiError && e.code === "update_busy"
           ? tr("请先结束运行中的任务和终端")
           : e === "restart"
             ? tr("安装完成，请手动重启")
             : e === "signature"
               ? tr("签名或校验失败，已阻止安装")
-              : tr("备份或安装失败，请重试"),
-      );
+              : tr("备份或安装失败，请重试");
+      setError(message);
+      notifyError(message);
     }
   };
   return {
@@ -187,38 +246,102 @@ export function UpdateDot() {
     <span className="absolute right-1 top-1 size-2 rounded-full bg-blue-600 ring-2 ring-white" />
   ) : null;
 }
+export function UpdateNavBadge() {
+  const u = useContext(Context);
+  return u?.available ? (
+    <span
+      aria-hidden="true"
+      className="ml-auto size-2 shrink-0 rounded-full bg-blue-600"
+    />
+  ) : null;
+}
 export function UpdateRail() {
   const u = useContext(Context);
   const open = useUiStore((s) => s.openSettings);
   if (!u?.available) return null;
-  const label = tr("发现新版本") + " v" + u.data?.latest;
+  const openUpdateSettings = () => {
+    open("updates");
+  };
+  const canAutoInstall = Boolean(u.desktop && u.data?.signed);
+  const version = u.data?.latest ?? "";
+
+  if (u.installing) {
+    const label = `${tr("正在安装")} v${version}`;
+    return (
+      <button
+        type="button"
+        className="rail-btn"
+        title={label}
+        aria-label={label}
+        onClick={openUpdateSettings}
+      >
+        <LoaderCircle size={17} className="animate-spin text-blue-600" />
+      </button>
+    );
+  }
+
+  if (u.progress !== null) {
+    const label =
+      u.progress === 100
+        ? tr("正在验证签名")
+        : `${tr("正在下载更新")} v${version} (${u.progress}%)`;
+    return (
+      <button
+        type="button"
+        className="rail-btn"
+        title={label}
+        aria-label={label}
+        onClick={openUpdateSettings}
+      >
+        <CircularProgressIcon percent={u.progress} />
+      </button>
+    );
+  }
+
+  if (u.ready && canAutoInstall) {
+    const label = `${tr("安装并重启")} v${version}`;
+    return (
+      <button
+        type="button"
+        className="rail-btn !text-[#1A7F37] hover:!bg-[#34C759]/15"
+        title={tr("v{0} 已就绪，点击安装并重启", version)}
+        aria-label={label}
+        onClick={() => void u.install()}
+      >
+        <RotateCw size={17} />
+      </button>
+    );
+  }
+
+  const label = tr("发现新版本") + " v" + version;
   return (
     <button
+      type="button"
       className="rail-btn"
-      title={label}
+      title={
+        canAutoInstall ? `${label} · ${tr("点击下载更新")}` : label
+      }
       aria-label={label}
       onClick={() => {
-        open("general");
-        requestAnimationFrame(() =>
-          document
-            .getElementById("software-update")
-            ?.scrollIntoView?.({ block: "nearest" }),
-        );
+        if (canAutoInstall) {
+          void u.download();
+        } else {
+          openUpdateSettings();
+        }
       }}
     >
-      {u.busy ? (
-        <LoaderCircle size={17} className="animate-spin text-blue-600" />
-      ) : (
-        <CircleArrowUp size={18} className="text-blue-600" />
-      )}
+      <CircleArrowUp size={18} className="text-blue-600" />
     </button>
   );
 }
+
 export function UpdateSettings() {
   const u = useContext(Context);
   if (!u?.prefs) return null;
   const { data, prefs } = u;
   const skipped = data && prefs.skipped === data.latest;
+  const canAutoInstall = Boolean(u.desktop && data?.signed);
+
   return (
     <div id="software-update">
       <SettingSection
@@ -234,17 +357,27 @@ export function UpdateSettings() {
           </div>
         }
       >
-        <SettingCard className="px-4 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div aria-live="polite">
-              <div className="text-ui font-semibold">
-                Coranto {data && "v" + data.current}
+        <SettingCard className="overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="min-w-0" aria-live="polite">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-ui font-semibold text-[#1D1D1F]">
+                  Coranto {data && "v" + data.current}
+                </span>
                 {u.available ? (
-                  <span className="ml-2 text-blue-600">→ v{data?.latest}</span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-[#0071E3]/[0.10] ring-1 ring-inset ring-[#0071E3]/20 px-2 py-0.5 text-ui-meta font-semibold text-[#0058B3]">
+                    <Sparkles className="w-3 h-3" />→ v{data?.latest}
+                  </span>
                 ) : (
                   data &&
                   !u.error && (
-                    <span className="ml-2 font-normal text-ui-sm text-slate-500">
+                    <span
+                      className={`inline-flex items-center rounded-full px-2 py-0.5 text-ui-meta font-medium ${
+                        skipped
+                          ? "bg-slate-100 text-slate-600"
+                          : "bg-[#34C759]/12 text-[#1A7F37]"
+                      }`}
+                    >
                       {skipped ? tr("已跳过此版本") : tr("已是最新版本")}
                     </span>
                   )
@@ -258,6 +391,7 @@ export function UpdateSettings() {
               )}
             </div>
             <button
+              type="button"
               className={SETTING_BTN_SECONDARY}
               disabled={u.checking || u.busy}
               onClick={() => u.check()}
@@ -269,41 +403,50 @@ export function UpdateSettings() {
               {tr("检查更新")}
             </button>
           </div>
+
           {u.available && data && (
-            <div className="mt-3 border-t border-black/5 pt-3 text-ui-sm">
-              {data.notes && (
-                <details>
-                  <summary className="cursor-pointer">{tr("更新说明")}</summary>
-                  <div className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap break-words text-slate-600">
-                    {data.notes}
-                  </div>
-                </details>
-              )}
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                {u.desktop && data.signed ? (
+            <div className="border-t border-black/[0.06] bg-[#FAFAFC]/70 px-4 py-3.5 space-y-3 text-ui-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                {canAutoInstall ? (
                   u.progress !== null ? (
-                    <>
-                      <progress
-                        className="h-2 flex-1"
-                        max={100}
-                        value={u.progress}
-                      />
-                      {u.progress === 100
-                        ? tr("正在验证签名")
-                        : u.progress + "%"}
+                    <div className="flex flex-1 min-w-[220px] items-center gap-2.5">
+                      <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-black/[0.08]">
+                        <div
+                          role="progressbar"
+                          aria-valuenow={u.progress}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          className="h-full rounded-full bg-[#0071E3] transition-[width] duration-150 ease-out"
+                          style={{ width: `${u.progress}%` }}
+                        />
+                      </div>
+                      <span className="shrink-0 text-ui-xs font-medium text-[#0058B3] tabular-nums">
+                        {u.progress === 100
+                          ? tr("正在验证签名")
+                          : `${u.progress}%`}
+                      </span>
                       <button
+                        type="button"
                         className={SETTING_BTN_GHOST}
                         onClick={() => void invoke("cancel_update")}
                       >
                         {tr("取消")}
                       </button>
-                    </>
+                    </div>
                   ) : (
                     <button
+                      type="button"
                       className={SETTING_BTN_PRIMARY}
                       disabled={u.busy || u.checking}
                       onClick={u.ready ? u.install : u.download}
                     >
+                      {u.installing ? (
+                        <LoaderCircle size={14} className="animate-spin" />
+                      ) : u.ready ? (
+                        <RotateCw size={14} />
+                      ) : (
+                        <Download size={14} />
+                      )}
                       {u.installing
                         ? tr("正在安装")
                         : u.ready
@@ -312,25 +455,29 @@ export function UpdateSettings() {
                     </button>
                   )
                 ) : (
-                  <>
-                    {u.desktop && (
-                      <span>{tr("此版本缺少签名，无法自动安装")}</span>
-                    )}
-                    <a
-                      className="text-blue-600"
-                      target="_blank"
-                      rel="noreferrer"
-                      href={
-                        "https://github.com/MiaoForge/coranto/releases/tag/v" +
-                        data.latest
-                      }
-                    >
-                      {tr("查看发布页")} ↗
-                    </a>
-                  </>
+                  u.desktop && (
+                    <span className="text-ui-xs text-amber-700">
+                      {tr("此版本缺少签名，无法自动安装")}
+                    </span>
+                  )
                 )}
+
+                <a
+                  className={SETTING_BTN_SECONDARY}
+                  target="_blank"
+                  rel="noreferrer"
+                  href={
+                    "https://github.com/MiaoForge/coranto/releases/tag/v" +
+                    data.latest
+                  }
+                >
+                  {tr("查看发布页")}
+                  <ExternalLink size={12} />
+                </a>
+
                 {!u.busy && (
                   <button
+                    type="button"
                     className={SETTING_BTN_GHOST}
                     onClick={() =>
                       void u.save({ ...prefs, skipped: data.latest })
@@ -342,13 +489,40 @@ export function UpdateSettings() {
               </div>
             </div>
           )}
+
           {u.error && (
-            <div role="alert" className="mt-2 text-ui-sm text-amber-700">
+            <div
+              role="alert"
+              className="border-t border-amber-200/70 bg-amber-50/70 px-4 py-2 text-ui-sm text-amber-800"
+            >
               {u.error}
             </div>
           )}
         </SettingCard>
       </SettingSection>
+
+      {u.available && data?.notes && (
+        <div className="mt-4">
+          <SettingSection title={tr("更新说明")}>
+            <SettingCard>
+              <div className="max-h-[460px] overflow-y-auto px-5 py-4 text-[13px] leading-[1.65] text-[#424245] space-y-2.5 [&_h1]:text-[15px] [&_h1]:font-semibold [&_h1]:text-[#1D1D1F] [&_h1]:mb-1.5 [&_h2]:text-[13.5px] [&_h2]:font-semibold [&_h2]:text-[#1D1D1F] [&_h2]:mt-4 [&_h2]:mb-1.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ul]:space-y-1 [&_code]:rounded [&_code]:bg-black/[0.05] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:font-mono-code [&_code]:text-[12px] [&_a]:text-[#0058B3] [&_a]:hover:underline [&_strong]:font-semibold [&_strong]:text-[#1D1D1F]">
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  components={{
+                    a: ({ href, children }) => (
+                      <a href={href} target="_blank" rel="noreferrer">
+                        {children}
+                      </a>
+                    ),
+                  }}
+                >
+                  {data.notes}
+                </ReactMarkdown>
+              </div>
+            </SettingCard>
+          </SettingSection>
+        </div>
+      )}
     </div>
   );
 }
