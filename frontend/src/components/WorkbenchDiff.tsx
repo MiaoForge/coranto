@@ -1,5 +1,6 @@
+import { FileIcon } from "./FileIcon";
 import { useMemo } from "react";
-import { Minus, Plus, FileCode2 } from "lucide-react";
+import { Minus, Plus } from "lucide-react";
 import { buildSplitRows } from "../utils/diffLayout";
 import { useShikiBatchHighlighter, type HighlightToken } from "../utils/shiki";
 import type { DiffLineDto, DiffFileDto } from "../generated";
@@ -26,7 +27,7 @@ export function WorkbenchDiff({
   return (
     <>
       <div className="flex gap-2 items-center px-4 h-11 shrink-0 border-b border-black/[.07]">
-        <FileCode2 size={15} className="shrink-0 text-slate-500" />
+        <FileIcon path={path} />
         <div title={path} className="truncate font-medium">
           <span className="text-slate-500 font-normal">
             {path.slice(0, path.lastIndexOf("/") + 1)}

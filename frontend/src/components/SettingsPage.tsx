@@ -1,3 +1,4 @@
+import { FileIcon } from "./FileIcon";
 import { UpdateSettings } from "./SoftwareUpdate";
 import { HelpTip } from "./HelpTip";
 import { FontSizeControl } from "./settings/FontSizeControl";
@@ -55,6 +56,7 @@ import {
   type CodeFontFamilyPreset,
   type SettingsSection,
   type UiFontFamilyPreset,
+  readFileIconTheme,
   useUiStore,
 } from "../store/uiStore";
 import { logger } from "../utils/logger";
@@ -743,6 +745,29 @@ export function SettingsPage({
                           <option key={id} value={id} lang={id}>{name}</option>
                         ))}
                       </SettingSelect>
+                    }
+                  />
+                  <SettingRow
+                    title={tr("文件图标主题")}
+                    control={
+                      <div className="flex items-center gap-3">
+                        <div className="hidden sm:flex items-center gap-1.5" aria-hidden>
+                          <FileIcon path="src" expanded={false} />
+                          <FileIcon path="main.cpp" />
+                          <FileIcon path="CMakeLists.txt" />
+                          <FileIcon path="README.md" />
+                        </div>
+                        <SettingSelect
+                          aria-label={tr("文件图标主题")}
+                          value={preferences.fileIconTheme}
+                          onChange={event => updatePreferences({ fileIconTheme: readFileIconTheme(event.currentTarget.value) })}
+                          className="min-w-[168px]"
+                        >
+                          <option value="material">Material Icon Theme</option>
+                          <option value="classic">{tr("Coranto 经典")}</option>
+                          <option value="none">{tr("无图标")}</option>
+                        </SettingSelect>
+                      </div>
                     }
                   />
                   <SettingRow

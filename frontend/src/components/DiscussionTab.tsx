@@ -1,3 +1,4 @@
+import { FileIcon } from "./FileIcon";
 import { tr, currentLocale } from "../i18n";
 import { GithubAvatar } from "./GithubAvatar";
 import { groupReviews } from "../utils/githubReview";
@@ -14,7 +15,6 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  FileCode2,
   GitPullRequest,
   ListTree,
   ListChecks,
@@ -762,7 +762,7 @@ export function DiscussionTab({
                               className="inline-flex items-center gap-1 font-mono-code text-[11px] text-[#0071E3] hover:underline bg-[#0071E3]/[0.07] px-1.5 py-0.5 rounded-[5px] cursor-pointer"
                               onClick={() => onJumpToCode(entryAnchor)}
                             >
-                              <FileCode2 className="w-3 h-3" />
+                              <FileIcon path={entryAnchor.filePath} size={14} />
                               {formatDiffAnchorLabel(
                                 entryAnchor.filePath,
                                 entryAnchor.startLine,
@@ -1285,7 +1285,7 @@ export function DiscussionTab({
                                   })
                                 }
                               >
-                                <FileCode2 className="w-3 h-3" />
+                                <FileIcon path={ref.path} size={14} />
                                 {label}
                               </button>
                             );

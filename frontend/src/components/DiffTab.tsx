@@ -1,3 +1,4 @@
+import { FileIcon } from "./FileIcon";
 import { tr } from "../i18n";
 import { useAgentConversation } from "../store/useAgentConversation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -8,8 +9,6 @@ import {
   ChevronRight,
   ChevronsDown,
   ChevronsUp,
-  Folder,
-  FolderOpen,
   GitCompare,
   Layers,
   PanelLeft,
@@ -317,11 +316,7 @@ function FileTreeBranch({
                 ) : (
                   <ChevronDown className="w-3 h-3 shrink-0" />
                 )}
-                {isCollapsed ? (
-                  <Folder className="w-3.5 h-3.5 shrink-0 text-[#86868B]" />
-                ) : (
-                  <FolderOpen className="w-3.5 h-3.5 shrink-0 text-[#86868B]" />
-                )}
+                <FileIcon path={node.path} expanded={!isCollapsed} />
                 <span className="truncate font-medium">{node.name}</span>
               </button>
               {!isCollapsed && (
@@ -370,6 +365,7 @@ function FileTreeBranch({
                 <span className={`font-mono-code text-[10.5px] font-semibold shrink-0 ${badge.className}`}>
                   {badge.label}
                 </span>
+                <FileIcon path={node.path} size={15} />
                 <span
                   className={`flex min-w-0 font-mono-code text-ui-meta ${
                     node.file.viewed ? "text-[#86868B] line-through" : "text-[#1D1D1F]"
