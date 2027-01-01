@@ -72,7 +72,8 @@ pub use inbox::{
     InboxTriageFilter, InboxView, ItemDetailResponse, ItemDiscussionResponse, NavigationTargetDto,
     PinnedRepoTileDto, PinnedRepoTilesResponse, PrChecksState, RepositoryDto, StateExportDto,
     SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
-    TriageActionRequest, TriageMutationResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
+    TriageActionRequest, TriageMutationResponse, UpdateItemReadStateRequest,
+    UpdateItemReadStateResponse, UpdateItemRoleRequest, UpdateRepositoryRequest,
     UpdateSubscriptionRequest,
 };
 pub use logging::{

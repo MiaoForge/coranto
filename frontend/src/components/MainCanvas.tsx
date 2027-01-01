@@ -4,6 +4,8 @@ import { useDiscussionWindow } from "./useDiscussionWindow";
 import { useEffect, useRef, useState } from "react";
 import { GithubComment, type GithubCommentHandle } from "./GithubComment";
 import {
+  BellDot,
+  CheckCheck,
   FolderGit2,
   GitPullRequest,
   HardDrive,
@@ -78,6 +80,8 @@ interface MainCanvasProps {
   onPrepareWorktree: () => void;
   onDeleteWorktree?: (worktreeId: string) => void;
   onUpdateItemRole?: (itemId: string, role: ItemRole) => void;
+  onSetReadState?: (itemId: string, read: boolean) => void;
+  lastSeenUpdatedAt?: number | null;
   onStartBuild: (recipeId: string) => void;
   onCancelBuild: (runId: string) => void;
   onCreateRecipe: (payload: CreateBuildRecipeRequest) => Promise<void>;
@@ -188,6 +192,8 @@ export function MainCanvas({
   onPrepareWorktree,
   onDeleteWorktree,
   onUpdateItemRole,
+  onSetReadState,
+  lastSeenUpdatedAt = null,
   onStartBuild,
   onCancelBuild,
   onCreateRecipe,
@@ -624,6 +630,23 @@ export function MainCanvas({
                       <span>CI: {selectedItem.ci_summary}</span>
                     </>
                   )}
+                  {onSetReadState && (
+                    <>
+                      <span className="text-[#C7C7CC]">·</span>
+                      <button
+                        type="button"
+                        onClick={() => onSetReadState(selectedItem.id, selectedItem.has_unread_updates === true)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/[0.045] hover:bg-[#0071E3]/[0.10] hover:text-[#0058B3] text-[#424245] font-medium transition-colors cursor-pointer"
+                      >
+                        {selectedItem.has_unread_updates ? (
+                          <CheckCheck className="w-3 h-3" />
+                        ) : (
+                          <BellDot className="w-3 h-3" />
+                        )}
+                        {selectedItem.has_unread_updates ? tr("标为已读") : tr("标为未读")}
+                      </button>
+                    </>
+                  )}
                 </div>
 
                 {activeTab !== "build" && (
@@ -644,6 +667,7 @@ export function MainCanvas({
                   protocol={selectedItem.protocol}
                   itemId={selectedItem.id}
                   latestRevision={activeRevision ?? selectedItem.latest_revision}
+                  lastSeenUpdatedAt={lastSeenUpdatedAt}
                   detail={detail}
                   discussion={discussion}
                   isLoading={isDiscussionLoading || isDetailLoading}

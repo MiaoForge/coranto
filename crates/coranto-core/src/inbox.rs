@@ -399,6 +399,18 @@ pub struct InboxItemSummaryDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub review_requested_for_me: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub has_unread_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub unread_comment_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub has_new_commits: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_seen_updated_at: Option<i64>,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number")]
@@ -605,6 +617,22 @@ pub struct TriageMutationResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct UpdateItemRoleRequest {
     pub role: ItemRole,
+}
+
+/// Request payload for `POST /api/v1/items/:item_id/read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpdateItemReadStateRequest {
+    pub read: bool,
+}
+
+/// Response returned by `POST /api/v1/items/:item_id/read`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpdateItemReadStateResponse {
+    pub item_id: String,
+    pub has_unread_updates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_seen_updated_at: Option<i64>,
 }
 
 /// Outcome returned by manual read-only sync trigger endpoints.

@@ -42,8 +42,8 @@ use crate::handlers::{
     delete_subscription_handler, export_state_handler, get_item_checklist_handler,
     get_item_detail_handler, get_repo_handler, get_subscription_handler, list_inbox_handler,
     list_pinned_repos_handler, list_repos_handler, list_subscriptions_handler,
-    mutate_triage_handler, require_mutation_auth, require_session, sync_repo_handler,
-    sync_subscription_handler, update_item_role_handler, update_repo_handler,
+    mutate_read_state_handler, mutate_triage_handler, require_mutation_auth, require_session,
+    sync_repo_handler, sync_subscription_handler, update_item_role_handler, update_repo_handler,
     update_subscription_handler,
 };
 use crate::handlers_agent::{
@@ -855,6 +855,7 @@ pub fn build_router(state: AppState) -> Router {
             "/items/:item_id/draft/dry-run",
             post(dry_run_reply_draft_handler),
         )
+        .route("/items/:item_id/read", post(mutate_read_state_handler))
         .route("/items/:item_id/triage", post(mutate_triage_handler))
         .route("/items/:item_id/role", patch(update_item_role_handler))
         .route("/items/:item_id/diff", get(get_item_diff_handler))

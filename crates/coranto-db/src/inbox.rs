@@ -27,6 +27,7 @@ pub struct InboxFilters {
     pub path_item_ids_json: Option<String>,
     pub open_only: bool,
     pub pr_number: Option<u64>,
+    pub unread_only: bool,
 }
 
 /// Filter and pagination parameters for unified inbox queries.
@@ -77,6 +78,10 @@ pub struct InboxItemRow {
     pub checks_total: Option<u64>,
     pub approval_count: Option<u64>,
     pub review_requested_for_me: Option<bool>,
+    pub has_unread_updates: bool,
+    pub unread_comment_count: u64,
+    pub has_new_commits: bool,
+    pub last_seen_updated_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -710,7 +715,7 @@ pub async fn query_inbox(
         count_qb.push_bind(fts.clone());
         count_qb.push(" GROUP BY item_id) ");
     }
-    count_qb.push("SELECT COUNT(*) FROM items i INNER JOIN repositories r ON r.id = i.repo_id LEFT JOIN pr_records pr ON pr.item_id=i.id LEFT JOIN pr_list_cache lc ON lc.item_id=i.id ");
+    count_qb.push("SELECT COUNT(*) FROM items i INNER JOIN repositories r ON r.id = i.repo_id LEFT JOIN pr_records pr ON pr.item_id=i.id LEFT JOIN pr_list_cache lc ON lc.item_id=i.id LEFT JOIN item_read_state rs ON rs.item_id=i.id ");
     if fts_query.is_some() {
         count_qb.push("INNER JOIN fts_raw f ON f.item_id = i.id ");
     }
@@ -765,7 +770,12 @@ pub async fn query_inbox(
            CASE \
              WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id) \
              WHEN lc.detail_pending=1 THEN lc.comment_count ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) \
-           END AS message_or_comment_count, ",
+           END AS message_or_comment_count, \
+           rs.last_seen_updated_at AS rs_last_seen_updated_at, \
+           rs.last_seen_comment_count AS rs_last_seen_comment_count, \
+           rs.last_seen_revision AS rs_last_seen_revision, \
+           rs.force_unread AS rs_force_unread, \
+           CASE WHEN (EXISTS(SELECT 1 FROM pr_personal p WHERE p.repo_id=i.repo_id AND p.pr_number=pr.pr_number) OR (i.role IN ('authored','to_review') AND (i.protocol='mailing_list' OR i.synced_role IS NULL OR i.role<>i.synced_role OR lc.item_id IS NULL))) THEN 1 ELSE 0 END AS is_involved, ",
     );
     if fts_query.is_some() {
         qb.push("f.snippet AS search_snippet, f.score AS search_score, ");
@@ -777,6 +787,7 @@ pub async fn query_inbox(
          FROM items i \
          INNER JOIN repositories r ON r.id = i.repo_id \
          LEFT JOIN pr_records pr ON pr.item_id = i.id LEFT JOIN pr_list_cache lc ON lc.item_id=i.id \
+         LEFT JOIN item_read_state rs ON rs.item_id = i.id \
          LEFT JOIN ( \
            SELECT \
              item_id, \
@@ -878,12 +889,18 @@ pub async fn get_inbox_item_summary_tx(
             WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id)
             WHEN lc.detail_pending=1 THEN lc.comment_count ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
           END AS message_or_comment_count,
+          rs.last_seen_updated_at AS rs_last_seen_updated_at,
+          rs.last_seen_comment_count AS rs_last_seen_comment_count,
+          rs.last_seen_revision AS rs_last_seen_revision,
+          rs.force_unread AS rs_force_unread,
+          CASE WHEN (EXISTS(SELECT 1 FROM pr_personal p WHERE p.repo_id=i.repo_id AND p.pr_number=pr.pr_number) OR (i.role IN ('authored','to_review') AND (i.protocol='mailing_list' OR i.synced_role IS NULL OR i.role<>i.synced_role OR lc.item_id IS NULL))) THEN 1 ELSE 0 END AS is_involved,
           NULL AS search_snippet,
           NULL AS search_score,
           i.created_at, i.updated_at
         FROM items i
         INNER JOIN repositories r ON r.id = i.repo_id
         LEFT JOIN pr_records pr ON pr.item_id = i.id LEFT JOIN pr_list_cache lc ON lc.item_id=i.id
+        LEFT JOIN item_read_state rs ON rs.item_id = i.id
         LEFT JOIN (
           SELECT
             item_id,
@@ -912,6 +929,84 @@ pub async fn get_inbox_item_summary(
     let out = get_inbox_item_summary_tx(&mut tx, item_id).await?;
     tx.commit().await?;
     Ok(out)
+}
+
+/// Marks an item as read (snapshotting current updated_at, comment count, and revision)
+/// or explicitly unread (`force_unread = 1`).
+pub async fn set_item_read_state_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    item_id: &str,
+    read: bool,
+    now_unix_secs: i64,
+) -> Result<Option<(bool, Option<i64>)>, DbError> {
+    let current = sqlx::query_as::<_, (i64, String, i64)>(
+        r#"
+        SELECT
+          i.updated_at,
+          i.latest_revision,
+          CASE
+            WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id)
+            WHEN lc.detail_pending = 1 THEN lc.comment_count
+            ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
+          END AS message_or_comment_count
+        FROM items i
+        LEFT JOIN pr_list_cache lc ON lc.item_id = i.id
+        WHERE i.id = ?1
+        "#,
+    )
+    .bind(item_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let Some((updated_at, latest_revision, comment_count)) = current else {
+        return Ok(None);
+    };
+
+    if read {
+        sqlx::query(
+            r#"
+            INSERT INTO item_read_state (
+              item_id, last_viewed_at, last_seen_updated_at, last_seen_comment_count, last_seen_revision, force_unread
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 0)
+            ON CONFLICT(item_id) DO UPDATE SET
+              last_viewed_at = excluded.last_viewed_at,
+              last_seen_updated_at = excluded.last_seen_updated_at,
+              last_seen_comment_count = excluded.last_seen_comment_count,
+              last_seen_revision = excluded.last_seen_revision,
+              force_unread = 0
+            "#,
+        )
+        .bind(item_id)
+        .bind(now_unix_secs)
+        .bind(updated_at)
+        .bind(comment_count)
+        .bind(&latest_revision)
+        .execute(&mut **tx)
+        .await?;
+        Ok(Some((false, Some(updated_at))))
+    } else {
+        sqlx::query(
+            r#"
+            INSERT INTO item_read_state (
+              item_id, last_viewed_at, last_seen_updated_at, last_seen_comment_count, last_seen_revision, force_unread
+            ) VALUES (?1, ?2, 0, 0, '', 1)
+            ON CONFLICT(item_id) DO UPDATE SET
+              force_unread = 1
+            "#,
+        )
+        .bind(item_id)
+        .bind(now_unix_secs)
+        .execute(&mut **tx)
+        .await?;
+        let seen = sqlx::query_scalar::<_, i64>(
+            "SELECT last_seen_updated_at FROM item_read_state WHERE item_id = ?1",
+        )
+        .bind(item_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .filter(|&v| v > 0);
+        Ok(Some((true, seen)))
+    }
 }
 
 pub async fn list_pinned_repo_tiles(
@@ -1093,6 +1188,21 @@ fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams
             vals.push_bind(value.clone());
         }
         qb.push(")");
+    }
+
+    if f.unread_only {
+        sep(qb);
+        qb.push(
+            "(CASE \
+               WHEN rs.item_id IS NULL THEN (EXISTS(SELECT 1 FROM pr_personal p WHERE p.repo_id=i.repo_id AND p.pr_number=pr.pr_number) OR (i.role IN ('authored','to_review') AND (i.protocol='mailing_list' OR i.synced_role IS NULL OR i.role<>i.synced_role OR lc.item_id IS NULL))) \
+               WHEN rs.force_unread = 1 THEN 1 \
+               ELSE ( \
+                 i.updated_at > rs.last_seen_updated_at \
+                 OR (CASE WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id) WHEN lc.detail_pending=1 THEN lc.comment_count ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) END) > rs.last_seen_comment_count \
+                 OR (rs.last_seen_revision <> '' AND i.latest_revision <> '' AND i.latest_revision <> rs.last_seen_revision) \
+               ) \
+             END) = 1",
+        );
     }
 
     match params.triage {
@@ -1289,6 +1399,43 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
         )
     };
 
+    let latest_revision: String = row.try_get("latest_revision")?;
+    let updated_at: i64 = row.try_get("updated_at")?;
+    let message_or_comment_count = non_neg_u64(row.try_get("message_or_comment_count")?);
+    let rs_last_seen_updated_at: Option<i64> = row.try_get("rs_last_seen_updated_at")?;
+    let rs_last_seen_comment_count: Option<i64> = row.try_get("rs_last_seen_comment_count")?;
+    let rs_last_seen_revision: Option<String> = row.try_get("rs_last_seen_revision")?;
+    let rs_force_unread: Option<i64> = row.try_get("rs_force_unread")?;
+    let is_involved: i64 = row.try_get("is_involved")?;
+
+    let (has_unread_updates, unread_comment_count, has_new_commits, last_seen_updated_at) =
+        match rs_last_seen_updated_at {
+            None => {
+                if is_involved != 0 {
+                    (true, message_or_comment_count, false, None)
+                } else {
+                    (false, 0, false, None)
+                }
+            }
+            Some(seen_updated) => {
+                let seen_comments = non_neg_u64(rs_last_seen_comment_count.unwrap_or(0));
+                let unread_comments = message_or_comment_count.saturating_sub(seen_comments);
+                let seen_rev = rs_last_seen_revision.as_deref().unwrap_or("");
+                let new_commits = !seen_rev.is_empty()
+                    && !latest_revision.is_empty()
+                    && latest_revision != seen_rev;
+                let force_unread = rs_force_unread.unwrap_or(0) != 0;
+                let has_unread =
+                    force_unread || updated_at > seen_updated || unread_comments > 0 || new_commits;
+                (
+                    has_unread,
+                    unread_comments,
+                    new_commits,
+                    (seen_updated > 0).then_some(seen_updated),
+                )
+            }
+        };
+
     Ok(InboxItemRow {
         detail_pending,
         cached_revision: row.try_get("cached_revision")?,
@@ -1302,12 +1449,12 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
         title: row.try_get("title")?,
         author_name: row.try_get("author_name")?,
         author_email: row.try_get("author_email")?,
-        latest_revision: row.try_get("latest_revision")?,
+        latest_revision,
         status,
         triage_state: TriageState::from_str(&triage_raw).map_err(DbError::InvalidData)?,
         snooze_until: row.try_get("snooze_until")?,
         ci_summary: row.try_get("ci_summary")?,
-        message_or_comment_count: non_neg_u64(row.try_get("message_or_comment_count")?),
+        message_or_comment_count,
         search_snippet: row.try_get("search_snippet")?,
         search_score: row.try_get("search_score")?,
         pr_number,
@@ -1322,7 +1469,11 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
         checks_total,
         approval_count,
         review_requested_for_me,
+        has_unread_updates,
+        unread_comment_count,
+        has_new_commits,
+        last_seen_updated_at,
         created_at: row.try_get("created_at")?,
-        updated_at: row.try_get("updated_at")?,
+        updated_at,
     })
 }

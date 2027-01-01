@@ -61,10 +61,10 @@ use crate::{
     TranslateDraftRequest, TranslateDraftResponse, TranslateTargetKind, TriageAction,
     TriageActionRequest, TriageMutationResponse, TriageState, UnavailableReason,
     UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse, UpdateBuildRecipeRequest,
-    UpdateItemRoleRequest, UpdateRepositoryRequest, UpdateSubscriptionRequest, VerificationRunDto,
-    VerificationRunStatus, VerificationRunStepDto, VerificationSource, VerificationStepStatus,
-    WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse, WorktreeStatus, WsClientMessage,
-    WsServerEvent,
+    UpdateItemReadStateRequest, UpdateItemReadStateResponse, UpdateItemRoleRequest,
+    UpdateRepositoryRequest, UpdateSubscriptionRequest, VerificationRunDto, VerificationRunStatus,
+    VerificationRunStepDto, VerificationSource, VerificationStepStatus, WorktreeDiskSummaryDto,
+    WorktreeDto, WorktreeListResponse, WorktreeStatus, WsClientMessage, WsServerEvent,
 };
 
 fn export_dir() -> PathBuf {
@@ -555,6 +555,14 @@ fn export_ts_bindings() {
         (
             "UpdateBuildRecipeRequest",
             UpdateBuildRecipeRequest::export_all,
+        ),
+        (
+            "UpdateItemReadStateRequest",
+            UpdateItemReadStateRequest::export_all,
+        ),
+        (
+            "UpdateItemReadStateResponse",
+            UpdateItemReadStateResponse::export_all,
         ),
         ("UpdateItemRoleRequest", UpdateItemRoleRequest::export_all),
         (

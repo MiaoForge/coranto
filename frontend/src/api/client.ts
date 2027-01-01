@@ -101,6 +101,8 @@ import type {
   UpdateAgentSuggestionRequest,
   UpdateAgentSuggestionResponse,
   UpdateBuildRecipeRequest,
+  UpdateItemReadStateRequest,
+  UpdateItemReadStateResponse,
   UpdateItemRoleRequest,
   UpdateRepositoryRequest,
   UpdateSubscriptionRequest,
@@ -172,6 +174,7 @@ import {
   decodeTranslateDraftResponse,
   decodeTriageMutationResponse,
   decodeUpdateAgentSuggestionResponse,
+  decodeUpdateItemReadStateResponse,
   decodeVerificationRun,
   decodeWorktree,
   decodeWorktreeListResponse,
@@ -816,6 +819,18 @@ export class CorantoApiClient {
 
   prLabels(id:string,term:string,signal:AbortSignal):Promise<PrLabelDto[]> {
     return this.requestJson("GET","/repos/"+encodeURIComponent(id)+"/labels?term="+encodeURIComponent(term),decodePrLabels,undefined,{signal});
+  }
+
+  setItemReadState(
+    itemId: string,
+    payload: UpdateItemReadStateRequest,
+  ): Promise<UpdateItemReadStateResponse> {
+    return this.requestJson(
+      "POST",
+      `/items/${encodeURIComponent(itemId)}/read`,
+      decodeUpdateItemReadStateResponse,
+      payload,
+    );
   }
 
   syncRepo(repoId: string): Promise<SyncRunResultDto> {

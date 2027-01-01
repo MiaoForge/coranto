@@ -243,6 +243,8 @@ export type { UnavailableReason } from "./UnavailableReason";
 export type { UpdateAgentSuggestionRequest } from "./UpdateAgentSuggestionRequest";
 export type { UpdateAgentSuggestionResponse } from "./UpdateAgentSuggestionResponse";
 export type { UpdateBuildRecipeRequest } from "./UpdateBuildRecipeRequest";
+export type { UpdateItemReadStateRequest } from "./UpdateItemReadStateRequest";
+export type { UpdateItemReadStateResponse } from "./UpdateItemReadStateResponse";
 export type { UpdateItemRoleRequest } from "./UpdateItemRoleRequest";
 export type { UpdateRepositoryRequest } from "./UpdateRepositoryRequest";
 export type { UpdateSubscriptionRequest } from "./UpdateSubscriptionRequest";

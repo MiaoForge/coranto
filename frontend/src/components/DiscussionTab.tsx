@@ -58,6 +58,7 @@ interface DiscussionTabProps {
   protocol: ProtocolKind;
   itemId: string;
   latestRevision: string;
+  lastSeenUpdatedAt?: number | null;
   detail: ItemDetailResponse | null;
   discussion: ItemDiscussionResponse | null;
   isLoading: boolean;
@@ -218,6 +219,7 @@ export function DiscussionTab({
   protocol,
   itemId,
   latestRevision,
+  lastSeenUpdatedAt = null,
   detail,
   discussion,
   isLoading,
@@ -1063,11 +1065,51 @@ export function DiscussionTab({
         </div>
       )}
 
-      {!isLoading && !errorMessage && visibleMessages.length > 0 && (
+      {!isLoading && !errorMessage && visibleMessages.length > 0 && (() => {
+        const isMsgNew = (msg: DiscussionMessageDto) => {
+          if (lastSeenUpdatedAt == null) return false;
+          const group = reviews?.get(msg.id);
+          if (group) {
+            if (group.summary && group.summary.sent_at > lastSeenUpdatedAt) {
+              return true;
+            }
+            for (const thread of group.threads.values()) {
+              if (thread.some((c) => c.sent_at > lastSeenUpdatedAt)) {
+                return true;
+              }
+            }
+            return false;
+          }
+          return msg.sent_at > lastSeenUpdatedAt;
+        };
+        const newCount = visibleMessages.filter(isMsgNew).length;
+        const firstNewIndex = newCount > 0 ? visibleMessages.findIndex(isMsgNew) : -1;
+        return (
         <ol aria-label={tr("讨论楼层列表")} className="space-y-2.5">
-          {visibleMessages.map((msg) => {
+          {visibleMessages.map((msg, idx) => {
+            const isNew = isMsgNew(msg);
+            const showNewDivider = idx === firstNewIndex && newCount > 0;
+            const divider = showNewDivider ? (
+              <li key={`new-divider-${msg.id}`} role="separator" aria-label={tr("上次查看后的新消息")} className="flex items-center gap-3 py-1.5">
+                <span className="h-px flex-1 bg-gradient-to-r from-transparent via-[#0071E3]/30 to-[#0071E3]/40" />
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0071E3]/[0.08] ring-1 ring-inset ring-[#0071E3]/18 px-3 py-0.5 text-[11px] font-medium text-[#0058B3]">
+                  <span className="size-1.5 rounded-full bg-[#0071E3]" />
+                  {tr("上次查看后的新消息")} ({newCount})
+                </span>
+                <span className="h-px flex-1 bg-gradient-to-l from-transparent via-[#0071E3]/30 to-[#0071E3]/40" />
+              </li>
+            ) : null;
             const group = reviews?.get(msg.id);
-            if (group && detail) return <GithubReviewGroup key={msg.id} group={group} detail={detail} onJumpToCode={onJumpToCode}/>;
+            if (group && detail) {
+              return (
+                <Fragment key={msg.id}>
+                  {divider}
+                  <div className={isNew ? "rounded-[10px] ring-1 ring-[#0071E3]/35" : undefined}>
+                    <GithubReviewGroup group={group} detail={detail} onJumpToCode={onJumpToCode}/>
+                  </div>
+                </Fragment>
+              );
+            }
             const isCollapsed = collapsedIds.has(msg.id);
             const hiddenReplies =
               viewMode === "tree" ? descendantCounts.get(msg.id) ?? 0 : 0;
@@ -1101,8 +1143,9 @@ export function DiscussionTab({
             const bodySegments = splitBodyWithFileLinks(msg.body, msg.file_refs);
 
             return (
+              <Fragment key={msg.id}>
+              {divider}
               <li
-                key={msg.id}
                 data-depth={msg.depth}
                 style={{ marginLeft: `${indentPx}px` }}
                 className={
@@ -1111,8 +1154,8 @@ export function DiscussionTab({
                     : ""
                 }
               >
-                <article className="rounded-[10px] bg-white border border-black/[0.07] shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden">
-                  <header className="px-4 py-2.5 bg-[#FAFAFC] hairline-b flex flex-wrap items-center justify-between gap-3">
+                <article className={`rounded-[10px] bg-white border shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden ${isNew ? "border-[#0071E3]/30 border-l-[3px] border-l-[#0071E3]" : "border-black/[0.07]"}`}>
+                  <header className={`px-4 py-2.5 hairline-b flex flex-wrap items-center justify-between gap-3 ${isNew ? "bg-[#0071E3]/[0.035]" : "bg-[#FAFAFC]"}`}>
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <button
                         type="button"
@@ -1136,6 +1179,11 @@ export function DiscussionTab({
                       <span className="text-ui-sm font-semibold text-[#1D1D1F] truncate">
                         {displayAuthor}
                       </span>
+                      {isNew && (
+                        <span className="rounded-full px-1.5 py-px text-[10.5px] font-semibold bg-[#0071E3]/[0.10] ring-1 ring-inset ring-[#0071E3]/20 text-[#0058B3] shrink-0">
+                          {tr("新")}
+                        </span>
+                      )}
                       {msg.author_address && (
                         <span className="hidden sm:inline font-mono-code text-[11px] text-[#86868B] truncate">
                           &lt;{msg.author_address}&gt;
@@ -1296,10 +1344,12 @@ export function DiscussionTab({
                   )}
                 </article>
               </li>
+              </Fragment>
             );
           })}
         </ol>
-      )}
+        );
+      })()}
     </div>
   );
 }

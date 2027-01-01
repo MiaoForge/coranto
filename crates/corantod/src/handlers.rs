@@ -160,6 +160,10 @@ fn row_to_inbox_dto(row: InboxItemRow) -> InboxItemSummaryDto {
         checks_total: row.checks_total,
         approval_count: row.approval_count,
         review_requested_for_me: row.review_requested_for_me,
+        has_unread_updates: Some(row.has_unread_updates),
+        unread_comment_count: Some(row.unread_comment_count),
+        has_new_commits: Some(row.has_new_commits),
+        last_seen_updated_at: row.last_seen_updated_at,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
@@ -572,6 +576,7 @@ pub async fn list_inbox_handler(
         conflict: Option<bool>,
         review: Option<String>,
         sort: Option<String>,
+        unread: bool,
     }
     let filters: QueueFilters = query
         .filters
@@ -639,6 +644,7 @@ pub async fn list_inbox_handler(
                 sort: filters.sort,
                 open_only: query.open_only.unwrap_or(false),
                 pr_number: query.pr_number,
+                unread_only: filters.unread,
             },
             view,
             repo_id: query.repo_id.filter(|s| !s.trim().is_empty()),
@@ -788,7 +794,7 @@ pub(crate) async fn refresh_pr_detail(
     GithubIngestor::ingest_snapshot(
         &state.db,
         &GithubIngestRequest {
-            repo_id: repo.id,
+            repo_id: repo.id.clone(),
             subscription_id: None,
             synced_at: now_i64(),
         },
@@ -799,6 +805,12 @@ pub(crate) async fn refresh_pr_detail(
     )
     .await
     .map_err(|e| HttpError::conflict("pr_detail_changed", e.to_string()))?;
+    if let Err(err) =
+        crate::sync::SyncManager::merge_observed_label_colors(&state.db, &repo, &pr.label_colors)
+            .await
+    {
+        tracing::warn!(repo_id=%repo.id, error=%err, "failed to cache observed label colors");
+    }
     Ok(())
 }
 
@@ -997,6 +1009,33 @@ pub async fn get_item_checklist_handler(
         .await
         .map_err(map_db_error)?;
     Ok(Json(checklist))
+}
+
+/// `POST /api/v1/items/:item_id/read`
+pub async fn mutate_read_state_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(item_id): Path<String>,
+    Json(payload): Json<coranto_core::UpdateItemReadStateRequest>,
+) -> Result<Json<coranto_core::UpdateItemReadStateResponse>, HttpError> {
+    require_mutation_auth(&state, &headers)?;
+    let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
+    let Some((has_unread_updates, last_seen_updated_at)) =
+        coranto_db::inbox::set_item_read_state_tx(&mut tx, &item_id, payload.read, now_i64())
+            .await
+            .map_err(map_db_error)?
+    else {
+        return Err(HttpError::not_found(
+            "item_not_found",
+            format!("item `{item_id}` not found"),
+        ));
+    };
+    tx.commit().await.map_err(|e| map_db_error(e.into()))?;
+    Ok(Json(coranto_core::UpdateItemReadStateResponse {
+        item_id,
+        has_unread_updates,
+        last_seen_updated_at,
+    }))
 }
 
 /// `POST /api/v1/items/:item_id/triage`
@@ -1999,7 +2038,11 @@ pub async fn labels_handler(
     .into_iter()
     .collect::<std::collections::HashMap<_, _>>();
     if q.local {
-        // Even a cold catalog can offer names already seen on local PRs.
+        // Even a cold catalog can offer names and colors already seen on local PRs.
+        let observed_colors =
+            crate::sync::SyncManager::cached_observed_label_colors(&state.db, &repo)
+                .await
+                .map_err(|e| HttpError::bad_request("labels", e.to_string()))?;
         let known: std::collections::HashSet<_> = labels.iter().map(|l| l.name.clone()).collect();
         labels.extend(
             counts
@@ -2007,7 +2050,10 @@ pub async fn labels_handler(
                 .filter(|name| !known.contains(*name))
                 .map(|name| coranto_core::inbox::PrLabelDto {
                     name: name.clone(),
-                    color: "94a3b8".into(),
+                    color: observed_colors
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "94a3b8".into()),
                     local_count: 0,
                 }),
         );

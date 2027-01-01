@@ -4,7 +4,7 @@ import type { PrLabelDto } from "../generated";
 import { queryKeys } from "../api/ws";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  Check, ChevronRight, CircleCheck, FilePenLine, GitMerge, List, MessageSquare,
+  BellDot, Check, ChevronRight, CircleCheck, FilePenLine, GitMerge, List, MessageSquare,
   Search, Tags, X, type LucideIcon,
 } from "lucide-react";
 import { useRef, useState } from "react";
@@ -150,6 +150,8 @@ export function QueueFiltersMenu({ repoId, localLabels, pageSize, onPageSizeChan
           </div>
         </div>
       )}
+      <Choice icon={BellDot} name={tr("未读动态")} value={filters.unread} change={unread => set({ unread })}
+        options={{ any: tr("全部"), unread: tr("仅看有新动态") }} />
       <Choice icon={FilePenLine} name={tr("草稿状态")} value={filters.draft} change={draft => set({ draft })}
         options={{ any: tr("全部"), draft: tr("草稿"), ready: tr("就绪") }} />
       <Choice icon={GitMerge} name={tr("合并冲突")} value={filters.conflict} change={conflict => set({ conflict })}

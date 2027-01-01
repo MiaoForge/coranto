@@ -46,9 +46,11 @@ const LOOKUP_PR_QUERY: &str = r#"query CorantoLookup($owner:String!, $name:Strin
 const LISTING_FRAGMENT: &str = r#"fragment Listing on PullRequest {
   number title state isDraft updatedAt createdAt author { login ... on User { name } }
   headRefOid baseRefOid baseRefName headRefName mergeable reviewDecision additions deletions
-  labels(first: 100) { nodes { name } }
+  labels(first: 100) { nodes { name color } }
   reviewRequests(first: 100) { nodes { requestedReviewer { ... on User { login } } } }
   comments { totalCount }
+  reviews { totalCount }
+  reviewThreads { totalCount }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
   files(first: 100) { nodes { path } pageInfo { hasNextPage endCursor } }
 }"#;
@@ -194,6 +196,7 @@ pub struct PrListing {
     pub author_name: Option<String>,
     pub reviewers: Vec<String>,
     pub labels: Vec<String>,
+    pub label_colors: std::collections::BTreeMap<String, String>,
     pub base_ref: String,
     pub base_sha: String,
     pub head_ref: String,
@@ -227,6 +230,7 @@ const PR_CORE_QUERY: &str = r#"query CorantoPrCore($owner: String!, $name: Strin
       labels(first: 100) {
         nodes {
           name
+          color
         }
       }
       reviewRequests(first: 100) {
@@ -558,7 +562,9 @@ impl GhClient {
                 r#"query CorantoActivity($owner:String!, $name:String!, $number:Int!) {
             repository(owner:$owner,name:$name) { pullRequest(number:$number) {
                 updatedAt headRefOid baseRefOid state isDraft mergeable reviewDecision
-                comments { totalCount } reviews { totalCount } reviewThreads { totalCount }
+                comments { totalCount }
+  reviews { totalCount }
+  reviewThreads { totalCount } reviews { totalCount } reviewThreads { totalCount }
                 commits(last:1) { nodes { commit { statusCheckRollup {
                     state contexts(first:100) { totalCount nodes {
                         ... on CheckRun { id status conclusion }
@@ -879,11 +885,13 @@ impl GhClient {
                     .pointer("/nodes/0/commit/statusCheckRollup/state")
                     .and_then(Value::as_str),
             );
+            let (labels, label_colors) = parse_labels(node.labels);
             entries.push(PrListing {
                 author_name: node.item.author.as_ref().and_then(|a| a.name.clone()),
                 summary: pr_summary(node.item)?,
                 reviewers: parse_review_requests(node.review_requests),
-                labels: parse_labels(node.labels),
+                labels,
+                label_colors,
                 base_ref: node.base_ref_name,
                 base_sha: node.base_ref_oid,
                 head_ref: node.head_ref_name,
@@ -896,7 +904,11 @@ impl GhClient {
                 deletions: node.deletions,
                 paths,
                 checks,
-                comments: node.comments["totalCount"].as_i64().unwrap_or_default(),
+                comments: node.comments["totalCount"].as_i64().unwrap_or_default()
+                    + node.reviews["totalCount"].as_i64().unwrap_or_default()
+                    + node.review_threads["totalCount"]
+                        .as_i64()
+                        .unwrap_or_default(),
             });
         }
         Ok(entries)
@@ -1418,7 +1430,7 @@ impl GhClient {
 
         let ci_summary = summarize_checks(&checks);
         let approval_count = compute_approval_count(&reviews);
-        let labels = parse_labels(pr.labels);
+        let (labels, label_colors) = parse_labels(pr.labels);
         let review_requests = parse_review_requests(pr.review_requests);
         let review_decision = pr
             .review_decision
@@ -1447,6 +1459,7 @@ impl GhClient {
             additions: pr.additions,
             deletions: pr.deletions,
             labels,
+            label_colors,
             review_requests,
             approval_count,
             created_at: parse_rfc3339_unix_secs(&pr.created_at)?,
@@ -1660,6 +1673,10 @@ struct RawOpenPr {
     labels: RawOptionalNodes<RawLabel>,
     files: Option<RawConnection<RawPath>>,
     comments: Value,
+    #[serde(default)]
+    reviews: Value,
+    #[serde(default)]
+    review_threads: Value,
     commits: Value,
     #[serde(flatten)]
     item: RawPrListItem,
@@ -1685,16 +1702,27 @@ fn pr_summary(item: RawPrListItem) -> Result<PullRequestSummary, GithubError> {
     })
 }
 
-fn parse_labels(conn: RawOptionalNodes<RawLabel>) -> Vec<String> {
+fn normalize_label_color(color: Option<&str>) -> Option<String> {
+    let hex = color?.trim().trim_start_matches('#');
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_owned())
+}
+
+fn parse_labels(
+    conn: RawOptionalNodes<RawLabel>,
+) -> (Vec<String>, std::collections::BTreeMap<String, String>) {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
+    let mut colors = std::collections::BTreeMap::new();
     for node in conn.nodes.into_iter().flatten() {
         let name = node.name.trim();
         if !name.is_empty() && seen.insert(name.to_owned()) {
+            if let Some(color) = normalize_label_color(node.color.as_deref()) {
+                colors.insert(name.to_owned(), color);
+            }
             out.push(name.to_owned());
         }
     }
-    out
+    (out, colors)
 }
 
 fn parse_review_requests(conn: RawOptionalNodes<RawReviewRequest>) -> Vec<String> {
@@ -2001,6 +2029,8 @@ impl<T> Default for RawOptionalNodes<T> {
 #[derive(Debug, Default, Deserialize)]
 struct RawLabel {
     name: String,
+    #[serde(default)]
+    color: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

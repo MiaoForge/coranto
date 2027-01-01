@@ -153,6 +153,7 @@ import type {
   TranslateDraftResponse,
   TranslateTargetKind,
   TriageMutationResponse,
+  UpdateItemReadStateResponse,
   TriageState,
   UnavailableReason,
   UpdateAgentSuggestionResponse,
@@ -471,6 +472,10 @@ export function decodeInboxItemSummary(
     cached_revision: optString(obj, "cached_revision", label),
     detail_pending: optBoolean(obj, "detail_pending", label),
     review_requested_for_me: optBoolean(obj, "review_requested_for_me", label),
+    has_unread_updates: optBoolean(obj, "has_unread_updates", label),
+    unread_comment_count: optNumber(obj, "unread_comment_count", label),
+    has_new_commits: optBoolean(obj, "has_new_commits", label),
+    last_seen_updated_at: optNumber(obj, "last_seen_updated_at", label),
     created_at: reqNumber(obj, "created_at", label),
     updated_at: reqNumber(obj, "updated_at", label),
   };
@@ -897,6 +902,25 @@ export function decodeTriageMutationResponse(value: unknown): TriageMutationResp
   const obj = asRecord(value, "TriageMutationResponse");
   return {
     item: decodeInboxItemSummary(obj.item, "TriageMutationResponse.item"),
+  };
+}
+
+export function decodeUpdateItemReadStateResponse(
+  value: unknown,
+): UpdateItemReadStateResponse {
+  const obj = asRecord(value, "UpdateItemReadStateResponse");
+  return {
+    item_id: reqString(obj, "item_id", "UpdateItemReadStateResponse"),
+    has_unread_updates: reqBoolean(
+      obj,
+      "has_unread_updates",
+      "UpdateItemReadStateResponse",
+    ),
+    last_seen_updated_at: optNumber(
+      obj,
+      "last_seen_updated_at",
+      "UpdateItemReadStateResponse",
+    ),
   };
 }
 
