@@ -1,5 +1,5 @@
 import { FileIcon } from "./FileIcon";
-import { UpdateSettings } from "./SoftwareUpdate";
+import { UpdateNavBadge, UpdateSettings } from "./SoftwareUpdate";
 import { HelpTip } from "./HelpTip";
 import { FontSizeControl } from "./settings/FontSizeControl";
 import { FontPicker, useDeviceFonts } from "./settings/FontPicker";
@@ -15,6 +15,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleArrowUp,
   Database,
   Download,
   FolderGit2,
@@ -262,6 +263,15 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     get description() { return tr("检索脱敏后的守护进程与前端运行日志，并一键导出诊断包。"); },
     get keywords() { return ["log", "diagnostic", "debug", tr("日志"), tr("诊断"), tr("导出")]; },
     Icon: ScrollText,
+  },
+  {
+    id: "updates",
+    group: "utility",
+    get groupLabel() { return tr("系统"); },
+    get label() { return tr("版本与更新"); },
+    get description() { return tr("查看当前版本、检查更新、阅读更新说明并下载安装新版本。"); },
+    get keywords() { return ["update", "version", "release", "upgrade", tr("版本"), tr("软件更新"), tr("升级")]; },
+    Icon: CircleArrowUp,
   },
 ];
 
@@ -685,6 +695,7 @@ export function SettingsPage({
                           }`}
                         />
                         <span className="min-w-0 break-words">{label}</span>
+                        {id === "updates" && <UpdateNavBadge />}
                       </button>
                     );
                   })}
@@ -694,10 +705,14 @@ export function SettingsPage({
           </div>
         )}
 
-        <div className="mt-auto pt-3 border-t border-black/[0.055] px-2 flex items-center justify-between text-[11px] text-[#9CA3AF]">
+        <button
+          type="button"
+          onClick={() => setSettingsSection("updates")}
+          className="mt-auto pt-3 border-t border-black/[0.055] px-2 flex items-center justify-between text-[11px] text-[#9CA3AF] hover:text-[#4B5563] transition-colors cursor-pointer w-full"
+        >
           <span>Coranto</span>
           <span className="font-mono-code">v{appVersion}</span>
-        </div>
+        </button>
       </nav>
 
       <div className="flex-1 overflow-y-auto px-5 py-5 lg:px-8 bg-[#F8F9FB]">
@@ -722,8 +737,6 @@ export function SettingsPage({
                   </button>
                 }
               />
-
-              <UpdateSettings />
 
               <SettingSection
                 title={tr("外观与排版")}
@@ -1970,6 +1983,13 @@ export function SettingsPage({
                   ))}
                 </ul>
               </SettingCard>
+            </section>
+          )}
+
+          {section === "updates" && (
+            <section aria-label={tr("版本与更新")} className="space-y-4">
+              <SettingPageHeader title={activeNav.label} />
+              <UpdateSettings />
             </section>
           )}
         </div>

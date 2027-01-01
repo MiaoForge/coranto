@@ -118,3 +118,52 @@ it("does not offer installation when desktop verification fails", async () => {
   expect(screen.queryByText("安装并重启")).toBeNull();
   expect(screen.getByText("下载更新")).toBeTruthy();
 });
+
+it("downloads from the rail icon with circular progress and restarts on click when ready", async () => {
+  const state: {
+    resolveDownload: (() => void) | null;
+    progressChannel: { onmessage?: (v: number) => void } | null;
+  } = { resolveDownload: null, progressChannel: null };
+  vi.spyOn(apiClient, "prepareUpdate").mockResolvedValue("ticket");
+  isTauri.mockReturnValue(true);
+  invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === "update_preferences") return { auto: true, skipped: "" };
+    if (cmd === "update_supported") return true;
+    if (cmd === "download_update") {
+      state.progressChannel = (args?.progress as { onmessage?: (v: number) => void }) ?? null;
+      await new Promise<void>((resolve) => {
+        state.resolveDownload = resolve;
+      });
+      return undefined;
+    }
+    return undefined;
+  });
+  vi.spyOn(apiClient, "checkUpdate").mockResolvedValue({
+    ...release,
+    notes: "# Coranto v0.1.10\n\n## Highlights\n\n- Better updater",
+  });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <UpdateProvider enabled>
+        <UpdateRail />
+        <UpdateSettings />
+      </UpdateProvider>
+    </QueryClientProvider>,
+  );
+
+  // Markdown heading is rendered as real heading instead of raw "# Coranto v0.1.10".
+  expect(await screen.findByRole("heading", { name: "Coranto v0.1.10" })).toBeTruthy();
+
+  const railDownload = screen.getByLabelText("发现新版本 v0.1.10");
+  fireEvent.click(railDownload);
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("download_update", expect.anything()));
+  state.progressChannel?.onmessage?.(65);
+  expect(await screen.findByLabelText("正在下载更新 v0.1.10 (65%)")).toBeTruthy();
+
+  state.resolveDownload?.();
+  const railRestart = await screen.findByLabelText("安装并重启 v0.1.10");
+  fireEvent.click(railRestart);
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("install_update", { version: "0.1.10" }),
+  );
+});
