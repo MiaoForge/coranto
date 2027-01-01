@@ -134,7 +134,11 @@ export default function MonacoSource({
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
   const gitDecorations = useRef<monaco.editor.IEditorDecorationsCollection | null>(null);
   const gitChangesRef = useRef<GutterLineChange[]>([]);
-  const peekZoneRef = useRef<{ zoneId: string; changeIndex: number } | null>(null);
+  const peekZoneRef = useRef<{
+    zoneId: string;
+    changeIndex: number;
+    modelVersion: number;
+  } | null>(null);
   const showPeekRef = useRef<(index: number | null) => void>(() => {});
   const navigate = useRef(open);
   const save = useRef(onSave);
@@ -178,9 +182,18 @@ export default function MonacoSource({
       peekZoneRef.current = null;
     };
 
-    const revertChange = (change: GutterLineChange) => {
+    const revertChange = (changeIndex: number, expectedVersion: number) => {
       const model = ed.getModel();
       if (!model || model.isDisposed()) return;
+      if (model.getVersionId() !== expectedVersion) {
+        closePeek();
+        return;
+      }
+      const change = gitChangesRef.current[changeIndex];
+      if (!change) {
+        closePeek();
+        return;
+      }
       const lineCount = model.getLineCount();
       let range: monaco.IRange;
       let text: string;
@@ -316,6 +329,7 @@ export default function MonacoSource({
         actions.appendChild(divider);
       }
 
+      const modelVersion = model.getVersionId();
       const revertBtn = document.createElement("button");
       revertBtn.type = "button";
       revertBtn.className = "coranto-git-peek-btn coranto-git-peek-btn-revert";
@@ -323,7 +337,7 @@ export default function MonacoSource({
       const revertLabel = document.createElement("span");
       revertLabel.textContent = tr("撤销改动");
       revertBtn.appendChild(revertLabel);
-      revertBtn.onclick = () => revertChange(change);
+      revertBtn.onclick = () => revertChange(safeIndex, modelVersion);
       actions.appendChild(revertBtn);
 
       const closeBtn = document.createElement("button");
@@ -381,7 +395,7 @@ export default function MonacoSource({
           heightInPx,
           domNode,
         });
-        peekZoneRef.current = { zoneId, changeIndex: safeIndex };
+        peekZoneRef.current = { zoneId, changeIndex: safeIndex, modelVersion };
       });
       ed.revealLineInCenterIfOutsideViewport(afterLineNumber);
     };
@@ -476,6 +490,7 @@ export default function MonacoSource({
         )
       : undefined;
     const changed = ed.onDidChangeModelContent(() => {
+      showPeekRef.current(null);
       if (entry) forgetAnalysis(entry.model);
       const value = ed
         .getModel()
@@ -541,7 +556,11 @@ export default function MonacoSource({
         staged: gitStaged,
       });
       gitChangesRef.current = changes;
-      if (peekZoneRef.current && peekZoneRef.current.changeIndex >= changes.length) {
+      if (
+        peekZoneRef.current &&
+        (peekZoneRef.current.changeIndex >= changes.length ||
+          peekZoneRef.current.modelVersion !== model.getVersionId())
+      ) {
         showPeekRef.current(null);
       }
       const decorations: monaco.editor.IModelDeltaDecoration[] = changes.map(
