@@ -7115,6 +7115,24 @@
     "zh-TW": "外觀與排版",
     "zh-HK": "外觀與排版"
   },
+  "文件图标主题": {
+    "en": "File icon theme",
+    "ja": "ファイル アイコンのテーマ",
+    "zh-TW": "檔案圖示主題",
+    "zh-HK": "檔案圖示主題"
+  },
+  "Coranto 经典": {
+    "en": "Coranto Classic",
+    "ja": "Coranto クラシック",
+    "zh-TW": "Coranto 經典",
+    "zh-HK": "Coranto 經典"
+  },
+  "无图标": {
+    "en": "No icons",
+    "ja": "アイコンなし",
+    "zh-TW": "無圖示",
+    "zh-HK": "無圖示"
+  },
   "界面字体": {
     "en": "Interface font",
     "ja": "画面のフォント",

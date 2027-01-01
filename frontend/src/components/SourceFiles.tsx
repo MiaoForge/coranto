@@ -1,7 +1,8 @@
+import { FileIcon } from "./FileIcon";
 import { warmSource } from "../utils/warmSource";
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ChevronRight, FileCode2, Folder, Loader2, Search } from "lucide-react";
+import { ChevronRight, Loader2, Search } from "lucide-react";
 import { apiClient } from "../api/client";
 import { tr } from "../i18n";
 import type { SourceLocation } from "../store/sourceBuffers";
@@ -56,7 +57,7 @@ export function Directory(props: Props & { path: string; depth?: number }) {
               }
             >
               <ChevronRight size={12} className={shown ? "rotate-90" : ""} />
-              <Folder size={15} className="text-sky-600 shrink-0" />
+              <FileIcon path={dir} expanded={shown} />
               <span className="truncate">{dir.split("/").pop()}</span>
             </button>
             {shown && <Directory {...props} path={dir} depth={depth + 1} />}
@@ -74,7 +75,7 @@ export function Directory(props: Props & { path: string; depth?: number }) {
           onFocus={() => warmSource(file)}
           onClick={() => open({ path: file })}
         >
-          <FileCode2 size={15} className="text-slate-500 shrink-0" />
+          <FileIcon path={file} />
           <span className="truncate">{file.split("/").pop()}</span>
         </button>
       ))}
@@ -188,7 +189,7 @@ export function QuickOpen({
               onClick={() => choose(file)}
               title={file}
             >
-              <FileCode2 size={14} />
+              <FileIcon path={file} />
               <span className="font-medium shrink-0">
                 {file.split("/").pop()}
               </span>

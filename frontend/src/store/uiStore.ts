@@ -42,7 +42,12 @@ export type CodeFontFamilyPreset =
   | "fira-code"
   | "system-mono";
 
+export function readFileIconTheme(value: unknown) {
+  return value === "classic" || value === "none" ? value : "material";
+}
+
 export interface UserPreferences {
+  fileIconTheme: ReturnType<typeof readFileIconTheme>;
   uiFontFamily: UiFontFamilyPreset | LocalFont;
   uiFontSize: number;
   codeFontFamily: CodeFontFamilyPreset | LocalFont;
@@ -55,6 +60,7 @@ export interface UserPreferences {
 }
 
 export const DEFAULT_USER_PREFERENCES: UserPreferences = {
+  fileIconTheme: "material",
   uiFontFamily: "inter",
   uiFontSize: 14,
   codeFontFamily: "jetbrains-mono",
@@ -83,6 +89,7 @@ function loadUserPreferences(): UserPreferences {
     }
     const rec = parsed as Record<string, unknown>;
     return {
+      fileIconTheme: readFileIconTheme(rec.fileIconTheme),
       uiFontFamily: readFamily(rec.uiFontFamily, uiFontMap, "inter"),
       uiFontSize: validFontSize("ui", rec.uiFontSize) ? rec.uiFontSize : DEFAULT_USER_PREFERENCES.uiFontSize,
       codeFontFamily: readFamily(rec.codeFontFamily, codeFontMap, "jetbrains-mono"),

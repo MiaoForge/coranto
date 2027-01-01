@@ -391,6 +391,25 @@ describe("SettingsPage and navigation entry points", () => {
     await user.click(screen.getByRole("button", {name: "恢复默认"}));
   });
 
+  it("previews file icon themes and resets to Material", async () => {
+    const user = userEvent.setup();
+    installAppFetchMock();
+    renderWithQuery(<App />);
+    await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
+    await user.click(screen.getByRole("button", { name: "设置" }));
+    await user.click(screen.getByRole("button", { name: "常规" }));
+    const select = screen.getByLabelText("文件图标主题");
+    const preview = () => screen.getByRole("region", { name: "常规设置" }).querySelector('img[src$="/cpp.svg"]');
+    expect(select).toHaveValue("material");
+    expect(preview()).toBeInTheDocument();
+    await user.selectOptions(select, "classic");
+    expect(preview()).toBeNull();
+    await user.selectOptions(select, "none");
+    expect(useUiStore.getState().preferences.fileIconTheme).toBe("none");
+    await user.click(screen.getByRole("button", { name: "恢复默认" }));
+    expect(preview()).toBeInTheDocument();
+  });
+
   it("applies independent interface and code typography and restores the desktop defaults", async () => {
     const user = userEvent.setup();
     installAppFetchMock();

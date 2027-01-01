@@ -1,3 +1,4 @@
+import { FileIcon } from "./FileIcon";
 import { IndexBar } from "./ClangdIndex";
 import { lazy, Suspense, useState, useEffect, useRef } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -78,13 +79,13 @@ export function SourceTabs({
           }
         >
           <button
-            className="h-9 max-w-52 truncate"
+            className="flex items-center gap-1.5 h-9 max-w-52"
             title={b.path}
             aria-pressed={active === b.path}
             onClick={() => open({ path: b.path })}
           >
-            {dirty(b) && "● "}
-            {b.path.split("/").pop()}
+            <FileIcon path={b.path} />
+            <span className="truncate">{dirty(b) && "● "}{b.path.split("/").pop()}</span>
           </button>
           <button
             className={btn}

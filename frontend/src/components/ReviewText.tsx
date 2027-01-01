@@ -1,3 +1,4 @@
+import { FileIcon } from "./FileIcon";
 import { useContext } from "react";
 import { SourceLinks, linkSourceFiles, sourceLocation } from "../utils/sourceLinks";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
@@ -14,7 +15,9 @@ const components: Components = {
     const target=node?.properties.sourceTarget;
     if(source && typeof target==="string"){
       const where=sourceLocation(target,source.root);
-      if(where) return <button type="button" title={target} className="inline font-mono-code text-[0.95em] text-blue-700 hover:underline underline-offset-2 cursor-pointer text-left [overflow-wrap:anywhere]" onClick={()=>source.open(where)}>{children}</button>;
+      if(where) return <button type="button" title={target} className="inline font-mono-code text-[0.95em] text-blue-700 hover:underline underline-offset-2 cursor-pointer text-left [overflow-wrap:anywhere]" onClick={()=>source.open(where)}>
+        <FileIcon path={where.path} size={14} />{children}
+      </button>;
     }
     return href && isSafeHttpUrl(href) ? (
     <a className="text-[#0058B3] underline underline-offset-2" href={href}

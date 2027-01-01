@@ -1,3 +1,4 @@
+import { FileIcon } from "./FileIcon";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Check,
@@ -344,6 +345,7 @@ export function FileGroup({
                 >
                   {status}
                 </span>
+                <FileIcon path={path} />
                 <span className="truncate font-medium">
                   {path.split("/").pop()}
                 </span>
