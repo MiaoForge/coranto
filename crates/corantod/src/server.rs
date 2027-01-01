@@ -1234,9 +1234,19 @@ async fn static_assets_handler(State(state): State<AppState>, req: Request) -> R
 
 /// Only `GET`/`HEAD` requests explicitly accepting `text/html` without a
 /// non-HTML asset file extension fall back to the SPA `index.html`.
+/// Known SPA application route prefixes (`/items/`, `/settings`, `/workbench`)
+/// always fall back even when a dynamic segment (such as an item ID) contains
+/// a dot.
 fn is_spa_navigation_request(method: &Method, path: &str, wants_html: bool) -> bool {
     if !wants_html || !matches!(*method, Method::GET | Method::HEAD) {
         return false;
+    }
+    if path.starts_with("/items/")
+        || path == "/settings"
+        || path.starts_with("/settings/")
+        || path == "/workbench"
+    {
+        return true;
     }
     let last_segment = path.rsplit('/').next().unwrap_or("");
     if let Some((_stem, ext)) = last_segment.rsplit_once('.') {
@@ -1445,5 +1455,41 @@ mod tests {
         assert_eq!(ens_after, "failed");
 
         handle2.shutdown().await.expect("shutdown restarted");
+    }
+
+    #[test]
+    fn spa_navigation_allows_app_routes_with_dots_and_rejects_missing_assets() {
+        assert!(is_spa_navigation_request(&Method::GET, "/", true));
+        assert!(is_spa_navigation_request(
+            &Method::GET,
+            "/settings/translation",
+            true
+        ));
+        assert!(is_spa_navigation_request(&Method::GET, "/workbench", true));
+        assert!(is_spa_navigation_request(
+            &Method::GET,
+            "/items/ml%3Afoo.bar/diff",
+            true
+        ));
+        assert!(is_spa_navigation_request(
+            &Method::GET,
+            "/items/gh%3Aowner%2Frepo.rs%2342",
+            true
+        ));
+        assert!(!is_spa_navigation_request(
+            &Method::GET,
+            "/assets/index.js",
+            true
+        ));
+        assert!(!is_spa_navigation_request(
+            &Method::GET,
+            "/items/item-1",
+            false
+        ));
+        assert!(!is_spa_navigation_request(
+            &Method::POST,
+            "/items/item-1",
+            true
+        ));
     }
 }

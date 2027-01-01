@@ -42,6 +42,7 @@ import { TaskProgress } from "./components/TaskProgress";
 import { Toast } from "./components/Toast";
 import { UnreadUpdatesToast } from "./components/UnreadUpdatesToast";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
+import { markNextRouteReplace, useUrlRouting } from "./hooks/useUrlRouting";
 import {
   type CodeAnchor,
   type ReplyTarget,
@@ -493,6 +494,7 @@ export function App() {
     if (inboxQuery.isPending) return;
     if (orderedItems.length === 0) {
       if (selectedItemId !== null) {
+        markNextRouteReplace();
         setSelectedItemId(null);
       }
       return;
@@ -501,6 +503,7 @@ export function App() {
       const first = orderedItems[0];
       if (first) {
         // Newly listed PRs need an explicit click. Legacy queues retain auto-selection.
+        markNextRouteReplace();
         setSelectedItemId(first.detail_pending !== undefined ? null : first.id);
       }
     }
@@ -510,6 +513,8 @@ export function App() {
     () => orderedItems.find((i) => i.id === selectedItemId) ?? null,
     [orderedItems, selectedItemId],
   );
+
+  useUrlRouting(selectedItem?.title ?? null);
 
   usePrRefresh(authenticated, repos, selectedRepoId, selectedItem, deliverRefresh);
   const pendingDetail = selectedItem?.detail_pending === true;
