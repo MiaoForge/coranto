@@ -10132,5 +10132,653 @@
     "ja": "アップグレード",
     "zh-TW": "升級",
     "zh-HK": "升級"
+  },
+  "翻译失败": {
+    "en": "Translation failed",
+    "ja": "翻訳に失敗しました",
+    "zh-TW": "翻譯失敗",
+    "zh-HK": "翻譯失敗"
+  },
+  "隐藏译文": {
+    "en": "Hide translation",
+    "ja": "訳文を隠す",
+    "zh-TW": "隱藏譯文",
+    "zh-HK": "隱藏譯文"
+  },
+  "翻译正文": {
+    "en": "Translate text",
+    "ja": "本文を翻訳",
+    "zh-TW": "翻譯正文",
+    "zh-HK": "翻譯正文"
+  },
+  "翻译中…": {
+    "en": "Translating…",
+    "ja": "翻訳中…",
+    "zh-TW": "翻譯中…",
+    "zh-HK": "翻譯中…"
+  },
+  "翻译": {
+    "en": "Translation",
+    "ja": "翻訳",
+    "zh-TW": "翻譯",
+    "zh-HK": "翻譯"
+  },
+  "正在翻译…": {
+    "en": "Translating…",
+    "ja": "翻訳しています…",
+    "zh-TW": "正在翻譯…",
+    "zh-HK": "正在翻譯…"
+  },
+  "翻译设置": {
+    "en": "Translation settings",
+    "ja": "翻訳設定",
+    "zh-TW": "翻譯設定",
+    "zh-HK": "翻譯設定"
+  },
+  "关闭译文": {
+    "en": "Close translation",
+    "ja": "訳文を閉じる",
+    "zh-TW": "關閉譯文",
+    "zh-HK": "關閉譯文"
+  },
+  "译文": {
+    "en": "Translation",
+    "ja": "訳文",
+    "zh-TW": "譯文",
+    "zh-HK": "譯文"
+  },
+  "重新翻译": {
+    "en": "Retranslate",
+    "ja": "再翻訳",
+    "zh-TW": "重新翻譯",
+    "zh-HK": "重新翻譯"
+  },
+  "重译": {
+    "en": "Retry",
+    "ja": "再翻訳",
+    "zh-TW": "重譯",
+    "zh-HK": "重譯"
+  },
+  "收起译文": {
+    "en": "Collapse translation",
+    "ja": "訳文を折りたたむ",
+    "zh-TW": "收起譯文",
+    "zh-HK": "收起譯文"
+  },
+  "已应用英文译文": {
+    "en": "Applied English translation",
+    "ja": "英語訳を適用しました",
+    "zh-TW": "已套用英文譯文",
+    "zh-HK": "已套用英文譯文"
+  },
+  "撤销替换": {
+    "en": "Undo replace",
+    "ja": "置換を元に戻す",
+    "zh-TW": "復原取代",
+    "zh-HK": "撤銷取代"
+  },
+  "英文译文建议": {
+    "en": "English translation suggestion",
+    "ja": "英語訳の提案",
+    "zh-TW": "英文譯文建議",
+    "zh-HK": "英文譯文建議"
+  },
+  "替换草稿": {
+    "en": "Replace draft",
+    "ja": "下書きを置換",
+    "zh-TW": "取代草稿",
+    "zh-HK": "取代草稿"
+  },
+  "回信正文": {
+    "en": "Reply body",
+    "ja": "返信本文",
+    "zh-TW": "回信正文",
+    "zh-HK": "回信正文"
+  },
+  "译为英文 (72列)": {
+    "en": "Translate to English (72-col)",
+    "ja": "英語に翻訳 (72桁)",
+    "zh-TW": "譯為英文 (72欄)",
+    "zh-HK": "譯為英文 (72欄)"
+  },
+  "译为英文": {
+    "en": "Translate to English",
+    "ja": "英語に翻訳",
+    "zh-TW": "譯為英文",
+    "zh-HK": "譯為英文"
+  },
+  "将草稿翻译为英文": {
+    "en": "Translate draft to English",
+    "ja": "下書きを英語に翻訳",
+    "zh-TW": "將草稿翻譯為英文",
+    "zh-HK": "將草稿翻譯為英文"
+  },
+  "配置原生翻译服务（OpenAI 兼容 API、Gemini API 或本地 Agent）。": {
+    "en": "Configure native translation (OpenAI-compatible API, Gemini API, or local Agent).",
+    "ja": "ネイティブ翻訳サービス（OpenAI 互換 API、Gemini API、ローカル Agent）を設定します。",
+    "zh-TW": "設定原生翻譯服務（OpenAI 相容 API、Gemini API 或本機 Agent）。",
+    "zh-HK": "設定原生翻譯服務（OpenAI 兼容 API、Gemini API 或本機 Agent）。"
+  },
+  "跟随界面语言": {
+    "en": "Follow UI language",
+    "ja": "UI 言語に従う",
+    "zh-TW": "跟隨介面語言",
+    "zh-HK": "跟隨介面語言"
+  },
+  "已保存翻译设置": {
+    "en": "Translation settings saved",
+    "ja": "翻訳設定を保存しました",
+    "zh-TW": "已儲存翻譯設定",
+    "zh-HK": "已儲存翻譯設定"
+  },
+  "保存翻译设置失败": {
+    "en": "Failed to save translation settings",
+    "ja": "翻訳設定の保存に失敗しました",
+    "zh-TW": "儲存翻譯設定失敗",
+    "zh-HK": "儲存翻譯設定失敗"
+  },
+  "OpenAI 兼容 API": {
+    "en": "OpenAI-compatible API",
+    "ja": "OpenAI 互換 API",
+    "zh-TW": "OpenAI 相容 API",
+    "zh-HK": "OpenAI 兼容 API"
+  },
+  "OpenAI、DeepSeek、OpenRouter、本地 Ollama 等": {
+    "en": "OpenAI, DeepSeek, OpenRouter, local Ollama, etc.",
+    "ja": "OpenAI、DeepSeek、OpenRouter、ローカル Ollama など",
+    "zh-TW": "OpenAI、DeepSeek、OpenRouter、本機 Ollama 等",
+    "zh-HK": "OpenAI、DeepSeek、OpenRouter、本機 Ollama 等"
+  },
+  "直连 Gemini API Key，低延迟高性价比": {
+    "en": "Direct Gemini API Key with low latency",
+    "ja": "Gemini API キーに直接接続",
+    "zh-TW": "直連 Gemini API Key，低延遲高性價比",
+    "zh-HK": "直連 Gemini API Key，低延遲高性價比"
+  },
+  "Agent 提供商": {
+    "en": "Agent Provider",
+    "ja": "Agent プロバイダー",
+    "zh-TW": "Agent 提供商",
+    "zh-HK": "Agent 提供商"
+  },
+  "复用已配置的本地 Codex / OMP / AGY / ACP": {
+    "en": "Reuse configured local Codex / OMP / AGY / ACP",
+    "ja": "設定済みのローカル Codex / OMP / AGY / ACP を再利用",
+    "zh-TW": "重複使用已設定的本機 Codex / OMP / AGY / ACP",
+    "zh-HK": "重用已設定的本機 Codex / OMP / AGY / ACP"
+  },
+  "测试翻译": {
+    "en": "Test translation",
+    "ja": "翻訳をテスト",
+    "zh-TW": "測試翻譯",
+    "zh-HK": "測試翻譯"
+  },
+  "保存设置": {
+    "en": "Save settings",
+    "ja": "設定を保存",
+    "zh-TW": "儲存設定",
+    "zh-HK": "儲存設定"
+  },
+  "翻译服务来源": {
+    "en": "Translation backend",
+    "ja": "翻訳バックエンド",
+    "zh-TW": "翻譯服務來源",
+    "zh-HK": "翻譯服務來源"
+  },
+  "OpenAI 兼容接口配置": {
+    "en": "OpenAI-compatible API configuration",
+    "ja": "OpenAI 互換 API 設定",
+    "zh-TW": "OpenAI 相容介面設定",
+    "zh-HK": "OpenAI 兼容介面設定"
+  },
+  "快速预设": {
+    "en": "Quick presets",
+    "ja": "クイックプリセット",
+    "zh-TW": "快速預設",
+    "zh-HK": "快速預設"
+  },
+  "已保存": {
+    "en": "Saved",
+    "ja": "保存済み",
+    "zh-TW": "已儲存",
+    "zh-HK": "已儲存"
+  },
+  "保存后将清除密钥": {
+    "en": "Key will be cleared on save",
+    "ja": "保存後にキーを削除します",
+    "zh-TW": "儲存後將清除金鑰",
+    "zh-HK": "儲存後將清除密鑰"
+  },
+  "留空则沿用已保存的密钥": {
+    "en": "Leave blank to keep saved key",
+    "ja": "空欄のまま保存済みキーを維持",
+    "zh-TW": "留空則沿用已儲存的金鑰",
+    "zh-HK": "留空則沿用已儲存的密鑰"
+  },
+  "输入 API Key（本地 Ollama 可留空）": {
+    "en": "Enter API Key (optional for local Ollama)",
+    "ja": "API キーを入力（ローカル Ollama は空欄可）",
+    "zh-TW": "輸入 API Key（本機 Ollama 可留空）",
+    "zh-HK": "輸入 API Key（本機 Ollama 可留空）"
+  },
+  "隐藏密钥": {
+    "en": "Hide key",
+    "ja": "キーを隠す",
+    "zh-TW": "隱藏金鑰",
+    "zh-HK": "隱藏密鑰"
+  },
+  "显示密钥": {
+    "en": "Show key",
+    "ja": "キーを表示",
+    "zh-TW": "顯示金鑰",
+    "zh-HK": "顯示密鑰"
+  },
+  "模型名称": {
+    "en": "Model",
+    "ja": "モデル名",
+    "zh-TW": "模型名稱",
+    "zh-HK": "模型名稱"
+  },
+  "OpenAI 模型名称": {
+    "en": "OpenAI model",
+    "ja": "OpenAI モデル名",
+    "zh-TW": "OpenAI 模型名稱",
+    "zh-HK": "OpenAI 模型名稱"
+  },
+  "取消清除密钥": {
+    "en": "Cancel key removal",
+    "ja": "キー削除をキャンセル",
+    "zh-TW": "取消清除金鑰",
+    "zh-HK": "取消清除密鑰"
+  },
+  "清除已保存的密钥": {
+    "en": "Clear saved key",
+    "ja": "保存済みキーを削除",
+    "zh-TW": "清除已儲存的金鑰",
+    "zh-HK": "清除已儲存的密鑰"
+  },
+  "Google Gemini 接口配置": {
+    "en": "Google Gemini API configuration",
+    "ja": "Google Gemini API 設定",
+    "zh-TW": "Google Gemini 介面設定",
+    "zh-HK": "Google Gemini 介面設定"
+  },
+  "Gemini 模型名称": {
+    "en": "Gemini model",
+    "ja": "Gemini モデル名",
+    "zh-TW": "Gemini 模型名稱",
+    "zh-HK": "Gemini 模型名稱"
+  },
+  "常用模型": {
+    "en": "Popular models",
+    "ja": "よく使うモデル",
+    "zh-TW": "常用模型",
+    "zh-HK": "常用模型"
+  },
+  "Agent 提供商配置": {
+    "en": "Agent provider configuration",
+    "ja": "Agent プロバイダー設定",
+    "zh-TW": "Agent 提供商設定",
+    "zh-HK": "Agent 提供商設定"
+  },
+  "使用本地 Agent": {
+    "en": "Local Agent",
+    "ja": "ローカル Agent",
+    "zh-TW": "使用本機 Agent",
+    "zh-HK": "使用本機 Agent"
+  },
+  "通过隔离工作区调用已登录的本地 ACP Agent 执行翻译。": {
+    "en": "Run translation via a signed-in local ACP Agent inside an isolated workspace.",
+    "ja": "分離ワークスペース内でログイン済みのローカル ACP Agent を使って翻訳します。",
+    "zh-TW": "透過隔離工作區呼叫已登入的本機 ACP Agent 執行翻譯。",
+    "zh-HK": "透過隔離工作區呼叫已登入的本機 ACP Agent 執行翻譯。"
+  },
+  "翻译用 Agent 提供商": {
+    "en": "Translation Agent provider",
+    "ja": "翻訳用 Agent プロバイダー",
+    "zh-TW": "翻譯用 Agent 提供商",
+    "zh-HK": "翻譯用 Agent 提供商"
+  },
+  "跟随默认 AI 提供商": {
+    "en": "Follow primary AI provider",
+    "ja": "既定の AI プロバイダーに従う",
+    "zh-TW": "跟隨預設 AI 提供商",
+    "zh-HK": "跟隨預設 AI 提供商"
+  },
+  "翻译模型": {
+    "en": "Translation model",
+    "ja": "翻訳モデル",
+    "zh-TW": "翻譯模型",
+    "zh-HK": "翻譯模型"
+  },
+  "可选：覆盖该 Agent 的默认模型与推理强度。": {
+    "en": "Optional: override this Agent's default model and reasoning effort.",
+    "ja": "任意: この Agent の既定モデルと推論強度を上書きします。",
+    "zh-TW": "選用：覆寫該 Agent 的預設模型與推理強度。",
+    "zh-HK": "可選：覆寫該 Agent 的預設模型與推理強度。"
+  },
+  "翻译用 Agent 模型": {
+    "en": "Translation Agent model",
+    "ja": "翻訳用 Agent モデル",
+    "zh-TW": "翻譯用 Agent 模型",
+    "zh-HK": "翻譯用 Agent 模型"
+  },
+  "跟随提供商默认模型": {
+    "en": "Follow provider default model",
+    "ja": "プロバイダー既定モデルに従う",
+    "zh-TW": "跟隨提供商預設模型",
+    "zh-HK": "跟隨提供商預設模型"
+  },
+  "翻译推理强度": {
+    "en": "Translation reasoning effort",
+    "ja": "翻訳の推論強度",
+    "zh-TW": "翻譯推理強度",
+    "zh-HK": "翻譯推理強度"
+  },
+  "翻译偏好": {
+    "en": "Translation preferences",
+    "ja": "翻訳設定",
+    "zh-TW": "翻譯偏好",
+    "zh-HK": "翻譯偏好"
+  },
+  "阅读翻译目标语言": {
+    "en": "Reading target language",
+    "ja": "閲覧時の翻訳先言語",
+    "zh-TW": "閱讀翻譯目標語言",
+    "zh-HK": "閱讀翻譯目標語言"
+  },
+  "在讨论区、PR 描述和邮件正文中点击翻译时使用的默认目标语言。": {
+    "en": "Default target language when translating PR descriptions, discussions, and emails.",
+    "ja": "PR の説明、ディスカッション、メール本文を翻訳する際の既定言語。",
+    "zh-TW": "在討論區、PR 描述和郵件正文中點擊翻譯時使用的預設目標語言。",
+    "zh-HK": "在討論區、PR 描述和郵件正文中點擊翻譯時使用的預設目標語言。"
+  },
+  "翻译测试成功": {
+    "en": "Translation test succeeded",
+    "ja": "翻訳テスト成功",
+    "zh-TW": "翻譯測試成功",
+    "zh-HK": "翻譯測試成功"
+  },
+  "API Key 仅保存在本机 Coranto 私有配置目录（权限 0600），不会回传到浏览器，也不会暴露给受限的 Agent 进程。": {
+    "en": "API keys are stored only in Coranto's local private config directory (mode 0600), never returned to the browser, and never exposed to sandboxed Agent processes.",
+    "ja": "API キーはローカルの Coranto 専用設定ディレクトリ（権限 0600）にのみ保存され、ブラウザへの返却やサンドボックス内の Agent プロセスへの公開は行われません。",
+    "zh-TW": "API Key 僅儲存在本機 Coranto 私有設定目錄（權限 0600），不會回傳到瀏覽器，也不會暴露給受限的 Agent 行程。",
+    "zh-HK": "API Key 僅儲存在本機 Coranto 私有設定目錄（權限 0600），不會回傳到瀏覽器，也不會暴露給受限的 Agent 進程。"
+  },
+  "本地": {
+    "en": "Local",
+    "ja": "ローカル",
+    "zh-TW": "本機",
+    "zh-HK": "本機"
+  },
+  "本地服务通常无需密钥": {
+    "en": "Usually no API key needed locally",
+    "ja": "ローカルでは通常 API キー不要",
+    "zh-TW": "本機服務通常無需金鑰",
+    "zh-HK": "本機服務通常無需密鑰"
+  },
+  "自定义服务": {
+    "en": "Custom API",
+    "ja": "カスタム API",
+    "zh-TW": "自訂服務",
+    "zh-HK": "自訂服務"
+  },
+  "输入 API Key（如不需要可留空）": {
+    "en": "Enter API Key (optional)",
+    "ja": "API キーを入力（任意）",
+    "zh-TW": "輸入 API Key（如不需要可留空）",
+    "zh-HK": "輸入 API Key（如不需要可留空）"
+  },
+  "本地 Agent": {
+    "en": "Local Agent",
+    "ja": "ローカル Agent",
+    "zh-TW": "本機 Agent",
+    "zh-HK": "本機 Agent"
+  },
+  "Session 登录": {
+    "en": "Session login",
+    "ja": "セッションログイン",
+    "zh-TW": "Session 登入",
+    "zh-HK": "Session 登入"
+  },
+  "拉取模型列表失败": {
+    "en": "Failed to load model list",
+    "ja": "モデル一覧の取得に失敗しました",
+    "zh-TW": "拉取模型清單失敗",
+    "zh-HK": "拉取模型清單失敗"
+  },
+  "选择服务商": {
+    "en": "Provider",
+    "ja": "プロバイダーを選択",
+    "zh-TW": "選擇服務商",
+    "zh-HK": "選擇服務商"
+  },
+  "已配置": {
+    "en": "Configured",
+    "ja": "設定済み",
+    "zh-TW": "已設定",
+    "zh-HK": "已設定"
+  },
+  "接口地址": {
+    "en": "Endpoint URL",
+    "ja": "エンドポイント URL",
+    "zh-TW": "介面位址",
+    "zh-HK": "介面位址"
+  },
+  "拉取模型中…": {
+    "en": "Loading models…",
+    "ja": "モデルを取得中…",
+    "zh-TW": "拉取模型中…",
+    "zh-HK": "拉取模型中…"
+  },
+  "刷新模型列表": {
+    "en": "Refresh models",
+    "ja": "モデル一覧を更新",
+    "zh-TW": "重新整理模型清單",
+    "zh-HK": "重新整理模型清單"
+  },
+  "拉取可用模型": {
+    "en": "Fetch models",
+    "ja": "利用可能なモデルを取得",
+    "zh-TW": "拉取可用模型",
+    "zh-HK": "拉取可用模型"
+  },
+  "从列表选择": {
+    "en": "Choose from list",
+    "ja": "一覧から選択",
+    "zh-TW": "從清單選擇",
+    "zh-HK": "從清單選擇"
+  },
+  "手动输入": {
+    "en": "Enter manually",
+    "ja": "手動入力",
+    "zh-TW": "手動輸入",
+    "zh-HK": "手動輸入"
+  },
+  "请先填写密钥并拉取模型": {
+    "en": "Enter API key and fetch models",
+    "ja": "API キーを入力してモデルを取得してください",
+    "zh-TW": "請先填寫金鑰並拉取模型",
+    "zh-HK": "請先填寫密鑰並拉取模型"
+  },
+  "已从服务商获取 {0} 个可用模型": {
+    "en": "Loaded {0} available models from provider",
+    "ja": "プロバイダーから {0} 件のモデルを取得しました",
+    "zh-TW": "已從服務商取得 {0} 個可用模型",
+    "zh-HK": "已從服務商取得 {0} 個可用模型"
+  },
+  "高级选项（自定义代理地址）": {
+    "en": "Advanced (custom proxy URL)",
+    "ja": "詳細設定（カスタムプロキシ URL）",
+    "zh-TW": "進階選項（自訂代理位址）",
+    "zh-HK": "進階選項（自訂代理位址）"
+  },
+  "自定义接口地址（留空使用官方默认）": {
+    "en": "Custom endpoint URL (leave blank for official default)",
+    "ja": "カスタムエンドポイント URL（空欄で公式既定値）",
+    "zh-TW": "自訂介面位址（留空使用官方預設）",
+    "zh-HK": "自訂介面位址（留空使用官方預設）"
+  },
+  "自定义接口地址": {
+    "en": "Custom endpoint URL",
+    "ja": "カスタムエンドポイント URL",
+    "zh-TW": "自訂介面位址",
+    "zh-HK": "自訂介面位址"
+  },
+  "本地 Agent（Session 登录）": {
+    "en": "Local Agent (Session login)",
+    "ja": "ローカル Agent（セッションログイン）",
+    "zh-TW": "本機 Agent（Session 登入）",
+    "zh-HK": "本機 Agent（Session 登入）"
+  },
+  "直接复用已通过 CLI 登录的本地 Agent Session，无需额外配置 API Key。": {
+    "en": "Reuse your signed-in local CLI Agent session with no extra API key required.",
+    "ja": "CLI でログイン済みのローカル Agent セッションをそのまま利用します（API キー不要）。",
+    "zh-TW": "直接重複使用已透過 CLI 登入的本機 Agent Session，無需額外設定 API Key。",
+    "zh-HK": "直接重用已透過 CLI 登入的本機 Agent Session，無需額外設定 API Key。"
+  },
+  "点击上方「拉取可用模型」获取列表": {
+    "en": "Click \"Fetch models\" above to load available models",
+    "ja": "上の「利用可能なモデルを取得」をクリックしてください",
+    "zh-TW": "點擊上方「拉取可用模型」取得清單",
+    "zh-HK": "點擊上方「拉取可用模型」取得清單"
+  },
+  "保存并拉取模型": {
+    "en": "Save & fetch models",
+    "ja": "保存してモデル取得",
+    "zh-TW": "儲存並拉取模型",
+    "zh-HK": "儲存並拉取模型"
+  },
+  "默认": {
+    "en": "Default",
+    "ja": "既定",
+    "zh-TW": "預設",
+    "zh-HK": "預設"
+  },
+  "关闭思考": {
+    "en": "Off",
+    "ja": "オフ",
+    "zh-TW": "關閉思考",
+    "zh-HK": "關閉思考"
+  },
+  "极低": {
+    "en": "Minimal",
+    "ja": "最小",
+    "zh-TW": "極低",
+    "zh-HK": "極低"
+  },
+  "低": {
+    "en": "Low",
+    "ja": "低",
+    "zh-TW": "低",
+    "zh-HK": "低"
+  },
+  "翻译模式": {
+    "en": "Translation mode",
+    "ja": "翻訳モード",
+    "zh-TW": "翻譯模式",
+    "zh-HK": "翻譯模式"
+  },
+  "直连 API": {
+    "en": "Direct API",
+    "ja": "直接 API",
+    "zh-TW": "直連 API",
+    "zh-HK": "直連 API"
+  },
+  "连接": {
+    "en": "Connect",
+    "ja": "接続",
+    "zh-TW": "連線",
+    "zh-HK": "連線"
+  },
+  "更换": {
+    "en": "Change",
+    "ja": "変更",
+    "zh-TW": "更換",
+    "zh-HK": "更換"
+  },
+  "保存密钥": {
+    "en": "Save key",
+    "ja": "キーを保存",
+    "zh-TW": "儲存金鑰",
+    "zh-HK": "儲存密鑰"
+  },
+  "刷新模型": {
+    "en": "Refresh models",
+    "ja": "モデルを更新",
+    "zh-TW": "重新整理模型",
+    "zh-HK": "重新整理模型"
+  },
+  "点击「刷新模型」获取本地模型": {
+    "en": "Click \"Refresh models\" to load local models",
+    "ja": "「モデルを更新」でローカルモデルを取得",
+    "zh-TW": "點擊「重新整理模型」取得本機模型",
+    "zh-HK": "點擊「重新整理模型」取得本機模型"
+  },
+  "保存密钥后自动拉取可用模型": {
+    "en": "Save API key to load available models",
+    "ja": "API キーを保存するとモデル一覧を取得します",
+    "zh-TW": "儲存金鑰後自動拉取可用模型",
+    "zh-HK": "儲存密鑰後自動拉取可用模型"
+  },
+  "思考程度": {
+    "en": "Thinking effort",
+    "ja": "思考レベル",
+    "zh-TW": "思考程度",
+    "zh-HK": "思考程度"
+  },
+  "自定义代理地址": {
+    "en": "Custom proxy URL",
+    "ja": "カスタムプロキシ URL",
+    "zh-TW": "自訂代理位址",
+    "zh-HK": "自訂代理位址"
+  },
+  "应用": {
+    "en": "Apply",
+    "ja": "適用",
+    "zh-TW": "套用",
+    "zh-HK": "套用"
+  },
+  "未检测到本地模型": {
+    "en": "No local models detected",
+    "ja": "ローカルモデルが検出されませんでした",
+    "zh-TW": "未偵測到本機模型",
+    "zh-HK": "未偵測到本機模型"
+  },
+  "检测中…": {
+    "en": "Checking…",
+    "ja": "確認中…",
+    "zh-TW": "偵測中…",
+    "zh-HK": "偵測中…"
+  },
+  "极高": {
+    "en": "Extra high",
+    "ja": "超高",
+    "zh-TW": "極高",
+    "zh-HK": "極高"
+  },
+  "最高": {
+    "en": "Max",
+    "ja": "最大",
+    "zh-TW": "最高",
+    "zh-HK": "最高"
+  },
+  "逐段对照": {
+    "en": "Bilingual",
+    "ja": "対訳表示",
+    "zh-TW": "逐段對照",
+    "zh-HK": "逐段對照"
+  },
+  "翻译预览": {
+    "en": "Translation preview",
+    "ja": "翻訳プレビュー",
+    "zh-TW": "翻譯預覽",
+    "zh-HK": "翻譯預覽"
+  },
+  "点击右上角「测试翻译」实时预览译文效果": {
+    "en": "Click \"Test translation\" above to preview live output",
+    "ja": "右上の「翻訳をテスト」をクリックして結果を確認",
+    "zh-TW": "點擊右上角「測試翻譯」即時預覽譯文效果",
+    "zh-HK": "點擊右上角「測試翻譯」即時預覽譯文效果"
   }
 }

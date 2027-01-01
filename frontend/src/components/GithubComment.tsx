@@ -107,6 +107,7 @@ export function GithubComment({
             <ReviewEditor
               key={editorVersion}
               label={tr("普通评论")}
+              translateMode="github_pr_comment"
               autoFocus
               floating={{
                 modes: modeSwitch,

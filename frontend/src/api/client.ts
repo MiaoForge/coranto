@@ -1,4 +1,17 @@
-import type { ProviderPreferences, ProviderProbe } from "../generated";
+import type {
+  ListTranslationModelsRequest,
+  ListTranslationModelsResponse,
+  ProviderPreferences,
+  ProviderProbe,
+  SaveTranslationSettingsRequest,
+  TranslateTextRequest,
+  TranslateTextResponse,
+  TranslationModelInfoRequest,
+  TranslationModelInfoResponse,
+  TranslationProbeRequest,
+  TranslationProbeResponse,
+  TranslationSettingsDto,
+} from "../generated";
 import type { UpdateCheck } from "../generated";
 import { readPreview } from "./readPreview";
 import type { IndexAction } from "../generated";
@@ -112,6 +125,11 @@ import type {
 } from "../generated";
 import {
   decodePreferences, decodeProbe,
+  decodeListTranslationModelsResponse,
+  decodeTranslateTextResponse,
+  decodeTranslationModelInfoResponse,
+  decodeTranslationProbeResponse,
+  decodeTranslationSettings,
   decodeAgentProvidersResponse,
   decodeUsageReport,
   decodeWorkspaceSession,
@@ -960,6 +978,67 @@ export class CorantoApiClient {
       "POST",
       `/items/${encodeURIComponent(itemId)}/agent/translate`,
       decodeTranslateDraftResponse,
+      payload,
+    );
+  }
+
+  getTranslationSettings(): Promise<TranslationSettingsDto> {
+    return this.requestJson(
+      "GET",
+      "/translation/settings",
+      decodeTranslationSettings,
+    );
+  }
+
+  saveTranslationSettings(
+    payload: SaveTranslationSettingsRequest,
+  ): Promise<TranslationSettingsDto> {
+    return this.requestJson(
+      "PUT",
+      "/translation/settings",
+      decodeTranslationSettings,
+      payload,
+    );
+  }
+
+  listTranslationModels(
+    payload: ListTranslationModelsRequest,
+  ): Promise<ListTranslationModelsResponse> {
+    return this.requestJson(
+      "POST",
+      "/translation/models",
+      decodeListTranslationModelsResponse,
+      payload,
+    );
+  }
+
+  getTranslationModelInfo(
+    payload: TranslationModelInfoRequest,
+  ): Promise<TranslationModelInfoResponse> {
+    return this.requestJson(
+      "POST",
+      "/translation/model-info",
+      decodeTranslationModelInfoResponse,
+      payload,
+    );
+  }
+
+  probeTranslation(
+    payload: TranslationProbeRequest,
+  ): Promise<TranslationProbeResponse> {
+    return this.requestJson(
+      "POST",
+      "/translation/probe",
+      decodeTranslationProbeResponse,
+      payload,
+    );
+  }
+
+  translateText(payload: TranslateTextRequest): Promise<TranslateTextResponse> {
+    return this.requestJson(
+      "POST",
+      "/translate",
+      decodeTranslateTextResponse,
       payload,
     );
   }

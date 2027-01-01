@@ -23,6 +23,7 @@ import {
   Blocks,
   ChartNoAxesCombined,
   Keyboard,
+  Languages,
   Loader2,
   Pencil,
   Plus,
@@ -64,6 +65,7 @@ import { logger } from "../utils/logger";
 import { refreshFields } from "../utils/prRefresh";
 import { KEYBOARD_SHORTCUTS } from "../utils/shortcuts";
 import { ProviderSettings } from "./ProviderSettings";
+import { TranslationSettings } from "./TranslationSettings";
 import { UsageSettings } from "./UsageSettings";
 import { StorageSettings } from "./StorageSettings";
 import { ConnectRepoModal } from "./settings/ConnectRepoModal";
@@ -210,6 +212,15 @@ const SETTINGS_NAV_ITEMS: ReadonlyArray<SettingsNavItem> = [
     get description() { return tr("默认模型"); },
     get keywords() { return ["provider", "codex", "omp", "agy", "antigravity", "acp", tr("模型"), tr("推理强度")]; },
     Icon: Blocks,
+  },
+  {
+    id: "translation",
+    group: "workspace",
+    get groupLabel() { return tr("工作区"); },
+    get label() { return tr("翻译"); },
+    get description() { return tr("配置原生翻译服务（OpenAI 兼容 API、Gemini API 或本地 Agent）。"); },
+    get keywords() { return ["translate", "translation", "openai", "gemini", "deepseek", "ollama", "api key", tr("翻译"), tr("译文"), tr("语言")]; },
+    Icon: Languages,
   },
   {
     id: "usage",
@@ -1662,6 +1673,7 @@ export function SettingsPage({
           )}
 
           {section === "providers" && <ProviderSettings />}
+          {section === "translation" && <TranslationSettings />}
           {section === "usage" && <UsageSettings />}
           {section === "storage" && <StorageSettings repos={repos} />}
 

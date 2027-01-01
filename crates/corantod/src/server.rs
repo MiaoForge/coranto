@@ -146,6 +146,7 @@ pub struct AppState {
     pub(crate) updates: Arc<crate::update::Updates>,
     pub(crate) icons: crate::repo_icons::Cache,
     pub(crate) quota: Arc<crate::usage::Quota>,
+    pub(crate) translation_settings: crate::translation::TranslationSettingsStore,
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
     pub gh_bin: PathBuf,
@@ -596,6 +597,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         cli_runner: cli_runner.clone(),
         icons: Default::default(),
         quota: Arc::default(),
+        translation_settings: Default::default(),
         b4_bin: config.b4_bin,
         git_bin: config.git_bin,
         gh_bin: config.gh_bin,
@@ -885,6 +887,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/agent/providers/preferences", post(crate::providers::save))
         .route("/agent/providers/probe", post(crate::providers::probe))
         .route("/agent/providers", get(list_agent_providers_handler))
+        .route(
+            "/translation/settings",
+            get(crate::translation::get_settings).put(crate::translation::save_settings),
+        )
+        .route("/translation/models", post(crate::translation::list_models))
+        .route(
+            "/translation/model-info",
+            post(crate::translation::model_info),
+        )
+        .route(
+            "/translation/probe",
+            post(crate::translation::probe_settings),
+        )
+        .route("/translate", post(crate::translation::translate_text))
         .route("/agent/runs/:run_id/stop", post(stop_agent_run_handler))
         .route(
             "/agent/suggestions/:suggestion_id/decision",

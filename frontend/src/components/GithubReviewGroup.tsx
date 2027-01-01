@@ -22,6 +22,11 @@ import type { CodeAnchor } from "../store/uiStore";
 import { normalizeDiffSide } from "../utils/discussion";
 import { refreshReview } from "../utils/refreshReview";
 import { OutboundConfirmModal } from "./OutboundConfirmModal";
+import {
+  ImmersiveTranslatedBody,
+  TranslateActionButton,
+  useInlineTranslation,
+} from "./InlineTranslation";
 import { ReviewEditor } from "./ReviewEditor";
 import { ReviewText } from "./ReviewText";
 
@@ -34,10 +39,12 @@ interface Props {
 function Byline({
   message,
   author,
+  actions,
   children,
 }: {
   message: Message;
   author?: string;
+  actions?: ReactNode;
   children?: ReactNode;
 }) {
   const name = message.author_login || message.author_name;
@@ -50,11 +57,14 @@ function Byline({
         {children ? tr("回复于") : message.thread_id ? tr("评论于") : tr("评审于")}{" "}
         {new Date(message.sent_at * 1000).toLocaleString(currentLocale())}
       </span>
-      {author && author === name && (
-        <span className="ml-auto rounded-full border border-black/15 px-2 text-xs">
-          {tr("作者")}
-        </span>
-      )}
+      <div className="ml-auto flex items-center gap-2">
+        {actions}
+        {author && author === name && (
+          <span className="rounded-full border border-black/15 px-2 text-xs">
+            {tr("作者")}
+          </span>
+        )}
+      </div>
     </div>
   );
 }
@@ -83,6 +93,77 @@ function HighlightedCode({ file, code }: { file: string; code: string }) {
   );
 }
 
+function ThreadMessageRow({
+  m,
+  prefix,
+  depth,
+  active,
+  target,
+  author,
+  pinned,
+  setHovered,
+  setPinned,
+}: {
+  m: Message;
+  prefix: string;
+  depth: number;
+  active: boolean;
+  target?: Message;
+  author?: string;
+  pinned: string | null;
+  setHovered: (id: string | null) => void;
+  setPinned: (id: string | null) => void;
+}) {
+  const translation = useInlineTranslation(m.body);
+  return (
+    <li
+      id={prefix + m.id}
+      style={{ marginLeft: Math.min(depth, 4) * 32 }}
+      className={`relative space-y-2 px-4 py-3 transition-colors ${target ? "border-t border-black/10" : ""} ${active ? "bg-[#EAF4FF]" : ""}`}
+    >
+      {target && (
+        <span
+          aria-hidden
+          className="absolute -left-1 -top-3 h-9 w-4 rounded-bl-lg border-b-2 border-l-2 border-[#BCCBDD]"
+        />
+      )}
+      <Byline
+        message={m}
+        author={author}
+        actions={
+          m.body.trim() ? <TranslateActionButton state={translation} /> : null
+        }
+      >
+        {target && (
+          <button
+            type="button"
+            aria-controls={prefix + target.id}
+            aria-pressed={pinned === target.id}
+            className="text-[#0062C4] hover:underline aria-pressed:underline"
+            onMouseEnter={() => setHovered(target.id)}
+            onMouseLeave={() => setHovered(null)}
+            onFocus={() => setHovered(target.id)}
+            onBlur={() => setHovered(null)}
+            onClick={() => {
+              if (pinned !== target.id)
+                document
+                  .getElementById(prefix + target.id)
+                  ?.scrollIntoView?.({ block: "nearest" });
+              setPinned(pinned === target.id ? null : target.id);
+            }}
+          >
+            <span aria-hidden>↩ </span>{tr("回复 @")}
+            {target.author_login || target.author_name}
+          </button>
+        )}
+      </Byline>
+      <ImmersiveTranslatedBody state={translation} markdown>
+        <ReviewText text={m.body} />
+      </ImmersiveTranslatedBody>
+    </li>
+  );
+}
+
 function ThreadMessages({
   messages,
   author,
@@ -104,44 +185,18 @@ function ThreadMessages({
         const active = (hovered ?? pinned) === m.id;
         const target = parent?.message;
         return (
-          <li
+          <ThreadMessageRow
             key={m.id}
-            id={prefix + m.id}
-            style={{ marginLeft: Math.min(depth, 4) * 32 }}
-            className={`relative space-y-2 px-4 py-3 transition-colors ${target ? "border-t border-black/10" : ""} ${active ? "bg-[#EAF4FF]" : ""}`}
-          >
-            {target && (
-              <span
-                aria-hidden
-                className="absolute -left-1 -top-3 h-9 w-4 rounded-bl-lg border-b-2 border-l-2 border-[#BCCBDD]"
-              />
-            )}
-            <Byline message={m} author={author}>
-              {target && (
-                <button
-                  type="button"
-                  aria-controls={prefix + target.id}
-                  aria-pressed={pinned === target.id}
-                  className="text-[#0062C4] hover:underline aria-pressed:underline"
-                  onMouseEnter={() => setHovered(target.id)}
-                  onMouseLeave={() => setHovered(null)}
-                  onFocus={() => setHovered(target.id)}
-                  onBlur={() => setHovered(null)}
-                  onClick={() => {
-                    if (pinned !== target.id)
-                      document
-                        .getElementById(prefix + target.id)
-                        ?.scrollIntoView?.({ block: "nearest" });
-                    setPinned(pinned === target.id ? null : target.id);
-                  }}
-                >
-                  <span aria-hidden>↩ </span>{tr("回复 @")}
-                  {target.author_login || target.author_name}
-                </button>
-              )}
-            </Byline>
-            <ReviewText text={m.body} />
-          </li>
+            m={m}
+            prefix={prefix}
+            depth={depth}
+            active={active}
+            target={target}
+            author={author}
+            pinned={pinned}
+            setHovered={setHovered}
+            setPinned={setPinned}
+          />
         );
       })}
     </ol>
@@ -265,6 +320,7 @@ function Thread({
             {editing && (
               <ReviewEditor
                 label={tr("回复讨论")}
+                translateMode="github_pr_comment"
                 value={body}
                 onChange={setBody}
                 autoFocus
@@ -357,6 +413,7 @@ export function GithubReviewGroup({
   ...props
 }: Props & { group: Group }) {
   const summary = group.summary;
+  const summaryTranslation = useInlineTranslation(summary?.body ?? "");
   const threads = Array.from(group.threads, ([id, messages]) => (
     <Thread key={id} messages={messages} threadId={id} {...props} />
   ));
@@ -364,10 +421,22 @@ export function GithubReviewGroup({
   return (
     <article className="min-w-0 overflow-hidden rounded-xl border border-black/15 bg-white">
       <header className="border-b border-black/10 bg-[#F6F8FA] px-4 py-2.5">
-        <Byline message={summary} author={props.detail.pr_author_login} />
+        <Byline
+          message={summary}
+          author={props.detail.pr_author_login}
+          actions={
+            summary.body.trim() ? (
+              <TranslateActionButton state={summaryTranslation} />
+            ) : null
+          }
+        />
       </header>
       <div className="space-y-4 p-4">
-        <ReviewText text={summary.body} />
+        <div>
+          <ImmersiveTranslatedBody state={summaryTranslation} markdown>
+            <ReviewText text={summary.body} />
+          </ImmersiveTranslatedBody>
+        </div>
         {threads}
       </div>
     </article>

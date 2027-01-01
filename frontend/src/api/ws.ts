@@ -38,6 +38,7 @@ export const queryKeys = {
     overridesKey = "",
   ) => ["range-diff", itemId, fromRevision, toRevision, overridesKey] as const,
   agentProviders: ["agent", "providers"] as const,
+  translationSettings: ["translation", "settings"] as const,
   agentSuggestions: (itemId: string, revision?: string | null) =>
     revision
       ? (["agent-suggestions", itemId, revision] as const)

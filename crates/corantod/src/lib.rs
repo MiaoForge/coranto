@@ -35,6 +35,7 @@ pub mod server;
 pub mod session;
 mod storage;
 pub mod sync;
+mod translation;
 mod usage;
 mod workbench;
 pub mod ws;
