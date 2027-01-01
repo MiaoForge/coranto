@@ -6,12 +6,14 @@ import { ChevronRight, Loader2, Search } from "lucide-react";
 import { apiClient } from "../api/client";
 import { tr } from "../i18n";
 import type { SourceLocation } from "../store/sourceBuffers";
+import type { GitStatusIndex } from "../utils/workbenchGit";
 
 type Props = {
   repo: string;
   root: string;
   open: (location: SourceLocation) => void;
   active?: string;
+  gitIndex?: GitStatusIndex;
 };
 const row =
   "flex gap-1.5 w-full items-center text-left rounded-md hover:bg-white/60 px-1 py-1.5 aria-pressed:bg-white aria-pressed:shadow-sm";
@@ -45,12 +47,13 @@ export function Directory(props: Props & { path: string; depth?: number }) {
       )}
       {query.data?.directories.map((dir) => {
         const shown = expanded.includes(dir);
+        const dirDec = props.gitIndex?.folders.get(dir);
         return (
           <div key={dir}>
             <button
               className={row}
               aria-expanded={shown}
-              title={dir}
+              title={dirDec ? `${dir} (${dirDec.title})` : dir}
               style={style}
               onClick={() =>
                 setExpanded(
@@ -62,27 +65,53 @@ export function Directory(props: Props & { path: string; depth?: number }) {
             >
               <ChevronRight size={12} className={shown ? "rotate-90" : ""} />
               <FileIcon path={dir} expanded={shown} />
-              <span className="truncate">{dir.split("/").pop()}</span>
+              <span className={"truncate " + (dirDec?.textClass ?? "")}>
+                {dir.split("/").pop()}
+              </span>
+              {dirDec && (
+                <span
+                  className={"ml-auto shrink-0 w-1.5 h-1.5 rounded-full " + dirDec.dotClass}
+                  data-git-folder-status={dirDec.badge}
+                  aria-hidden="true"
+                />
+              )}
             </button>
             {shown && <Directory {...props} path={dir} depth={depth + 1} />}
           </div>
         );
       })}
-      {query.data?.files.map((file) => (
-        <button
-          key={file}
-          className={row}
-          aria-pressed={file === active}
-          style={{ paddingLeft: style.paddingLeft + 18 }}
-          title={file}
-          onPointerEnter={() => warmSource(file)}
-          onFocus={() => warmSource(file)}
-          onClick={() => open({ path: file })}
-        >
-          <FileIcon path={file} />
-          <span className="truncate">{file.split("/").pop()}</span>
-        </button>
-      ))}
+      {query.data?.files.map((file) => {
+        const fileDec = props.gitIndex?.files.get(file);
+        return (
+          <button
+            key={file}
+            className={row}
+            aria-pressed={file === active}
+            style={{ paddingLeft: style.paddingLeft + 18 }}
+            title={fileDec ? `${file} (${fileDec.title})` : file}
+            onPointerEnter={() => warmSource(file)}
+            onFocus={() => warmSource(file)}
+            onClick={() => open({ path: file })}
+          >
+            <FileIcon path={file} />
+            <span className={"truncate " + (fileDec?.textClass ?? "")}>
+              {file.split("/").pop()}
+            </span>
+            {fileDec && (
+              <span
+                className={
+                  "ml-auto shrink-0 text-[11px] font-semibold font-mono-code " +
+                  fileDec.textClass
+                }
+                data-git-status={fileDec.badge}
+                aria-label={fileDec.title}
+              >
+                {fileDec.badge}
+              </span>
+            )}
+          </button>
+        );
+      })}
     </>
   );
 }

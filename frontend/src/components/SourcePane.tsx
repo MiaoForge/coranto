@@ -5,6 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ExternalLink, Loader2, Save, X } from "lucide-react";
 import { diffLines } from "diff";
 import { apiClient, CorantoApiError } from "../api/client";
+import type { DiffFileDto } from "../generated";
 import { tr } from "../i18n";
 import {
   dirty,
@@ -16,6 +17,7 @@ import {
   type Buffer,
   type SourceLocation,
 } from "../store/sourceBuffers";
+import type { GitStatusIndex } from "../utils/workbenchGit";
 import { Menu } from "./WorkbenchControls";
 
 import { loadEditor } from "../utils/warmSource";
@@ -57,54 +59,74 @@ export function SourceTabs({
   active,
   open,
   exit,
+  gitIndex,
 }: {
   root: string;
   active?: string;
   open: (location: SourceLocation) => void;
   exit: () => void;
+  gitIndex?: GitStatusIndex;
 }) {
   const tabs = useBuffers((s) => s.tabs);
   const list = Object.values(tabs).filter((b) => b.root === root);
   if (!list.length) return null;
   return (
     <div className="flex overflow-x-auto shrink-0 border-b border-black/10 bg-slate-50">
-      {list.map((b, i) => (
-        <div
-          key={b.path}
-          className={
-            "flex items-center gap-1 pl-3 pr-1 border-r border-black/5 shrink-0 " +
-            (active === b.path
-              ? "bg-white text-blue-700 shadow-[inset_0_2px_#0071e3]"
-              : "text-slate-600")
-          }
-        >
-          <button
-            className="flex items-center gap-1.5 h-9 max-w-52"
-            title={b.path}
-            aria-pressed={active === b.path}
-            onClick={() => open({ path: b.path })}
+      {list.map((b, i) => {
+        const fileDec = gitIndex?.files.get(b.path);
+        return (
+          <div
+            key={b.path}
+            className={
+              "flex items-center gap-1 pl-3 pr-1 border-r border-black/5 shrink-0 " +
+              (active === b.path
+                ? "bg-white text-blue-700 shadow-[inset_0_2px_#0071e3]"
+                : "text-slate-600")
+            }
           >
-            <FileIcon path={b.path} />
-            <span className="truncate">{dirty(b) && "● "}{b.path.split("/").pop()}</span>
-          </button>
-          <button
-            className={btn}
-            aria-label={tr("关闭") + " " + b.path}
-            disabled={b.saving}
-            onClick={() => {
-              if (dirty(b) && !window.confirm(tr("放弃未保存的修改？"))) return;
-              if (active === b.path) {
-                const next = list[i + 1] ?? list[i - 1];
-                if (next) open({ path: next.path });
-                else exit();
-              }
-              updateBuffer(bufferKey(root, b.path), () => undefined);
-            }}
-          >
-            <X size={12} />
-          </button>
-        </div>
-      ))}
+            <button
+              className="flex items-center gap-1.5 h-9 max-w-52"
+              title={fileDec ? `${b.path} (${fileDec.title})` : b.path}
+              aria-pressed={active === b.path}
+              onClick={() => open({ path: b.path })}
+            >
+              <FileIcon path={b.path} />
+              <span className={"truncate " + (fileDec?.textClass ?? "")}>
+                {dirty(b) && "● "}
+                {b.path.split("/").pop()}
+              </span>
+              {fileDec && (
+                <span
+                  className={
+                    "text-[10px] font-semibold font-mono-code shrink-0 " +
+                    fileDec.textClass
+                  }
+                  data-git-tab-status={fileDec.badge}
+                  aria-label={fileDec.title}
+                >
+                  {fileDec.badge}
+                </span>
+              )}
+            </button>
+            <button
+              className={btn}
+              aria-label={tr("关闭") + " " + b.path}
+              disabled={b.saving}
+              onClick={() => {
+                if (dirty(b) && !window.confirm(tr("放弃未保存的修改？"))) return;
+                if (active === b.path) {
+                  const next = list[i + 1] ?? list[i - 1];
+                  if (next) open({ path: next.path });
+                  else exit();
+                }
+                updateBuffer(bufferKey(root, b.path), () => undefined);
+              }}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -116,6 +138,8 @@ export function SourcePane({
   location,
   refresh,
   dismiss,
+  gitUnstaged,
+  gitStaged,
 }: {
   repo: string;
   root: string;
@@ -123,6 +147,8 @@ export function SourcePane({
   location: SourceLocation;
   refresh: () => void;
   dismiss: () => void;
+  gitUnstaged?: DiffFileDto;
+  gitStaged?: DiffFileDto;
 }) {
   const { path, suggestion } = location;
   const id = bufferKey(root, path);
@@ -363,6 +389,8 @@ export function SourcePane({
             location={location}
             onSave={() => void save()}
             onPosition={(l, c) => setPos([l, c])}
+            gitUnstaged={gitUnstaged}
+            gitStaged={gitStaged}
           />
         </Suspense>
       </div>
