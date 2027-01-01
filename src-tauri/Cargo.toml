@@ -52,3 +52,9 @@ gtk = "0.19"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-text = "21"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
