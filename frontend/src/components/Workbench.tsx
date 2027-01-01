@@ -4,7 +4,8 @@ import { Directory, QuickOpen } from "./SourceFiles";
 import { warmSource } from "../utils/warmSource";
 import { SourceTabs, SourcePane } from "./SourcePane";
 import { useBuffers, lastSource, dirty, type SourceLocation } from "../store/sourceBuffers";
-import { useState, useEffect } from "react";
+import { useMemo, useState, useEffect } from "react";
+import { buildGitStatusIndex } from "../utils/workbenchGit";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
@@ -239,11 +240,17 @@ function LocalPanel({
   const [archive, setArchive] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [reviewLabel, setReviewLabel] = useState("");
-  const unstaged = useChanges(repo.id, { ...initial, checkout }, changes);
+  const [browser, showBrowser] = useState(true);
+  const [quick, setQuick] = useState(false);
+  const [location, edit] = useState<SourceLocation | null>(() =>
+    lastSource(checkout ?? repo.local_git_path ?? ""),
+  );
+  const needGitStatus = changes || browser || Boolean(location);
+  const unstaged = useChanges(repo.id, { ...initial, checkout }, needGitStatus);
   const staged = useChanges(
     repo.id,
     { ...initial, checkout, scope: "staged" },
-    changes,
+    needGitStatus,
   );
   const other = useChanges(repo.id, params, !changes);
   const primaryQuery =
@@ -254,9 +261,10 @@ function LocalPanel({
     staged.data ??
     client.getQueryData<WorkbenchResponse>(["local-changes", repo.id, initial]);
   const root = checkout ?? menu?.checkout ?? repo.local_git_path ?? "";
-  const [browser, showBrowser] = useState(true);
-  const [quick, setQuick] = useState(false);
-  const [location, edit] = useState<SourceLocation | null>(() => lastSource(root));
+  const gitIndex = useMemo(
+    () => buildGitStatusIndex(unstaged.data?.files ?? [], staged.data?.files ?? []),
+    [unstaged.data?.files, staged.data?.files],
+  );
   const unsaved = useBuffers((s) =>
     Object.values(s.tabs).some((b) => b.root === root && dirty(b)),
   );
@@ -594,6 +602,7 @@ function LocalPanel({
                     repo={repo.id}
                     open={openSource}
                     active={location?.path}
+                    gitIndex={gitIndex}
                     path=""
                   />
                 )}
@@ -868,6 +877,7 @@ function LocalPanel({
             active={location?.path}
             open={openSource}
             exit={() => edit(null)}
+            gitIndex={gitIndex}
           />
           {error && (
             <p role="alert" className="bg-red-50 text-red-700 p-3 break-words">
@@ -892,6 +902,8 @@ function LocalPanel({
                 location={location}
                 refresh={() => void refresh()}
                 dismiss={() => edit({ ...location, suggestion: undefined })}
+                gitUnstaged={gitIndex.unstagedByPath.get(location.path)}
+                gitStaged={gitIndex.stagedByPath.get(location.path)}
               />
             ) : browser ? (
               <div className="grid flex-1 place-items-center">
