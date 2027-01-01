@@ -226,9 +226,14 @@ function splitLinesPreserve(text: string): { lines: string[]; trailingNewline: b
   return { lines: normalized.split("\n"), trailingNewline };
 }
 
+function stripTrailingCr(line: string): string {
+  return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
 /**
  * Reconstructs the pre-hunk baseline text by applying unified diff hunks in
- * reverse against `afterText`. Returns `null` if hunks cannot be applied cleanly.
+ * reverse against `afterText`. Validates every context and addition line
+ * against `afterText` and returns `null` if hunks are stale or mismatched.
  */
 export function reconstructBeforeText(
   afterText: string,
@@ -253,11 +258,21 @@ export function reconstructBeforeText(
     }
     for (const line of hunk.lines) {
       if (line.kind === "context") {
-        if (cursor >= afterLines.length) return null;
+        if (
+          cursor >= afterLines.length ||
+          stripTrailingCr(afterLines[cursor]!) !== stripTrailingCr(line.content)
+        ) {
+          return null;
+        }
         result.push(afterLines[cursor]!);
         cursor += 1;
       } else if (line.kind === "addition") {
-        if (cursor >= afterLines.length) return null;
+        if (
+          cursor >= afterLines.length ||
+          stripTrailingCr(afterLines[cursor]!) !== stripTrailingCr(line.content)
+        ) {
+          return null;
+        }
         cursor += 1;
       } else if (line.kind === "deletion") {
         result.push(line.content);
@@ -408,12 +423,7 @@ export function computeEditorGutterChanges(input: {
     return computeTextGutterChanges(baseline, draft);
   }
 
-  // Fallback if hunks could not be reverse-applied cleanly.
-  if (draft !== saved) {
-    return computeTextGutterChanges(saved, draft);
-  }
-  const fallbackHunks = unstaged?.hunks.length
-    ? unstaged.hunks
-    : (staged?.hunks ?? []);
-  return extractHunkGutterChanges(fallbackHunks);
+  // Cached Git hunks are stale relative to the current disk text; never feed
+  // mismatched hunks into revertable gutter decorations. Show only live unsaved edits.
+  return draft !== saved ? computeTextGutterChanges(saved, draft) : [];
 }

@@ -192,6 +192,34 @@ describe("workbenchGit utilities", () => {
       },
     ]);
   });
+
+  it("rejects stale hunks whose context or additions do not match saved text", () => {
+    // HEAD was "a\nb\nc\n", initial disk was "a\nc\n", then an external edit
+    // prepended "x\n" so saved is now "x\na\nc\n" while cached hunks are stale.
+    const staleUnstaged = makeFile("demo.ts", "modified", [
+      {
+        header: "@@ -1,3 +1,2 @@",
+        old_start: 1,
+        old_lines: 3,
+        new_start: 1,
+        new_lines: 2,
+        lines: [
+          { kind: "context", old_line: 1, new_line: 1, content: "a", no_newline_at_eof: false },
+          { kind: "deletion", old_line: 2, content: "b", no_newline_at_eof: false },
+          { kind: "context", old_line: 3, new_line: 2, content: "c", no_newline_at_eof: false },
+        ],
+      },
+    ]);
+
+    expect(reconstructBeforeText("x\na\nc\n", staleUnstaged.hunks)).toBeNull();
+    expect(
+      computeEditorGutterChanges({
+        saved: "x\na\nc\n",
+        draft: "x\na\nc\n",
+        unstaged: staleUnstaged,
+      }),
+    ).toEqual([]);
+  });
 });
 
 describe("Directory and SourceTabs Git decorations", () => {
