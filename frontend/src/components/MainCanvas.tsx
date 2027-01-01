@@ -1,3 +1,4 @@
+import { RepoIcon } from "./RepoIcon";
 import { tr, currentLocale } from "../i18n";
 import { useDiscussionWindow } from "./useDiscussionWindow";
 import { useEffect, useRef, useState } from "react";
@@ -296,7 +297,9 @@ export function MainCanvas({
           </button>
 
           <div className="hidden @[7rem]:flex items-center gap-1.5 text-ui min-w-0">
-            {!selectedItem && (
+            {selectedItem ? (
+              <RepoIcon key={selectedItem.repo_id} id={selectedItem.repo_id} protocol={selectedItem.protocol} />
+            ) : (
               <BrandMark className="w-4 h-4 shrink-0" />
             )}
             <span className="font-medium text-[#1D1D1F] truncate">

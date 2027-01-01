@@ -1,3 +1,5 @@
+import { Menu } from "./WorkbenchControls";
+import { RepoIcon } from "./RepoIcon";
 import { tr } from "../i18n";
 import { PrLabel } from "./PrLabel";
 import { useQueries } from "@tanstack/react-query";
@@ -698,31 +700,38 @@ export function QueueDrawer({
 
         <div className="flex items-center gap-1.5 shrink-0">
           {repos.length > 0 && (
-            <div className="relative inline-flex items-center">
-              <select
-                aria-label={tr("仓库范围")}
-                title={!githubId && selectedView === "all" && repos.length > 1 && repos.some(r => r.protocol === "github_pr")
-                  ? tr("当前为本地队列，选择单个仓库可查询远端") : undefined}
-                value={selectedRepoId ?? ""}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  if (!value) {
-                    clearRepoFilter();
-                  } else {
-                    setSelectedRepoId(value);
-                  }
-                }}
-                className="h-7 max-w-[112px] cursor-pointer appearance-none truncate rounded-lg bg-transparent pl-2 pr-6 text-xs font-medium text-[#424245] transition-colors hover:bg-white/60 focus-visible:bg-white"
-              >
-                <option value="">{tr("全部仓库")}</option>
-                {repos.map((repo) => (
-                  <option key={repo.id} value={repo.id}>
-                    {repo.display_name}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3 h-3 text-[#6E6E73] absolute right-2 pointer-events-none" />
-            </div>
+            <Menu
+              label={tr("仓库范围")}
+              position="right-0 top-full mt-1 !w-[225px]"
+              className="text-xs font-medium text-[#424245]"
+              trigger={<>
+                {repoScope && <RepoIcon key={repoScope.id} id={repoScope.id} protocol={repoScope.protocol} size={16} />}
+                <span className="truncate max-w-[92px]" title={!githubId && selectedView === "all" && repos.length > 1 && repos.some(r => r.protocol === "github_pr")
+                  ? tr("当前为本地队列，选择单个仓库可查询远端") : undefined}>
+                  {activeRepo?.display_name ?? tr("全部仓库")}
+                </span>
+                <ChevronDown size={12} />
+              </>}
+            >
+              {close => [null, ...repos].map(repo => {
+                const selected = selectedRepoId === (repo?.id ?? null);
+                return (
+                  <button key={repo?.id ?? ""} type="button"
+                    className="flex items-center gap-2 p-2 w-full rounded-md hover:bg-slate-100 aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
+                    title={repo?.slug}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      if (repo) setSelectedRepoId(repo.id);
+                      else clearRepoFilter();
+                      close();
+                    }}>
+                    {repo && <RepoIcon id={repo.id} protocol={repo.protocol} />}
+                    <span className="truncate">{repo?.display_name ?? tr("全部仓库")}</span>
+                    {selected && <Check size={14} className="ml-auto" />}
+                  </button>
+                );
+              })}
+            </Menu>
           )}
           <button
             type="button"
@@ -749,8 +758,6 @@ export function QueueDrawer({
         >
           {tiles.slice(0, 4).map((tile) => {
             const active = selectedRepoId === tile.repo_id;
-            const TileIcon =
-              tile.protocol === "github_pr" ? GitPullRequest : Mail;
             return (
               <button
                 key={tile.repo_id}
@@ -760,9 +767,7 @@ export function QueueDrawer({
                 onClick={() => toggleRepoFilter(tile.repo_id)}
               >
                 <div className="flex items-center justify-between mb-1">
-                  <TileIcon
-                    className={`w-3.5 h-3.5 ${active ? "text-[#0071E3]" : "text-[#6E6E73]"}`}
-                  />
+                  <RepoIcon id={tile.repo_id} protocol={tile.protocol} size={18} />
                   <span
                     className={`w-[6px] h-[6px] rounded-full ${syncDotClass(tile.sync_status, tile.failing_checks_count)}`}
                     title={tr("同步状态: {0}", tile.sync_status)}

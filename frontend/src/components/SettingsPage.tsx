@@ -4,7 +4,8 @@ import { FontSizeControl } from "./settings/FontSizeControl";
 import { FontPicker, useDeviceFonts } from "./settings/FontPicker";
 import { codeFontCss, uiFontCss } from "../utils/typography";
 import { version as appVersion } from "../../package.json";
-import { GithubAvatar, GithubAvatarImage } from "./GithubAvatar";
+import { RepoIconPicker } from "./RepoIcon";
+import { GithubAvatar } from "./GithubAvatar";
 import { tr, currentLocale, useLocale, languages, setLocale, isLocale } from "../i18n";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,7 +22,6 @@ import {
   ChartNoAxesCombined,
   Keyboard,
   Loader2,
-  Mail,
   Pencil,
   Plus,
   Radio,
@@ -1123,7 +1123,7 @@ export function SettingsPage({
                 </SettingCard>
               ) : (
                 <SettingSection title={tr("已接入仓库 ({0})", repos.length)}>
-                  <SettingCard>
+                  <SettingCard className="!overflow-visible">
                     {repos.map((repo) => {
                       const result = recent[repo.id];
                       const syncing =
@@ -1212,18 +1212,7 @@ export function SettingsPage({
                           className="px-4 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 text-[12.5px]"
                         >
                           <div className="flex items-center gap-3 min-w-0 flex-1">
-                            <div className="relative shrink-0 w-9 h-9 rounded-[9px] bg-[#F1F3F6] text-[#374151] flex items-center justify-center">
-                              {repo.protocol === "github_pr" ? (
-                                <>
-                                  <FolderGit2 className="w-[18px] h-[18px]" />
-                                  {/^[a-z0-9-]+\/[a-z0-9_.-]+$/i.test(repo.slug) && (
-                                    <GithubAvatarImage name={repo.slug.slice(0, repo.slug.indexOf("/"))} persist />
-                                  )}
-                                </>
-                              ) : (
-                                <Mail className="w-[18px] h-[18px]" />
-                              )}
-                            </div>
+                            <RepoIconPicker repo={repo} />
                             <div className="min-w-0 space-y-0.5">
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span

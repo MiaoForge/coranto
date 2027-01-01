@@ -235,15 +235,31 @@ describe("SettingsPage and navigation entry points", () => {
     vi.unstubAllGlobals();
   });
 
-  it("uses the GitHub owner for a connected repository icon", async () => {
+  it("shares a daemon icon across the inbox and repository settings", async () => {
+    const iconRequest = vi.spyOn(apiClient, "repoIcon").mockResolvedValue({ blob: new Blob(["avatar"]), source: "github" });
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL() { return "blob:repo-icon"; }
+      static revokeObjectURL() {}
+    });
     installAppFetchMock();
     const user = userEvent.setup();
-    renderWithQuery(<App />);
+    const view = renderWithQuery(<App />);
     await screen.findByRole("heading", { name: SAMPLE_ITEMS[0]!.title });
     await user.click(screen.getByRole("button", { name: "设置" }));
     await user.click(screen.getByRole("button", { name: "仓库接入" }));
     const icon = await within(screen.getByRole("main")).findByAltText("");
-    expect(icon).toHaveAttribute("src", "https://avatars.githubusercontent.com/torvalds?s=64");
+    expect(icon).toHaveAttribute("src", "blob:repo-icon");
+    expect(iconRequest).toHaveBeenCalledTimes(1);
+    expect(iconRequest).toHaveBeenCalledWith("repo-linux", expect.anything());
+    const save = vi.spyOn(apiClient, "setRepoIcon").mockResolvedValue(undefined);
+    iconRequest.mockResolvedValueOnce({ blob: new Blob(["custom"]), source: "custom" });
+    const file = new File(["image"], "image.png", { type: "image/png" });
+    await user.upload(screen.getByLabelText("上传仓库图标"), file);
+    await waitFor(() => expect(save).toHaveBeenCalledWith("repo-linux", file));
+    await user.click(screen.getByRole("button", { name: "仓库图标 · Linux" }));
+    await user.click(await screen.findByRole("button", { name: "恢复默认图标" }));
+    await waitFor(() => expect(save).toHaveBeenLastCalledWith("repo-linux", undefined));
+    view.unmount();
   });
 
   it("loads public GitHub avatars but keeps enterprise logins private", async () => {

@@ -234,7 +234,8 @@ describe("QueueDrawer rich PR inbox UX", () => {
     await user.keyboard("{Escape}");
     expect(screen.queryByLabelText("存储明细")).toBeNull();
     expect(bar).toHaveFocus();
-    await user.selectOptions(screen.getByLabelText("仓库范围"), "repo-coranto");
+    await user.click(screen.getByRole("button", { name: "仓库范围" }));
+    await user.click(within(screen.getByRole("dialog", { name: "仓库范围" })).getByRole("button", { name: "Coranto" }));
     await user.click(await screen.findByRole("button", {name:/项目存储 · acme\/coranto · 1.75 GB/}));
     expect(screen.getByLabelText("存储明细")).toHaveTextContent("500 KB");
     expect(screen.getByLabelText("存储明细")).toHaveTextContent("<0.1%");
@@ -573,7 +574,8 @@ describe("QueueDrawer rich PR inbox UX", () => {
   it("loads a remote cursor only on demand and resets after changing filters",async()=>{
     const user=userEvent.setup();
     render(<Harness/>);
-    await user.selectOptions(screen.getByLabelText("仓库范围"),"repo-coranto");
+    await user.click(screen.getByRole("button", { name: "仓库范围" }));
+    await user.click(within(screen.getByRole("dialog", { name: "仓库范围" })).getByRole("button", { name: "Coranto" }));
     await user.click(await screen.findByText("加载更多"));
     expect(apiClient.loadPrPage).toHaveBeenLastCalledWith("repo-coranto",expect.objectContaining({cursor:"next"}),expect.anything());
     await user.click(screen.getByLabelText("筛选"));
@@ -593,12 +595,14 @@ describe("QueueDrawer rich PR inbox UX", () => {
     const onRefresh = vi.fn();
     render(<Harness onRefresh={onRefresh} />);
 
-    await user.selectOptions(screen.getByLabelText("仓库范围"), "repo-coranto");
+    await user.click(screen.getByRole("button", { name: "仓库范围" }));
+    await user.click(within(screen.getByRole("dialog", { name: "仓库范围" })).getByRole("button", { name: "Coranto" }));
     expect(useUiStore.getState().selectedRepoId).toBe("repo-coranto");
     const listbox = screen.getByRole("listbox", { name: "补丁与 PR 队列" });
     expect(within(listbox).getAllByRole("option")).toHaveLength(2);
 
-    await user.selectOptions(screen.getByLabelText("仓库范围"), "");
+    await user.click(screen.getByRole("button", { name: "仓库范围" }));
+    await user.click(within(screen.getByRole("dialog", { name: "仓库范围" })).getByRole("button", { name: "全部仓库" }));
     expect(useUiStore.getState().selectedRepoId).toBeNull();
     expect(within(listbox).getAllByRole("option")).toHaveLength(3);
 

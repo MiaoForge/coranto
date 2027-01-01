@@ -144,6 +144,7 @@ pub struct AppState {
     pub cli_runner: CliRunner,
     pub(crate) clangd: crate::workbench::clangd::Service,
     pub(crate) updates: Arc<crate::update::Updates>,
+    pub(crate) icons: crate::repo_icons::Cache,
     pub(crate) quota: Arc<crate::usage::Quota>,
     pub b4_bin: PathBuf,
     pub git_bin: PathBuf,
@@ -593,6 +594,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sessions: SessionStore::new(),
         shutdown: shutdown.clone(),
         cli_runner: cli_runner.clone(),
+        icons: Default::default(),
         quota: Arc::default(),
         b4_bin: config.b4_bin,
         git_bin: config.git_bin,
@@ -753,6 +755,12 @@ pub fn build_router(state: AppState) -> Router {
             get(crate::storage::manage::details).post(crate::storage::manage::change),
         )
         .route("/repos", get(list_repos_handler).post(create_repo_handler))
+        .route(
+            "/repos/:repo_id/icon",
+            get(crate::repo_icons::get)
+                .post(crate::repo_icons::upload)
+                .delete(crate::repo_icons::reset),
+        )
         .route(
             "/repos/:repo_id",
             get(get_repo_handler)
