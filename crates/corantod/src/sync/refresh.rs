@@ -5,9 +5,12 @@ use super::{
     Mutex, PrPageRequest, RepositoryRecord, SyncManager, SyncStatus, WsServerEvent,
 };
 use crate::server::AppState;
+use crate::storage::manage::CLOSED_PR_CACHE_TTL_SECS;
 use coranto_core::inbox::{PrChecksState, PrRefreshRequest, PrRefreshStatus};
 use coranto_github::budget::RefreshBudget;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+
+const PERSONAL_PREWARM_BATCH: i64 = 5;
 
 pub(super) struct Scheduler {
     repos: Mutex<HashMap<String, Arc<RepoSchedule>>>,
@@ -289,6 +292,7 @@ impl RefreshJob<'_> {
         if full || personal || inbox {
             // A listing can also invalidate the active detail between probes.
             // Finish that read under the same budget before notifying the UI.
+            let mut active_refreshed = false;
             if let Some(id) = &req.item_id {
                 if probe.is_ok()
                     && db
@@ -309,12 +313,67 @@ impl RefreshJob<'_> {
                     .await
                     .map_err(|e| e.code.to_owned())?;
                     self.publish(Some(id.clone()));
-                    return Ok(true);
+                    active_refreshed = true;
                 }
             }
-            self.publish(None);
+            if !active_refreshed {
+                self.publish(None);
+            }
+            if (full || personal) && self.scale < 4 && !self.cancel.is_cancelled() {
+                let warmed = self.prewarm_involved_prs(req.item_id.as_deref()).await;
+                if warmed > 0 {
+                    self.publish(None);
+                }
+            }
+            if active_refreshed {
+                return Ok(true);
+            }
         }
         Ok(probe? || full || personal || inbox)
+    }
+
+    /// Background pre-warm for "Involved" (`pr_personal` / authored / to_review)
+    /// PRs so they open instantaneously from local cache. Strictly bounded per
+    /// tick and skipped whenever GitHub API quota is low (`scale >= 4`).
+    async fn prewarm_involved_prs(&self, skip_item_id: Option<&str>) -> usize {
+        let Ok(candidates) = select_prewarm_involved_pr_ids(
+            self.state.db.pool(),
+            &self.repo.id,
+            self.now as i64,
+            skip_item_id,
+            PERSONAL_PREWARM_BATCH,
+        )
+        .await
+        else {
+            return 0;
+        };
+        let mut warmed = 0usize;
+        for id in candidates {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            match crate::handlers::refresh_pr_detail(
+                self.state,
+                &id,
+                &self.client,
+                false,
+                self.cancel.clone(),
+            )
+            .await
+            {
+                Ok(()) => warmed += 1,
+                Err(err) => {
+                    tracing::debug!(
+                        repo_id = %self.repo.id,
+                        item_id = %id,
+                        code = %err.code,
+                        "deferred background pre-warm for involved PR"
+                    );
+                    break;
+                }
+            }
+        }
+        warmed
     }
 
     fn publish(&self, id: Option<String>) {
@@ -432,9 +491,132 @@ impl RefreshJob<'_> {
     }
 }
 
+async fn select_prewarm_involved_pr_ids(
+    pool: &sqlx::SqlitePool,
+    repo_id: &str,
+    now: i64,
+    skip_item_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    let cutoff = now.saturating_sub(CLOSED_PR_CACHE_TTL_SECS);
+    sqlx::query_scalar(
+        "SELECT i.id
+         FROM items i
+         INNER JOIN pr_records pr ON pr.item_id = i.id
+         INNER JOIN pr_list_cache lc ON lc.item_id = i.id
+         WHERE i.repo_id = ?1
+           AND i.protocol = 'github_pr'
+           AND lc.detail_pending = 1
+           AND (?2 IS NULL OR i.id <> ?2)
+           AND (i.status NOT IN ('merged', 'closed') OR i.updated_at > ?3)
+           AND (
+             EXISTS (
+               SELECT 1 FROM pr_personal p
+               WHERE p.repo_id = i.repo_id AND p.pr_number = pr.pr_number
+             )
+             OR (i.role IN ('authored', 'to_review') AND (i.synced_role IS NULL OR i.role <> i.synced_role))
+           )
+         ORDER BY i.updated_at DESC
+         LIMIT ?4",
+    )
+    .bind(repo_id)
+    .bind(skip_item_id)
+    .bind(cutoff)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn selects_only_active_or_recent_involved_pending_prs_for_prewarm() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = coranto_db::Database::open(&tmp.path().join("prewarm.db"))
+            .await
+            .expect("open db");
+        let pool = db.pool();
+        let now: i64 = 2_000_000_000;
+        let old = now - CLOSED_PR_CACHE_TTL_SECS - 3600;
+        let recent = now - 3600;
+
+        sqlx::query(
+            "INSERT INTO repositories(id, slug, display_name, protocol, created_at, updated_at)
+             VALUES('r1', 'org/repo', 'repo', 'github_pr', 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let seed_pr = |id: &'static str,
+                       pr_number: i64,
+                       role: &'static str,
+                       status: &'static str,
+                       updated_at: i64,
+                       pending: i64,
+                       in_personal: bool| async move {
+            sqlx::query(
+                "INSERT INTO items(id, repo_id, protocol, external_id, role, title, author_name, latest_revision, status, triage_state, created_at, updated_at)
+                 VALUES(?, 'r1', 'github_pr', ?, ?, ?, 'alice', 'sha', ?, 'inbox', 1, ?)",
+            )
+            .bind(id)
+            .bind(format!("pr:{pr_number}"))
+            .bind(role)
+            .bind(id)
+            .bind(status)
+            .bind(updated_at)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_records(item_id, pr_number, base_ref, head_ref, head_sha, body_markdown, updated_at)
+                 VALUES(?, ?, 'main', 'feat', 'sha', '', ?)",
+            )
+            .bind(id)
+            .bind(pr_number)
+            .bind(updated_at)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_list_cache(item_id, fingerprint, paths_json, checks_state, comment_count, detail_pending)
+                 VALUES(?, 'fp', '[]', 'none', 0, ?)",
+            )
+            .bind(id)
+            .bind(pending)
+            .execute(pool)
+            .await
+            .unwrap();
+            if in_personal {
+                sqlx::query(
+                    "INSERT INTO pr_personal(repo_id, pr_number, scope)
+                     VALUES('r1', ?, 'involved')",
+                )
+                .bind(pr_number)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        };
+
+        seed_pr("open-involved", 1, "authored", "open", old, 1, true).await;
+        seed_pr("merged-recent", 2, "to_review", "merged", recent, 1, true).await;
+        seed_pr("merged-old", 3, "authored", "merged", old, 1, true).await;
+        seed_pr("closed-old", 4, "to_review", "closed", old, 1, true).await;
+        seed_pr("already-cached", 5, "authored", "open", recent, 0, true).await;
+        seed_pr("watching-only", 6, "watching", "open", recent, 1, false).await;
+        seed_pr("active-skip", 7, "authored", "open", now, 1, true).await;
+
+        let ids = select_prewarm_involved_pr_ids(pool, "r1", now, Some("active-skip"), 5)
+            .await
+            .expect("query candidates");
+        assert_eq!(
+            ids,
+            vec!["merged-recent".to_owned(), "open-involved".to_owned()]
+        );
+    }
     #[test]
     fn independent_intervals_and_low_quota_priority() {
         let req = PrRefreshRequest {

@@ -163,11 +163,64 @@ async fn limit(state: &AppState, id: &str) -> Result<u32, HttpError> {
             .unwrap_or_default(),
     )
 }
+/// Merged or closed GitHub PR diff caches expire after 7 days; open PRs remain
+/// cached long-term and stay fresh via background auto-refresh.
+pub(crate) const CLOSED_PR_CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Expires cached PR diffs for GitHub PRs that have been `merged` or `closed`
+/// for at least `CLOSED_PR_CACHE_TTL_SECS`, resetting `pr_list_cache.detail_pending`
+/// to `1` so reopening them still fetches on demand while preserving item
+/// summaries, read state, drafts, and audit logs.
+pub(crate) async fn expire_closed_pr_caches(
+    pool: &sqlx::SqlitePool,
+    now: i64,
+) -> Result<u64, sqlx::Error> {
+    let cutoff = now.saturating_sub(CLOSED_PR_CACHE_TTL_SECS);
+    let mut tx = pool.begin().await?;
+    let expired_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT i.id
+         FROM items i
+         INNER JOIN pr_list_cache lc ON lc.item_id = i.id
+         WHERE i.protocol = 'github_pr'
+           AND i.status IN ('merged', 'closed')
+           AND i.updated_at <= ?1
+           AND (
+             lc.detail_pending = 0
+             OR EXISTS (SELECT 1 FROM pr_diffs d WHERE d.item_id = i.id)
+           )",
+    )
+    .bind(cutoff)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if expired_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(0);
+    }
+
+    for id in &expired_ids {
+        sqlx::query("DELETE FROM pr_diffs WHERE item_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE pr_list_cache SET detail_pending = 1 WHERE item_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(expired_ids.len() as u64)
+}
+
 pub(crate) async fn worker(state: AppState) {
     let mut timer = tokio::time::interval(Duration::from_secs(300));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {_=state.shutdown.cancelled()=>return,_=timer.tick()=>{}}
+        let now = crate::session::unix_secs_now() as i64;
+        if let Err(err) = expire_closed_pr_caches(state.db.pool(), now).await {
+            tracing::debug!(error = %err, "closed PR cache expiration deferred");
+        }
         if let Ok(ids) = sqlx::query_scalar::<_, String>(
             "SELECT repo_id FROM storage_output_limits WHERE limit_mb>0",
         )
@@ -645,5 +698,87 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(other.path(), root.path().join("cmake-v1")).unwrap();
         assert!(inventory(root.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn expires_merged_and_closed_pr_caches_after_seven_days_while_retaining_open_and_recent()
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = coranto_db::Database::open(&tmp.path().join("expire.db"))
+            .await
+            .expect("open db");
+        let pool = db.pool();
+        let now: i64 = 2_000_000_000;
+        let old = now - CLOSED_PR_CACHE_TTL_SECS - 60;
+        let recent = now - 3 * 24 * 60 * 60;
+
+        sqlx::query(
+            "INSERT INTO repositories(id, slug, display_name, protocol, created_at, updated_at)
+             VALUES('r1', 'org/repo', 'repo', 'github_pr', 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let seed = |id: &'static str, status: &'static str, updated_at: i64| async move {
+            sqlx::query(
+                "INSERT INTO items(id, repo_id, protocol, external_id, role, title, author_name, latest_revision, status, triage_state, created_at, updated_at)
+                 VALUES(?, 'r1', 'github_pr', ?, 'authored', ?, 'alice', 'sha1', ?, 'inbox', 1, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(id)
+            .bind(status)
+            .bind(updated_at)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_list_cache(item_id, fingerprint, paths_json, checks_state, comment_count, detail_pending)
+                 VALUES(?, 'fp', '[]', 'none', 0, 0)",
+            )
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_diffs(item_id, head_sha, base_sha, base_ref, raw_diff, updated_at)
+                 VALUES(?, 'sha1', 'base', 'main', 'diff --git a/a b/a\n', ?)",
+            )
+            .bind(id)
+            .bind(updated_at)
+            .execute(pool)
+            .await
+            .unwrap();
+        };
+
+        seed("pr-open-old", "open", old).await;
+        seed("pr-merged-recent", "merged", recent).await;
+        seed("pr-merged-old", "merged", old).await;
+        seed("pr-closed-old", "closed", old).await;
+
+        let expired = expire_closed_pr_caches(pool, now).await.expect("expire");
+        assert_eq!(expired, 2);
+
+        for (id, expect_pending, expect_diffs) in [
+            ("pr-open-old", 0i64, 1i64),
+            ("pr-merged-recent", 0i64, 1i64),
+            ("pr-merged-old", 1i64, 0i64),
+            ("pr-closed-old", 1i64, 0i64),
+        ] {
+            let pending: i64 =
+                sqlx::query_scalar("SELECT detail_pending FROM pr_list_cache WHERE item_id = ?1")
+                    .bind(id)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            let diffs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pr_diffs WHERE item_id = ?1")
+                .bind(id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert_eq!(pending, expect_pending, "detail_pending mismatch for {id}");
+            assert_eq!(diffs, expect_diffs, "pr_diffs mismatch for {id}");
+        }
     }
 }
