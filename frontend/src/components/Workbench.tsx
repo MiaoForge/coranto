@@ -2,7 +2,7 @@ import { SourceLinks } from "../utils/sourceLinks";
 import { Directory, QuickOpen } from "./SourceFiles";
 import { warmSource } from "../utils/warmSource";
 import { SourceTabs, SourcePane } from "./SourcePane";
-import { useBuffers, dirty, type SourceLocation } from "../store/sourceBuffers";
+import { useBuffers, lastSource, dirty, type SourceLocation } from "../store/sourceBuffers";
 import { useState, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -252,9 +252,9 @@ function LocalPanel({
     staged.data ??
     client.getQueryData<WorkbenchResponse>(["local-changes", repo.id, initial]);
   const root = checkout ?? menu?.checkout ?? repo.local_git_path ?? "";
-  const [browser, showBrowser] = useState(false);
+  const [browser, showBrowser] = useState(true);
   const [quick, setQuick] = useState(false);
-  const [location, edit] = useState<SourceLocation | null>(null);
+  const [location, edit] = useState<SourceLocation | null>(() => lastSource(root));
   const unsaved = useBuffers((s) =>
     Object.values(s.tabs).some((b) => b.root === root && dirty(b)),
   );
@@ -264,6 +264,9 @@ function LocalPanel({
   function openSource(where: SourceLocation) {
     warmSource(where.path);
     setArchive(false);
+    useBuffers.setState(({ activePaths }) => ({
+      activePaths: { ...activePaths, [root]: where.path },
+    }));
     edit(where);
   }
   function showDiff() {
@@ -336,7 +339,7 @@ function LocalPanel({
     groups.find((g) => g.data?.files.some(matches)) ??
     groups.find((g) => g.scope === scope);
   const files = archive ? saved.data?.files : group?.data?.files;
-  const active =
+  const active = browser && !location ? undefined :
     files?.find((f) => matches(f) && f.display_path === selected) ??
     files?.find(matches);
   const count = new Set(
@@ -400,8 +403,9 @@ function LocalPanel({
     },
   });
   function reset(next: Params) {
-    edit(null);
-    showBrowser(false);
+    const keepBrowser = next.checkout !== checkout && browser;
+    edit(keepBrowser ? lastSource(next.checkout ?? repo.local_git_path ?? "") : null);
+    showBrowser(keepBrowser);
     setQuick(false);
     if (next.checkout !== checkout) {
       layout({ checkouts: { ...checkouts, [repo.id]: next.checkout ?? "" } });
@@ -518,6 +522,7 @@ function LocalPanel({
                 className="py-2 font-medium border-b-2 border-transparent text-slate-500 aria-pressed:border-blue-600 aria-pressed:text-blue-700"
                 aria-pressed={browser}
                 onClick={() => {
+                  if (!location) edit(lastSource(root));
                   showBrowser(true);
                   setArchive(false);
                   showSearch(false);
@@ -775,7 +780,7 @@ function LocalPanel({
               </span>
               <ChevronRight size={13} className="text-slate-400 shrink-0" />
               <span className="truncate text-slate-500">
-                {location
+                {location || browser
                   ? tr("文件")
                   : archive
                     ? tr("评审快照")
@@ -809,7 +814,7 @@ function LocalPanel({
               <button onClick={showDiff} className={button + " ml-auto"}>
                 Diff
               </button>
-            ) : (
+            ) : !browser && (
               <div className="ml-auto seg-track shrink-0">
                 {["Unified", "Split"].map((mode, i) => (
                   <button
@@ -843,7 +848,7 @@ function LocalPanel({
 
             <button
               className={
-                button + " aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
+                button + (browser && !location ? " ml-auto" : "") + " aria-pressed:bg-blue-50 aria-pressed:text-blue-700"
               }
               aria-pressed={dock && !showReview}
               title={tr("AI 助手")}
@@ -886,6 +891,14 @@ function LocalPanel({
                 refresh={() => void refresh()}
                 dismiss={() => edit({ ...location, suggestion: undefined })}
               />
+            ) : browser ? (
+              <div className="grid flex-1 place-items-center">
+                <button className={button} onClick={() => setQuick(true)}>
+                  <Search size={15} />
+                  {tr("快速打开")}
+                  <kbd className="text-xs text-slate-500">Ctrl P</kbd>
+                </button>
+              </div>
             ) : active ? (
               <WorkbenchDiff
                 key={active.display_path + reviewScope + archive}
@@ -917,7 +930,7 @@ function LocalPanel({
                 )}
               </div>
             )}
-            {!location && !archive && !dock && !!reviewData?.files.length && (
+            {!browser && !location && !archive && !dock && !!reviewData?.files.length && (
               <div className="absolute bottom-4 left-1/2 -translate-x-1/2 w-[min(94%,620px)] flex items-center p-1.5 gap-1 bg-white/95 shadow-[0_4px_24px_#1f293718] ring-1 ring-black/10 rounded-2xl backdrop-blur-md">
                 {changes || scope === "working" ? (
                   <Menu
@@ -1026,7 +1039,7 @@ function LocalPanel({
               <span className="text-amber-700 truncate">{tr("尚未保存")}</span>
             )}
             <div className="flex-1" />
-            {!archive && !location && reviewData?.files.length ? (
+            {!browser && !archive && !location && reviewData?.files.length ? (
               <button
                 disabled={busy || unsaved || !!error}
                 className={button}

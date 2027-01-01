@@ -453,6 +453,9 @@ describe("SettingsPage and navigation entry points", () => {
     expect(await screen.findByRole("main", { name: "设置页面" })).toBeInTheDocument();
     expect(settingsBtn).toHaveAttribute("aria-pressed", "true");
 
+    expect(screen.getByLabelText("界面语言")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "仓库接入" }));
+
     // 2. Single-key workspace shortcuts must NOT fire while Settings is open.
     for (const key of ["j", "k", "1", "2", "3", "4", "r", "b"]) {
       fireEvent.keyDown(window, { key });
@@ -474,6 +477,8 @@ describe("SettingsPage and navigation entry points", () => {
     // 4. Ctrl+, toggles Settings on and off.
     fireEvent.keyDown(window, { key: ",", ctrlKey: true });
     expect(await screen.findByRole("main", { name: "设置页面" })).toBeInTheDocument();
+    expect(screen.getByLabelText("界面语言")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "仓库接入" }));
     fireEvent.keyDown(window, { key: ",", ctrlKey: true });
     expect(screen.queryByRole("main", { name: "设置页面" })).not.toBeInTheDocument();
 
@@ -481,6 +486,9 @@ describe("SettingsPage and navigation entry points", () => {
     fireEvent.keyDown(window, { key: "k", ctrlKey: true });
     await user.click(await screen.findByText("打开设置"));
     expect(await screen.findByRole("main", { name: "设置页面" })).toBeInTheDocument();
+
+    expect(screen.getByLabelText("界面语言")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "仓库接入" }));
 
     // 6. Clicking a top-level view in IconRail exits Settings back to workspace.
     await user.click(screen.getByRole("button", { name: "全部信箱" }));

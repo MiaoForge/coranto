@@ -19,9 +19,20 @@ export type SourceLocation = {
 export function bufferKey(root: string, path: string) {
   return JSON.stringify([root, path]);
 }
-export const useBuffers = create<{ tabs: Record<string, Buffer> }>(() => ({
+export const useBuffers = create<{
+  tabs: Record<string, Buffer>;
+  activePaths: Record<string, string>;
+}>(() => ({
+  activePaths: {},
   tabs: {},
 }));
+// Restore only the tab. Monaco owns its view state, including any moves
+// made after a line jump or suggestion was opened.
+export function lastSource(root: string): SourceLocation | null {
+  const { activePaths, tabs } = useBuffers.getState();
+  const path = activePaths[root];
+  return path && tabs[bufferKey(root, path)] ? { path } : null;
+}
 export function updateBuffer(
   key: string,
   next: (old: Buffer | undefined) => Buffer | undefined,

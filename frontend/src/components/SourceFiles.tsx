@@ -17,7 +17,11 @@ const row =
 
 export function Directory(props: Props & { path: string; depth?: number }) {
   const { root, repo, path, depth = 0, active, open } = props;
-  const [expanded, setExpanded] = useState<string[]>([]);
+  const [expanded, setExpanded] = useState<string[]>(() =>
+    active?.includes("/")
+      ? [active.split("/").slice(0, depth + 1).join("/")]
+      : [],
+  );
   const query = useQuery({
     queryKey: ["source-list", repo, root, path],
     queryFn: () =>
