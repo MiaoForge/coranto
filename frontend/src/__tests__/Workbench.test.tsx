@@ -1,6 +1,7 @@
+import { useBuffers, updateBuffer } from "../store/sourceBuffers";
 import { useUiStore } from "../store/uiStore";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, onTestFinished, expect, it, vi } from "vitest";
 import { apiClient } from "../api/client";
@@ -9,7 +10,29 @@ import { Workbench } from "../components/Workbench";
 import { decodeWorkbench } from "../api/decoders";
 import type { DiffFileDto, RepositoryDto } from "../generated";
 
-afterEach(() => vi.restoreAllMocks());
+vi.mock("../utils/warmSource", () => ({
+  warmSource: vi.fn(),
+  loadEditor: async () => ({
+    default: function Editor({ id }: { id: string }) {
+      const draft = useBuffers((s) => s.tabs[id]?.draft);
+      return (
+        <textarea
+          aria-label="source"
+          value={draft ?? ""}
+          onChange={(e) =>
+            updateBuffer(id, (b) => b && { ...b, draft: e.target.value })
+          }
+        />
+      );
+    },
+  }),
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  useBuffers.setState(useBuffers.getInitialState());
+});
 
 const repo: RepositoryDto = {
   id: "project",
@@ -28,6 +51,12 @@ function setup() {
   vi.spyOn(apiClient, "listWorktrees").mockResolvedValue({
     worktrees: [],
     disk_summary: { worktree_count: 0, total_disk_bytes: 0 },
+  });
+  vi.spyOn(apiClient, "source").mockResolvedValue({
+    directories: [],
+    files: ["README.md", "LICENSE"],
+    content: "hello",
+    version: "1",
   });
   const request = vi
     .spyOn(apiClient, "workbench")
@@ -83,9 +112,31 @@ function setup() {
   return request;
 }
 
+it("starts in Files and restores the active draft after leaving the workbench", async () => {
+  const user = userEvent.setup();
+  setup();
+  expect(screen.getByRole("button", { name: "文件", pressed: true })).toBeVisible();
+  await user.click(await screen.findByText("LICENSE"));
+  await screen.findByRole("button", { name: "关闭 LICENSE" });
+  await user.click(screen.getByText("README.md"));
+  const editor = await screen.findByLabelText("source");
+  await waitFor(() => expect(editor).toHaveValue("hello"));
+  await user.type(editor, "!");
+  cleanup();
+  vi.restoreAllMocks();
+  setup();
+  expect(await screen.findByDisplayValue("hello!")).toBeVisible();
+  expect(screen.getByRole("button", { name: /● README.md/, pressed: true })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: /改动/, pressed: false }));
+  await screen.findByText("暂存 Hunk");
+  await user.click(screen.getByRole("button", { name: "文件" }));
+  expect(await screen.findByDisplayValue("hello!")).toBeVisible();
+});
+
 it("binds index writes to the displayed file, hunk, scope and fingerprint", async () => {
   const user = userEvent.setup();
   const request = setup();
+  await user.click(screen.getByRole("button", { name: /改动/, pressed: false }));
   await screen.findAllByText("demo.cc");
   expect(screen.getAllByRole("button", { name: /M demo.cc src/ })).toHaveLength(
     2,
@@ -125,7 +176,7 @@ it("binds index writes to the displayed file, hunk, scope and fingerprint", asyn
 it("selects the source ref without switching the developer checkout", async () => {
   const user = userEvent.setup();
   const request = setup();
-  await screen.findAllByText("demo.cc");
+  await screen.findByText("README.md");
   await user.click(screen.getByRole("button", { name: "工作区" }));
   await user.click(screen.getByText("合并预览"));
   await user.selectOptions(await screen.findByLabelText("来源分支"), "topic");
@@ -164,7 +215,7 @@ it("opens local branches explicitly in a separate checkout", async () => {
 it("switches to history and back without staging changes", async () => {
   const user = userEvent.setup();
   const request = setup();
-  await screen.findAllByText("demo.cc");
+  await screen.findByText("README.md");
   await user.click(screen.getByText("提交历史"));
   await user.click(await screen.findByText("Initial changes"));
   await waitFor(() =>
@@ -258,7 +309,8 @@ it("opens one development chat and sends a diff without a snapshot", async () =>
     .spyOn(apiClient, "startWorkspaceRun")
     .mockRejectedValue(new Error("offline"));
   const request = setup();
-  await screen.findByText("int demo;");
+  await user.click(screen.getByRole("button", { name: /改动/, pressed: false }));
+  await screen.findByText("暂存 Hunk");
   await user.click(screen.getByRole("button", { name: "AI 助手" }));
   expect(await screen.findByText(/完全访问/)).toBeInTheDocument();
   expect(open).toHaveBeenCalledWith("project", { checkout: "/project" });

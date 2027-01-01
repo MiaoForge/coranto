@@ -507,7 +507,7 @@ export function loadDiscussionDrafts(): Record<string,string> {
   return drafts;
 }
 
-export const useUiStore = create<UiState>((set) => ({
+export const useUiStore = create<UiState>((set, get) => ({
   selectedView: "involved",
   triageFilter: "active",
   showArchived: false,
@@ -542,7 +542,7 @@ export const useUiStore = create<UiState>((set) => ({
   commandPaletteOpen: false,
   shortcutsOpen: false,
   workbenchOpen: false, settingsOpen: false,
-  settingsSection: "repositories",
+  settingsSection: "general",
   preferences: loadUserPreferences(),
   publishPlaceholderOpen: false,
   searchQuery: "",
@@ -729,13 +729,10 @@ export const useUiStore = create<UiState>((set) => ({
     set((state) => ({ drawerCollapsed: !state.drawerCollapsed })),
   setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
   setShortcutsOpen: (open) => set({ shortcutsOpen: open }),
-  setSettingsOpen: (open) => set({ settingsOpen: open }),
+  setSettingsOpen: (open) => open ? get().openSettings() : set({ settingsOpen: false }),
   setSettingsSection: (section) => set({ settingsSection: section }),
-  openSettings: (section) =>
-    set((state) => ({
-      settingsOpen: true,
-      settingsSection: section ?? state.settingsSection,
-    })),
+  openSettings: (section = "general") =>
+    set({ settingsOpen: true, settingsSection: section }),
   updatePreferences: (patch) =>
     set((state) => {
       const next: UserPreferences = { ...state.preferences, ...patch };
