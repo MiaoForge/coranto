@@ -3,4 +3,4 @@
 /**
  * Typed client-to-daemon WebSocket messages sent over `GET /api/v1/ws`.
  */
-export type WsClientMessage = { "type": "ping", "payload": { nonce?: string, } };
+export type WsClientMessage = { "type": "ping", "payload": { nonce?: string, } } | { "type": "watch_workbench", "payload": { repo_id: string, checkout?: string, } } | { "type": "unwatch_workbench" };

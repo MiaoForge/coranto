@@ -2,6 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "../api/client";
+import { decodeWsServerEvent } from "../api/decoders";
+import { invalidateQueriesForWsEvent } from "../api/ws";
 import { Directory } from "../components/SourceFiles";
 import { SourceTabs } from "../components/SourcePane";
 import type { DiffFileDto } from "../generated";
@@ -279,5 +281,34 @@ describe("Directory and SourceTabs Git decorations", () => {
 
     expect(screen.getByText("main.rs")).toBeVisible();
     expect(container.querySelector('[data-git-tab-status="M"]')).toHaveTextContent("M");
+  });
+
+  it("decodes workbench_changed WS events and invalidates targeted queries", () => {
+    const ev = decodeWsServerEvent({
+      type: "workbench_changed",
+      payload: {
+        repo_id: "repo-1",
+        checkout: "/tmp/demo",
+        kinds: ["tree", "content"],
+        paths: ["src/session.rs"],
+      },
+    });
+    expect(ev).toEqual({
+      type: "workbench_changed",
+      payload: {
+        repo_id: "repo-1",
+        checkout: "/tmp/demo",
+        kinds: ["tree", "content"],
+        paths: ["src/session.rs"],
+      },
+    });
+
+    const client = new QueryClient();
+    const spy = vi.spyOn(client, "invalidateQueries");
+    invalidateQueriesForWsEvent(client, ev!);
+    const keys = spy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(keys).toContainEqual(["local-changes", "repo-1"]);
+    expect(keys).toContainEqual(["source-list", "repo-1", "/tmp/demo"]);
+    expect(keys).toContainEqual(["source-content", "repo-1", "/tmp/demo", "src/session.rs"]);
   });
 });

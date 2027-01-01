@@ -143,6 +143,7 @@ pub struct AppState {
     pub shutdown: CancellationToken,
     pub cli_runner: CliRunner,
     pub(crate) clangd: crate::workbench::clangd::Service,
+    pub(crate) workbench_watcher: crate::workbench::watch::WorkbenchWatcher,
     pub(crate) updates: Arc<crate::update::Updates>,
     pub(crate) icons: crate::repo_icons::Cache,
     pub(crate) quota: Arc<crate::usage::Quota>,
@@ -583,6 +584,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     };
     let state = AppState {
         clangd: Default::default(),
+        workbench_watcher: Default::default(),
         updates: Arc::new(crate::update::Updates::new(db_path.clone())),
         bind_addr: local_addr,
         allowed_bind_ip,

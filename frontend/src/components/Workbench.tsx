@@ -27,8 +27,9 @@ import {
   X,
 } from "lucide-react";
 import { apiClient } from "../api/client";
-import { queryKeys } from "../api/ws";
+import { queryKeys, setWorkbenchWatch } from "../api/ws";
 import { tr } from "../i18n";
+import { useUiStore } from "../store/uiStore";
 import type {
   DiffFileDto,
   LocalAction,
@@ -201,7 +202,12 @@ export function Workbench({ repos }: { repos: readonly RepositoryDto[] }) {
 }
 
 type Params = typeof initial;
-function useChanges(id: string, params: Params, enabled = true) {
+function useChanges(
+  id: string,
+  params: Params,
+  enabled = true,
+  fallbackPoll = false,
+) {
   return useQuery({
     queryKey: ["local-changes", id, params],
     queryFn: () =>
@@ -209,6 +215,8 @@ function useChanges(id: string, params: Params, enabled = true) {
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: true,
+    refetchInterval: fallbackPoll ? 5000 : false,
+    refetchIntervalInBackground: false,
     enabled,
   });
 }
@@ -245,14 +253,26 @@ function LocalPanel({
   const [location, edit] = useState<SourceLocation | null>(() =>
     lastSource(checkout ?? repo.local_git_path ?? ""),
   );
+  const wsConnected = useUiStore((s) => s.wsConnected);
   const needGitStatus = changes || browser || Boolean(location);
-  const unstaged = useChanges(repo.id, { ...initial, checkout }, needGitStatus);
+  const unstaged = useChanges(
+    repo.id,
+    { ...initial, checkout },
+    needGitStatus,
+    needGitStatus && !wsConnected,
+  );
   const staged = useChanges(
     repo.id,
     { ...initial, checkout, scope: "staged" },
     needGitStatus,
+    needGitStatus && !wsConnected,
   );
-  const other = useChanges(repo.id, params, !changes);
+  const other = useChanges(
+    repo.id,
+    params,
+    !changes,
+    !changes && scope === "working" && !wsConnected,
+  );
   const primaryQuery =
     scope === "staged" ? staged : scope === "unstaged" ? unstaged : other;
   const menu =
@@ -261,6 +281,11 @@ function LocalPanel({
     staged.data ??
     client.getQueryData<WorkbenchResponse>(["local-changes", repo.id, initial]);
   const root = checkout ?? menu?.checkout ?? repo.local_git_path ?? "";
+  useEffect(() => {
+    if (!root) return;
+    setWorkbenchWatch({ repoId: repo.id, checkout: root });
+    return () => setWorkbenchWatch(null);
+  }, [repo.id, root]);
   const gitIndex = useMemo(
     () => buildGitStatusIndex(unstaged.data?.files ?? [], staged.data?.files ?? []),
     [unstaged.data?.files, staged.data?.files],

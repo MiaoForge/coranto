@@ -68,8 +68,9 @@ use crate::{
     UpdateAgentSuggestionRequest, UpdateAgentSuggestionResponse, UpdateBuildRecipeRequest,
     UpdateItemReadStateRequest, UpdateItemReadStateResponse, UpdateItemRoleRequest,
     UpdateRepositoryRequest, UpdateSubscriptionRequest, VerificationRunDto, VerificationRunStatus,
-    VerificationRunStepDto, VerificationSource, VerificationStepStatus, WorktreeDiskSummaryDto,
-    WorktreeDto, WorktreeListResponse, WorktreeStatus, WsClientMessage, WsServerEvent,
+    VerificationRunStepDto, VerificationSource, VerificationStepStatus, WorkbenchChangeKind,
+    WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse, WorktreeStatus, WsClientMessage,
+    WsServerEvent,
 };
 
 fn export_dir() -> PathBuf {
@@ -630,6 +631,7 @@ fn export_ts_bindings() {
         ("WorktreeDto", WorktreeDto::export_all),
         ("WorktreeListResponse", WorktreeListResponse::export_all),
         ("WorktreeStatus", WorktreeStatus::export_all),
+        ("WorkbenchChangeKind", WorkbenchChangeKind::export_all),
         ("WsClientMessage", WsClientMessage::export_all),
         ("WsServerEvent", WsServerEvent::export_all),
     ];

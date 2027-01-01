@@ -135,5 +135,5 @@ pub use worktree::{
     PrepareWorktreeRequest, WorktreeDiskSummaryDto, WorktreeDto, WorktreeListResponse,
     WorktreeStatus,
 };
-pub use ws::{PtyClientFrame, PtyServerFrame, WsClientMessage, WsServerEvent};
+pub use ws::{PtyClientFrame, PtyServerFrame, WorkbenchChangeKind, WsClientMessage, WsServerEvent};
 pub mod update;
