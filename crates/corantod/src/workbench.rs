@@ -17,6 +17,7 @@ use std::path::{Path as FsPath, PathBuf};
 pub(crate) mod chat;
 pub(crate) mod clangd;
 pub(crate) mod source;
+pub(crate) mod watch;
 
 const LIMIT: usize = 8 * 1024 * 1024;
 fn invalid(msg: impl ToString) -> HttpError {
@@ -518,7 +519,7 @@ pub(crate) async fn handle(
     }))
 }
 
-async fn checkout_root(
+pub(crate) async fn checkout_root(
     state: &AppState,
     repo_id: &str,
     checkout: Option<&String>,

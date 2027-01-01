@@ -178,6 +178,7 @@ import type {
   WorktreeDto,
   WorktreeListResponse,
   WorktreeStatus,
+  WorkbenchChangeKind,
   WsServerEvent,
 } from "../generated";
 
@@ -2429,6 +2430,37 @@ export function decodeWsServerEvent(value: unknown): WsServerEvent | null {
             ),
           },
         };
+      case "workbench_changed": {
+        const kinds = reqArray<WorkbenchChangeKind>(
+          payload.kinds,
+          "workbench_changed.payload.kinds",
+          (item, itemLabel): WorkbenchChangeKind => {
+            if (item === "tree" || item === "content" || item === "git") {
+              return item;
+            }
+            throw new Error(`Invalid ${itemLabel}`);
+          },
+        );
+        const paths = reqArray<string>(
+          payload.paths,
+          "workbench_changed.payload.paths",
+          (item, itemLabel): string => {
+            if (typeof item === "string") {
+              return item;
+            }
+            throw new Error(`Invalid ${itemLabel}`);
+          },
+        );
+        return {
+          type,
+          payload: {
+            repo_id: reqString(payload, "repo_id", "workbench_changed.payload"),
+            checkout: reqString(payload, "checkout", "workbench_changed.payload"),
+            kinds,
+            paths,
+          },
+        };
+      }
       case "error":
         return {
           type,

@@ -17,6 +17,7 @@ import {
   type Buffer,
   type SourceLocation,
 } from "../store/sourceBuffers";
+import { useUiStore } from "../store/uiStore";
 import type { GitStatusIndex } from "../utils/workbenchGit";
 import { Menu } from "./WorkbenchControls";
 
@@ -158,13 +159,14 @@ export function SourcePane({
   const [pos, setPos] = useState([1, 1]);
   const [comparison, setComparison] = useState<string>();
   const comparing = comparison === id;
+  const wsConnected = useUiStore((s) => s.wsConnected);
   const check = useQuery({
     queryKey: ["source-content", repo, root, path],
     retry: false,
     gcTime: 0,
     staleTime: 0,
     refetchOnWindowFocus: "always",
-    refetchInterval: 5000,
+    refetchInterval: wsConnected ? false : 5000,
     queryFn: async () => {
       const initial = useBuffers.getState().tabs[id];
       const known = initial?.version ?? null;

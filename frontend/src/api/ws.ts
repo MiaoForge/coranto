@@ -357,6 +357,33 @@ export function invalidateQueriesForWsEvent(
         queryKey: queryKeys.outboundGithubSubmissions(event.payload.item_id),
       });
       break;
+    case "workbench_changed": {
+      const { repo_id, checkout, kinds, paths } = event.payload;
+      void queryClient.invalidateQueries({ queryKey: ["local-changes", repo_id] });
+      if (kinds.includes("tree") || kinds.includes("git")) {
+        void queryClient.invalidateQueries({
+          queryKey: ["source-list", repo_id, checkout],
+        });
+      }
+      if (kinds.includes("git")) {
+        void queryClient.invalidateQueries({
+          queryKey: ["source-content", repo_id, checkout],
+        });
+      } else if (kinds.includes("content")) {
+        if (paths.length === 0) {
+          void queryClient.invalidateQueries({
+            queryKey: ["source-content", repo_id, checkout],
+          });
+        } else {
+          for (const path of paths) {
+            void queryClient.invalidateQueries({
+              queryKey: ["source-content", repo_id, checkout, path],
+            });
+          }
+        }
+      }
+      break;
+    }
     case "ready":
       if (options?.isReconnectReady) {
         invalidateAllDaemonQueries(queryClient, options.activeItemId);
@@ -401,6 +428,28 @@ export interface WsClientOptions {
   pingIntervalMs?: number;
 }
 
+export interface WorkbenchWatchTarget {
+  repoId: string;
+  checkout: string;
+}
+
+let syncActiveWorkbenchWatch: (() => void) | null = null;
+let desiredWorkbenchWatch: WorkbenchWatchTarget | null = null;
+
+/**
+ * Registers or clears the active Workbench checkout to be watched by `corantod`'s
+ * OS filesystem watcher over the shared WebSocket connection.
+ */
+export function setWorkbenchWatch(target: WorkbenchWatchTarget | null): void {
+  const same =
+    desiredWorkbenchWatch?.repoId === target?.repoId &&
+    desiredWorkbenchWatch?.checkout === target?.checkout;
+  desiredWorkbenchWatch = target;
+  if (!same) {
+    syncActiveWorkbenchWatch?.();
+  }
+}
+
 export class CorantoWsClient {
   private readonly url: string;
   private readonly onEvent: (
@@ -419,6 +468,7 @@ export class CorantoWsClient {
   private attempt = 0;
   private hasOpenedOnce = false;
   private disposed = false;
+  private readonly boundSyncWatch = () => this.syncWorkbenchWatch();
 
   constructor(options: WsClientOptions) {
     this.url = options.url ?? buildWebSocketUrl();
@@ -446,9 +496,11 @@ export class CorantoWsClient {
     this.socket = ws;
 
     ws.addEventListener("open", () => {
+      syncActiveWorkbenchWatch = this.boundSyncWatch;
       this.attempt = 0;
       this.onStatusChange?.(true);
       this.startPing();
+      this.syncWorkbenchWatch();
     });
 
     ws.addEventListener("message", (msg: MessageEvent) => {
@@ -498,18 +550,38 @@ export class CorantoWsClient {
     });
   }
 
-  sendPing(): void {
+  sendMessage(msg: WsClientMessage): void {
     if (this.socket && this.socket.readyState === WebSocket.OPEN) {
-      const msg: WsClientMessage = {
-        type: "ping",
-        payload: { nonce: String(Date.now()) },
-      };
       this.socket.send(JSON.stringify(msg));
     }
   }
 
+  syncWorkbenchWatch(): void {
+    if (desiredWorkbenchWatch) {
+      this.sendMessage({
+        type: "watch_workbench",
+        payload: {
+          repo_id: desiredWorkbenchWatch.repoId,
+          checkout: desiredWorkbenchWatch.checkout,
+        },
+      });
+    } else {
+      this.sendMessage({ type: "unwatch_workbench" });
+    }
+  }
+
+  sendPing(): void {
+    this.sendMessage({
+      type: "ping",
+      payload: { nonce: String(Date.now()) },
+    });
+  }
+
   dispose(): void {
     this.disposed = true;
+    if (syncActiveWorkbenchWatch === this.boundSyncWatch) {
+      syncActiveWorkbenchWatch = null;
+    }
     this.clearReconnectTimer();
     this.stopPing();
     if (this.socket) {

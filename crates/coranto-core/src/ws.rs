@@ -8,6 +8,19 @@ use crate::inbox::SyncStatus;
 use crate::mcp::{AgentBuildNoteDto, AgentProviderChoice, AgentReviewCommentDto, AgentRunStatus};
 use crate::outbound::{GithubReviewSubmissionStatus, OutboundMailDeliveryStatus};
 
+/// Category of local workbench filesystem or Git metadata change observed by
+/// the daemon's OS file watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbenchChangeKind {
+    /// Working-tree file or directory created, removed, or renamed.
+    Tree,
+    /// Existing working-tree file content modified.
+    Content,
+    /// Git metadata changed (`.git/index`, `.git/HEAD`, `.git/refs/**`).
+    Git,
+}
+
 /// Typed client-to-daemon WebSocket messages sent over `GET /api/v1/ws`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
@@ -17,6 +30,13 @@ pub enum WsClientMessage {
         #[ts(optional)]
         nonce: Option<String>,
     },
+    WatchWorkbench {
+        repo_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        checkout: Option<String>,
+    },
+    UnwatchWorkbench,
 }
 
 /// Typed daemon-to-client WebSocket events pushed over `GET /api/v1/ws`.
@@ -179,6 +199,12 @@ pub enum WsServerEvent {
         status: GithubReviewSubmissionStatus,
         #[ts(type = "number")]
         updated_at: i64,
+    },
+    WorkbenchChanged {
+        repo_id: String,
+        checkout: String,
+        kinds: Vec<WorkbenchChangeKind>,
+        paths: Vec<String>,
     },
     Error {
         code: String,

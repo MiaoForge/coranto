@@ -273,5 +273,6 @@ export type { WorktreeDiskSummaryDto } from "./WorktreeDiskSummaryDto";
 export type { WorktreeDto } from "./WorktreeDto";
 export type { WorktreeListResponse } from "./WorktreeListResponse";
 export type { WorktreeStatus } from "./WorktreeStatus";
+export type { WorkbenchChangeKind } from "./WorkbenchChangeKind";
 export type { WsClientMessage } from "./WsClientMessage";
 export type { WsServerEvent } from "./WsServerEvent";

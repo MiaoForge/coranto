@@ -42,10 +42,10 @@ pub async fn ws_handler(State(state): State<AppState>, mut parts: Parts) -> Resp
         Err(rejection) => return rejection.into_response(),
     };
 
-    let shutdown = state.shutdown.clone();
     let expires_at = session.expires_at;
     let events_rx = state.events.subscribe();
-    ws.on_upgrade(move |socket| handle_socket(socket, shutdown, expires_at, events_rx))
+    let app_state = state.clone();
+    ws.on_upgrade(move |socket| handle_socket(socket, app_state, expires_at, events_rx))
 }
 
 pub(crate) enum SendOutcome {
@@ -57,10 +57,12 @@ pub(crate) enum SendOutcome {
 
 async fn handle_socket(
     mut socket: WebSocket,
-    shutdown: CancellationToken,
+    state: AppState,
     expires_at: Instant,
     mut events_rx: tokio::sync::broadcast::Receiver<WsServerEvent>,
 ) {
+    let shutdown = state.shutdown.clone();
+    let mut _watch_lease: Option<crate::workbench::watch::WatchLease> = None;
     let expiry = tokio::time::sleep_until(expires_at);
     tokio::pin!(expiry);
 
@@ -126,6 +128,45 @@ async fn handle_socket(
                             Ok(WsClientMessage::Ping { nonce }) => {
                                 let pong = WsServerEvent::Pong { nonce };
                                 send_event_interruptible(&mut socket, &pong, &shutdown, &mut expiry).await
+                            }
+                            Ok(WsClientMessage::WatchWorkbench { repo_id, checkout }) => {
+                                // Drop previous lease before acquiring the new one so switching
+                                // checkouts immediately frees the old OS watcher.
+                                _watch_lease = None;
+                                match crate::workbench::checkout_root(&state, &repo_id, checkout.as_ref()).await {
+                                    Ok((_repo, _available, path)) => {
+                                        match state.workbench_watcher.acquire(
+                                            repo_id,
+                                            path,
+                                            state.events.clone(),
+                                            state.shutdown.clone(),
+                                        ) {
+                                            Ok(lease) => {
+                                                _watch_lease = Some(lease);
+                                                SendOutcome::Sent
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(error = %err, "failed to start workbench filesystem watcher");
+                                                let err_event = WsServerEvent::Error {
+                                                    code: "workbench_watch_unavailable".to_owned(),
+                                                    message: "Could not start filesystem watcher for workbench".to_owned(),
+                                                };
+                                                send_event_interruptible(&mut socket, &err_event, &shutdown, &mut expiry).await
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let err_event = WsServerEvent::Error {
+                                            code: "invalid_workbench_watch".to_owned(),
+                                            message: err.message,
+                                        };
+                                        send_event_interruptible(&mut socket, &err_event, &shutdown, &mut expiry).await
+                                    }
+                                }
+                            }
+                            Ok(WsClientMessage::UnwatchWorkbench) => {
+                                _watch_lease = None;
+                                SendOutcome::Sent
                             }
                             Err(err) => {
                                 let err_event = WsServerEvent::Error {
