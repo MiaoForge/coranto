@@ -29,6 +29,7 @@ export type SettingsSection =
   | "subscriptions"
   | "data"
   | "providers"
+  | "translation"
   | "usage"
   | "storage"
   | "system"

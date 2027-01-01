@@ -15,6 +15,7 @@ pub mod outbound;
 pub mod reply;
 pub mod sandbox;
 pub mod series;
+pub mod translation;
 pub mod usage;
 pub mod utf8;
 pub mod workbench;
@@ -118,6 +119,16 @@ pub use series::{
     SeriesCheckpatchResponse, SeriesCommitDto, SeriesMaintainersRequest, SeriesMaintainersResponse,
     SeriesPreflightRequest, SeriesPreflightResponse, SeriesPrepResponse, SeriesRecipientDto,
     SeriesReorderRequest, SeriesReorderResponse, SeriesToolAvailabilityDto, SeriesToolStatusDto,
+};
+pub use translation::{
+    AgentTranslationConfigDto, ApiProviderConfigDto, ApiProviderConfigUpdate,
+    ListTranslationModelsRequest, ListTranslationModelsResponse, SaveTranslationSettingsRequest,
+    TranslateMode, TranslateTextRequest, TranslateTextResponse, TranslationModelDto,
+    TranslationModelInfoRequest, TranslationModelInfoResponse, TranslationProbeRequest,
+    TranslationProbeResponse, TranslationSettingsDto, TranslationVendor, DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_DEEPSEEK_MODEL, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_OLLAMA_MODEL, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL,
+    DEFAULT_OPENROUTER_BASE_URL, DEFAULT_OPENROUTER_MODEL,
 };
 pub use utf8::{utf8_safe_prefix_len, Utf8StreamDecoder};
 pub use worktree::{

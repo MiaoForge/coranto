@@ -284,7 +284,73 @@ async fn local(pool: &sqlx::SqlitePool, now: i64) -> Result<UsageReport, HttpErr
             reported_usd,
         });
     }
+
+    let remaining = MAX_ROWS.saturating_sub(report.records.len());
+    if remaining > 0 {
+        let tx_rows: Vec<String> = match sqlx::query_scalar(
+            "SELECT report FROM provider_usage
+             WHERE scope='translation_tokens' AND checked_at>=?
+             ORDER BY checked_at DESC LIMIT ?",
+        )
+        .bind(now - HISTORY)
+        .bind((remaining + 1) as i64)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(sqlx::Error::Database(db_err))
+                if db_err.message().contains("no such table: provider_usage") =>
+            {
+                Vec::new()
+            }
+            Err(err) => return Err(failure(err)),
+        };
+        if tx_rows.len() > remaining {
+            report.partial = true;
+        }
+        for raw in tx_rows.into_iter().take(remaining) {
+            if let Ok(record) = serde_json::from_str::<SessionUsage>(&raw) {
+                report.records.push(record);
+            }
+        }
+    }
+
     Ok(report)
+}
+
+/// Persists a single native translation token-usage sample into `provider_usage`
+/// so it is automatically included in the Coranto AI Usage dashboard.
+pub(crate) async fn record_translation_usage(
+    pool: &sqlx::SqlitePool,
+    provider: &str,
+    model: Option<String>,
+    counts: TokenCounts,
+    reported_usd: Option<f64>,
+    at: i64,
+) {
+    if !counts.valid() {
+        return;
+    }
+    let id = crate::session::generate_random_hex_token()
+        .unwrap_or_else(|_| format!("{at}-{}", counts.total_tokens));
+    let record = SessionUsage {
+        provider: provider.to_owned(),
+        session: opaque(&format!("translation:{provider}")),
+        sample: TokenSample { model, counts, at },
+        reported_usd,
+    };
+    let Ok(json) = serde_json::to_string(&record) else {
+        return;
+    };
+    let source = format!("translation:{id}");
+    let _ = sqlx::query(
+        "INSERT INTO provider_usage(source,scope,checked_at,report) VALUES(?,'translation_tokens',?,?)",
+    )
+    .bind(source)
+    .bind(at)
+    .bind(json)
+    .execute(pool)
+    .await;
 }
 
 // The only fallback to ACP counters is the private snapshot for this turn.

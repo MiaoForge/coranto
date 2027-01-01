@@ -26,6 +26,12 @@ const names = new Map([
   ["agy", "Antigravity"],
   ["omp", "OMP"],
   ["pi", "Pi"],
+  ["openai", "OpenAI"],
+  ["gemini", "Google Gemini"],
+  ["deepseek", "DeepSeek"],
+  ["openrouter", "OpenRouter"],
+  ["ollama", "Ollama"],
+  ["custom_openai", "Custom API"],
 ]);
 const colors = ["#7996c6", "#5970ce", "#b6c3dd", "#25a28f", "#95a3b6"];
 function providerColor(name: string) {
@@ -35,7 +41,13 @@ function providerColor(name: string) {
       ? "#9364cc"
       : name === "OMP"
         ? "#109886"
-        : "#cb823d";
+        : name === "OpenAI"
+          ? "#10a37f"
+          : name === "Google Gemini"
+            ? "#4285f4"
+            : name === "DeepSeek"
+              ? "#4d6bfe"
+              : "#cb823d";
 }
 function ProviderMark({ id }: { id: string }) {
   const Icon = PROVIDER_OPTIONS.find((p) => p.id === id)?.icon ?? Terminal;

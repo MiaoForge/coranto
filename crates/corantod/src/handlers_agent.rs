@@ -1456,6 +1456,12 @@ pub async fn translate_draft_handler(
             HttpError::not_found("item_not_found", format!("item `{item_id}` not found"))
         })?;
 
+    if let Some(resp) =
+        crate::translation::try_translate_draft_via_direct_provider(&state, &item.id, &req).await?
+    {
+        return Ok(Json(resp));
+    }
+
     let leased_worktree = acquire_verified_worktree_lease(&state, &item.id, None, false).await?;
     let worktree_path = leased_worktree.as_ref().map(|(p, _)| p.as_path());
     let factory = state.agent_coordinator.transport_factory();

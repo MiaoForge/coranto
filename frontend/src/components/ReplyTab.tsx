@@ -10,6 +10,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  Languages,
+  LoaderCircle,
   Lock,
   RefreshCw,
   RotateCcw,
@@ -17,6 +19,10 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
+import {
+  DraftTranslationPanel,
+  useDraftTranslation,
+} from "./InlineTranslation";
 import type {
   DiscussionMessageDto,
   DraftDryRunResponse,
@@ -275,6 +281,11 @@ export function ReplyTab({
   // never overwrites user-written prose.
   const [mlQuoteBlock, setMlQuoteBlock] = useState("");
   const [mlManualBody, setMlManualBody] = useState("");
+  const mlDraftTranslation = useDraftTranslation(
+    "mailing_list72_col",
+    mlManualBody,
+    setMlManualBody,
+  );
   const [closingNote, setClosingNote] = useState("");
   const [prSummary, setPrSummary] = useState("");
   const [reviewDecision, setReviewDecision] =
@@ -1672,6 +1683,29 @@ export function ReplyTab({
               />
             </div>
 
+            <div className="px-5 py-2 border-b border-black/[0.05] flex items-center justify-between gap-2 bg-[#FAFAFB]/40">
+              <span className="text-[11px] font-medium text-[#6E6E73]">
+                {tr("回信正文")}
+              </span>
+              <button
+                type="button"
+                aria-label={tr("译为英文 (72列)")}
+                disabled={!mlManualBody.trim() || mlDraftTranslation.pending}
+                onClick={mlDraftTranslation.translate}
+                className="inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11.5px] font-medium text-[#545B65] hover:bg-black/[0.06] hover:text-[#0071E3] disabled:opacity-45 cursor-pointer"
+              >
+                {mlDraftTranslation.pending ? (
+                  <LoaderCircle className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Languages className="w-3 h-3" />
+                )}
+                <span>
+                  {mlDraftTranslation.pending
+                    ? tr("翻译中…")
+                    : tr("译为英文 (72列)")}
+                </span>
+              </button>
+            </div>
             <textarea
               aria-label={tr("Mailing List 72 列回信正文")}
               value={mlManualBody}
@@ -1681,6 +1715,7 @@ export function ReplyTab({
               placeholder={tr("输入你的回复正文（发送与 Dry-Run 时按 72 列软换行，不会因切换 [...] 裁剪而丢失）…")}
               className="mail-preview flex-1 w-full px-5 py-4 font-mono-code text-code text-[#1D1D1F] leading-[1.7] outline-none resize-y min-h-[180px]"
             />
+            <DraftTranslationPanel state={mlDraftTranslation} monospace />
 
             <div className="px-5 py-3 hairline-t bg-[#FAFAFB]/70 space-y-1.5">
               <label
@@ -1948,7 +1983,7 @@ export function ReplyTab({
               <h3 className="text-ui font-semibold">{tr("评审总结")}</h3>
             </div>
             {sentAndEmpty && <p role="status" className="mb-2 text-ui-sm text-[#1A7F37]">{tr("上次评审已发送")}</p>}
-            <ReviewEditor summary label={tr("PR Review 总结")} value={prSummary}
+            <ReviewEditor summary translateMode="github_pr_summary" label={tr("PR Review 总结")} value={prSummary}
               onChange={setPrSummary} placeholder={tr("总结本次改动，说明你的建议或疑问…")} />
           </div>
 
@@ -2069,6 +2104,7 @@ export function ReplyTab({
                       )}
                       <ReviewEditor
                         label={tr("行内评论 {0}", formatLineLabel(c))}
+                        translateMode="github_pr_comment"
                         value={c.body}
                         onChange={(body) => handleUpdatePrInlineBody(cid, body)}
                         placeholder={tr("针对这段代码发表评论…")}

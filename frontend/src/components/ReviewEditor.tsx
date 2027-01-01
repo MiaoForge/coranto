@@ -1,6 +1,11 @@
 import { tr } from "../i18n";
 import { type ReactNode, type KeyboardEvent, useLayoutEffect, useRef, useState } from "react";
-import { Bold, Code, Italic, Link2, List, Quote } from "lucide-react";
+import { Bold, Code, Italic, Languages, Link2, List, LoaderCircle, Quote } from "lucide-react";
+import {
+  DraftTranslationPanel,
+  type DraftTranslateMode,
+  useDraftTranslation,
+} from "./InlineTranslation";
 import { ReviewText } from "./ReviewText";
 
 interface ReviewEditorProps {
@@ -9,6 +14,7 @@ interface ReviewEditorProps {
   onChange: (value: string) => void;
   placeholder: string;
   summary?: boolean;
+  translateMode?: DraftTranslateMode;
   floating?: { modes: ReactNode; actions: ReactNode; onSubmit?: () => void;
     commands?: { keyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void; listId?: string; activeId?: string };
   };
@@ -25,11 +31,12 @@ const formats = [
 ];
 
 export function ReviewEditor({
-  label, value, onChange, placeholder, summary = false, autoFocus, floating,
+  label, value, onChange, placeholder, summary = false, translateMode, autoFocus, floating,
 }: ReviewEditorProps) {
   const [preview, setPreview] = useState(false);
   const input = useRef<HTMLTextAreaElement>(null);
   const selection = useRef<[number, number] | null>(autoFocus ? [value.length, value.length] : null);
+  const draftTranslation = useDraftTranslation(translateMode, value, onChange);
 
   useLayoutEffect(() => {
     if (selection.current && input.current && !preview) {
@@ -95,6 +102,24 @@ export function ReviewEditor({
               <item.Icon size={15} />
             </button>
           ))}
+          {translateMode && !preview && (
+            <button
+              type="button"
+              aria-label={tr("译为英文")}
+              title={tr("将草稿翻译为英文")}
+              disabled={!value.trim() || draftTranslation.pending}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={draftTranslation.translate}
+              className="ml-1 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-[#545B65] hover:bg-black/[0.07] hover:text-[#0071E3] disabled:opacity-45 cursor-pointer"
+            >
+              {draftTranslation.pending ? (
+                <LoaderCircle size={13} className="animate-spin" />
+              ) : (
+                <Languages size={13} />
+              )}
+              <span>{draftTranslation.pending ? tr("翻译中…") : tr("译为英文")}</span>
+            </button>
+          )}
         </div>
     </>
   );
@@ -145,6 +170,7 @@ export function ReviewEditor({
           )}
         </div>
       )}
+      {translateMode && <DraftTranslationPanel state={draftTranslation} />}
     </div>
   );
 }
