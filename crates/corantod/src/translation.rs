@@ -1807,6 +1807,63 @@ fn map_acp_translation_error(stage: &'static str, err: AcpError) -> HttpError {
     )
 }
 
+async fn collect_acp_prompt_events<F, T, E>(
+    session_id: &str,
+    rx: &mut tokio::sync::mpsc::Receiver<AcpSessionEvent>,
+    prompt_fut: F,
+) -> Result<(T, String, Option<String>, Option<TokenCounts>), E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let mut reply = String::new();
+    let mut usage_counts: Option<TokenCounts> = None;
+    let mut usage_model: Option<String> = None;
+    let mut record_event = |event: AcpSessionEvent| match event {
+        AcpSessionEvent::TextChunk {
+            session_id: ev_session_id,
+            text,
+            is_thought: false,
+        } if ev_session_id == session_id => {
+            reply.push_str(&text);
+        }
+        AcpSessionEvent::TokenUsage {
+            session_id: ev_session_id,
+            model,
+            counts,
+        } if ev_session_id == session_id => {
+            if counts.valid() {
+                usage_counts = Some(counts);
+            }
+            if model.is_some() {
+                usage_model = model;
+            }
+        }
+        _ => {}
+    };
+
+    tokio::pin!(prompt_fut);
+    let mut rx_open = true;
+    let prompt_result = loop {
+        tokio::select! {
+            biased;
+            maybe_event = rx.recv(), if rx_open => {
+                match maybe_event {
+                    Some(event) => record_event(event),
+                    None => rx_open = false,
+                }
+            }
+            res = &mut prompt_fut => break res,
+        }
+    };
+    let output = prompt_result?;
+
+    while let Ok(event) = rx.try_recv() {
+        record_event(event);
+    }
+
+    Ok((output, reply, usage_model, usage_counts))
+}
+
 async fn translate_via_agent(
     state: &AppState,
     cfg: &AgentTranslationConfigDto,
@@ -1875,37 +1932,14 @@ async fn translate_via_agent(
                     .map_err(|e| map_acp_translation_error("session/set_config_option", e))?;
             }
         }
-        conn.client
-            .session_prompt(SessionPromptParams::text(&session.session_id, full_prompt))
-            .await
-            .map_err(|e| map_acp_translation_error("session/prompt", e))?;
-        let mut reply = String::new();
-        let mut usage_counts: Option<TokenCounts> = None;
-        let mut usage_model: Option<String> = None;
-        while let Ok(event) = rx.try_recv() {
-            match event {
-                AcpSessionEvent::TextChunk {
-                    session_id,
-                    text,
-                    is_thought: false,
-                } if session_id == session.session_id => {
-                    reply.push_str(&text);
-                }
-                AcpSessionEvent::TokenUsage {
-                    session_id,
-                    model,
-                    counts,
-                } if session_id == session.session_id => {
-                    if counts.valid() {
-                        usage_counts = Some(counts);
-                    }
-                    if model.is_some() {
-                        usage_model = model;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let (_, reply, usage_model, usage_counts) = collect_acp_prompt_events(
+            &session.session_id,
+            &mut rx,
+            conn.client
+                .session_prompt(SessionPromptParams::text(&session.session_id, full_prompt)),
+        )
+        .await
+        .map_err(|e| map_acp_translation_error("session/prompt", e))?;
         if reply.trim().is_empty() {
             return Err(HttpError::service_unavailable(
                 "translation_provider_error",
@@ -2364,5 +2398,83 @@ mod tests {
         let (reading, reading_stripped) = postprocess_translation(TranslateMode::Reading, raw);
         assert!(!reading_stripped);
         assert_eq!(reading, raw);
+    }
+
+    #[tokio::test]
+    async fn collect_acp_prompt_events_drains_concurrently_without_dropping_chunks() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let producer = tokio::spawn(async move {
+            // Emit far more than the channel capacity (260 thought chunks + 50 text chunks + usage)
+            // using non-blocking try_send just like AcpClient's reader loop.
+            for idx in 0..260 {
+                tx.try_send(AcpSessionEvent::TextChunk {
+                    session_id: "sess-1".to_owned(),
+                    text: format!("thought-{idx}"),
+                    is_thought: true,
+                })
+                .expect("thought chunk should not overflow while collector is draining");
+                if idx % 8 == 7 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            for idx in 0..50 {
+                tx.try_send(AcpSessionEvent::TextChunk {
+                    session_id: "sess-1".to_owned(),
+                    text: format!("[{idx}]"),
+                    is_thought: false,
+                })
+                .expect("text chunk should not overflow while collector is draining");
+                if idx % 8 == 7 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            // Also send an event for another session that must be ignored.
+            tx.try_send(AcpSessionEvent::TextChunk {
+                session_id: "sess-other".to_owned(),
+                text: "IGNORED".to_owned(),
+                is_thought: false,
+            })
+            .expect("other session chunk should fit");
+            // Queue final chunk + usage right before completing the prompt future to test tail drain.
+            tx.try_send(AcpSessionEvent::TextChunk {
+                session_id: "sess-1".to_owned(),
+                text: "[tail]".to_owned(),
+                is_thought: false,
+            })
+            .expect("tail chunk should fit");
+            tx.try_send(AcpSessionEvent::TokenUsage {
+                session_id: "sess-1".to_owned(),
+                model: Some("codex-mini".to_owned()),
+                counts: TokenCounts {
+                    total_tokens: 420,
+                    input_tokens: Some(300),
+                    output_tokens: Some(120),
+                    cached_read_tokens: Some(0),
+                    cached_write_tokens: Some(0),
+                    thought_tokens: Some(40),
+                },
+            })
+            .expect("usage event should fit");
+            let _ = done_tx.send(());
+        });
+
+        let ((), reply, model, counts) = collect_acp_prompt_events("sess-1", &mut rx, async move {
+            done_rx.await.map_err(|_| "canceled")?;
+            Ok::<(), &'static str>(())
+        })
+        .await
+        .expect("prompt collection should succeed");
+
+        producer.await.unwrap();
+
+        let expected: String = (0..50)
+            .map(|i| format!("[{i}]"))
+            .chain(std::iter::once("[tail]".to_owned()))
+            .collect();
+        assert_eq!(reply, expected);
+        assert_eq!(model.as_deref(), Some("codex-mini"));
+        assert_eq!(counts.map(|c| c.total_tokens), Some(420));
     }
 }
