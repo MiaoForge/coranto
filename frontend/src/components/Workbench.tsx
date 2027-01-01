@@ -4,10 +4,17 @@ import { Directory, QuickOpen } from "./SourceFiles";
 import { warmSource } from "../utils/warmSource";
 import { SourceTabs, SourcePane } from "./SourcePane";
 import { useBuffers, lastSource, dirty, type SourceLocation } from "../store/sourceBuffers";
-import { useMemo, useState, useEffect } from "react";
+import { useCallback, useMemo, useRef, useState, useEffect } from "react";
 import { buildGitStatusIndex } from "../utils/workbenchGit";
+import {
+  EMPTY_HISTORY,
+  useWorkbenchHistory,
+  type NavEntry,
+} from "../utils/workbenchHistory";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowLeft,
+  ArrowRight,
   ChevronRight,
   PanelLeft,
   GitCompareArrows,
@@ -293,17 +300,101 @@ function LocalPanel({
   const unsaved = useBuffers((s) =>
     Object.values(s.tabs).some((b) => b.root === root && dirty(b)),
   );
+  const cursorRef = useRef<NavEntry | null>(null);
+  const navHistory = useWorkbenchHistory((s) =>
+    root ? (s.byRoot[root] ?? EMPTY_HISTORY) : EMPTY_HISTORY,
+  );
+  const canGoBack = navHistory.index > 0;
+  const canGoForward =
+    navHistory.index >= 0 && navHistory.index < navHistory.entries.length - 1;
+  const prevNavTarget = canGoBack
+    ? navHistory.entries[navHistory.index - 1]
+    : undefined;
+  const nextNavTarget = canGoForward
+    ? navHistory.entries[navHistory.index + 1]
+    : undefined;
+
+  useEffect(() => {
+    if (root && location) {
+      useWorkbenchHistory.getState().seed(root, {
+        path: location.path,
+        line: location.line,
+        column: location.column,
+      });
+    }
+  }, [root, location]);
+
   useEffect(() => {
     if (browser || quick) warmSource();
   }, [browser, quick]);
-  function openSource(where: SourceLocation) {
-    warmSource(where.path);
-    setArchive(false);
-    useBuffers.setState(({ activePaths }) => ({
-      activePaths: { ...activePaths, [root]: where.path },
-    }));
-    edit(where);
-  }
+
+  const applySourceLocation = useCallback(
+    (where: SourceLocation) => {
+      warmSource(where.path);
+      setArchive(false);
+      useBuffers.setState(({ activePaths }) => ({
+        activePaths: { ...activePaths, [root]: where.path },
+      }));
+      edit(where);
+    },
+    [root],
+  );
+
+  const openSource = useCallback(
+    (where: SourceLocation) => {
+      if (root) {
+        const currentCursor =
+          cursorRef.current && cursorRef.current.path === location?.path
+            ? cursorRef.current
+            : location
+              ? {
+                  path: location.path,
+                  line: location.line,
+                  column: location.column,
+                }
+              : null;
+        useWorkbenchHistory.getState().push(
+          root,
+          {
+            path: where.path,
+            line: where.line,
+            column: where.column,
+          },
+          currentCursor,
+        );
+      }
+      applySourceLocation(where);
+    },
+    [root, location, applySourceLocation],
+  );
+
+  const stepSourceHistory = useCallback(
+    (delta: -1 | 1) => {
+      if (!root) return;
+      const currentCursor =
+        cursorRef.current && cursorRef.current.path === location?.path
+          ? cursorRef.current
+          : location
+            ? {
+                path: location.path,
+                line: location.line,
+                column: location.column,
+              }
+            : null;
+      const target = useWorkbenchHistory
+        .getState()
+        .step(root, delta, currentCursor);
+      if (target) {
+        applySourceLocation({
+          path: target.path,
+          line: target.line,
+          column: target.column,
+        });
+      }
+    },
+    [root, location, applySourceLocation],
+  );
+
   function showDiff() {
     if (location) {
       select(location.path);
@@ -324,11 +415,29 @@ function LocalPanel({
         e.preventDefault();
         e.stopPropagation();
         setQuick(true);
+        return;
+      }
+      const goBack =
+        (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowLeft") ||
+        (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.key === "-");
+      if (goBack) {
+        e.preventDefault();
+        e.stopPropagation();
+        stepSourceHistory(-1);
+        return;
+      }
+      const goForward =
+        (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowRight") ||
+        (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && (e.key === "_" || e.key === "-"));
+      if (goForward) {
+        e.preventDefault();
+        e.stopPropagation();
+        stepSourceHistory(1);
       }
     }
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, []);
+  }, [stepSourceHistory]);
   const current = menu?.checkouts.find((w) => w.path === menu.checkout);
   const history = useQuery({
     queryKey: queryKeys.worktrees,
@@ -796,7 +905,18 @@ function LocalPanel({
           close={() => setQuick(false)}
         />
       )}
-      <main className="canvas-sheet relative flex flex-1 min-w-0 overflow-hidden text-ui-sm">
+      <main
+        className="canvas-sheet relative flex flex-1 min-w-0 overflow-hidden text-ui-sm"
+        onMouseUp={(e) => {
+          if (e.button === 3) {
+            e.preventDefault();
+            stepSourceHistory(-1);
+          } else if (e.button === 4) {
+            e.preventDefault();
+            stepSourceHistory(1);
+          }
+        }}
+      >
         <div className="flex flex-col flex-1 min-w-0">
           <header className="hairline-b flex items-center px-3 h-12 shrink-0 gap-2">
             <button
@@ -807,6 +927,36 @@ function LocalPanel({
             >
               <PanelLeft size={15} />
             </button>
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                className={button + " !px-1.5"}
+                disabled={!canGoBack}
+                aria-label={tr("后退")}
+                title={
+                  prevNavTarget
+                    ? `${tr("后退")} (Alt+←) · ${prevNavTarget.path}`
+                    : `${tr("后退")} (Alt+←)`
+                }
+                onClick={() => stepSourceHistory(-1)}
+              >
+                <ArrowLeft size={14} />
+              </button>
+              <button
+                type="button"
+                className={button + " !px-1.5"}
+                disabled={!canGoForward}
+                aria-label={tr("前进")}
+                title={
+                  nextNavTarget
+                    ? `${tr("前进")} (Alt+→) · ${nextNavTarget.path}`
+                    : `${tr("前进")} (Alt+→)`
+                }
+                onClick={() => stepSourceHistory(1)}
+              >
+                <ArrowRight size={14} />
+              </button>
+            </div>
             <span
               title={menu?.checkout}
               className="flex gap-2 items-center min-w-0 font-medium"
@@ -929,6 +1079,9 @@ function LocalPanel({
                 dismiss={() => edit({ ...location, suggestion: undefined })}
                 gitUnstaged={gitIndex.unstagedByPath.get(location.path)}
                 gitStaged={gitIndex.stagedByPath.get(location.path)}
+                onCursorChange={(p, l, c) => {
+                  cursorRef.current = { path: p, line: l, column: c };
+                }}
               />
             ) : browser ? (
               <div className="grid flex-1 place-items-center">

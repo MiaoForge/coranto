@@ -141,6 +141,7 @@ export function SourcePane({
   dismiss,
   gitUnstaged,
   gitStaged,
+  onCursorChange,
 }: {
   repo: string;
   root: string;
@@ -150,6 +151,7 @@ export function SourcePane({
   dismiss: () => void;
   gitUnstaged?: DiffFileDto;
   gitStaged?: DiffFileDto;
+  onCursorChange?: (path: string, line: number, column: number) => void;
 }) {
   const { path, suggestion } = location;
   const id = bufferKey(root, path);
@@ -390,7 +392,10 @@ export function SourcePane({
             id={id}
             location={location}
             onSave={() => void save()}
-            onPosition={(l, c) => setPos([l, c])}
+            onPosition={(l, c) => {
+              setPos([l, c]);
+              onCursorChange?.(path, l, c);
+            }}
             gitUnstaged={gitUnstaged}
             gitStaged={gitStaged}
           />
