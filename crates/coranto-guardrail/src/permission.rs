@@ -234,15 +234,24 @@ pub fn decode_acp_raw_input(
         }
     }
 
-    let command = parse_optional_string(obj, "command", invalid)?;
-    let cmd_alias = parse_optional_string(obj, "cmd", invalid)?;
-    let resolved_command = match (command, cmd_alias) {
-        (Some(a), Some(b)) if a != b => {
-            return Err(invalid("conflicting `command` and `cmd` in ACP rawInput"));
+    let mut resolved_command: Option<String> = None;
+    for key in [
+        "command",
+        "cmd",
+        "command_line",
+        "commandLine",
+        "CommandLine",
+    ] {
+        if let Some(val) = parse_optional_string(obj, key, invalid)? {
+            if let Some(existing) = &resolved_command {
+                if existing != &val {
+                    return Err(invalid("conflicting command fields in ACP rawInput"));
+                }
+            } else {
+                resolved_command = Some(val);
+            }
         }
-        (Some(a), _) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
+    }
 
     let argv = parse_optional_string_vec(obj, "argv", invalid)?;
     let args = parse_optional_string_vec(obj, "args", invalid)?;
@@ -251,7 +260,15 @@ pub fn decode_acp_raw_input(
     }
 
     let mut cwd: Option<PathBuf> = None;
-    for key in ["cwd", "workdir", "working_dir", "workingDirectory"] {
+    for key in [
+        "cwd",
+        "Cwd",
+        "workdir",
+        "Workdir",
+        "working_dir",
+        "workingDirectory",
+        "WorkingDirectory",
+    ] {
         if let Some(val) = parse_optional_string(obj, key, invalid)? {
             let candidate = PathBuf::from(val);
             if let Some(existing) = &cwd {
@@ -266,39 +283,36 @@ pub fn decode_acp_raw_input(
         }
     }
 
-    let path_primary = parse_optional_string(obj, "path", invalid)?;
-    let file_path = parse_optional_string(obj, "file_path", invalid)?;
-    let file_path_camel = parse_optional_string(obj, "filePath", invalid)?;
-    if let (Some(a), Some(b)) = (&path_primary, &file_path) {
-        if a != b {
-            return Err(invalid(
-                "conflicting `path` and `file_path` in ACP rawInput",
-            ));
-        }
-    }
-    if let (Some(a), Some(b)) = (&path_primary, &file_path_camel) {
-        if a != b {
-            return Err(invalid("conflicting `path` and `filePath` in ACP rawInput"));
-        }
-    }
-    if let (Some(a), Some(b)) = (&file_path, &file_path_camel) {
-        if a != b {
-            return Err(invalid(
-                "conflicting `file_path` and `filePath` in ACP rawInput",
-            ));
+    let mut primary_path: Option<String> = None;
+    for key in [
+        "path",
+        "Path",
+        "file_path",
+        "filePath",
+        "FilePath",
+        "TargetFile",
+        "AbsolutePath",
+    ] {
+        if let Some(val) = parse_optional_string(obj, key, invalid)? {
+            if let Some(existing) = &primary_path {
+                if existing != &val {
+                    return Err(invalid("conflicting path fields in ACP rawInput"));
+                }
+            } else {
+                primary_path = Some(val);
+            }
         }
     }
 
     let mut paths = Vec::new();
-    for p in [path_primary, file_path, file_path_camel]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(p) = primary_path {
         paths.push(PathBuf::from(p));
     }
-    if let Some(arr) = parse_optional_string_vec(obj, "paths", invalid)? {
-        for p in arr {
-            paths.push(PathBuf::from(p));
+    for key in ["paths", "Paths"] {
+        if let Some(arr) = parse_optional_string_vec(obj, key, invalid)? {
+            for p in arr {
+                paths.push(PathBuf::from(p));
+            }
         }
     }
     for key in [
@@ -574,5 +588,45 @@ impl coranto_acp::PermissionHandler for GuardrailPermissionHandler {
                     reason: "audit recording failed".into(),
                 })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decodes_pascal_and_camel_case_acp_raw_input_aliases() {
+        let raw = json!({
+            "CommandLine": "rg is_absolute_gnu llvm/include",
+            "Cwd": "/repo/wt",
+            "Path": "llvm/include/llvm/Support/Path.h"
+        });
+        let decoded = decode_acp_raw_input(Some(&raw)).expect("decode agy rawInput");
+        assert_eq!(
+            decoded.command.as_deref(),
+            Some("rg is_absolute_gnu llvm/include")
+        );
+        assert_eq!(decoded.cwd, Some(PathBuf::from("/repo/wt")));
+        assert_eq!(
+            decoded.paths,
+            vec![PathBuf::from("llvm/include/llvm/Support/Path.h")]
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_command_and_path_aliases() {
+        let conflicting_cmd = json!({
+            "command": "rg foo",
+            "CommandLine": "rm -rf /"
+        });
+        assert!(decode_acp_raw_input(Some(&conflicting_cmd)).is_err());
+
+        let conflicting_path = json!({
+            "path": "a.rs",
+            "TargetFile": "b.rs"
+        });
+        assert!(decode_acp_raw_input(Some(&conflicting_path)).is_err());
     }
 }

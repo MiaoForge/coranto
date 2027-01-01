@@ -310,6 +310,22 @@ pub struct PermissionRequest {
     pub raw_input: Option<Value>,
 }
 
+fn extract_raw_input_command(raw_input: Option<&Value>) -> Option<&str> {
+    let v = raw_input?;
+    for key in [
+        "command",
+        "cmd",
+        "command_line",
+        "commandLine",
+        "CommandLine",
+    ] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            return Some(s);
+        }
+    }
+    None
+}
+
 /// Parses an inbound `session/request_permission` params JSON object defensively.
 pub fn parse_permission_request(params: Option<&Value>) -> Result<PermissionRequest, String> {
     let value = params.ok_or_else(|| "missing `session/request_permission` params".to_owned())?;
@@ -362,12 +378,7 @@ pub fn parse_permission_request(params: Option<&Value>) -> Result<PermissionRequ
     let command = obj
         .get("command")
         .and_then(Value::as_str)
-        .or_else(|| {
-            raw_input
-                .as_ref()
-                .and_then(|v| v.get("command"))
-                .and_then(Value::as_str)
-        })
+        .or_else(|| extract_raw_input_command(raw_input.as_ref()))
         .map(str::to_owned);
 
     let mut paths = Vec::new();
@@ -587,11 +598,9 @@ pub fn parse_session_update(params: Option<&Value>) -> Option<AcpSessionEvent> {
                 .get("command")
                 .and_then(Value::as_str)
                 .or_else(|| {
-                    update
-                        .get("rawInput")
-                        .or_else(|| update.get("raw_input"))
-                        .and_then(|v| v.get("command"))
-                        .and_then(Value::as_str)
+                    extract_raw_input_command(
+                        update.get("rawInput").or_else(|| update.get("raw_input")),
+                    )
                 })
                 .map(str::to_owned);
             // Codex streams terminal text before the final (often title-less)
