@@ -104,6 +104,7 @@ pub struct FetchedPullRequest {
     pub additions: u64,
     pub deletions: u64,
     pub labels: Vec<String>,
+    pub label_colors: std::collections::BTreeMap<String, String>,
     pub review_requests: Vec<String>,
     pub approval_count: u64,
     pub created_at: i64,

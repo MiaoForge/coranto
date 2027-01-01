@@ -1051,10 +1051,12 @@ impl SyncManager {
         processed_prs: &mut HashSet<u64>,
     ) -> Result<u64, String> {
         let mut changed = 0;
+        let mut observed_colors = std::collections::BTreeMap::new();
         for entry in entries {
             if shutdown.is_cancelled() {
                 return Err("sync cancelled".into());
             }
+            observed_colors.extend(entry.label_colors.clone());
             let pr = &entry.summary;
             if !processed_prs.insert(pr.number) {
                 continue;
@@ -1081,6 +1083,9 @@ impl SyncManager {
                 changed += 1;
             }
         }
+        Self::merge_observed_label_colors_tx(tx, repo, &observed_colors)
+            .await
+            .map_err(|e| e.to_string())?;
 
         Ok(changed)
     }
@@ -1114,6 +1119,80 @@ impl SyncManager {
                 .ok()
                 .map(|rows| (rows, fetched))
         }))
+    }
+
+    pub(crate) async fn cached_observed_label_colors(
+        db: &Database,
+        repo: &RepositoryRecord,
+    ) -> Result<std::collections::BTreeMap<String, String>, GithubError> {
+        Ok(sqlx::query_scalar::<_, String>(
+            "SELECT result FROM pr_pages WHERE repo_id=? AND scope=?",
+        )
+        .bind(&repo.id)
+        .bind(format!("labels:observed:v1:{}", repo.slug))
+        .fetch_optional(db.pool())
+        .await
+        .map_err(coranto_db::DbError::from)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default())
+    }
+
+    pub(crate) async fn merge_observed_label_colors_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        repo: &RepositoryRecord,
+        colors: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), GithubError> {
+        if colors.is_empty() {
+            return Ok(());
+        }
+        let key = format!("labels:observed:v1:{}", repo.slug);
+        let mut merged: std::collections::BTreeMap<String, String> =
+            sqlx::query_scalar::<_, String>(
+                "SELECT result FROM pr_pages WHERE repo_id=? AND scope=?",
+            )
+            .bind(&repo.id)
+            .bind(&key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(coranto_db::DbError::from)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let mut changed = false;
+        for (name, color) in colors {
+            if merged.get(name) != Some(color) {
+                merged.insert(name.clone(), color.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        let now = i64::try_from(unix_secs_now()).unwrap_or(i64::MAX);
+        sqlx::query(
+            "INSERT OR REPLACE INTO pr_pages(repo_id,scope,result,fetched_at) VALUES(?,?,?,?)",
+        )
+        .bind(&repo.id)
+        .bind(key)
+        .bind(serde_json::to_string(&merged)?)
+        .bind(now)
+        .execute(&mut **tx)
+        .await
+        .map_err(coranto_db::DbError::from)?;
+        Ok(())
+    }
+
+    pub(crate) async fn merge_observed_label_colors(
+        db: &Database,
+        repo: &RepositoryRecord,
+        colors: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), GithubError> {
+        if colors.is_empty() {
+            return Ok(());
+        }
+        let mut tx = db.begin_immediate().await.map_err(GithubError::from)?;
+        Self::merge_observed_label_colors_tx(&mut tx, repo, colors).await?;
+        tx.commit().await.map_err(coranto_db::DbError::from)?;
+        Ok(())
     }
 
     /// Cache the entire catalog, independent of search terms and short-lived PR cursors.
@@ -1396,6 +1475,9 @@ impl SyncManager {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                Self::merge_observed_label_colors(db, repo, &pr.label_colors)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 if let Some(seen) = processed_prs.as_deref_mut() {
                     seen.insert(pr_number);
                 }
@@ -1550,6 +1632,11 @@ impl SyncManager {
                             continue;
                         }
                     };
+                    if let Err(err) =
+                        Self::merge_observed_label_colors(db, repo, &pr.label_colors).await
+                    {
+                        tracing::warn!(repo_id=%repo.id, error=%err, "failed to cache observed label colors");
+                    }
                     if let Some(seen) = processed_prs.as_deref_mut() {
                         seen.insert(pr_number);
                     }

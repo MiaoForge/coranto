@@ -320,6 +320,7 @@ function loadCustomSavedViews(): SavedInboxView[] {
           rawFilters.review === "approved"
             ? rawFilters.review
             : "any",
+        unread: rawFilters.unread === "unread" ? "unread" : "any",
         labels: Array.isArray(rawFilters.labels)
           ? rawFilters.labels.filter((v): v is string => typeof v === "string" && !!v.trim()).slice(0, 10)
           : typeof rawFilters.label === "string" && rawFilters.label.trim() ? [rawFilters.label.trim()] : [],

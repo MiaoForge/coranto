@@ -40,6 +40,7 @@ import { SettingsPage } from "./components/SettingsPage";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TaskProgress } from "./components/TaskProgress";
 import { Toast } from "./components/Toast";
+import { UnreadUpdatesToast } from "./components/UnreadUpdatesToast";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import {
   type CodeAnchor,
@@ -431,6 +432,7 @@ export function App() {
       conflict: parsedSearch.isConflict || (queueFilters.conflict === "any" ? undefined : queueFilters.conflict === "conflict"),
       checks: queueFilters.checks === "any" ? parsedSearch.checks : [queueFilters.checks],
       review: queueFilters.review === "any" ? undefined : queueFilters.review,
+      unread: queueFilters.unread === "unread",
       sort: queueSort,
     }),
   };
@@ -447,6 +449,19 @@ export function App() {
     queryKey: [...queryKeys.inbox, criteria, page],
     queryFn: () => apiClient.listInbox({ ...criteria, offset: (page - 1) * pageSize }),
     enabled: authenticated,
+  });
+  const involvedUnreadQuery = useQuery({
+    queryKey: [...queryKeys.inbox, "involved-unread-alerts"],
+    queryFn: () =>
+      apiClient.listInbox({
+        view: "involved",
+        triage: "active",
+        limit: 10,
+        offset: 0,
+        filters: JSON.stringify({ unread: true, sort: "updated" }),
+      }),
+    enabled: authenticated,
+    staleTime: 15_000,
   });
   const orderedItems = useMemo(
     () => {
@@ -522,6 +537,114 @@ export function App() {
     queryFn: () => apiClient.getItemDetail(selectedItemId ?? ""),
     enabled: authenticated && !pendingDetail && selectedItemId !== null,
   });
+
+  // Preserve the pre-read watermark while viewing an item so DiscussionTab can
+  // highlight messages posted after the user's previous visit even after auto-marking read.
+  const [viewingWatermark, setViewingWatermark] = useState<{
+    itemId: string;
+    lastSeenUpdatedAt: number | null;
+  } | null>(null);
+  const manuallyUnreadRef = useRef<Set<string>>(new Set());
+  const autoMarkedReadKeyRef = useRef<string | null>(null);
+  // When the unread-only filter is active, defer automatic mark-as-read until
+  // the user leaves the active item so invalidating the inbox neither closes
+  // the active PR nor cascades through subsequent mailing-list items.
+  const deferredReadRef = useRef<{ itemId: string; markKey: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!selectedItem) {
+      setViewingWatermark(null);
+      return;
+    }
+    setViewingWatermark((prev) =>
+      prev?.itemId === selectedItem.id
+        ? prev
+        : {
+            itemId: selectedItem.id,
+            lastSeenUpdatedAt: selectedItem.has_unread_updates
+              ? (selectedItem.last_seen_updated_at ?? null)
+              : null,
+          },
+    );
+  }, [selectedItem]);
+
+  const readStateMutation = useMutation({
+    mutationFn: ({ itemId, read }: { itemId: string; read: boolean }) =>
+      apiClient.setItemReadState(itemId, { read }),
+    onSuccess: (_res, vars) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.inbox });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.itemDetail(vars.itemId),
+      });
+    },
+  });
+
+  const handleSetReadState = useCallback(
+    (itemId: string, read: boolean) => {
+      if (deferredReadRef.current?.itemId === itemId) {
+        deferredReadRef.current = null;
+      }
+      if (!read) {
+        manuallyUnreadRef.current.add(itemId);
+      } else {
+        manuallyUnreadRef.current.delete(itemId);
+        setViewingWatermark((prev) =>
+          prev?.itemId === itemId ? { itemId, lastSeenUpdatedAt: null } : prev,
+        );
+      }
+      readStateMutation.mutate({ itemId, read });
+    },
+    [readStateMutation],
+  );
+
+  useEffect(() => {
+    const pending = deferredReadRef.current;
+    if (
+      pending &&
+      (pending.itemId !== selectedItemId || queueFilters.unread !== "unread")
+    ) {
+      deferredReadRef.current = null;
+      if (
+        authenticated &&
+        !manuallyUnreadRef.current.has(pending.itemId) &&
+        autoMarkedReadKeyRef.current !== pending.markKey
+      ) {
+        autoMarkedReadKeyRef.current = pending.markKey;
+        readStateMutation.mutate({ itemId: pending.itemId, read: true });
+      }
+    }
+  }, [authenticated, selectedItemId, queueFilters.unread, readStateMutation]);
+
+  useEffect(() => {
+    if (!authenticated || !selectedItem || pendingDetail || !detailQuery.isSuccess) {
+      return;
+    }
+    if (!selectedItem.has_unread_updates) {
+      return;
+    }
+    if (manuallyUnreadRef.current.has(selectedItem.id)) {
+      return;
+    }
+    const markKey = `${selectedItem.id}:${selectedItem.updated_at}:${selectedItem.message_or_comment_count}:${selectedItem.latest_revision}`;
+    if (autoMarkedReadKeyRef.current === markKey) {
+      return;
+    }
+    if (queueFilters.unread === "unread") {
+      deferredReadRef.current = { itemId: selectedItem.id, markKey };
+      return;
+    }
+    autoMarkedReadKeyRef.current = markKey;
+    readStateMutation.mutate({ itemId: selectedItem.id, read: true });
+  }, [
+    authenticated,
+    selectedItem,
+    pendingDetail,
+    detailQuery.isSuccess,
+    queueFilters.unread,
+    readStateMutation,
+  ]);
 
   const discussionQuery = useQuery({
     queryKey: queryKeys.itemDiscussion(selectedItemId ?? ""),
@@ -1400,6 +1523,7 @@ export function App() {
               inboxQuery.error instanceof Error ? inboxQuery.error.message : null
             }
             onTriage={handleTriage}
+            onSetReadState={handleSetReadState}
             onRefresh={handleRefresh}
           />
 
@@ -1452,6 +1576,12 @@ export function App() {
                 : null
             }
             isUpdatingItemRole={updateItemRoleMutation.isPending}
+            onSetReadState={handleSetReadState}
+            lastSeenUpdatedAt={
+              selectedItem && viewingWatermark?.itemId === selectedItem.id
+                ? viewingWatermark.lastSeenUpdatedAt
+                : null
+            }
             discussionError={
               discussionQuery.error instanceof Error
                 ? discussionQuery.error.message
@@ -1543,6 +1673,31 @@ export function App() {
         <AuthGate onSignIn={handleSignIn} />
       )}
       <Toast>
+        {authenticated && (
+          <UnreadUpdatesToast
+            items={involvedUnreadQuery.data?.items ?? []}
+            total={involvedUnreadQuery.data?.total ?? 0}
+            selectedItemId={selectedItemId}
+            onOpenItem={(item) => {
+              useUiStore.getState().setSelectedView("involved");
+              useUiStore.getState().setSelectedRepoId(null);
+              useUiStore.getState().setTriageFilter("active");
+              setSelectedItemId(item.id);
+              setActiveTab("thread");
+            }}
+            onViewAllUnread={() => {
+              useUiStore.getState().setSelectedView("involved");
+              useUiStore.getState().setSelectedRepoId(null);
+              useUiStore.getState().setTriageFilter("active");
+              useUiStore.getState().setQueueFilters({ unread: "unread" });
+            }}
+            onMarkAllRead={(itemIds) => {
+              for (const id of itemIds) {
+                handleSetReadState(id, true);
+              }
+            }}
+          />
+        )}
         {authenticated && <TaskProgress repos={repos} items={orderedItems} opening={openQuery.isFetching ? selectedItem : undefined} />}
       </Toast>
     </div>

@@ -15,12 +15,14 @@ export type QueueReviewFilter =
   | "review_required"
   | "changes_requested"
   | "approved";
+export type QueueUnreadFilter = "any" | "unread";
 
 export interface QueueFilterState {
   draft: QueueDraftFilter;
   conflict: QueueConflictFilter;
   checks: QueueChecksFilter;
   review: QueueReviewFilter;
+  unread: QueueUnreadFilter;
   labels: string[];
 }
 
@@ -29,6 +31,7 @@ export const DEFAULT_QUEUE_FILTERS: QueueFilterState = {
   conflict: "any",
   checks: "any",
   review: "any",
+  unread: "any",
   labels: [],
 };
 
@@ -251,6 +254,9 @@ export function countActiveFilters(filters: QueueFilterState): number {
   if (filters.review !== "any") {
     count += 1;
   }
+  if (filters.unread !== "any") {
+    count += 1;
+  }
   if (filters.labels.length > 0) {
     count += 1;
   }
@@ -399,6 +405,9 @@ export function filterAndSortInboxItems(
       return false;
     }
     if (filters.review !== "any" && (!isPr || reviewStatus !== filters.review)) {
+      return false;
+    }
+    if (filters.unread === "unread" && item.has_unread_updates !== true) {
       return false;
     }
     if (!filters.labels.every(name => isPr && labelsLower.includes(name.toLowerCase()))) {

@@ -30,7 +30,9 @@ import {
   ChevronLeft,
   ChevronRight,
   CornerDownLeft,
+  GitCommitHorizontal,
   GitPullRequest,
+  MessageSquare,
   MessagesSquare,
   UserRoundCheck,
   GitPullRequestDraft,
@@ -89,6 +91,7 @@ interface QueueDrawerProps {
   onPageSizeChange?: (size: number) => void;
   errorMessage: string | null;
   onTriage: (itemId: string, action: TriageAction, snoozeUntil?: number) => void;
+  onSetReadState?: (itemId: string, read: boolean) => void;
   onRefresh: () => void;
 }
 
@@ -240,6 +243,7 @@ export function QueueDrawer({
   onPageSizeChange,
   errorMessage,
   onTriage,
+  onSetReadState,
   onRefresh,
 }: QueueDrawerProps) {
   const selectedView = useUiStore((s) => s.selectedView);
@@ -428,6 +432,15 @@ export function QueueDrawer({
     isArchived: boolean,
   ) => (
     <div className="hidden group-hover:flex items-center gap-1 shrink-0">
+      {onSetReadState && (
+        <button
+          type="button"
+          className="px-1.5 py-0.5 rounded bg-black/[0.05] hover:bg-[#0071E3]/15 hover:text-[#0071E3] text-[11px] text-[#424245] cursor-pointer"
+          onClick={() => onSetReadState(item.id, item.has_unread_updates === true)}
+        >
+          {item.has_unread_updates ? tr("已读") : tr("未读")}
+        </button>
+      )}
       {isArchived || triageFilter === "archived" ? (
         <button
           type="button"
@@ -472,6 +485,45 @@ export function QueueDrawer({
     </div>
   );
 
+  const renderUnreadBadges = (item: InboxItemSummaryDto) => {
+    if (!item.has_unread_updates) {
+      return null;
+    }
+    const unreadComments = item.unread_comment_count ?? 0;
+    const hasNewCommits = item.has_new_commits === true;
+    const hasPriorView = item.last_seen_updated_at !== undefined;
+    return (
+      <>
+        {unreadComments > 0 && (
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full bg-[#0071E3]/[0.09] ring-1 ring-inset ring-[#0071E3]/15 text-[#0058B3] text-ui-meta font-semibold tabular-nums"
+            title={tr("自上次查看后有 {0} 条新讨论", unreadComments)}
+          >
+            <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+            +{unreadComments} {tr("新讨论")}
+          </span>
+        )}
+        {hasNewCommits && (
+          <span
+            className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full bg-[#8250DF]/[0.09] ring-1 ring-inset ring-[#8250DF]/18 text-[#6639BA] text-ui-meta font-medium"
+            title={tr("自上次查看后有新的提交推送")}
+          >
+            <GitCommitHorizontal className="w-2.5 h-2.5 shrink-0" />
+            {tr("有新提交")}
+          </span>
+        )}
+        {unreadComments === 0 && !hasNewCommits && (
+          <span
+            className="inline-flex items-center px-1.5 py-[1px] rounded-full bg-[#0071E3]/[0.08] ring-1 ring-inset ring-[#0071E3]/15 text-[#0058B3] text-ui-meta font-medium"
+            title={hasPriorView ? tr("自上次查看后有新的更新") : tr("尚未查看")}
+          >
+            {hasPriorView ? tr("有更新") : tr("未读")}
+          </span>
+        )}
+      </>
+    );
+  };
+
   const renderPrRow = (item: InboxItemSummaryDto) => {
     const selected = item.id === selectedItemId;
     const isMuted = item.triage_state === "muted";
@@ -479,6 +531,7 @@ export function QueueDrawer({
     const isArchived = item.triage_state === "archived";
     const isDraft = resolveItemDraft(item);
     const hasConflicts = item.has_conflicts === true;
+    const isUnread = item.has_unread_updates === true;
     const prNumber = resolvePrNumber(item);
     const labels = item.labels ?? [];
     const additions = item.additions;
@@ -521,8 +574,15 @@ export function QueueDrawer({
             )}
           </span>
           <div className="min-w-0 flex-1">
-            <div title={item.title} className="row-title text-ui font-medium text-[#1D1D1F] leading-[1.35] line-clamp-2">
-              {item.title}
+            <div title={item.title} className={`row-title text-ui leading-[1.35] line-clamp-2 flex items-start gap-1.5 ${isUnread ? "font-semibold text-[#111827]" : "font-medium text-[#1D1D1F]"}`}>
+              {isUnread && (
+                <span
+                  aria-label={tr("有未读动态")}
+                  title={tr("有未读动态")}
+                  className="mt-[6px] size-[7px] shrink-0 rounded-full bg-[#0071E3]"
+                />
+              )}
+              <span className="min-w-0">{item.title}</span>
             </div>
           </div>
         </div>
@@ -553,6 +613,7 @@ export function QueueDrawer({
         </div>
 
         {(prNumber !== null ||
+          isUnread ||
           isDraft ||
           hasConflicts ||
           labels.length > 0 ||
@@ -561,6 +622,7 @@ export function QueueDrawer({
           hasDiffStats) && (
           <div className="mt-1 flex flex-wrap items-center gap-1">
             {relationship(item)}
+            {renderUnreadBadges(item)}
             {isDraft && !(authoredGroups && item.role === "authored") && (
               <span className="px-1.5 py-[1px] rounded bg-black/[0.06] text-[#424245] text-ui-meta font-medium">
                 Draft
@@ -634,12 +696,20 @@ export function QueueDrawer({
           setSelectedItemId(item.id);
         }}
       >
-        <div title={item.title} className="row-title text-ui font-medium text-[#1D1D1F] leading-[1.4] line-clamp-2 pr-1">
-          {item.title}
+        <div title={item.title} className={`row-title text-ui leading-[1.4] line-clamp-2 pr-1 flex items-start gap-1.5 ${item.has_unread_updates ? "font-semibold text-[#111827]" : "font-medium text-[#1D1D1F]"}`}>
+          {item.has_unread_updates && (
+            <span
+              aria-label={tr("有未读动态")}
+              title={tr("有未读动态")}
+              className="mt-[6px] size-[7px] shrink-0 rounded-full bg-[#0071E3]"
+            />
+          )}
+          <span className="min-w-0">{item.title}</span>
         </div>
         <div className="mt-1.5 flex items-center justify-between gap-1.5 text-ui-meta text-[#606067]">
           <span className="truncate flex items-center gap-1 min-w-0">
             {relationship(item)}
+            {renderUnreadBadges(item)}
             <Mail className="w-3 h-3 shrink-0 text-[#606067]" />
             <span className="truncate">
               {selectedRepoId ? "" : `${item.repo_display_name} · `}

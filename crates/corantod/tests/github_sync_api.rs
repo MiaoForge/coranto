@@ -120,10 +120,10 @@ case "$*" in
     echo '{"data":{"rateLimit":{"remaining":4321,"limit":5000,"resetAt":"2099-01-01T01:00:00Z","cost":2},"repository":{"pullRequest":{"headRefOid":"h20","baseRefOid":"b20","state":"OPEN","updatedAt":"2026-12-29T02:00:00Z","commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}}}}'
     exit 0 ;;
   *CorantoCachedStates*) echo '{"data":{"repository":{"p30":{"state":"OPEN"},"p40":{"state":"MERGED","updatedAt":"2026-12-30T00:00:00Z"}}}}'; exit 0 ;;
-  *CorantoSearch*involves:@me*cursor=personal*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
+  *CorantoSearch*involves:@me*cursor=personal*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug","color":"d73a4a"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
   *CorantoSearch*involves:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":2,"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"personal"}}}}'; exit 0 ;;
   *CorantoSearch*author:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":10,"title":"My authored PR","state":"OPEN","isDraft":true,"author":{"login":"me-user","name":"Me"},"updatedAt":"2026-12-29T01:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/mine","headRefOid":"h10","baseRefOid":"b10","mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED","labels":{"nodes":[{"name":"backend"},{"name":"wip"}]},"reviewRequests":{"nodes":[]},"additions":88,"deletions":12,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
-  *CorantoSearch*review-requested:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
+  *CorantoSearch*review-requested:@me*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"totalCount":1,"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug","color":"d73a4a"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'; exit 0 ;;
   *CorantoSearch*) echo '{"data":{"viewer":{"login":"me-user"},"search":{"nodes":[],"totalCount":0,"pageInfo":{"hasNextPage":false}}}}'; exit 0 ;;
   *CorantoOpenPrs*cursor=second*) echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},{"number":10,"title":"My authored PR","state":"OPEN","isDraft":true,"author":{"login":"me-user","name":"Me"},"updatedAt":"2026-12-29T01:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/mine","headRefOid":"h10","baseRefOid":"b10","mergeable":"CONFLICTING","reviewDecision":"CHANGES_REQUESTED","labels":{"nodes":[{"name":"backend"},{"name":"wip"}]},"reviewRequests":{"nodes":[]},"additions":88,"deletions":12,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}],"pageInfo":{"hasNextPage":false,"endCursor":null},"totalCount":3}}}}'; exit 0 ;;
   *CorantoOpenPrs*) echo first >> '__LOG__.pages'; echo '{"data":{"viewer":{"login":"me-user"},"repository":{"pullRequests":{"nodes":[{"number":40,"title":"Public PR","state":"OPEN","isDraft":false,"author":{"login":"zoe","name":"Zoe"},"updatedAt":"2026-12-29T03:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/manual","headRefOid":"h40","baseRefOid":"b40","mergeable":"MERGEABLE","reviewDecision":null,"labels":{"nodes":[{"name":"manual"}]},"reviewRequests":{"nodes":[]},"additions":7,"deletions":2,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}},{"number":20,"title":"Needs my review","state":"OPEN","isDraft":false,"author":{"login":"alice","name":"Alice"},"updatedAt":"2026-12-29T02:00:00Z","createdAt":"2026-12-29T00:00:00Z","baseRefName":"main","headRefName":"feat/review","headRefOid":"h20","baseRefOid":"b20","mergeable":"MERGEABLE","reviewDecision":"REVIEW_REQUIRED","labels":{"nodes":[{"name":"bug"}]},"reviewRequests":{"nodes":[{"requestedReviewer":{"__typename":"User","login":"me-user"}}]},"additions":25,"deletions":4,"files":{"nodes":[{"path":"file.rs"}],"pageInfo":{"hasNextPage":false}},"comments":{"totalCount":0},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"SUCCESS"}}}]}}],"pageInfo":{"hasNextPage":true,"endCursor":"second"},"totalCount":3}}}}'; exit 0 ;;
@@ -245,7 +245,10 @@ esac
     let observed: Vec<coranto_core::inbox::PrLabelDto> = serde_json::from_str(&body).unwrap();
     assert!(observed
         .iter()
-        .any(|l| l.name == "bug" && l.local_count == 1));
+        .any(|l| l.name == "bug" && l.color == "d73a4a" && l.local_count == 1));
+    assert!(observed
+        .iter()
+        .any(|l| l.name == "manual" && l.color == "94a3b8" && l.local_count == 1));
     assert!(!dir.path().join("fetch.log.labels").exists());
     let search = format!("{url}?term=BUG");
     let (all, filtered) = tokio::join!(
@@ -390,7 +393,8 @@ esac
             .fetch_one(handle.db().pool())
             .await
             .unwrap();
-    assert_eq!(rows, (257, 1));
+    // 256 bounded cursor entries + full label catalog + observed PR label colors.
+    assert_eq!(rows, (258, 2));
     let (_, body, _) = send_http(addr, "GET", "/api/v1/inbox?view=all&limit=2", &auth, None).await;
     let first: InboxListResponse = serde_json::from_str(&body).unwrap();
     assert_eq!(first.total, 3);
@@ -407,6 +411,61 @@ esac
     let last: InboxListResponse = serde_json::from_str(&body).unwrap();
     assert!(!last.has_more);
     assert_eq!(last.items.len(), 1);
+
+    // Unread tracking: involved PRs start unread; marking read clears it and
+    // records last_seen_updated_at; marking unread forces it back; unread filter works.
+    let target_id = involved
+        .items
+        .iter()
+        .find(|i| i.pr_number == Some(20))
+        .unwrap()
+        .id
+        .clone();
+    let (_, unread_before, _) = send_http(
+        addr,
+        "GET",
+        "/api/v1/inbox?view=involved&filters=%7B%22unread%22%3Atrue%7D",
+        &auth,
+        None,
+    )
+    .await;
+    let unread_list: InboxListResponse = serde_json::from_str(&unread_before).unwrap();
+    assert!(unread_list
+        .items
+        .iter()
+        .any(|i| i.id == target_id && i.has_unread_updates == Some(true)));
+
+    let read_url = format!("/api/v1/items/{target_id}/read");
+    let (status, body, _) =
+        send_http(addr, "POST", &read_url, &mut_auth, Some(r#"{"read":true}"#)).await;
+    assert_eq!(status, 200, "{body}");
+    let read_res: coranto_core::UpdateItemReadStateResponse = serde_json::from_str(&body).unwrap();
+    assert!(!read_res.has_unread_updates);
+    assert!(read_res.last_seen_updated_at.is_some());
+
+    let (_, unread_after, _) = send_http(
+        addr,
+        "GET",
+        "/api/v1/inbox?view=involved&filters=%7B%22unread%22%3Atrue%7D",
+        &auth,
+        None,
+    )
+    .await;
+    let unread_after_list: InboxListResponse = serde_json::from_str(&unread_after).unwrap();
+    assert!(!unread_after_list.items.iter().any(|i| i.id == target_id));
+
+    let (status, body, _) = send_http(
+        addr,
+        "POST",
+        &read_url,
+        &mut_auth,
+        Some(r#"{"read":false}"#),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let unread_res: coranto_core::UpdateItemReadStateResponse =
+        serde_json::from_str(&body).unwrap();
+    assert!(unread_res.has_unread_updates);
     let public = first
         .items
         .iter()
