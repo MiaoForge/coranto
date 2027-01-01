@@ -340,7 +340,7 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 
 [[package]]
 name = "coranto-acp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-cli",
  "coranto-core",
@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-approval"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-core",
  "coranto-db",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-author"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-acp",
  "coranto-build",
@@ -396,7 +396,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-build"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-cli",
  "coranto-core",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-cli"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "libc",
  "tempfile",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "serde",
  "thiserror 2.0.27",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-db"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-core",
  "hex",
@@ -447,7 +447,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-ensemble"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-core",
  "coranto-db",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-github"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-cli",
  "coranto-core",
@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-guardrail"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-acp",
  "coranto-core",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-mail"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-cli",
  "coranto-core",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-mcp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-acp",
  "coranto-core",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-outbound-github"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-approval",
  "coranto-cli",
@@ -550,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-outbound-mail"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-approval",
  "coranto-cli",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-pty"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-core",
  "getrandom 0.3.4",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-sandbox"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-cli",
  "coranto-core",
@@ -599,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-series"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-approval",
  "coranto-cli",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "coranto-worktree"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "coranto-cli",
  "coranto-core",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "corantod"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "axum",
  "clap",
