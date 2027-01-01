@@ -610,15 +610,17 @@ esac
         assert!(result.last_success.is_some());
         assert_eq!(result.remaining, Some(4321));
         // The page loaded by manual sync is still fresh for both windows.
+        // The first refresh pass also pre-warms pending involved PR #10 (2 calls)
+        // on top of the 5 listing/probe calls, and the second window reuses it.
         assert_eq!(
             std::fs::read_to_string(dir.path().join("fetch.log.pages")).unwrap(),
             "first\n"
         );
-        assert_eq!(result.spent, 5);
+        assert_eq!(result.spent, 7);
     }
     assert_eq!(
         std::fs::read_to_string(&fetch_log).unwrap().lines().count(),
-        2
+        3
     );
     request["inbox_seconds"] = serde_json::json!(0);
     assert_eq!(
