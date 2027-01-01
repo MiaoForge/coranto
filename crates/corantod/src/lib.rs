@@ -27,6 +27,7 @@ pub mod logging;
 mod managed_git;
 mod providers;
 pub mod pty_ws;
+mod repo_icons;
 pub mod revision;
 pub mod secret_file;
 pub mod security;

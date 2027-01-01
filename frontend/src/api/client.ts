@@ -444,7 +444,7 @@ export class CorantoApiClient {
   private async requestVoid(
     method: HttpMethod,
     path: string,
-    options?: { csrfRetried?: boolean },
+    options?: { csrfRetried?: boolean; body?: Blob },
   ): Promise<void> {
     const headers = new Headers({
       Accept: "application/json",
@@ -457,6 +457,7 @@ export class CorantoApiClient {
       response = await fetch(`${API_BASE}${path}`, {
         method,
         headers,
+        body: options?.body,
         credentials: "same-origin",
       });
     } catch (err) {
@@ -476,7 +477,7 @@ export class CorantoApiClient {
       if (!options?.csrfRetried) {
         const recovered = await this.recoverCsrfToken();
         if (recovered) {
-          return this.requestVoid(method, path, { csrfRetried: true });
+          return this.requestVoid(method, path, { ...options, csrfRetried: true });
         }
       }
       this.csrfToken = null;
@@ -496,6 +497,21 @@ export class CorantoApiClient {
     }
 
     throw new CorantoApiError(response.status, code, message);
+  }
+
+  async repoIcon(id: string, signal: AbortSignal) {
+    const response = await fetch(`${API_BASE}/repos/${encodeURIComponent(id)}/icon`, {
+      credentials: "same-origin", signal,
+    });
+    if (response.status === 204) return null;
+    if (!response.ok || response.headers.get("content-type") !== "image/png") {
+      throw new Error("Repository icon unavailable");
+    }
+    return { blob: await response.blob(), source: response.headers.get("x-coranto-icon") };
+  }
+
+  setRepoIcon(id: string, body?: File) {
+    return this.requestVoid(body ? "POST" : "DELETE", `/repos/${encodeURIComponent(id)}/icon`, { body });
   }
 
   getHealth(): Promise<DaemonHealth> {

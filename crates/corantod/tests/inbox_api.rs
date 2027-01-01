@@ -4013,3 +4013,75 @@ esac
     db.close().await;
     runner.shutdown().await;
 }
+
+#[tokio::test]
+async fn repository_icon_custom_upload_is_authenticated_and_reversible() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = start_server(test_config(dir.path().join("coranto.db")))
+        .await
+        .unwrap();
+    let addr = handle.addr();
+    let (origin, cookie, csrf) = login(&handle).await;
+    let auth = [
+        ("Origin", origin.as_str()),
+        ("Cookie", cookie.as_str()),
+        ("X-Coranto-Csrf", csrf.as_str()),
+    ];
+    let body = serde_json::to_string(&CreateRepositoryRequest {
+        managed: None,
+        slug: "local-project".into(),
+        display_name: "Local".into(),
+        protocol: ProtocolKind::MailingList,
+        local_git_path: None,
+        pinned_slot: None,
+    })
+    .unwrap();
+    let result = send_http(addr, "POST", "/api/v1/repos", &auth, Some(&body)).await;
+    let repo: RepositoryDto = serde_json::from_str(&result.body).unwrap();
+    let path = format!("/api/v1/repos/{}/icon", repo.id);
+    assert_eq!(send_http(addr, "GET", &path, &[], None).await.status, 401);
+    assert_eq!(send_http(addr, "GET", &path, &auth, None).await.status, 204);
+    assert_eq!(
+        send_http(addr, "POST", &path, &auth[..2], Some("test"))
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        send_http(addr, "POST", &path, &auth, Some("<svg/>"))
+            .await
+            .status,
+        400
+    );
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(256, 128)
+        .write_to(&mut buffer, image::ImageFormat::Png)
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{origin}{path}");
+    let saved = client
+        .post(&url)
+        .header("cookie", &cookie)
+        .header("origin", &origin)
+        .header("x-coranto-csrf", &csrf)
+        .body(buffer.into_inner())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), 204);
+    let resp = client
+        .get(url)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers()["x-coranto-icon"], "custom");
+    let image = image::load_from_memory(&resp.bytes().await.unwrap()).unwrap();
+    assert_eq!((image.width(), image.height()), (128, 64));
+    assert_eq!(
+        send_http(addr, "DELETE", &path, &auth, None).await.status,
+        204
+    );
+    assert_eq!(send_http(addr, "GET", &path, &auth, None).await.status, 204);
+    handle.shutdown().await.unwrap();
+}

@@ -1,3 +1,4 @@
+import { RepoIcon } from "./RepoIcon";
 import { SourceLinks } from "../utils/sourceLinks";
 import { Directory, QuickOpen } from "./SourceFiles";
 import { warmSource } from "../utils/warmSource";
@@ -157,7 +158,7 @@ export function Workbench({ repos }: { repos: readonly RepositoryDto[] }) {
         className="flex-1"
         trigger={
           <>
-            <FolderGit2 size={17} />
+            <RepoIcon key={repo.id} id={repo.id} protocol={repo.protocol} size={20} />
             <span className="font-semibold truncate text-ui" title={repo.slug}>
               {repo.display_name}
             </span>
@@ -176,6 +177,7 @@ export function Workbench({ repos }: { repos: readonly RepositoryDto[] }) {
                   close();
                 }}
               >
+                <RepoIcon id={r.id} protocol={r.protocol} />
                 <span className="truncate">{r.slug}</span>
                 {repo === r && <Check size={14} />}
               </button>

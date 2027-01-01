@@ -336,9 +336,18 @@ pub(crate) async fn handle(
             let real = g
                 .run(&["rev-parse", "--path-format=absolute", "--git-path", "index"])
                 .await?;
-            tokio::fs::copy(real.trim_end_matches('\n'), &index)
-                .await
-                .map_err(invalid)?;
+            // Git compares entry timestamps against the index mtime to detect
+            // same-size edits within one clock tick. Keep both from one inode.
+            tokio::task::spawn_blocking(move || {
+                let mut source = std::fs::File::open(real.trim_end_matches('\n'))?;
+                let modified = source.metadata()?.modified()?;
+                let mut copy = std::fs::File::create_new(index)?;
+                std::io::copy(&mut source, &mut copy)?;
+                copy.set_modified(modified)
+            })
+            .await
+            .map_err(internal)?
+            .map_err(invalid)?;
             if !isolated.run(&["ls-files", "-u"]).await?.is_empty() {
                 return Err(invalid("Resolve index conflicts first"));
             }

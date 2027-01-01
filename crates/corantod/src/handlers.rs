@@ -1156,9 +1156,16 @@ pub async fn get_repo_handler(
     Path(repo_id): Path<String>,
 ) -> Result<Json<RepositoryDto>, HttpError> {
     require_session(&state, &headers)?;
-    let repo = state
+    Ok(Json(repo_to_dto(load_repo(&state, &repo_id).await?)))
+}
+
+pub(crate) async fn load_repo(
+    state: &AppState,
+    repo_id: &str,
+) -> Result<RepositoryRecord, HttpError> {
+    state
         .db
-        .get_repository(&repo_id)
+        .get_repository(repo_id)
         .await
         .map_err(map_db_error)?
         .ok_or_else(|| {
@@ -1166,8 +1173,7 @@ pub async fn get_repo_handler(
                 "repo_not_found",
                 format!("repository `{repo_id}` not found"),
             )
-        })?;
-    Ok(Json(repo_to_dto(repo)))
+        })
 }
 
 /// `POST /api/v1/repos`

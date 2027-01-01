@@ -2428,9 +2428,26 @@ async fn workbench_keeps_index_and_snapshots_separate() {
     let mut commit = inspect("commit");
     commit["target"] = json!(head);
     assert_eq!(call(commit, 200).await["base"], base);
-    fs::write(repo.join("app.c"), "int main(void) { return 2; }\n").unwrap();
+    // Simulate a same-size edit within one filesystem timestamp tick.
+    git(&repo, &["config", "core.trustctime", "false"]);
+    let tick = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let stamp = |path: &Path| {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap()
+    };
+    let app = repo.join("app.c");
+    stamp(&app);
+    git(&repo, &["update-index", "--really-refresh"]);
+    stamp(&repo.join(".git/index"));
+    fs::write(&app, "int main(void) { return 2; }\n").unwrap();
+    stamp(&app);
     let counts = handle.db().list_pinned_repo_tiles(200).await.unwrap();
     let old = call(inspect("unstaged"), 200).await;
+    assert_eq!(old["files"][0]["display_path"], "app.c");
     let stage = json!({"scope":"unstaged","operation":{"action":"stage","file":0,"hunk":0,"fingerprint":old["fingerprint"]}});
     call(stage.clone(), 200).await;
     call(stage, 409).await;
