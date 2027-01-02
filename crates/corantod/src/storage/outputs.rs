@@ -32,10 +32,11 @@ pub(super) async fn verified_path(
         .map_err(map_db_error)?
         .ok_or_else(|| blocked("工作树不存在"))?;
     let path = state
+        .review
         .worktrees
         .planned_path(&repo.slug, &origin)
         .ok()
-        .and_then(|p| verify_leaf_worktree_path(state.worktrees.root(), &p).ok())
+        .and_then(|p| verify_leaf_worktree_path(state.review.worktrees.root(), &p).ok())
         .filter(|p| p == Path::new(&row.path) && p.is_dir() && repo.id == row.repo_id)
         .ok_or_else(|| blocked("工作树路径异常"))?;
     let store = managed_git::managed_path(repo).ok_or_else(|| blocked("非托管仓库"))?;
@@ -143,6 +144,7 @@ pub(super) async fn remove(
         .filter(|r| r.repo_id == repo.id)
         .ok_or_else(|| blocked("工作树不存在"))?;
     let guard = state
+        .review
         .worktrees
         .try_begin_exclusive(id, Path::new(&row.path))
         .map_err(|_| blocked("工作树正在使用"))?;
@@ -161,7 +163,7 @@ pub(super) async fn remove(
     let dir = Path::new(&row.path).join("build-review");
     // Move out of the checkout before recursive removal. Keep the exclusive
     // lease even when the requesting browser closes.
-    let root = state.worktrees.root().to_owned();
+    let root = state.review.worktrees.root().to_owned();
     tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let trash = tempfile::tempdir_in(root)?;
@@ -171,7 +173,7 @@ pub(super) async fn remove(
     .await
     .map_err(unavailable)?
     .map_err(unavailable)?;
-    state.storage.invalidate().await;
+    state.services.storage.invalidate().await;
     Ok(())
 }
 
@@ -198,6 +200,7 @@ pub(super) async fn enforce(
             .filter(|r| r.repo_id == repo.id)
         {
             if state
+                .review
                 .worktrees
                 .leases()
                 .lease_count(&row.id, Path::new(&row.path))

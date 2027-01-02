@@ -54,7 +54,7 @@ pub async fn list_logs_handler(
         None => None,
     };
 
-    let response = state.log_hub.query(
+    let response = state.runtime.log_hub.query(
         min_level,
         query.component.as_deref(),
         query.q.as_deref(),
@@ -133,7 +133,7 @@ pub async fn ingest_frontend_log_handler(
         fields,
     };
 
-    let redacted = state.log_hub.record(entry);
+    let redacted = state.runtime.log_hub.record(entry);
     emit_frontend_tracing_event(&redacted);
 
     Ok(Json(FrontendLogEventResponse { accepted: true }))
@@ -206,6 +206,7 @@ pub async fn export_logs_handler(
 ) -> Result<Json<DiagnosticLogBundleDto>, HttpError> {
     Ok(Json(
         state
+            .runtime
             .log_hub
             .export_bundle(env!("CARGO_PKG_VERSION"), API_VERSION),
     ))

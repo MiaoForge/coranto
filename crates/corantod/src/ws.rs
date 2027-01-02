@@ -27,7 +27,7 @@ pub async fn ws_handler(State(state): State<AppState>, mut parts: Parts) -> Resp
         return HttpError::unauthorized("unauthorized", "valid session cookie required")
             .into_response();
     };
-    let Some(session) = state.sessions.get(session_id) else {
+    let Some(session) = state.http.sessions.get(session_id) else {
         return HttpError::unauthorized("unauthorized", "session is invalid or expired")
             .into_response();
     };
@@ -130,7 +130,7 @@ async fn handle_socket(
                                 _watch_lease = None;
                                 match crate::workbench::checkout_root(&state, &repo_id, checkout.as_ref()).await {
                                     Ok((_repo, _available, path)) => {
-                                        match state.workbench_watcher.acquire(
+                                        match state.workbench.watcher.acquire(
                                             repo_id,
                                             path,
                                             state.events.clone(),

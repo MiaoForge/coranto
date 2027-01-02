@@ -221,7 +221,8 @@ async fn acquire_b4_worktree_guard(
                 .into_response());
             }
             let verified =
-                match verify_leaf_worktree_path(state.worktrees.root(), Path::new(&wt.path)) {
+                match verify_leaf_worktree_path(state.review.worktrees.root(), Path::new(&wt.path))
+                {
                     Ok(path) => path,
                     Err(err) => {
                         return Err(HttpError::bad_request(
@@ -231,7 +232,11 @@ async fn acquire_b4_worktree_guard(
                         .into_response());
                     }
                 };
-            let guard = match state.worktrees.try_begin_exclusive(&wt.id, &verified) {
+            let guard = match state
+                .review
+                .worktrees
+                .try_begin_exclusive(&wt.id, &verified)
+            {
                 Ok(guard) => guard,
                 Err(
                     WorktreeError::WorktreeBusy { .. } | WorktreeError::WorktreeRemoving { .. },
@@ -287,7 +292,7 @@ pub async fn send_outbound_mail_handler(
     }
 
     // Daemon resolves any prepared `b4 prep` worktree from SQLite, verifies it
-    // is Ready and a non-symlinked depth-2 leaf inside `state.worktrees.root()`,
+    // is Ready and a non-symlinked depth-2 leaf inside `state.review.worktrees.root()`,
     // and holds an exclusive worktree guard across delivery so cleanup, PTYs,
     // builds, or concurrent mutations cannot race `b4 send`.
     let (b4_worktree_dir, _worktree_guard) =
@@ -302,6 +307,7 @@ pub async fn send_outbound_mail_handler(
         Err(err) => return err.into_response(),
     };
     let outcome = state
+        .review
         .outbound_mail
         .send_with_approval(SendOutboundMailInput {
             raw_token: &req.approval_token,
@@ -542,6 +548,7 @@ pub async fn resume_outbound_mail_handler(
     };
 
     let outcome = state
+        .review
         .outbound_mail
         .resume_delivery_with_approval(ResumeOutboundMailInput {
             delivery_id: &delivery_id,

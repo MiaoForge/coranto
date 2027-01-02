@@ -240,7 +240,7 @@ fn validate_and_resolve_providers(
                 ),
             ));
         }
-        match state.ensemble_providers.get(&normalized) {
+        match state.agent.ensemble_providers.get(&normalized) {
             Some(provider) => {
                 canonical_names.push(normalized);
                 resolved.push(provider);
@@ -662,6 +662,7 @@ pub async fn start_ensemble_run_handler(
     // never observe a committed `'running'` row without its cancellation handle.
     let cancel_token = state.shutdown.child_token();
     let active_guard = state
+        .agent
         .active_ensemble_runs
         .register(run_id.clone(), cancel_token.clone());
 
@@ -712,14 +713,17 @@ pub async fn start_ensemble_run_handler(
     );
 
     let bg_state = state.clone();
-    state.ensemble_tasks.spawn(execute_ensemble_background(
-        bg_state,
-        active_guard,
-        cancel_token,
-        selected_providers,
-        default_timeout,
-        review_request,
-    ));
+    state
+        .agent
+        .ensemble_tasks
+        .spawn(execute_ensemble_background(
+            bg_state,
+            active_guard,
+            cancel_token,
+            selected_providers,
+            default_timeout,
+            review_request,
+        ));
 
     Ok((
         StatusCode::ACCEPTED,
@@ -801,7 +805,11 @@ pub async fn cancel_ensemble_run_handler(
         }));
     }
 
-    if let Some(mut status_rx) = state.active_ensemble_runs.cancel_and_subscribe(&run_id) {
+    if let Some(mut status_rx) = state
+        .agent
+        .active_ensemble_runs
+        .cancel_and_subscribe(&run_id)
+    {
         let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, async {
             while status_rx.borrow().is_none() {
                 if status_rx.changed().await.is_err() {

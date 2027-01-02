@@ -202,9 +202,9 @@ impl<'a> ManagedGit<'a> {
         let store = Self::at(
             repo,
             PathBuf::from(path.trim()),
-            &state.cli_runner,
-            &state.git_bin,
-            state.cli_timeout,
+            &state.runtime.cli_runner,
+            &state.runtime.git_bin,
+            state.runtime.cli_timeout,
             cancel,
         )?;
         let mut pins = vec![pr.head_sha.as_str()];

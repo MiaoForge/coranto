@@ -148,7 +148,7 @@ impl Review {
             .await
             .ok()??;
         let store = crate::managed_git::managed_path(&repo)?;
-        let _cache_use = self.state.storage.1.read().await;
+        let _cache_use = self.state.services.storage.1.read().await;
         let cache = store.parent()?.join("python-cache-v1");
         crate::secret_file::ensure_private_dir(&cache).ok()?;
         if fs::symlink_metadata(cache.join("objects")).is_ok_and(|m| !m.is_dir()) {
@@ -158,20 +158,21 @@ impl Review {
             .prefix("view-")
             .tempdir_in(&cache)
             .ok()?;
-        let mut cfg = self.state.sandbox_config.clone();
+        let mut cfg = self.state.runtime.sandbox_config.clone();
         cfg.unshare_net = true;
         let spec = coranto_cli::CliSpec::new("python3")
             .cwd(path)
             .args(["-I", "-S", "-B", "-c", include_str!("python_cache.py")])
             .arg(view.path())
             .timeout(Duration::from_secs(30));
-        let sandbox = SandboxSpec::new(cfg, self.state.worktrees.root(), path)
+        let sandbox = SandboxSpec::new(cfg, self.state.review.worktrees.root(), path)
             .temp_dir(&cache)
             .read_only_worktree(true)
             .wrap_cli_spec(&spec)
             .ok()?;
         let out = self
             .state
+            .runtime
             .cli_runner
             .run_checked_with_cancel(&sandbox.cli_spec, cancel.child_token())
             .await

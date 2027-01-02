@@ -142,6 +142,7 @@ pub(crate) async fn supports_local_layout(state: &AppState, cancel: &Cancellatio
         .arg("--version")
         .timeout(std::time::Duration::from_secs(3));
     state
+        .runtime
         .cli_runner
         .run_checked_with_cancel(&spec, cancel.child_token())
         .await
@@ -399,7 +400,7 @@ impl Review {
         }
         plan.targets.sort();
         plan.targets.dedup();
-        let _cache_use = self.state.storage.1.read().await;
+        let _cache_use = self.state.services.storage.1.read().await;
         let dir = warm::directory(&repo)?;
         let prewarm_preset = preset.filter(|p| p.supports_prewarm);
         let seed = if let Some(p) = prewarm_preset {
@@ -437,7 +438,7 @@ impl Review {
             ));
         } else {
             let label = format!("基线 {}", &base[..12]);
-            let lock = self.state.build_tasks.prewarm_lock(&seed);
+            let lock = self.state.review.build_tasks.prewarm_lock(&seed);
             let publisher = match lock.try_lock() {
                 Ok(guard) => guard,
                 Err(_) => {

@@ -124,6 +124,7 @@ pub async fn submit_github_pr_review_handler(
 ) -> Result<(StatusCode, Json<SubmitGithubPrReviewResponse>), HttpError> {
     crate::handlers_outbound::check_review_author(&state, &req.payload).await?;
     let response = state
+        .review
         .github_review_submitter
         .submit_review_with_clock(
             &state.db,
@@ -186,10 +187,10 @@ async fn thread_graphql(
     variables: serde_json::Value,
 ) -> Result<serde_json::Value, HttpError> {
     let input = serde_json::json!({"query":query,"variables":variables});
-    let spec = coranto_cli::CliSpec::new(&state.gh_bin)
+    let spec = coranto_cli::CliSpec::new(&state.runtime.gh_bin)
         .args(["api", "graphql", "--input", "-"])
         .stdin_bytes(input.to_string().into_bytes())
-        .timeout(state.cli_timeout)
+        .timeout(state.runtime.cli_timeout)
         .max_output_bytes(1024 * 1024);
     let failure = || {
         HttpError::internal(
@@ -198,6 +199,7 @@ async fn thread_graphql(
         )
     };
     let out = state
+        .runtime
         .cli_runner
         .run_checked_with_cancel(&spec, state.shutdown.child_token())
         .await
@@ -239,6 +241,7 @@ pub async fn submit_github_thread_handler(
         ));
     }
     state
+        .review
         .approval_tokens
         .consume_token_and_audit(
             &req.approval_token,
@@ -389,6 +392,7 @@ pub async fn submit_github_comment_handler(
         .split_once('/')
         .ok_or_else(|| HttpError::bad_request("invalid_repo", "Invalid repository"))?;
     state
+        .review
         .approval_tokens
         .consume_token_and_audit(
             &req.approval_token,

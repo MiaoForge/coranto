@@ -288,9 +288,9 @@ pub(crate) async fn handle(
         };
         if stream {
             let (tx, rx) = tokio::sync::mpsc::channel(2);
-            let service = state.clangd.clone();
+            let service = state.workbench.clangd.clone();
             let shutdown = state.shutdown.clone();
-            let permit = state.updates.admit()?;
+            let permit = state.runtime.updates.admit()?;
             tokio::spawn(async move {
                 let _permit = permit;
                 let result = service
@@ -312,6 +312,7 @@ pub(crate) async fn handle(
                 .into_response());
         }
         let result = state
+            .workbench
             .clangd
             .analyze(&state.shutdown, project, &repo_id, document, None)
             .await?;

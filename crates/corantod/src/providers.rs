@@ -25,7 +25,7 @@ pub(crate) async fn load(config: &SandboxConfig) -> Result<ProviderPreferences, 
 }
 
 pub(crate) async fn check_enabled(state: &AppState, id: &str) -> Result<(), HttpError> {
-    if load(&state.sandbox_config)
+    if load(&state.runtime.sandbox_config)
         .await?
         .disabled
         .iter()
@@ -64,6 +64,7 @@ pub(crate) async fn save(
         ));
     }
     let dir = state
+        .runtime
         .sandbox_config
         .coranto_home
         .as_ref()
@@ -243,6 +244,7 @@ pub(crate) async fn probe(
         .await
         .map_err(|_| storage_error())?;
     let mut conn = state
+        .agent
         .provider_transport
         .connect_workspace(provider, &path, "provider-probe", true, &state.shutdown)
         .await
