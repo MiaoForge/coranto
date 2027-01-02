@@ -79,8 +79,8 @@ pub(crate) async fn context(
         uri.clone(),
         monitor,
     )
-        .await
-        .ok()?;
+    .await
+    .ok()?;
     c.sync(
         uri,
         if path.ends_with(".c") { "c" } else { "cpp" },

@@ -258,7 +258,34 @@ impl Project {
             .cwd(&self.root)
             .env(env);
         if self.database == "shared" && self.mount != self.root {
-            spec = spec.ro_bind_as(&self.root, &self.mount);
+            if self.directory == self.mount {
+                // `compile_commands.json` sits at the primary root: map only
+                // the selected checkout without exposing the primary tree.
+                spec = spec.ro_bind_as(&self.root, &self.mount);
+            } else {
+                // Preserve the primary build directory (generated headers and
+                // build artifacts) read-only alongside the remapped sources,
+                // even when `self.root` has no `build/` mountpoint (e.g. clean
+                // linked checkouts and `index::publish` trees). Omit private
+                // entries and `compile_commands.json` (staged in `scratch_dir`).
+                let mut excluded = vec![".cache".to_owned(), "compile_commands.json".to_owned()];
+                if let Ok(entries) = std::fs::read_dir(&self.root) {
+                    for entry in entries.flatten() {
+                        let Ok(name) = entry.file_name().into_string() else {
+                            continue;
+                        };
+                        if !source::allowed(&name) && !excluded.contains(&name) {
+                            excluded.push(name);
+                        }
+                    }
+                }
+                spec = spec.ro_bind_overlay(
+                    &self.root,
+                    &self.mount,
+                    [self.directory.clone()],
+                    excluded,
+                );
+            }
         }
         // If `clangd` lives under `/tmp` (e.g. a custom toolchain or test fixture),
         // explicitly expose its parent read-only since `bwrap`/`Seatbelt` hide `/tmp`.
@@ -1094,6 +1121,8 @@ mod tests {
         ] {
             std::fs::create_dir_all(dir).unwrap();
         }
+        std::fs::write(root.join("main.c"), "int main() {}\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
         std::fs::write(primary.join("build/compile_commands.json"), "[]").unwrap();
         std::fs::write(stage.join("index/a.idx"), b"shard").unwrap();
         std::fs::write(&fake_clangd, "#!/bin/sh\n").unwrap();
@@ -1181,11 +1210,40 @@ mod tests {
             std::fs::read(expected_cdb.join(".cache/clangd/index/a.idx")).unwrap(),
             b"shard"
         );
-        assert!(args.windows(3).any(|w| {
-            w[0] == "--ro-bind"
-                && w[1] == root.to_str().unwrap()
-                && w[2] == primary.to_str().unwrap()
-        }));
+        let tmpfs_pos = args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == primary.to_str().unwrap())
+            .expect("expected --tmpfs for shared primary overlay");
+        let main_bind_pos = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == root.join("main.c").to_str().unwrap()
+                    && w[2] == primary.join("main.c").to_str().unwrap()
+            })
+            .expect("expected remapped main.c ro-bind");
+        let build_dir = primary.join("build");
+        let build_bind_pos = args
+            .windows(3)
+            .position(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == build_dir.to_str().unwrap()
+                    && w[2] == build_dir.to_str().unwrap()
+            })
+            .expect("expected preserved primary/build ro-bind");
+        let remount_pos = args
+            .windows(2)
+            .position(|w| w[0] == "--remount-ro" && w[1] == primary.to_str().unwrap())
+            .expect("expected --remount-ro for shared primary overlay");
+        assert!(tmpfs_pos < main_bind_pos);
+        assert!(main_bind_pos < build_bind_pos);
+        assert!(build_bind_pos < remount_pos);
+        assert!(
+            !args
+                .iter()
+                .any(|a| *a == primary.join(".env").to_str().unwrap()),
+            "private .env entry must be excluded from shared overlay"
+        );
         assert!(
             !args.iter().any(|a| *a == stage.to_str().unwrap()),
             "coranto_home stage dir must not be mounted directly into clangd"
@@ -1215,5 +1273,91 @@ mod tests {
             .prepare_sandbox(&disabled_cfg, disabled_probe, &fake_clangd, &scratch)
             .expect_err("disabled sandbox must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_sandbox_root_cdb_uses_direct_ro_bind_without_primary_overlay() {
+        use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+        use coranto_sandbox::{BackendPreference, SandboxBackend};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let coranto_home = home.join(".coranto");
+        let root = base.join("worktree");
+        let primary = base.join("primary-root-cdb");
+        let scratch = base.join("scratch");
+        let toolchain = base.join("toolchain/bin");
+        let fake_clangd = toolchain.join("clangd");
+        for dir in [&home, &coranto_home, &root, &primary, &scratch, &toolchain] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join("main.c"), "int main() {}\n").unwrap();
+        std::fs::write(primary.join("compile_commands.json"), "[]").unwrap();
+        std::fs::write(&fake_clangd, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_clangd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let custom_bwrap = PathBuf::from("/opt/custom/bin/bwrap");
+        let sbx_cfg = SandboxConfig {
+            preference: BackendPreference::BwrapOnly,
+            bwrap_bin: custom_bwrap.clone(),
+            home_dir: Some(home),
+            coranto_home: Some(coranto_home),
+            ..SandboxConfig::default()
+        };
+        let fake_probe = SandboxProbe {
+            backend: Some(SandboxBackend::Bwrap {
+                bwrap_bin: custom_bwrap.clone(),
+                version: Some("0.9.0".to_owned()),
+            }),
+            diagnostics: SandboxDiagnosticsDto {
+                backend: SandboxBackendKind::Bwrap,
+                enforced: true,
+                credential_dir_masking: true,
+                env_stripping: true,
+                bwrap_path: Some(custom_bwrap.display().to_string()),
+                bwrap_version: Some("0.9.0".to_owned()),
+                bwrap_error: None,
+                landlock_abi: None,
+                landlock_error: None,
+                unavailable_reason: None,
+                notes: Vec::new(),
+                remediation: Vec::new(),
+            },
+        };
+
+        let project = Project::new(root.clone(), primary.clone());
+        assert_eq!(project.database, "shared");
+        assert_eq!(project.directory, primary);
+        let (prepared, _) = project
+            .prepare_sandbox(&sbx_cfg, fake_probe, &fake_clangd, &scratch)
+            .expect("prepare sandbox with primary root cdb");
+        let args: Vec<&str> = prepared
+            .cli_spec
+            .args
+            .iter()
+            .filter_map(|a| a.to_str())
+            .collect();
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == root.to_str().unwrap()
+                && w[2] == primary.to_str().unwrap()
+        }));
+        assert!(
+            !args
+                .windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == primary.to_str().unwrap()),
+            "primary root cdb should not mount an overlay tmpfs over primary"
+        );
+        assert!(
+            !args.windows(3).any(|w| {
+                w[0] == "--ro-bind"
+                    && w[1] == primary.to_str().unwrap()
+                    && w[2] == primary.to_str().unwrap()
+            }),
+            "must not shadow remapped worktree with primary root when directory == mount"
+        );
     }
 }

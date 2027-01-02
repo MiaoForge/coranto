@@ -15,6 +15,7 @@ pub mod paths;
 #[cfg(target_os = "macos")]
 mod seatbelt;
 
+pub use bwrap::RoOverlayBind;
 pub use env::{is_sensitive_env_key, SanitizedEnv, STRIPPED_ENV_KEYS, STRIPPED_ENV_PREFIXES};
 pub use paths::{
     discover_sensitive_paths, discover_sensitive_paths_with_roots, validate_cwd, validate_temp_dir,
@@ -437,6 +438,7 @@ pub struct SandboxSpec {
     read_only_dirs: Vec<PathBuf>,
     ro_binds: Vec<PathBuf>,
     ro_bind_maps: Vec<(PathBuf, PathBuf)>,
+    ro_overlays: Vec<RoOverlayBind>,
     build_layout: bool,
 }
 
@@ -458,6 +460,7 @@ impl SandboxSpec {
             read_only_dirs: Vec::new(),
             ro_binds: Vec::new(),
             ro_bind_maps: Vec::new(),
+            ro_overlays: Vec::new(),
             build_layout: false,
         }
     }
@@ -498,6 +501,29 @@ impl SandboxSpec {
     /// and Coranto state paths (except that `src` may equal `worktree_dir`).
     pub fn ro_bind_as(mut self, src: impl Into<PathBuf>, dst: impl Into<PathBuf>) -> Self {
         self.ro_bind_maps.push((src.into(), dst.into()));
+        self
+    }
+
+    /// Mounts a read-only overlay view of `src` at `dst` inside mount-namespace
+    /// backends (`bwrap`), keeping each directory in `preserved_dirs` bound
+    /// read-only from its original path even when missing from `src`.
+    ///
+    /// Both `src`, `dst`, and every preserved/excluded entry are validated to
+    /// reject traversal, NUL bytes, symlinks at `preserved_dirs`, and overlaps
+    /// with sensitive credential or Coranto state paths.
+    pub fn ro_bind_overlay(
+        mut self,
+        src: impl Into<PathBuf>,
+        dst: impl Into<PathBuf>,
+        preserved_dirs: impl IntoIterator<Item = PathBuf>,
+        excluded_names: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.ro_overlays.push(RoOverlayBind {
+            src: src.into(),
+            dst: dst.into(),
+            preserved_dirs: preserved_dirs.into_iter().collect(),
+            excluded_names: excluded_names.into_iter().collect(),
+        });
         self
     }
 
@@ -706,10 +732,170 @@ impl SandboxSpec {
             extra_ro_bind_maps.push((canon_src, dst.clone()));
         }
 
+        let mut extra_ro_overlays = Vec::with_capacity(self.ro_overlays.len());
+        for overlay in &self.ro_overlays {
+            let src = &overlay.src;
+            let dst = &overlay.dst;
+            if src.as_os_str().as_encoded_bytes().contains(&0)
+                || dst.as_os_str().as_encoded_bytes().contains(&0)
+                || src
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || dst
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || !dst.is_absolute()
+                || dst == std::path::Path::new("/")
+            {
+                return Err(SandboxError::InvalidCwd {
+                    path: dst.clone(),
+                    reason: "read-only overlay bind must use clean absolute paths".to_owned(),
+                });
+            }
+            let canon_src = fs::canonicalize(src).map_err(|err| SandboxError::InvalidCwd {
+                path: src.clone(),
+                reason: format!("failed to canonicalize read-only overlay source: {err}"),
+            })?;
+            if !canon_src.is_dir() {
+                return Err(SandboxError::InvalidCwd {
+                    path: canon_src,
+                    reason: "read-only overlay source must be a directory".to_owned(),
+                });
+            }
+            // Fail closed if the overlay source directory cannot be enumerated.
+            fs::read_dir(&canon_src).map_err(|err| SandboxError::InvalidCwd {
+                path: canon_src.clone(),
+                reason: format!("failed to read read-only overlay source directory: {err}"),
+            })?;
+            let src_is_worktree = canon_src == validated.worktree_dir;
+            let src_overlaps_sensitive = sensitive
+                .dirs
+                .iter()
+                .any(|s| canon_src.starts_with(s) || s.starts_with(&canon_src))
+                || (!src_is_worktree
+                    && sensitive
+                        .coranto_homes
+                        .iter()
+                        .any(|s| canon_src.starts_with(s) || s.starts_with(&canon_src)))
+                || sensitive.files.iter().any(|f| f.starts_with(&canon_src));
+            if src_overlaps_sensitive {
+                return Err(SandboxError::InvalidCwd {
+                    path: canon_src,
+                    reason: "read-only overlay source overlaps sensitive credential path"
+                        .to_owned(),
+                });
+            }
+            let check_dst = fs::canonicalize(dst).unwrap_or_else(|_| dst.clone());
+            let dst_overlaps_sensitive = sensitive
+                .dirs
+                .iter()
+                .chain(sensitive.coranto_homes.iter())
+                .any(|s| {
+                    dst.starts_with(s)
+                        || s.starts_with(dst)
+                        || check_dst.starts_with(s)
+                        || s.starts_with(&check_dst)
+                })
+                || sensitive
+                    .files
+                    .iter()
+                    .any(|f| f.starts_with(dst) || f.starts_with(&check_dst));
+            if dst_overlaps_sensitive {
+                return Err(SandboxError::InvalidCwd {
+                    path: dst.clone(),
+                    reason: "read-only overlay destination overlaps sensitive credential path"
+                        .to_owned(),
+                });
+            }
+            let mut preserved_dirs = Vec::with_capacity(overlay.preserved_dirs.len());
+            for preserved in &overlay.preserved_dirs {
+                if preserved.as_os_str().as_encoded_bytes().contains(&0)
+                    || preserved
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || !preserved.is_absolute()
+                    || !preserved.starts_with(dst)
+                    || preserved == dst
+                {
+                    return Err(SandboxError::InvalidCwd {
+                        path: preserved.clone(),
+                        reason: "preserved overlay directory must be strictly inside destination"
+                            .to_owned(),
+                    });
+                }
+                let meta =
+                    fs::symlink_metadata(preserved).map_err(|err| SandboxError::InvalidCwd {
+                        path: preserved.clone(),
+                        reason: format!("preserved overlay directory inaccessible: {err}"),
+                    })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(SandboxError::InvalidCwd {
+                        path: preserved.clone(),
+                        reason: "preserved overlay path must be a real directory".to_owned(),
+                    });
+                }
+                let canon_p =
+                    fs::canonicalize(preserved).map_err(|err| SandboxError::InvalidCwd {
+                        path: preserved.clone(),
+                        reason: format!("failed to canonicalize preserved directory: {err}"),
+                    })?;
+                let p_overlaps_sensitive = sensitive
+                    .dirs
+                    .iter()
+                    .chain(sensitive.coranto_homes.iter())
+                    .any(|s| {
+                        preserved.starts_with(s)
+                            || s.starts_with(preserved)
+                            || canon_p.starts_with(s)
+                            || s.starts_with(&canon_p)
+                    })
+                    || sensitive
+                        .files
+                        .iter()
+                        .any(|f| f.starts_with(preserved) || f.starts_with(&canon_p));
+                if p_overlaps_sensitive {
+                    return Err(SandboxError::InvalidCwd {
+                        path: preserved.clone(),
+                        reason: "preserved overlay directory overlaps sensitive credential path"
+                            .to_owned(),
+                    });
+                }
+                preserved_dirs.push(preserved.clone());
+            }
+            for name in &overlay.excluded_names {
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains('/')
+                    || name.contains('\0')
+                {
+                    return Err(SandboxError::InvalidCwd {
+                        path: dst.join(name),
+                        reason: "excluded overlay entry must be a plain file name".to_owned(),
+                    });
+                }
+            }
+            extra_ro_overlays.push(RoOverlayBind {
+                src: canon_src,
+                dst: dst.clone(),
+                preserved_dirs,
+                excluded_names: overlay.excluded_names.clone(),
+            });
+        }
+
         let (cli_spec, owned_mask_file) = match &backend {
             #[cfg(target_os = "macos")]
             SandboxBackend::Seatbelt => {
                 canon_read_only_dirs.extend(extra_ro_binds);
+                for overlay in &extra_ro_overlays {
+                    for preserved in &overlay.preserved_dirs {
+                        if let Ok(canon_p) = fs::canonicalize(preserved) {
+                            if !canon_read_only_dirs.contains(&canon_p) {
+                                canon_read_only_dirs.push(canon_p);
+                            }
+                        }
+                    }
+                }
                 let spec = seatbelt::Invocation {
                     paths: &validated,
                     sensitive: &sensitive,
@@ -741,6 +927,7 @@ impl SandboxSpec {
                     read_only_dirs: &canon_read_only_dirs,
                     extra_ro_binds: &extra_ro_binds,
                     extra_ro_bind_maps: &extra_ro_bind_maps,
+                    extra_ro_overlays: &extra_ro_overlays,
                     build_layout: self.build_layout,
                     program: &program_os,
                     args: &args_os,

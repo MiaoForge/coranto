@@ -178,6 +178,17 @@ fn bwrap_remediation(detail: &str) -> Vec<String> {
     hints
 }
 
+/// Read-only overlay mount mapping `src` onto a tmpfs rooted at `dst` inside
+/// `bwrap`, while keeping each directory in `preserved_dirs` bound read-only
+/// from its original path even when it does not exist inside `src`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoOverlayBind {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub preserved_dirs: Vec<PathBuf>,
+    pub excluded_names: Vec<String>,
+}
+
 /// Inputs required to construct a Bubblewrap (`bwrap`) [`CliSpec`].
 #[derive(Debug, Clone, Copy)]
 pub struct BwrapInvocation<'a> {
@@ -192,8 +203,73 @@ pub struct BwrapInvocation<'a> {
     pub read_only_dirs: &'a [PathBuf],
     pub extra_ro_binds: &'a [PathBuf],
     pub extra_ro_bind_maps: &'a [(PathBuf, PathBuf)],
+    pub extra_ro_overlays: &'a [RoOverlayBind],
     pub program: &'a OsString,
     pub args: &'a [OsString],
+}
+
+fn emit_ro_overlay_tree(
+    args: &mut Vec<OsString>,
+    src_dir: &Path,
+    dst_dir: &Path,
+    preserved_dirs: &[PathBuf],
+    excluded_top_level: &[String],
+    is_top_level: bool,
+) {
+    let Ok(read_dir) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    let mut entries: Vec<(OsString, PathBuf, std::fs::FileType)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        // Skip symlinks and special files (FIFOs, sockets, devices).
+        if !(file_type.is_dir() || file_type.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if is_top_level
+            && name
+                .to_str()
+                .is_some_and(|s| excluded_top_level.iter().any(|ex| ex == s))
+        {
+            continue;
+        }
+        entries.push((name, entry.path(), file_type));
+    }
+    // Sort for deterministic bwrap argv ordering across filesystems.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, entry_src, file_type) in entries {
+        let entry_dst = dst_dir.join(&name);
+        if preserved_dirs.iter().any(|p| p == &entry_dst) {
+            continue;
+        }
+        let is_ancestor = preserved_dirs
+            .iter()
+            .any(|p| p.starts_with(&entry_dst) && p != &entry_dst);
+        if is_ancestor {
+            if file_type.is_dir() {
+                emit_ro_overlay_tree(
+                    args,
+                    &entry_src,
+                    &entry_dst,
+                    preserved_dirs,
+                    excluded_top_level,
+                    false,
+                );
+            }
+            // If a regular file collides with a preserved directory's ancestor,
+            // omit it so the preserved directory can mount cleanly.
+            continue;
+        }
+        args.extend([
+            OsString::from("--ro-bind"),
+            entry_src.into_os_string(),
+            entry_dst.into_os_string(),
+        ]);
+    }
 }
 
 /// Builds a [`CliSpec`] wrapping `inv.program` and `inv.args` inside a `bwrap`
@@ -213,6 +289,7 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         read_only_dirs,
         extra_ro_binds,
         extra_ro_bind_maps,
+        extra_ro_overlays,
         build_layout,
         program,
         args,
@@ -260,7 +337,10 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
             || extra_ro_binds.iter().any(|r| r.starts_with(&canon_tmp))
             || extra_ro_bind_maps
                 .iter()
-                .any(|(_, dst)| dst.starts_with(&canon_tmp));
+                .any(|(_, dst)| dst.starts_with(&canon_tmp))
+            || extra_ro_overlays
+                .iter()
+                .any(|o| o.dst.starts_with(&canon_tmp));
         spec.args.extend([
             OsString::from("--tmpfs"),
             canon_tmp.as_os_str().to_os_string(),
@@ -358,6 +438,29 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
             src.as_os_str().to_os_string(),
             dst.as_os_str().to_os_string(),
         ]);
+    }
+
+    for overlay in extra_ro_overlays {
+        spec.args.extend([
+            OsString::from("--tmpfs"),
+            overlay.dst.as_os_str().to_os_string(),
+        ]);
+        emit_ro_overlay_tree(
+            &mut spec.args,
+            &overlay.src,
+            &overlay.dst,
+            &overlay.preserved_dirs,
+            &overlay.excluded_names,
+            true,
+        );
+        for preserved in &overlay.preserved_dirs {
+            spec.args.extend([
+                OsString::from("--ro-bind"),
+                preserved.as_os_str().to_os_string(),
+                preserved.as_os_str().to_os_string(),
+            ]);
+        }
+        deferred_remount_ro.push(overlay.dst.clone());
     }
 
     if build_layout {
