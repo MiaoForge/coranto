@@ -946,8 +946,10 @@ pub async fn set_item_read_state_tx(
           i.latest_revision,
           CASE
             WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id)
-            WHEN lc.detail_pending = 1 THEN lc.comment_count
-            ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
+            ELSE MAX(
+              COALESCE(lc.comment_count, 0),
+              (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id)
+            )
           END AS message_or_comment_count
         FROM items i
         LEFT JOIN pr_list_cache lc ON lc.item_id = i.id
@@ -1197,8 +1199,7 @@ fn push_inbox_where(qb: &mut QueryBuilder<'_, Sqlite>, params: &InboxQueryParams
                WHEN rs.item_id IS NULL THEN (EXISTS(SELECT 1 FROM pr_personal p WHERE p.repo_id=i.repo_id AND p.pr_number=pr.pr_number) OR (i.role IN ('authored','to_review') AND (i.protocol='mailing_list' OR i.synced_role IS NULL OR i.role<>i.synced_role OR lc.item_id IS NULL))) \
                WHEN rs.force_unread = 1 THEN 1 \
                ELSE ( \
-                 i.updated_at > rs.last_seen_updated_at \
-                 OR (CASE WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id) WHEN lc.detail_pending=1 THEN lc.comment_count ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) END) > rs.last_seen_comment_count \
+                 (CASE WHEN i.protocol = 'mailing_list' THEN (SELECT COUNT(*) FROM mail_messages mm WHERE mm.item_id = i.id) WHEN lc.detail_pending=1 THEN lc.comment_count ELSE (SELECT COUNT(*) FROM pr_comments pc WHERE pc.item_id = i.id) END) > rs.last_seen_comment_count \
                  OR (rs.last_seen_revision <> '' AND i.latest_revision <> '' AND i.latest_revision <> rs.last_seen_revision) \
                ) \
              END) = 1",
@@ -1425,8 +1426,10 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
                     && !latest_revision.is_empty()
                     && latest_revision != seen_rev;
                 let force_unread = rs_force_unread.unwrap_or(0) != 0;
-                let has_unread =
-                    force_unread || updated_at > seen_updated || unread_comments > 0 || new_commits;
+                // Only treat actual discussion additions, new revisions, or explicit
+                // unread markers as new activity; bare `updated_at` bumps (e.g. bot
+                // comment edits or label/CI metadata updates) should not re-trigger unread.
+                let has_unread = force_unread || unread_comments > 0 || new_commits;
                 (
                     has_unread,
                     unread_comments,
@@ -1476,4 +1479,134 @@ fn inbox_item_from_row(row: sqlx::sqlite::SqliteRow) -> Result<InboxItemRow, DbE
         created_at: row.try_get("created_at")?,
         updated_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Database;
+
+    #[tokio::test]
+    async fn read_state_ignores_metadata_updated_at_and_list_cache_count_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("unread.db"))
+            .await
+            .expect("open db");
+        let pool = db.pool();
+
+        sqlx::query(
+            "INSERT INTO repositories(id, slug, display_name, protocol, created_at, updated_at)
+             VALUES('r1', 'org/repo', 'repo', 'github_pr', 100, 100)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO items(id, repo_id, protocol, external_id, role, synced_role, title, author_name, latest_revision, status, triage_state, created_at, updated_at)
+             VALUES('i1', 'r1', 'github_pr', 'pr:242626', 'authored', 'authored', 'Test PR', 'alice', 'sha1', 'open', 'inbox', 100, 200)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pr_records(item_id, pr_number, base_ref, head_ref, head_sha, body_markdown, updated_at)
+             VALUES('i1', 242626, 'main', 'feat', 'sha1', 'body', 200)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO pr_personal(repo_id, pr_number, scope) VALUES('r1', 242626, 'authored')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        // Simulate GraphQL list count (27) exceeding materialized pr_comments rows (24) while detail_pending = 0.
+        sqlx::query(
+            "INSERT INTO pr_list_cache(item_id, fingerprint, paths_json, checks_state, comment_count, detail_pending)
+             VALUES('i1', 'fp1', '[]', 'passing', 27, 0)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for idx in 0..24 {
+            sqlx::query(
+                "INSERT INTO pr_comments(id, item_id, external_comment_id, author_login, body_markdown, created_at, updated_at)
+                 VALUES(?1, 'i1', ?1, 'bob', 'note', 150, 150)",
+            )
+            .bind(format!("c-{idx}"))
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        // Mark item as read while detail_pending = 0.
+        let mut tx = db.begin_immediate().await.unwrap();
+        let res = set_item_read_state_tx(&mut tx, "i1", true, 300)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!res.0);
+
+        // Simulate a background sync bumping updated_at (e.g. bot edit / label) and setting detail_pending = 1
+        // with the same 27 GraphQL comment_count and same revision.
+        sqlx::query("UPDATE items SET updated_at = 400 WHERE id = 'i1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pr_list_cache SET detail_pending = 1 WHERE item_id = 'i1'")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        let query = |unread_only: bool| InboxQueryParams {
+            view: InboxView::Involved,
+            triage: InboxTriageFilter::Active,
+            repo_id: None,
+            q: None,
+            filters: InboxFilters {
+                unread_only,
+                ..InboxFilters::default()
+            },
+            limit: 50,
+            offset: 0,
+            now_unix_secs: 500,
+        };
+
+        let (rows, _) = query_inbox(pool, &query(false)).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].has_unread_updates);
+        assert_eq!(rows[0].unread_comment_count, 0);
+        assert!(!rows[0].has_new_commits);
+
+        let (unread_rows, _) = query_inbox(pool, &query(true)).await.unwrap();
+        assert!(unread_rows.is_empty());
+
+        // A real new comment (28) must trigger unread_comment_count = 1.
+        sqlx::query("UPDATE pr_list_cache SET comment_count = 28 WHERE item_id = 'i1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (unread_rows, _) = query_inbox(pool, &query(true)).await.unwrap();
+        assert_eq!(unread_rows.len(), 1);
+        assert!(unread_rows[0].has_unread_updates);
+        assert_eq!(unread_rows[0].unread_comment_count, 1);
+
+        // Reset comment_count back to 27, then push a new commit revision -> must trigger has_new_commits.
+        sqlx::query("UPDATE pr_list_cache SET comment_count = 27 WHERE item_id = 'i1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE items SET latest_revision = 'sha2' WHERE id = 'i1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let (unread_rows, _) = query_inbox(pool, &query(true)).await.unwrap();
+        assert_eq!(unread_rows.len(), 1);
+        assert!(unread_rows[0].has_unread_updates);
+        assert!(unread_rows[0].has_new_commits);
+
+        db.close().await;
+    }
 }
