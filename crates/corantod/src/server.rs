@@ -582,6 +582,8 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             })?
         }
     };
+    let translation_settings = crate::translation::TranslationSettingsStore::new()
+        .map_err(|err| DaemonError::HttpClient(err.to_string()))?;
     let state = AppState {
         clangd: Default::default(),
         workbench_watcher: Default::default(),
@@ -599,7 +601,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         cli_runner: cli_runner.clone(),
         icons: Default::default(),
         quota: Arc::default(),
-        translation_settings: Default::default(),
+        translation_settings,
         b4_bin: config.b4_bin,
         git_bin: config.git_bin,
         gh_bin: config.gh_bin,
