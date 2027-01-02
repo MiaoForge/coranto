@@ -1,4 +1,3 @@
-import { FileIcon } from "./FileIcon";
 import { tr } from "../i18n";
 import { useAgentConversation } from "../store/useAgentConversation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -9,7 +8,6 @@ import {
   ChevronRight,
   ChevronsDown,
   ChevronsUp,
-  GitCompare,
   Layers,
   PanelLeft,
   Plus,
@@ -23,14 +21,11 @@ import type {
   ItemDiscussionResponse,
   NavigationTargetDto,
   ProtocolKind,
-  RangeDiffEntryStatus,
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import { generateDraftId, useMarginStore } from "../store/marginStore";
 import {
-  type CodeAnchor,
-  type DiffViewMode,
   type PendingCodeJump,
   type ReplyTarget,
   useUiStore,
@@ -40,12 +35,11 @@ import {
   flattenDiffRows,
   formatUnavailableReason,
   hunkContextKey,
-  type DiffTreeNode,
   type HunkExpandedContext,
   type InlineAnnotationSlot,
   type VirtualDiffRow,
 } from "../utils/diffLayout";
-import { diffLineKey, normalizeRepoPath, resolveDiffAnchor } from "../utils/discussion";
+import { resolveDiffAnchor } from "../utils/discussion";
 import {
   enqueueDraftOperation,
   reconcileSavedDraftSnapshot,
@@ -76,122 +70,22 @@ import {
   MarginCard,
 } from "./MarginOverlays";
 import { EnsemblePanel, type EnsembleAdoptionEvent } from "./EnsemblePanel";
-
-const FALLBACK_WINDOW_SIZE = 120;
-const EMPTY_DRAFTS: MarginCommentDraft[] = [];
-const EMPTY_IDS: string[] = [];
-const EMPTY_EDITS: Record<string, string> = {};
-
-interface ActiveLineComposer {
-  fileIndex: number;
-  hunkIndex: number;
-  filePath: string;
-  side: "old" | "new";
-  anchorLine: number;
-  startLine: number;
-  endLine: number;
-  patchIndex?: number;
-  messageId?: string;
-}
-
-function findLineKeyForFileRangeEnd(
-  files: ReadonlyArray<DiffFileDto>,
-  filePath: string,
-  side: "old" | "new",
-  targetLine: number,
-  patchIndex?: number,
-  messageId?: string,
-): string | null {
-  const norm = normalizeRepoPath(filePath);
-  const candidateIndices: number[] = [];
-  for (let i = 0; i < files.length; i += 1) {
-    const f = files[i];
-    if (!f) {
-      continue;
-    }
-    const paths = [f.display_path, f.new_path, f.old_path];
-    if (paths.some((p) => p !== undefined && normalizeRepoPath(p) === norm)) {
-      candidateIndices.push(i);
-    }
-  }
-  const ordered = [
-    ...candidateIndices.filter((i) => {
-      const f = files[i]!;
-      return (
-        (messageId !== undefined && f.message_id === messageId) ||
-        (patchIndex !== undefined && f.patch_index === patchIndex)
-      );
-    }),
-    ...candidateIndices.filter((i) => {
-      const f = files[i]!;
-      return !(
-        (messageId !== undefined && f.message_id === messageId) ||
-        (patchIndex !== undefined && f.patch_index === patchIndex)
-      );
-    }),
-  ];
-
-  for (const fIdx of ordered) {
-    const f = files[fIdx]!;
-    for (let hIdx = 0; hIdx < f.hunks.length; hIdx += 1) {
-      const hunk = f.hunks[hIdx]!;
-      for (let lIdx = 0; lIdx < hunk.lines.length; lIdx += 1) {
-        const line = hunk.lines[lIdx]!;
-        const num = side === "old" ? line.old_line : line.new_line;
-        if (num === targetLine) {
-          return diffLineKey(fIdx, hIdx, lIdx);
-        }
-      }
-    }
-  }
-  return null;
-}
-
-function matchFileIndexForTarget(
-  files: ReadonlyArray<DiffFileDto>,
-  target: NavigationTargetDto,
-): number {
-  return files.findIndex((file) => {
-    if (target.file_path) {
-      const targetPath = normalizeRepoPath(target.file_path);
-      return [file.display_path, file.new_path, file.old_path].some(
-        (p) => p !== undefined && normalizeRepoPath(p) === targetPath,
-      );
-    }
-    if (target.message_id && file.message_id === target.message_id) {
-      return true;
-    }
-    if (
-      target.patch_index !== undefined &&
-      file.patch_index === target.patch_index
-    ) {
-      return true;
-    }
-    return false;
-  });
-}
-
-function matchNavIndexForFile(
-  targets: ReadonlyArray<NavigationTargetDto>,
-  file: DiffFileDto,
-): number {
-  const normPath = normalizeRepoPath(file.display_path);
-  return targets.findIndex((target) => {
-    if (target.file_path) {
-      return normalizeRepoPath(target.file_path) === normPath;
-    }
-    if (file.message_id && target.message_id === file.message_id) {
-      return true;
-    }
-    if (
-      file.patch_index !== undefined &&
-      target.patch_index === file.patch_index
-    ) {
-      return true;
-    }
-    return false;
-  });
-}
+import { FileTreeBranch } from "./diff/FileTreeBranch";
+import { HighlightedCode } from "./diff/HighlightedCode";
+import { RangeDiffView } from "./diff/RangeDiffView";
+import {
+  EMPTY_DRAFTS,
+  EMPTY_EDITS,
+  EMPTY_IDS,
+  FALLBACK_WINDOW_SIZE,
+  VIEW_MODES,
+  fileStatusBadge,
+  findLineKeyForFileRangeEnd,
+  formatJumpLocation,
+  matchFileIndexForTarget,
+  matchNavIndexForFile,
+  type ActiveLineComposer,
+} from "./diff/diffTabHelpers";
 
 interface DiffTabProps {
   itemId: string;
@@ -208,422 +102,6 @@ interface DiffTabProps {
   onReplyToFloor: (target: ReplyTarget) => void;
 }
 
-function formatJumpLocation(anchor: CodeAnchor): string {
-  return anchor.endLine !== undefined && anchor.endLine !== anchor.startLine
-    ? `${anchor.filePath}:${anchor.startLine}-${anchor.endLine}`
-    : `${anchor.filePath}:${anchor.startLine}`;
-}
-
-function fileStatusBadge(status: DiffFileDto["status"]): {
-  label: string;
-  className: string;
-} {
-  switch (status) {
-    case "added":
-      return { label: "A", className: "text-[#1A7F37]" };
-    case "deleted":
-      return { label: "D", className: "text-[#CF222E]" };
-    case "renamed":
-      return { label: "R", className: "text-[#6E6E73]" };
-    case "binary":
-      return { label: "B", className: "text-[#6E6E73]" };
-    case "modified":
-      return { label: "M", className: "text-[#9A6700]" };
-  }
-}
-
-function rangeStatusBadge(status: RangeDiffEntryStatus): {
-  symbol: string;
-  label: string;
-  className: string;
-} {
-  switch (status) {
-    case "equal":
-      return { symbol: "=", label: tr("未变"), className: "text-[#6E6E73] bg-black/[0.04]" };
-    case "modified":
-      return { symbol: "!", label: tr("有改动"), className: "text-[#9A6700] bg-[#FF9500]/12" };
-    case "removed":
-      return { symbol: "<", label: tr("已移除"), className: "text-[#CF222E] bg-[#CF222E]/10" };
-    case "added":
-      return { symbol: ">", label: tr("新增"), className: "text-[#1A7F37] bg-[#34C759]/12" };
-  }
-}
-
-function HighlightedCode({
-  tokens,
-  content,
-  wrap = false,
-}: {
-  tokens?: ReadonlyArray<HighlightToken>;
-  content: string;
-  wrap?: boolean;
-}) {
-  const lineTokens = tokens ?? [{ content }];
-
-  return (
-    <span
-      className={
-        wrap
-          ? "whitespace-pre-wrap break-words min-w-0"
-          : "whitespace-pre min-w-0"
-      }
-    >
-      {lineTokens.map((tok, idx) => (
-        <span
-          key={idx}
-          style={tok.color ? { color: tok.color } : undefined}
-        >
-          {tok.content}
-        </span>
-      ))}
-    </span>
-  );
-}
-
-function FileTreeBranch({
-  nodes,
-  currentFile,
-  depth,
-  collapsedDirs,
-  onToggleDir,
-  onSelectFile,
-  onToggleViewed,
-}: {
-  nodes: ReadonlyArray<DiffTreeNode>;
-  currentFile: number;
-  depth: number;
-  collapsedDirs: ReadonlySet<string>;
-  onToggleDir: (path: string) => void;
-  onSelectFile: (fileIndex: number) => void;
-  onToggleViewed: (filePath: string, viewed: boolean) => void;
-}) {
-  return (
-    <ul className="space-y-0.5">
-      {nodes.map((node) => {
-        if (node.kind === "dir") {
-          const isCollapsed = collapsedDirs.has(node.path);
-          return (
-            <li key={`dir:${node.path}`}>
-              <button
-                type="button"
-                aria-expanded={!isCollapsed}
-                style={{ paddingLeft: `${4 + Math.min(depth, 6) * 8}px` }}
-                className="w-full py-1 pr-2 rounded-[6px] flex items-center gap-1.5 text-[12px] text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.04] cursor-pointer"
-                onClick={() => onToggleDir(node.path)}
-              >
-                {isCollapsed ? (
-                  <ChevronRight className="w-3 h-3 shrink-0" />
-                ) : (
-                  <ChevronDown className="w-3 h-3 shrink-0" />
-                )}
-                <FileIcon path={node.path} expanded={!isCollapsed} />
-                <span className="truncate font-medium">{node.name}</span>
-              </button>
-              {!isCollapsed && (
-                <FileTreeBranch
-                  nodes={node.children}
-                  currentFile={currentFile}
-                  depth={depth + 1}
-                  collapsedDirs={collapsedDirs}
-                  onToggleDir={onToggleDir}
-                  onSelectFile={onSelectFile}
-                  onToggleViewed={onToggleViewed}
-                />
-              )}
-            </li>
-          );
-        }
-
-        const badge = fileStatusBadge(node.file.status);
-        // Keep the distinguishing suffix visible when sibling names share a prefix.
-        const name = Array.from(node.name);
-        const suffix = name.length > 14 ? name.splice(-7).join("") : "";
-        return (
-          <li
-            key={`file:${node.path}:${node.fileIndex}`}
-            style={{ paddingLeft: `${4 + Math.min(depth, 6) * 8}px` }}
-            className={`py-1 pr-1 rounded-[6px] flex items-center gap-1 text-ui-meta ${
-              currentFile === node.fileIndex ? "bg-[#0071E3]/10 font-medium" : "hover:bg-black/[0.04]"
-            }`}
-          >
-            <input
-              type="checkbox"
-              checked={node.file.viewed}
-              aria-label={tr("标记 {0} 已阅", node.file.display_path)}
-              className="w-3.5 h-3.5 shrink-0 accent-[#0071E3] cursor-pointer"
-              onChange={(e) => onToggleViewed(node.file.display_path, e.target.checked)}
-            />
-            <button
-              type="button"
-              className="flex-1 min-w-0 flex items-center justify-between gap-1 text-left cursor-pointer"
-              aria-current={currentFile === node.fileIndex ? "true" : undefined}
-              title={node.file.display_path}
-              aria-label={`${node.name} +${node.file.additions} -${node.file.deletions}`}
-              onClick={() => onSelectFile(node.fileIndex)}
-            >
-              <span className="flex items-center gap-1 min-w-0">
-                <span className={`font-mono-code text-[10.5px] font-semibold shrink-0 ${badge.className}`}>
-                  {badge.label}
-                </span>
-                <FileIcon path={node.path} size={15} />
-                <span
-                  className={`flex min-w-0 font-mono-code text-ui-meta ${
-                    node.file.viewed ? "text-[#86868B] line-through" : "text-[#1D1D1F]"
-                  }`}
-                >
-                  <span className="truncate">{name.join("")}</span>
-                  {suffix && <span className="shrink-0">{suffix}</span>}
-                </span>
-              </span>
-              <span className="font-mono-code text-[10.5px] shrink-0 flex items-center gap-1">
-                <span className="text-[#1A7F37]">+{node.file.additions}</span>
-                <span className="text-[#CF222E]">-{node.file.deletions}</span>
-              </span>
-            </button>
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
-
-function RangeDiffView({
-  itemId,
-  availableRevisions,
-}: {
-  itemId: string;
-  availableRevisions: ReadonlyArray<string>;
-}) {
-  const defaultFrom =
-    availableRevisions.length >= 2
-      ? availableRevisions[availableRevisions.length - 2] ?? ""
-      : availableRevisions[0] ?? "";
-  const defaultTo =
-    availableRevisions.length >= 1
-      ? availableRevisions[availableRevisions.length - 1] ?? ""
-      : "";
-
-  const [fromRevision, setFromRevision] = useState(defaultFrom);
-  const [toRevision, setToRevision] = useState(defaultTo);
-  const [fromBase, setFromBase] = useState("");
-  const [fromHead, setFromHead] = useState("");
-  const [toBase, setToBase] = useState("");
-  const [toHead, setToHead] = useState("");
-  const [expandedEntry, setExpandedEntry] = useState<number | null>(null);
-
-  useEffect(() => {
-    setFromRevision(defaultFrom);
-    setToRevision(defaultTo);
-    setExpandedEntry(null);
-  }, [defaultFrom, defaultTo, itemId]);
-
-  const overridesKey = `${fromBase}|${fromHead}|${toBase}|${toHead}`;
-  const queryEnabled = fromRevision.trim().length > 0 && toRevision.trim().length > 0;
-
-  const rangeQuery = useQuery({
-    queryKey: queryKeys.rangeDiff(itemId, fromRevision, toRevision, overridesKey),
-    queryFn: () =>
-      apiClient.getRangeDiff(itemId, {
-        fromRevision,
-        toRevision,
-        fromBase,
-        fromHead,
-        toBase,
-        toHead,
-      }),
-    enabled: queryEnabled,
-  });
-
-  return (
-    <div className="p-4 space-y-4">
-      <div className="flex flex-wrap items-center gap-2 text-[12px]">
-        <GitCompare className="w-4 h-4 text-[#6E6E73]" />
-        {availableRevisions.length === 1 ? (
-          <span className="min-w-0 break-all">
-            {tr("当前版本")} <code className="font-mono-code">{defaultTo}</code>
-          </span>
-        ) : availableRevisions.length > 1 && (
-          <>
-            <label className="text-[#6E6E73]">
-              {tr("旧版本")}
-              <select
-                aria-label={tr("range-diff 旧版本")}
-                value={fromRevision}
-                onChange={(e) => setFromRevision(e.target.value)}
-                className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
-              >
-                {availableRevisions.map((rev) => (
-                  <option key={rev} value={rev}>
-                    {rev}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <span className="text-[#86868B]">→</span>
-            <label className="text-[#6E6E73]">
-              {tr("新版本")}
-              <select
-                aria-label={tr("range-diff 新版本")}
-                value={toRevision}
-                onChange={(e) => setToRevision(e.target.value)}
-                className="ml-1.5 h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11.5px] outline-none"
-              >
-                {availableRevisions.map((rev) => (
-                  <option key={rev} value={rev}>
-                    {rev}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </>
-        )}
-      </div>
-
-      <details className="text-[11.5px] text-[#6E6E73]">
-        <summary className="cursor-pointer hover:text-[#1D1D1F] select-none">
-          {tr("显式基线 / Commit 覆盖（Mailing List 可选）")}
-        </summary>
-        <div className="mt-2 grid grid-cols-2 sm:grid-cols-4 gap-2">
-          <input
-            type="text"
-            value={fromBase}
-            onChange={(e) => setFromBase(e.target.value)}
-            placeholder="from_base SHA"
-            className="h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11px] outline-none"
-          />
-          <input
-            type="text"
-            value={fromHead}
-            onChange={(e) => setFromHead(e.target.value)}
-            placeholder="from_head SHA"
-            className="h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11px] outline-none"
-          />
-          <input
-            type="text"
-            value={toBase}
-            onChange={(e) => setToBase(e.target.value)}
-            placeholder="to_base SHA"
-            className="h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11px] outline-none"
-          />
-          <input
-            type="text"
-            value={toHead}
-            onChange={(e) => setToHead(e.target.value)}
-            placeholder="to_head SHA"
-            className="h-[28px] px-2 rounded-[6px] bg-white border border-black/[0.10] font-mono-code text-[11px] outline-none"
-          />
-        </div>
-      </details>
-
-      {queryEnabled && fromRevision === toRevision && !fromBase && !fromHead && !toBase && !toHead && (
-        <p className="text-[12px] text-[#606067]">
-          {availableRevisions.length === 1
-            ? tr("只有一个版本，请指定基线与提交。")
-            : tr("请选择不同版本或指定基线与提交。")}
-        </p>
-      )}
-
-      {!queryEnabled && (
-        <div className="px-4 py-6 rounded-[8px] bg-white border border-black/[0.06] text-center text-[12.5px] text-[#6E6E73]">
-          {tr("需要至少一个可用版本才能计算 git range-diff。")}
-        </div>
-      )}
-
-      {rangeQuery.isLoading && (
-        <div className="px-4 py-6 text-center text-[12.5px] text-[#86868B]">
-          {tr("正在计算 git range-diff…")}
-        </div>
-      )}
-
-      {rangeQuery.error instanceof Error && (
-        <div
-          role="alert"
-          className="px-4 py-3 rounded-[8px] bg-[#FFF3F2] border border-[#CF222E]/20 text-[12px] text-[#7C1D24]"
-        >
-          {rangeQuery.error.message}
-        </div>
-      )}
-
-      {rangeQuery.data && !rangeQuery.data.available && (
-        <div
-          role="status"
-          aria-label={tr("range-diff 不可用")}
-          className="px-4 py-4 rounded-[8px] bg-[#FFF8EB] border border-[#FF9500]/25 text-[12.5px] text-[#8A4B00]"
-        >
-          <div className="font-medium">
-            {formatUnavailableReason(rangeQuery.data.unavailable_reason)}
-          </div>
-          {rangeQuery.data.unavailable_reason === "local_repo_unset" ? (
-            <p className="mt-1">{tr("请在「设置 → 仓库接入」中填写本地 Git 仓库路径。")}</p>
-          ) : rangeQuery.data.unavailable_message && (
-            <p className="mt-1 text-[12px] opacity-90">
-              {rangeQuery.data.unavailable_message}
-            </p>
-          )}
-        </div>
-      )}
-
-      {rangeQuery.data && rangeQuery.data.available && (
-        <div className="space-y-2">
-          {rangeQuery.data.entries.length === 0 ? (
-            <div className="px-4 py-5 rounded-[8px] bg-white border border-black/[0.06] text-center text-[12.5px] text-[#6E6E73]">
-              {tr("两个版本范围之间没有差异条目。")}
-            </div>
-          ) : (
-            rangeQuery.data.entries.map((entry, idx) => {
-              const badge = rangeStatusBadge(entry.status);
-              const isOpen = expandedEntry === idx;
-              return (
-                <div
-                  key={`${idx}-${entry.title}`}
-                  className="rounded-[8px] bg-white border border-black/[0.07] overflow-hidden"
-                >
-                  <button
-                    type="button"
-                    aria-expanded={isOpen}
-                    className="w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#FAFAFC] cursor-pointer"
-                    onClick={() => setExpandedEntry(isOpen ? null : idx)}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`font-mono-code text-[11px] font-semibold px-1.5 py-0.5 rounded-[4px] shrink-0 ${badge.className}`}
-                      >
-                        {badge.symbol} {badge.label}
-                      </span>
-                      <span className="font-mono-code text-[11px] text-[#86868B] shrink-0">
-                        {entry.old_index ?? "-"}:{entry.old_sha?.slice(0, 7) ?? "-------"} →{" "}
-                        {entry.new_index ?? "-"}:{entry.new_sha?.slice(0, 7) ?? "-------"}
-                      </span>
-                      <span className="text-[12.5px] font-medium text-[#1D1D1F] truncate">
-                        {entry.title}
-                      </span>
-                    </div>
-                    {isOpen ? (
-                      <ChevronDown className="w-3.5 h-3.5 text-[#86868B] shrink-0" />
-                    ) : (
-                      <ChevronRight className="w-3.5 h-3.5 text-[#86868B] shrink-0" />
-                    )}
-                  </button>
-                  {isOpen && entry.raw_diff && (
-                    <pre className="px-4 py-3 border-t border-black/[0.06] bg-[#FAFAFC] font-mono-code text-code text-[#24292F] overflow-x-auto whitespace-pre">
-                      {entry.raw_diff}
-                    </pre>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-const VIEW_MODES: ReadonlyArray<{ id: DiffViewMode; label: string }> = [
-  { id: "unified", label: "Unified" },
-  { id: "split", label: "Split" },
-  { id: "range-diff", label: "range-diff" },
-];
 
 export function DiffTab({
   itemId,

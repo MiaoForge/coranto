@@ -3,70 +3,45 @@ import { tr } from "../i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
-  FileText,
-  ListOrdered,
   Play,
   Plus,
   Send,
   ShieldCheck,
   Trash2,
-  Users,
   X,
 } from "lucide-react";
 import type {
-  CheckpatchSeverity,
   InboxItemSummaryDto,
   OutboundMailDeliveryDto,
-  OutboundMailTransport,
-  OutboundPayloadDto,
-  PreSendValidationOptionsDto,
   SeriesCheckpatchResponse,
   SeriesCommitDto,
   SeriesMaintainersResponse,
   SeriesPreflightResponse,
   SeriesPrepResponse,
-  SeriesToolStatusDto,
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
 import {
   OutboundConfirmModal,
   type OutboundConfirmExecutionInput,
-  type OutboundPreflightSnapshot,
 } from "./OutboundConfirmModal";
 import { MailDeliveryHistory } from "./OutboundHistorySection";
-
-type PrepSection =
-  | "cover"
-  | "reorder"
-  | "maintainers"
-  | "checkpatch"
-  | "preflight";
-
-interface ChangelogRow {
-  id: string;
-  version: string;
-  notes: string;
-}
-
-interface SeriesConfirmSession {
-  mode: "send" | "resume";
-  payload: OutboundPayloadDto;
-  originalPayload?: OutboundPayloadDto;
-  options: PreSendValidationOptionsDto;
-  preflight: OutboundPreflightSnapshot;
-  transport: OutboundMailTransport;
-  resumeDeliveryId?: string;
-}
-
-const DEFAULT_SERIES_VALIDATION_OPTIONS: PreSendValidationOptionsDto = {
-  allow_human_signed_off_by: false,
-  allow_human_tested_by: false,
-};
+import { ToolStatusPill } from "./series/ToolStatusPill";
+import {
+  DEFAULT_SERIES_VALIDATION_OPTIONS,
+  SECTION_ITEMS,
+  countLongLines,
+  createChangelogRow,
+  mergeUnique,
+  severityBadgeClass,
+  splitRecipients,
+  type ChangelogRow,
+  type PrepSection,
+  type SeriesConfirmSession,
+} from "./series/seriesPrepHelpers";
 
 interface SeriesPrepModalProps {
   open: boolean;
@@ -75,117 +50,6 @@ interface SeriesPrepModalProps {
   onNotify?: (message: string) => void;
 }
 
-const SECTION_ITEMS: ReadonlyArray<{
-  id: PrepSection;
-  label: string;
-  Icon: typeof FileText;
-}> = [
-  { id: "cover", label: "Cover Letter", Icon: FileText },
-  { id: "reorder", get label() { return tr("调序 (↑/↓)"); }, Icon: ListOrdered },
-  { id: "maintainers", get label() { return tr("收件人解析"); }, Icon: Users },
-  { id: "checkpatch", label: "Checkpatch", Icon: AlertTriangle },
-  { id: "preflight", get label() { return tr("预检 Dry-Run"); }, Icon: ShieldCheck },
-];
-
-let nextChangelogRowId = 1;
-function createChangelogRow(version: string, notes: string): ChangelogRow {
-  const id = `cl-${nextChangelogRowId}`;
-  nextChangelogRowId += 1;
-  return { id, version, notes };
-}
-
-/**
- * Splits recipient textarea content strictly on newlines so quoted RFC 5322
- * display names like `"Doe, Alice" <alice@example.com>` stay intact and a
- * comma-separated line cannot silently multiply recipients.
- */
-function splitRecipients(raw: string): string[] {
-  return raw
-    .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-}
-
-function extractNormalizedEmail(addr: string): string {
-  const trimmed = addr.trim();
-  const lt = trimmed.indexOf("<");
-  const gt = trimmed.lastIndexOf(">");
-  if (lt !== -1 && gt > lt) {
-    return trimmed.slice(lt + 1, gt).trim().toLowerCase();
-  }
-  return trimmed.toLowerCase();
-}
-
-function mergeUnique(
-  existing: ReadonlyArray<string>,
-  incoming: ReadonlyArray<string>,
-): string[] {
-  const seen = new Set(existing.map(extractNormalizedEmail));
-  const out = [...existing];
-  for (const addr of incoming) {
-    const key = extractNormalizedEmail(addr);
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(addr);
-    }
-  }
-  return out;
-}
-
-function countLongLines(body: string): number {
-  let count = 0;
-  for (const line of body.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (
-      !trimmed.includes(" ") &&
-      (trimmed.startsWith("http://") || trimmed.startsWith("https://"))
-    ) {
-      continue;
-    }
-    if ([...line].length > 72) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-function severityBadgeClass(severity: CheckpatchSeverity): string {
-  switch (severity) {
-    case "error":
-      return "bg-[#FFF1F0] text-[#CF222E] border-[#CF222E]/20";
-    case "warning":
-      return "bg-[#FFF8EB] text-[#9A5B00] border-[#FF9500]/25";
-    case "check":
-      return "bg-[#F0F7FF] text-[#0058B3] border-[#0071E3]/20";
-  }
-}
-
-function ToolStatusPill({
-  name,
-  status,
-}: {
-  name: string;
-  status: SeriesToolStatusDto;
-}) {
-  return (
-    <span
-      title={status.reason ?? (status.available ? tr("{0} 可用", name) : tr("{0} 不可用", name))}
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] border ${
-        status.available
-          ? "bg-[#F2FBF4] text-[#1A7F37] border-[#34C759]/25"
-          : "bg-[#F5F5F7] text-[#6E6E73] border-black/[0.08]"
-      }`}
-    >
-      <span
-        className={`w-[6px] h-[6px] rounded-full ${
-          status.available ? "bg-[#34C759]" : "bg-[#AEAEB2]"
-        }`}
-      />
-      <span className="font-mono-code">{name}</span>
-      <span>{status.available ? tr("就绪") : tr("不可用")}</span>
-    </span>
-  );
-}
 
 export function SeriesPrepModal({
   open,
