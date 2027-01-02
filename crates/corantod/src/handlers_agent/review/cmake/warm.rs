@@ -1,5 +1,5 @@
-//! LLVM's trusted publisher is independent of the PR under review. In particular,
-//! never seed other reviews from an attached checkout or a fork's origin.
+//! Trusted prewarm publisher independent of the PR under review. In particular,
+//! never seed shared reviews from a fork's origin remote.
 use super::*;
 use crate::{managed_git, secret_file::ensure_private_dir};
 use coranto_cli::CliSpec;
@@ -7,7 +7,6 @@ use coranto_db::RepositoryRecord;
 use std::time::{Duration, SystemTime};
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
-const UPSTREAM: &str = "https://github.com/llvm/llvm-project.git";
 
 pub(super) fn directory(repo: &RepositoryRecord) -> Result<PathBuf, String> {
     let root = managed_git::cache_root(repo).ok_or("Repository has no compiler cache")?;
@@ -18,11 +17,121 @@ pub(super) fn directory(repo: &RepositoryRecord) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn targets() -> Vec<String> {
-    let mut targets = words(LLVM_TEST_TOOLS);
-    targets.push("clang".into());
-    targets.sort();
-    targets
+fn validate_upstream_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid upstream remote URL".into());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "Invalid upstream remote URL")?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Upstream remote URL must be a clean https URL without credentials".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn is_valid_github_slug(slug: &str) -> bool {
+    let Some((owner, name)) = slug.split_once('/') else {
+        return false;
+    };
+    !name.contains('/')
+        && [owner, name].iter().all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+}
+
+fn github_slug_matches_url(url_str: &str, slug: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url_str) else {
+        return false;
+    };
+    if !parsed
+        .host_str()
+        .is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+    {
+        return false;
+    }
+    let path = parsed.path().trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    path.eq_ignore_ascii_case(slug)
+}
+
+fn select_upstream_url(
+    repo_slug: &str,
+    upstream_remote: Option<&str>,
+    origin_remote: Option<&str>,
+) -> Result<String, String> {
+    let github_slug = is_valid_github_slug(repo_slug);
+    for candidate in [upstream_remote, origin_remote].into_iter().flatten() {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // SSH remotes cannot be fetched under `protocol.allow=never` HTTPS-only policy.
+        if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+            if github_slug {
+                continue;
+            }
+            return Err("Upstream remote URL must use https".into());
+        }
+        let validated = validate_upstream_url(trimmed)?;
+        if !github_slug || github_slug_matches_url(&validated, repo_slug) {
+            return Ok(validated);
+        }
+    }
+    if github_slug {
+        return validate_upstream_url(&format!("https://github.com/{repo_slug}.git"));
+    }
+    Err("Cannot determine a safe HTTPS upstream URL for repository".into())
+}
+
+async fn read_git_remote(
+    state: &AppState,
+    checkout: &Path,
+    remote: &str,
+    cancel: &CancellationToken,
+) -> Option<String> {
+    let spec = git_spec(state, checkout)
+        .args(["remote", "get-url", remote])
+        .timeout(Duration::from_secs(10));
+    state
+        .cli_runner
+        .run_checked_with_cancel(&spec, cancel.child_token())
+        .await
+        .ok()
+        .map(|out| out.stdout_lossy().trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+async fn resolve_upstream_url(
+    state: &AppState,
+    repo: &RepositoryRecord,
+    cancel: &CancellationToken,
+) -> Result<String, String> {
+    let (upstream, origin) = if let Some(local) = repo.local_git_path.as_deref() {
+        let checkout = Path::new(local);
+        if checkout.is_dir() {
+            let upstream = read_git_remote(state, checkout, "upstream", cancel).await;
+            let origin = read_git_remote(state, checkout, "origin", cancel).await;
+            (upstream, origin)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    select_upstream_url(&repo.slug, upstream.as_deref(), origin.as_deref())
 }
 
 pub(super) fn publish(objects: &Path, seed: &Path, inherited: bool) -> Result<(), String> {
@@ -173,9 +282,11 @@ pub(crate) async fn worker(state: AppState) {
             if state.shutdown.is_cancelled() {
                 return;
             }
-            if !repo.slug.eq_ignore_ascii_case("llvm/llvm-project")
-                || managed_git::cache_root(&repo).is_none()
-            {
+            let Some(preset) = presets::for_repo_slug(&repo.slug).filter(|p| p.supports_prewarm)
+            else {
+                continue;
+            };
+            if managed_git::cache_root(&repo).is_none() {
                 continue;
             }
             let Ok(dir) = directory(&repo) else { continue };
@@ -184,8 +295,12 @@ pub(crate) async fn worker(state: AppState) {
                 && !fresh(&dir.join("main-attempt"), now, Duration::from_secs(3600))
             {
                 let _use = state.storage.1.read().await;
-                if let Err(reason) = warm(&state, &repo, &dir, &state.shutdown, None).await {
-                    tracing::warn!("LLVM main cache refresh failed: {reason}");
+                if let Err(reason) = warm(&state, &repo, preset, &dir, &state.shutdown, None).await
+                {
+                    tracing::warn!(
+                        "{} main cache refresh failed: {reason}",
+                        preset.display_name
+                    );
                 }
             }
             // Retry deferred cleanup even when main has not changed or is offline.
@@ -207,22 +322,30 @@ pub(crate) async fn worker(state: AppState) {
 pub(super) async fn for_review(
     state: &AppState,
     repo: &RepositoryRecord,
+    preset: &ProjectPreset,
     dir: &Path,
     cancel: &CancellationToken,
     progress: &ReviewProgress,
 ) -> Result<PathBuf, String> {
     // A build in progress must not block readers of the last published generation.
     if let Some(seed) = current(dir) {
-        progress("review_cache", "已挂载 LLVM main 共享编译缓存".into());
+        progress(
+            "review_cache",
+            format!("已挂载 {} main 共享编译缓存", preset.display_name),
+        );
         return Ok(seed);
     }
-    progress("review_test", "准备 LLVM main 共享编译缓存".into());
-    warm(state, repo, dir, cancel, Some(progress)).await
+    progress(
+        "review_test",
+        format!("准备 {} main 共享编译缓存", preset.display_name),
+    );
+    warm(state, repo, preset, dir, cancel, Some(progress)).await
 }
 
 async fn warm(
     state: &AppState,
     repo: &RepositoryRecord,
+    preset: &ProjectPreset,
     dir: &Path,
     cancel: &CancellationToken,
     progress: Option<&ReviewProgress>,
@@ -239,16 +362,16 @@ async fn warm(
         }
     }
     record(&dir.join("main-attempt"), "")?;
-    tracing::info!("Checking LLVM main for {}", repo.id);
-    let (git, sha) = fetch_main(state, repo, dir, cancel).await?;
-    let targets = targets();
-    let name = key(&sha, true, &targets)?;
+    tracing::info!("Checking {} main for {}", preset.display_name, repo.id);
+    let (git, sha) = fetch_main(state, repo, preset, dir, cancel).await?;
+    let targets = preset.prewarm_targets();
+    let name = key(&sha, Some(preset), &targets)?;
     let seed = dir.join(&name);
     if !fs::symlink_metadata(&seed).is_ok_and(|m| m.is_dir()) {
         let root = coranto_worktree::path::ensure_worktree_root(state.worktrees.root())
             .map_err(|e| e.to_string())?;
         let source = tempfile::Builder::new()
-            .prefix("llvm-main-")
+            .prefix("prewarm-main-")
             .tempdir_in(root)
             .map_err(err)?;
         let out = tempfile::Builder::new()
@@ -263,7 +386,7 @@ async fn warm(
             .cli_runner
             .run_checked_with_cancel(&spec, cancel.child_token())
             .await
-            .map_err(|_| "LLVM main checkout failed")?;
+            .map_err(|_| format!("{} main checkout failed", preset.display_name))?;
         let fallback = if supports_local_layout(state, cancel).await {
             previous(dir)
         } else {
@@ -279,11 +402,11 @@ async fn warm(
         let mut args = vec!["-C".into(), BUILD.into(), format!("-j{jobs}")];
         args.extend(targets);
         for (program, args) in [
-            ("cmake", configure(true)),
+            ("cmake", configure(Some(preset))),
             ("ninja", args),
             ("ccache", words("--print-log-stats")),
         ] {
-            tracing::info!("LLVM main {sha} prewarm: {program}");
+            tracing::info!("{} main {sha} prewarm: {program}", preset.display_name);
             if let Some(report) = progress {
                 report("review_test", format!("基线 {} · {program}", &sha[..12]));
             }
@@ -310,7 +433,13 @@ async fn warm(
                 .cli_runner
                 .run_checked_with_cancel(&wrapped.cli_spec, cancel.child_token())
                 .await
-                .map_err(|_| format!("LLVM main {} {program} failed", &sha[..12]))?;
+                .map_err(|_| {
+                    format!(
+                        "{} main {} {program} failed",
+                        preset.display_name,
+                        &sha[..12]
+                    )
+                })?;
             if program == "ccache" {
                 let report = format!("基线 {} · {}", &sha[..12], stats(&output.stdout_lossy()));
                 tracing::info!("{report}");
@@ -352,6 +481,7 @@ pub(crate) fn git_spec(state: &AppState, path: &Path) -> CliSpec {
 async fn fetch_main(
     state: &AppState,
     repo: &RepositoryRecord,
+    preset: &ProjectPreset,
     dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String), String> {
@@ -376,6 +506,7 @@ async fn fetch_main(
             tip,
         ));
     }
+    let upstream = resolve_upstream_url(state, repo, cancel).await?;
     // A shallow mirror keeps updates out of the user's index, refs and FETCH_HEAD.
     let git = dir.parent().ok_or("Missing cache parent")?.join("main.git");
     ensure_private_dir(&git).map_err(|e| e.to_string())?;
@@ -389,7 +520,7 @@ async fn fetch_main(
             "--no-write-fetch-head",
             "--no-recurse-submodules",
             "--depth=1",
-            UPSTREAM,
+            upstream.as_str(),
             "+refs/heads/main:refs/heads/main",
         ],
         vec!["rev-parse", "--verify", "refs/heads/main^{commit}"],
@@ -399,7 +530,7 @@ async fn fetch_main(
             .cli_runner
             .run_checked_with_cancel(&spec, cancel.child_token())
             .await
-            .map_err(|_| "Failed to synchronize LLVM main")?
+            .map_err(|_| format!("Failed to synchronize {} main", preset.display_name))?
             .stdout_lossy()
             .trim()
             .to_string();
@@ -520,5 +651,49 @@ mod tests {
         repo.local_git_path = Some("/other/checkout".into());
         repo.slug = "other/project".into();
         assert!(managed_git::cache_root(&repo).is_none());
+    }
+
+    #[test]
+    fn resolves_and_validates_upstream_urls_without_trusting_fork_origin() {
+        // Matching upstream remote wins.
+        assert_eq!(
+            select_upstream_url(
+                "llvm/llvm-project",
+                Some("https://github.com/llvm/llvm-project.git"),
+                Some("https://github.com/alice/llvm-project.git"),
+            )
+            .unwrap(),
+            "https://github.com/llvm/llvm-project.git"
+        );
+        // Fork origin is never trusted to seed the shared cache; derives canonical slug URL.
+        assert_eq!(
+            select_upstream_url(
+                "llvm/llvm-project",
+                None,
+                Some("https://github.com/alice/llvm-project.git"),
+            )
+            .unwrap(),
+            "https://github.com/llvm/llvm-project.git"
+        );
+        // SSH remote falls back to HTTPS canonical slug URL.
+        assert_eq!(
+            select_upstream_url(
+                "llvm/llvm-project",
+                Some("git@github.com:llvm/llvm-project.git"),
+                None,
+            )
+            .unwrap(),
+            "https://github.com/llvm/llvm-project.git"
+        );
+        // Reject credential-bearing or non-HTTPS remote URLs fail-closed.
+        assert!(select_upstream_url(
+            "llvm/llvm-project",
+            Some("https://user:pass@github.com/llvm/llvm-project.git"),
+            None,
+        )
+        .is_err());
+        assert!(validate_upstream_url("http://github.com/llvm/llvm-project.git").is_err());
+        assert!(validate_upstream_url("file:///etc/passwd").is_err());
+        assert!(validate_upstream_url("--upload-pack=evil").is_err());
     }
 }

@@ -1,6 +1,7 @@
 //! CMake plans are data, never shell fragments. Only a successful build of
 //! the pinned target can publish objects. Branches see a read-only seed.
 pub(crate) mod warm;
+use super::presets::{self, ProjectPreset};
 use super::*;
 use coranto_build::runner::{BuildWorkspace, ExecutionInputs};
 use coranto_core::BuildRecipeStepDto;
@@ -9,66 +10,43 @@ use std::{collections::BTreeMap, fs, path::Path};
 use tempfile::TempDir;
 
 const OUT: &str = "/tmp/coranto-out";
-const LLVM_TEST_TOOLS: &str = "FileCheck split-file not count llvm-config llvm-bcanalyzer llvm-dis";
 const BUILD: &str = "/tmp/coranto-out/build";
-// Managed plans use fixed tool paths, never a repository-provided PATH.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-const TOOLS: &str = "/opt/homebrew/bin";
-#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
-const TOOLS: &str = "/usr/local/bin";
-#[cfg(not(target_os = "macos"))]
-const TOOLS: &str = "/usr/bin";
 
 pub(crate) fn tool(name: &str) -> String {
-    if matches!(name, "clang" | "clang++") {
-        format!("/usr/bin/{name}")
-    } else {
-        format!("{TOOLS}/{name}")
-    }
+    presets::resolve_tool(name)
 }
-// LLVM's precompiled headers otherwise cause ccache to bypass almost
-// every C++ compilation. Keep normal dependency and timestamp validation.
-const LLVM: &str = concat!(
-    "-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON ",
-    "-DLLVM_ENABLE_PROJECTS=clang ",
-    "-DLLVM_TARGETS_TO_BUILD=X86 ",
-    "-DLLVM_USE_LINKER=lld ",
-    "-DCLANG_ENABLE_CIR=OFF ",
-    "-DCLANG_ENABLE_STATIC_ANALYZER=OFF ",
-    "-DCLANG_ENABLE_ARCMT=OFF ",
-    "-DLLVM_ENABLE_BINDINGS=OFF",
-);
+
 fn words(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
 }
 
-pub(crate) fn configure(llvm: bool) -> Vec<String> {
-    let mut args = vec![
-        "-S".into(),
-        if llvm { "llvm" } else { "." }.into(),
-        "-B".into(),
-        BUILD.into(),
-    ];
+pub(crate) fn configure(preset: Option<&ProjectPreset>) -> Vec<String> {
+    let source_dir = preset.and_then(|p| p.source_subdir).unwrap_or(".");
+    let mut args = vec!["-S".into(), source_dir.into(), "-B".into(), BUILD.into()];
     args.extend([
         "-G".into(),
         "Ninja".into(),
-        format!("-DCMAKE_MAKE_PROGRAM={TOOLS}/ninja"),
-        "-DCMAKE_C_COMPILER=/usr/bin/clang".into(),
-        "-DCMAKE_CXX_COMPILER=/usr/bin/clang++".into(),
-        format!("-DCMAKE_C_COMPILER_LAUNCHER={TOOLS}/ccache"),
-        format!("-DCMAKE_CXX_COMPILER_LAUNCHER={TOOLS}/ccache"),
+        format!("-DCMAKE_MAKE_PROGRAM={}", tool("ninja")),
+        format!("-DCMAKE_C_COMPILER={}", tool("clang")),
+        format!("-DCMAKE_CXX_COMPILER={}", tool("clang++")),
+        format!("-DCMAKE_C_COMPILER_LAUNCHER={}", tool("ccache")),
+        format!("-DCMAKE_CXX_COMPILER_LAUNCHER={}", tool("ccache")),
         "-DCMAKE_BUILD_TYPE=Release".into(),
     ]);
-    if llvm {
-        args.extend(words(LLVM));
-        args.extend([
-            "-DCMAKE_CXX_FLAGS_RELEASE=-O0 -DNDEBUG".into(),
-            "-DCMAKE_C_FLAGS_RELEASE=-O0 -DNDEBUG".into(),
-        ]);
+    if let Some(preset) = preset {
+        args.extend(preset.cmake_args.iter().copied().map(String::from));
+        if !preset.release_flags.is_empty() {
+            args.push(format!(
+                "-DCMAKE_CXX_FLAGS_RELEASE={}",
+                preset.release_flags
+            ));
+            args.push(format!("-DCMAKE_C_FLAGS_RELEASE={}", preset.release_flags));
+        }
     }
     args
 }
-fn validate(plan: &CmakePlan, llvm: bool) -> Result<(), String> {
+
+fn validate(plan: &CmakePlan, preset: Option<&ProjectPreset>) -> Result<(), String> {
     if !(1..=16).contains(&plan.targets.len())
         || !plan.targets.iter().all(|s| {
             !s.is_empty()
@@ -80,40 +58,41 @@ fn validate(plan: &CmakePlan, llvm: bool) -> Result<(), String> {
     {
         return Err("Invalid CMake targets".into());
     }
+    let prefixes = preset.map_or(&[][..], |p| p.test_path_prefixes);
+    let requires_paths = !prefixes.is_empty();
     if plan.tests.len() > 32
-        || (llvm && plan.tests.is_empty())
+        || (requires_paths && plan.tests.is_empty())
         || !plan.tests.iter().all(|s| {
             s.len() <= 512
-                && (llvm
+                && (requires_paths
                     || s.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"_.+-/".contains(&b)))
                 && coranto_guardrail::validate_relative_repo_path(s).is_ok()
                 && !s.starts_with('-')
-                && (!llvm || s.starts_with("clang/test/") || s.starts_with("llvm/test/"))
+                && (!requires_paths || prefixes.iter().any(|prefix| s.starts_with(prefix)))
         })
     {
-        return Err(
-            "Expected relative clang/test/... or llvm/test/... paths for LLVM or CTest names"
-                .into(),
-        );
+        return Err(if requires_paths {
+            format!(
+                "Expected relative test paths under {} for preset",
+                prefixes.join(" or ")
+            )
+        } else {
+            "Expected relative CTest names".into()
+        });
     }
     Ok(())
 }
-fn key(base: &str, llvm: bool, targets: &[String]) -> Result<String, String> {
+
+fn key(base: &str, preset: Option<&ProjectPreset>, targets: &[String]) -> Result<String, String> {
     let mut stamp = format!(
         "{base} {:?} {:?} {}",
-        configure(llvm),
+        configure(preset),
         targets,
         std::env::consts::ARCH
     );
-    for bin in [
-        "clang",
-        "clang++",
-        "cmake",
-        "ninja",
-        "ccache",
-        if llvm { "ld.lld" } else { "ctest" },
-    ] {
+    let extra_tool = preset.map_or("ctest", |p| p.linker_tool);
+    for bin in ["clang", "clang++", "cmake", "ninja", "ccache", extra_tool] {
         let meta = fs::metadata(tool(bin)).map_err(|e| format!("{bin}: {e}"))?;
         stamp.push_str(&format!(
             " {bin} {} {:?}",
@@ -219,14 +198,7 @@ fn read_only_cache(path: &Path) -> String {
 
 pub(crate) fn environment(seeds: &[PathBuf]) -> BTreeMap<String, String> {
     [
-        (
-            "PATH",
-            if cfg!(target_os = "macos") {
-                format!("{TOOLS}:/usr/bin:/bin")
-            } else {
-                "/usr/bin:/bin".into()
-            },
-        ),
+        ("PATH", presets::tool_search_path()),
         ("HOME", OUT.into()),
         ("LANG", "C.UTF-8".into()),
         ("CCACHE_CONFIGPATH", "/dev/null".into()),
@@ -321,8 +293,12 @@ impl Stage<'_> {
         }
         Ok(text)
     }
-    async fn build(&self, plan: &CmakePlan, llvm: bool) -> Result<String, String> {
-        self.execute("配置", &tool("cmake"), configure(llvm))
+    async fn build(
+        &self,
+        plan: &CmakePlan,
+        preset: Option<&ProjectPreset>,
+    ) -> Result<String, String> {
+        self.execute("配置", &tool("cmake"), configure(preset))
             .await?;
         let jobs = std::thread::available_parallelism().map_or(2, |n| n.get().min(24));
         let mut args = vec!["-C".into(), BUILD.into(), format!("-j{jobs}")];
@@ -342,17 +318,22 @@ impl Stage<'_> {
         (self.progress)("review_cache", summary.clone());
         Ok(summary)
     }
-    async fn test(&self, plan: &CmakePlan, llvm: bool) -> Result<String, String> {
+    async fn test(
+        &self,
+        plan: &CmakePlan,
+        preset: Option<&ProjectPreset>,
+    ) -> Result<String, String> {
         let ctest = tool("ctest");
-        let (program, mut args) = if llvm {
-            ("/tmp/coranto-out/build/bin/llvm-lit", words("-sv -j4"))
+        let lit_program = preset.map(|p| format!("{BUILD}/{}", p.lit_binary));
+        let (program, mut args) = if let Some(ref lit) = lit_program {
+            (lit.as_str(), words("-sv -j4"))
         } else {
             (
                 ctest.as_str(),
                 words("--test-dir /tmp/coranto-out/build --output-on-failure --no-tests=error"),
             )
         };
-        if llvm {
+        if lit_program.is_some() {
             args.extend(plan.tests.clone())
         } else if !plan.tests.is_empty() {
             args.extend([
@@ -410,19 +391,21 @@ impl Review {
             .await
             .map_err(|e| e.to_string())?
             .ok_or("Missing repository")?;
-        let llvm = repo.slug.eq_ignore_ascii_case("llvm/llvm-project");
-        validate(&plan, llvm)?;
-        if llvm {
-            plan.targets.extend(words(LLVM_TEST_TOOLS));
+        let preset = presets::for_repo_slug(&repo.slug);
+        validate(&plan, preset)?;
+        if let Some(preset) = preset {
+            plan.targets
+                .extend(preset.test_tools.iter().copied().map(String::from));
         }
         plan.targets.sort();
         plan.targets.dedup();
         let _cache_use = self.state.storage.1.read().await;
         let dir = warm::directory(&repo)?;
-        let seed = if llvm {
-            warm::for_review(&self.state, &repo, &dir, cancel, progress).await?
+        let prewarm_preset = preset.filter(|p| p.supports_prewarm);
+        let seed = if let Some(p) = prewarm_preset {
+            warm::for_review(&self.state, &repo, p, &dir, cancel, progress).await?
         } else {
-            dir.join(key(base, llvm, &plan.targets)?)
+            dir.join(key(base, preset, &plan.targets)?)
         };
         let scratch = || {
             tempfile::Builder::new()
@@ -430,9 +413,11 @@ impl Review {
                 .tempdir_in(&dir)
                 .map_err(err)
         };
+        let cmake_bin = tool("cmake");
+        let ninja_bin = tool("ninja");
         let mut summary = format!(
-            "Target {base}, HEAD {}, merge-tree {tree}. {TOOLS}/cmake {:?}, {TOOLS}/ninja targets {:?}. Shared storage hits count lookups, not compilation units.",
-            self.revision, configure(llvm), plan.targets
+            "Target {base}, HEAD {}, merge-tree {tree}. {cmake_bin} {:?}, {ninja_bin} targets {:?}. Shared storage hits count lookups, not compilation units.",
+            self.revision, configure(preset), plan.targets
         );
         let stage = |label: String, source: PathBuf, out: &TempDir, seeds: Vec<PathBuf>| Stage {
             review: self,
@@ -445,7 +430,12 @@ impl Review {
                 seeds,
             },
         };
-        if !llvm {
+        if let Some(p) = prewarm_preset {
+            summary.push_str(&format!(
+                "\nUsing the read-only {} main compiler cache. See actual cache statistics below.",
+                p.display_name
+            ));
+        } else {
             let label = format!("基线 {}", &base[..12]);
             let lock = self.state.build_tasks.prewarm_lock(&seed);
             let publisher = match lock.try_lock() {
@@ -479,7 +469,7 @@ impl Review {
                     &out,
                     fallback.into_iter().collect(),
                 );
-                summary.push_str(&format!("\n{}", baseline.build(&plan, llvm).await?));
+                summary.push_str(&format!("\n{}", baseline.build(&plan, preset).await?));
                 warm::publish(&objects, &seed, inherited)?;
             } else {
                 let hit = format!("{label} · 已复用预编译缓存");
@@ -490,10 +480,8 @@ impl Review {
                 return Err("无效的缓存目录".into());
             }
             drop(publisher);
-        } else {
-            summary.push_str("\nUsing the read-only LLVM main compiler cache. See actual cache statistics below.");
         }
-        let seeds = if llvm {
+        let seeds = if prewarm_preset.is_some() {
             warm::review_seeds(&dir, seed)
         } else {
             vec![seed]
@@ -518,13 +506,13 @@ impl Review {
                 .map_or_else(|| self.path.clone(), |c| c.path().join("source"));
             let out = scratch()?;
             let current = stage(label, source, &out, seeds.clone());
-            let result = match current.build(&plan, llvm).await {
+            let result = match current.build(&plan, preset).await {
                 Ok(cache) => {
                     summary.push_str(&format!("\n{cache}"));
                     if !merged {
                         *head = Some(out);
                     }
-                    current.test(&plan, llvm).await
+                    current.test(&plan, preset).await
                 }
                 Err(e) => Err(e),
             };
@@ -583,13 +571,14 @@ mod tests {
     }
     #[test]
     fn cmake_plan_only_accepts_targets_and_test_paths() {
+        let preset = Some(&presets::LLVM_PRESET);
         let mut p = CmakePlan {
             targets: words("clang"),
             tests: words("clang/test/Parser/example.cpp"),
         };
-        assert!(validate(&p, true).is_ok());
+        assert!(validate(&p, preset).is_ok());
         p.tests = words("llvm/test/Analysis/CostModel/X86/div-rem-i64.ll");
-        assert!(validate(&p, true).is_ok());
+        assert!(validate(&p, preset).is_ok());
         for bad in [
             "llvm/test/../../outside",
             "../outside",
@@ -599,14 +588,16 @@ mod tests {
             "other/test",
         ] {
             p.tests = words(bad);
-            assert!(validate(&p, true).is_err(), "{bad}");
+            assert!(validate(&p, preset).is_err(), "{bad}");
         }
         p.tests.clear();
-        assert!(validate(&p, true).is_err());
-        assert!(validate(&p, false).is_ok());
+        assert!(validate(&p, preset).is_err());
+        assert!(validate(&p, None).is_ok());
+        p.tests = words("unit_test_suite");
+        assert!(validate(&p, None).is_ok());
         for bad in ["-t", "../test", "a;echo", "-j999"] {
             p.targets = words(bad);
-            assert!(validate(&p, false).is_err());
+            assert!(validate(&p, None).is_err());
         }
     }
     #[test]
@@ -619,7 +610,17 @@ mod tests {
         assert!(
             environment(&[PathBuf::from("/seed")])["CCACHE_REMOTE_STORAGE"].ends_with("|read-only")
         );
-        assert!(configure(true).contains(&"-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON".to_string()));
-        assert!(configure(true).contains(&format!("-DCMAKE_MAKE_PROGRAM={TOOLS}/ninja")));
+        let llvm_args = configure(Some(&presets::LLVM_PRESET));
+        assert!(llvm_args.contains(&"-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON".to_string()));
+        assert!(llvm_args.contains(&format!("-DCMAKE_MAKE_PROGRAM={}", tool("ninja"))));
+        assert!(llvm_args.contains(&format!("-DCMAKE_C_COMPILER={}", tool("clang"))));
+        assert!(llvm_args.contains(&format!("-DCMAKE_CXX_COMPILER={}", tool("clang++"))));
+
+        let generic_args = configure(None);
+        assert!(generic_args.windows(2).any(|w| w == ["-S", "."]));
+        assert!(!generic_args
+            .iter()
+            .any(|a| a.starts_with("-DLLVM_") || a.starts_with("-DCLANG_")));
+        assert!(generic_args.contains(&format!("-DCMAKE_MAKE_PROGRAM={}", tool("ninja"))));
     }
 }

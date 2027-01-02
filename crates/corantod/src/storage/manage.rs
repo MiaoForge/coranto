@@ -543,8 +543,13 @@ async fn probe(
     id: &str,
     key: &str,
 ) -> Result<Vec<CompilationStatsDto>, HttpError> {
-    if !repo.slug.eq_ignore_ascii_case("llvm/llvm-project") || !key.starts_with("cmake/") {
-        return Err(blocked("仅支持 LLVM CMake 基线"));
+    let Some(preset) = crate::handlers_agent::review::presets::for_repo_slug(&repo.slug)
+        .filter(|p| p.supports_prewarm)
+    else {
+        return Err(blocked("仅支持预设 CMake 基线"));
+    };
+    if !key.starts_with("cmake/") {
+        return Err(blocked("仅支持预设 CMake 基线"));
     }
     let row = state
         .db
@@ -602,7 +607,7 @@ async fn probe(
             Ok::<_, HttpError>(result.stdout_lossy().to_string())
         }
     };
-    run(&seed, cmake::tool("cmake"), cmake::configure(true)).await?;
+    run(&seed, cmake::tool("cmake"), cmake::configure(Some(preset))).await?;
     let mut rows = vec![];
     let next = tempfile::tempdir().map_err(unavailable)?;
     let mut phases = vec!["共享基线试编", "本地热缓存复编"];
