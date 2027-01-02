@@ -152,12 +152,27 @@ fn is_cache_stale(fetched_at: i64, now: i64) -> bool {
     now.saturating_sub(fetched_at) >= MODEL_CACHE_TTL_SECS
 }
 
-/// In-memory fallback store (for settings when `coranto_home` is unavailable)
-/// plus lazy-loaded persistent model/capability cache.
-#[derive(Clone, Default)]
+/// In-memory fallback store (for settings when `coranto_home` is unavailable),
+/// lazy-loaded persistent model/capability cache, and shared HTTP client.
+#[derive(Clone)]
 pub(crate) struct TranslationSettingsStore {
     memory: Arc<RwLock<StoredTranslationSettings>>,
     model_cache: Arc<RwLock<Option<TranslationModelCache>>>,
+    http_client: reqwest::Client,
+}
+
+impl TranslationSettingsStore {
+    pub(crate) fn new() -> Result<Self, reqwest::Error> {
+        Ok(Self {
+            memory: Arc::default(),
+            model_cache: Arc::default(),
+            http_client: build_http_client()?,
+        })
+    }
+
+    pub(crate) fn http_client(&self) -> &reqwest::Client {
+        &self.http_client
+    }
 }
 
 fn storage_error() -> HttpError {
@@ -565,13 +580,11 @@ fn postprocess_translation(mode: TranslateMode, raw: &str) -> (String, bool) {
     }
 }
 
-fn build_http_client(timeout: Duration) -> Result<reqwest::Client, HttpError> {
+fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| HttpError::internal("translation_http", "Failed to initialize HTTP client"))
 }
 
 fn map_upstream_status(provider: &str, status: reqwest::StatusCode) -> HttpError {
@@ -700,6 +713,7 @@ async fn probe_openai_responses_efforts(
     base: &str,
     api_key: &str,
     model: &str,
+    timeout: Duration,
 ) -> Option<Vec<String>> {
     let endpoint = if base.ends_with("/responses") {
         base.to_owned()
@@ -716,6 +730,7 @@ async fn probe_openai_responses_efforts(
     .ok()?;
     let mut req = client
         .post(&endpoint)
+        .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(payload);
     if !api_key.is_empty() {
@@ -735,6 +750,7 @@ async fn probe_openai_reasoning_efforts(
     base: &str,
     api_key: &str,
     model: &str,
+    timeout: Duration,
 ) -> Option<Vec<String>> {
     let endpoint = if base.ends_with("/chat/completions") {
         base.to_owned()
@@ -750,6 +766,7 @@ async fn probe_openai_reasoning_efforts(
     .ok()?;
     let mut req = client
         .post(&endpoint)
+        .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(payload);
     if !api_key.is_empty() {
@@ -952,17 +969,18 @@ fn gemini_models_endpoint(base_url: &str) -> String {
 }
 
 async fn fetch_vendor_models_live(
+    client: &reqwest::Client,
     vendor: TranslationVendor,
     base: &str,
     api_key: &str,
 ) -> Result<Vec<TranslationModelDto>, HttpError> {
-    let client = build_http_client(MODEL_LIST_TIMEOUT)?;
     let vendor_name = vendor.display_name();
 
     let (resp, is_gemini) = if vendor == TranslationVendor::Gemini {
         let endpoint = gemini_models_endpoint(base);
         let resp = client
             .get(&endpoint)
+            .timeout(MODEL_LIST_TIMEOUT)
             .header("x-goog-api-key", api_key)
             .send()
             .await
@@ -970,7 +988,7 @@ async fn fetch_vendor_models_live(
         (resp, true)
     } else {
         let endpoint = openai_models_endpoint(base);
-        let mut builder = client.get(&endpoint);
+        let mut builder = client.get(&endpoint).timeout(MODEL_LIST_TIMEOUT);
         if !api_key.is_empty() {
             builder = builder.bearer_auth(api_key);
         }
@@ -1064,8 +1082,13 @@ pub(crate) async fn list_models(
                     let bg_base = base.clone();
                     let bg_key = api_key.clone();
                     tokio::spawn(async move {
-                        if let Ok(fresh) =
-                            fetch_vendor_models_live(bg_vendor, &bg_base, &bg_key).await
+                        if let Ok(fresh) = fetch_vendor_models_live(
+                            bg_state.translation_settings.http_client(),
+                            bg_vendor,
+                            &bg_base,
+                            &bg_key,
+                        )
+                        .await
                         {
                             if !fresh.is_empty() {
                                 let mut c = load_model_cache(&bg_state).await;
@@ -1090,7 +1113,13 @@ pub(crate) async fn list_models(
         }
     }
 
-    let models = fetch_vendor_models_live(req.vendor, &base, &api_key).await?;
+    let models = fetch_vendor_models_live(
+        state.translation_settings.http_client(),
+        req.vendor,
+        &base,
+        &api_key,
+    )
+    .await?;
 
     if !is_ephemeral_override && !models.is_empty() {
         let mut cache = load_model_cache(&state).await;
@@ -1112,12 +1141,12 @@ pub(crate) async fn list_models(
 }
 
 async fn fetch_model_efforts_live(
+    client: &reqwest::Client,
     vendor: TranslationVendor,
     base: &str,
     api_key: &str,
     model: &str,
 ) -> Result<Vec<String>, HttpError> {
-    let client = build_http_client(MODEL_LIST_TIMEOUT)?;
     let efforts = match vendor {
         TranslationVendor::Gemini => {
             let segment = model.strip_prefix("models/").unwrap_or(model);
@@ -1128,6 +1157,7 @@ async fn fetch_model_efforts_live(
             };
             match client
                 .get(&endpoint)
+                .timeout(MODEL_LIST_TIMEOUT)
                 .header("x-goog-api-key", api_key)
                 .send()
                 .await
@@ -1148,6 +1178,7 @@ async fn fetch_model_efforts_live(
             let payload = serde_json::to_vec(&json!({ "name": model })).unwrap_or_default();
             match client
                 .post(&endpoint)
+                .timeout(MODEL_LIST_TIMEOUT)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(payload)
                 .send()
@@ -1176,7 +1207,7 @@ async fn fetch_model_efforts_live(
         TranslationVendor::Openai => {
             let models_url = openai_models_endpoint(base);
             let detail_url = format!("{models_url}/{model}");
-            let mut builder = client.get(&detail_url);
+            let mut builder = client.get(&detail_url).timeout(MODEL_LIST_TIMEOUT);
             if !api_key.is_empty() {
                 builder = builder.bearer_auth(api_key);
             }
@@ -1192,7 +1223,8 @@ async fn fetch_model_efforts_live(
             if let Some(efforts) = explicit {
                 efforts
             } else if let Some(probed) =
-                probe_openai_responses_efforts(&client, base, api_key, model).await
+                probe_openai_responses_efforts(client, base, api_key, model, MODEL_LIST_TIMEOUT)
+                    .await
             {
                 probed
             } else {
@@ -1207,7 +1239,7 @@ async fn fetch_model_efforts_live(
         _ => {
             let models_url = openai_models_endpoint(base);
             let detail_url = format!("{models_url}/{model}");
-            let mut builder = client.get(&detail_url);
+            let mut builder = client.get(&detail_url).timeout(MODEL_LIST_TIMEOUT);
             if !api_key.is_empty() {
                 builder = builder.bearer_auth(api_key);
             }
@@ -1223,7 +1255,7 @@ async fn fetch_model_efforts_live(
             if let Some(efforts) = explicit {
                 efforts
             } else {
-                probe_openai_reasoning_efforts(&client, base, api_key, model)
+                probe_openai_reasoning_efforts(client, base, api_key, model, MODEL_LIST_TIMEOUT)
                     .await
                     .unwrap_or_default()
             }
@@ -1276,8 +1308,14 @@ pub(crate) async fn model_info(
             let bg_model = model.clone();
             let bg_cache_key = cache_key.clone();
             tokio::spawn(async move {
-                if let Ok(fresh) =
-                    fetch_model_efforts_live(bg_vendor, &bg_base, &bg_key, &bg_model).await
+                if let Ok(fresh) = fetch_model_efforts_live(
+                    bg_state.translation_settings.http_client(),
+                    bg_vendor,
+                    &bg_base,
+                    &bg_key,
+                    &bg_model,
+                )
+                .await
                 {
                     let mut c = load_model_cache(&bg_state).await;
                     c.efforts.insert(
@@ -1298,7 +1336,14 @@ pub(crate) async fn model_info(
         }));
     }
 
-    let efforts = fetch_model_efforts_live(req.vendor, &base, &api_key, &model).await?;
+    let efforts = fetch_model_efforts_live(
+        state.translation_settings.http_client(),
+        req.vendor,
+        &base,
+        &api_key,
+        &model,
+    )
+    .await?;
     let mut cache = load_model_cache(&state).await;
     cache.efforts.insert(
         cache_key,
@@ -1472,6 +1517,7 @@ fn extract_gemini_usage(body: &Value) -> Option<TokenCounts> {
 }
 
 async fn translate_via_openai_responses(
+    client: &reqwest::Client,
     cfg: &StoredApiProviderConfig,
     system_prompt: &str,
     user_prompt: &str,
@@ -1515,9 +1561,9 @@ async fn translate_via_openai_responses(
     let payload = serde_json::to_vec(&body_json)
         .map_err(|_| HttpError::internal("translation_http", "Failed to serialize request"))?;
 
-    let client = build_http_client(timeout)?;
     let resp = client
         .post(&endpoint)
+        .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .bearer_auth(api_key)
         .body(payload)
@@ -1552,6 +1598,7 @@ async fn translate_via_openai_responses(
 }
 
 async fn translate_via_openai_compatible(
+    client: &reqwest::Client,
     vendor: TranslationVendor,
     cfg: &StoredApiProviderConfig,
     system_prompt: &str,
@@ -1609,9 +1656,9 @@ async fn translate_via_openai_compatible(
     let payload = serde_json::to_vec(&body_json)
         .map_err(|_| HttpError::internal("translation_http", "Failed to serialize request"))?;
 
-    let client = build_http_client(timeout)?;
     let mut req = client
         .post(&endpoint)
+        .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(payload);
     if !api_key.is_empty() {
@@ -1705,6 +1752,7 @@ fn extract_gemini_text(body: &Value) -> Option<String> {
 }
 
 async fn translate_via_gemini(
+    client: &reqwest::Client,
     cfg: &StoredApiProviderConfig,
     system_prompt: &str,
     user_prompt: &str,
@@ -1753,9 +1801,9 @@ async fn translate_via_gemini(
     }))
     .map_err(|_| HttpError::internal("translation_http", "Failed to serialize request"))?;
 
-    let client = build_http_client(timeout)?;
     let resp = client
         .post(&endpoint)
+        .timeout(timeout)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header("x-goog-api-key", api_key)
         .body(payload)
@@ -1986,6 +2034,7 @@ async fn execute_translation(
     let (system_prompt, user_prompt, resolved_lang) =
         build_prompts(mode, source_text, target_language, context_hint);
 
+    let client = state.translation_settings.http_client();
     let call = match settings.vendor {
         TranslationVendor::Agent => {
             translate_via_agent(
@@ -1999,16 +2048,24 @@ async fn execute_translation(
         }
         TranslationVendor::Openai => {
             let cfg = settings.provider_cfg(TranslationVendor::Openai);
-            translate_via_openai_responses(&cfg, &system_prompt, &user_prompt, timeout).await?
+            translate_via_openai_responses(client, &cfg, &system_prompt, &user_prompt, timeout)
+                .await?
         }
         TranslationVendor::Gemini => {
             let cfg = settings.provider_cfg(TranslationVendor::Gemini);
-            translate_via_gemini(&cfg, &system_prompt, &user_prompt, timeout).await?
+            translate_via_gemini(client, &cfg, &system_prompt, &user_prompt, timeout).await?
         }
         other => {
             let cfg = settings.provider_cfg(other);
-            translate_via_openai_compatible(other, &cfg, &system_prompt, &user_prompt, timeout)
-                .await?
+            translate_via_openai_compatible(
+                client,
+                other,
+                &cfg,
+                &system_prompt,
+                &user_prompt,
+                timeout,
+            )
+            .await?
         }
     };
 
@@ -2476,5 +2533,216 @@ mod tests {
         assert_eq!(reply, expected);
         assert_eq!(model.as_deref(), Some("codex-mini"));
         assert_eq!(counts.map(|c| c.total_tokens), Some(420));
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+        buf: &mut Vec<u8>,
+    ) -> Option<String> {
+        use tokio::io::AsyncReadExt;
+
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let request_line = header_text.lines().next()?.to_owned();
+        let content_length = header_text
+            .lines()
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .next()
+            .unwrap_or(0);
+        let total_len = header_end + 4 + content_length;
+        while buf.len() < total_len {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf.drain(..total_len);
+        Some(request_line)
+    }
+
+    #[tokio::test]
+    async fn shared_http_client_reuses_keep_alive_connection_and_disables_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = Arc::clone(&accepted);
+
+        let server = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                handlers.push(tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    while let Some(req_line) = read_http_request(&mut stream, &mut buf).await {
+                        if req_line.contains("/redirect/") {
+                            let resp = "HTTP/1.1 302 Found\r\nLocation: /v1/chat/completions\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                }));
+            }
+            for h in handlers {
+                let _ = h.await;
+            }
+        });
+
+        let store = TranslationSettingsStore::new().expect("init store");
+        let client = store.http_client();
+        let cfg = StoredApiProviderConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "local-model".to_owned(),
+            reasoning_effort: String::new(),
+            api_key: String::new(),
+        };
+
+        let first = translate_via_openai_compatible(
+            client,
+            TranslationVendor::Ollama,
+            &cfg,
+            "sys",
+            "hi",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("first request");
+        let second = translate_via_openai_compatible(
+            client,
+            TranslationVendor::Ollama,
+            &cfg,
+            "sys",
+            "again",
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("second request");
+        assert_eq!(first.text, "ok");
+        assert_eq!(second.text, "ok");
+
+        let redirect_cfg = StoredApiProviderConfig {
+            base_url: format!("http://{addr}/redirect/v1"),
+            ..cfg
+        };
+        let err = translate_via_openai_compatible(
+            client,
+            TranslationVendor::Ollama,
+            &redirect_cfg,
+            "sys",
+            "redirect",
+            Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("redirect must not be followed");
+        assert_eq!(err.code, "translation_provider_error");
+        assert!(err.message.contains("302"), "{}", err.message);
+
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "shared reqwest::Client must reuse the keep-alive TCP connection"
+        );
+        drop(store);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_http_client_applies_per_request_timeout_without_breaking_reuse() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let release = Arc::new(Notify::new());
+        let release_srv = Arc::clone(&release);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let release_conn = Arc::clone(&release_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let Some(req_line) = read_http_request(&mut stream, &mut buf).await else {
+                        return;
+                    };
+                    if req_line.contains("/slow/") {
+                        release_conn.notified().await;
+                        return;
+                    }
+                    let body = r#"{"output_text":"fast ok"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store = TranslationSettingsStore::new().expect("init store");
+        let client = store.http_client();
+        let slow_cfg = StoredApiProviderConfig {
+            base_url: format!("http://{addr}/slow/v1"),
+            model: "gpt-test".to_owned(),
+            reasoning_effort: String::new(),
+            api_key: "sk-test-1234".to_owned(),
+        };
+
+        let err = translate_via_openai_responses(
+            client,
+            &slow_cfg,
+            "sys",
+            "hi",
+            Duration::from_millis(80),
+        )
+        .await
+        .err()
+        .expect("slow request must time out");
+        assert_eq!(err.code, "translation_provider_error");
+        assert_eq!(err.message, "OpenAI request timed out");
+
+        let fast_cfg = StoredApiProviderConfig {
+            base_url: format!("http://{addr}/fast/v1"),
+            ..slow_cfg
+        };
+        let ok =
+            translate_via_openai_responses(client, &fast_cfg, "sys", "hi", Duration::from_secs(5))
+                .await
+                .expect("fast request must succeed on same client");
+        assert_eq!(ok.text, "fast ok");
+
+        release.notify_waiters();
+        server.await.expect("join server");
     }
 }
