@@ -318,34 +318,49 @@ pub(crate) async fn handle(
             .await?;
         return Ok(Json(result).into_response());
     }
-    // Stage the audit record before the atomic replace so failed writes roll
-    // back their record. No source text or absolute checkout path is logged.
-    let audit = if let SourceAction::Write { version, content } = &req.operation {
-        let mut tx = state.db.pool().begin().await.map_err(internal)?;
-        coranto_db::store::append_audit_log_tx(&mut tx,&coranto_db::NewAuditLogEntry{
-            created_at:crate::session::unix_secs_now() as i64,
-            actor:"human".into(),
-            event_type:coranto_core::AuditEventKind::HumanEdit,
-            item_id:None,
-            payload_json:serde_json::json!({
-                "operation":"source_save","repo_id":repo_id,"checkout_hash":sha256_hex(&root.to_string_lossy()),
-                "path":req.path,"old_version":version,"new_version":sha256_hex(content)
-            }).to_string(),
-        }).await.map_err(internal)?;
-        Some(tx)
+    // Capture audit metadata before moving `root`/`req` into blocking I/O, and
+    // record it in a short `BEGIN IMMEDIATE` transaction only after the atomic
+    // replace succeeds so we never hold the SQLite write lock across filesystem
+    // I/O or log failed writes. No source text or absolute checkout path is logged.
+    let audit_payload = if let SourceAction::Write { version, content } = &req.operation {
+        Some(
+            serde_json::json!({
+                "operation": "source_save",
+                "repo_id": repo_id,
+                "checkout_hash": sha256_hex(&root.to_string_lossy()),
+                "path": req.path,
+                "old_version": version,
+                "new_version": sha256_hex(content),
+            })
+            .to_string(),
+        )
     } else {
         None
     };
     let result = tokio::task::spawn_blocking(move || access(root, req))
         .await
         .map_err(internal)??;
-    if let Some(tx) = audit {
-        tx.commit().await.map_err(|_| {
+    if let Some(payload_json) = audit_payload {
+        let audit_err = || {
             HttpError::internal(
                 "audit_commit",
                 "File was saved but audit logging failed. Reload before editing.",
             )
-        })?;
+        };
+        let mut tx = state.db.begin_immediate().await.map_err(|_| audit_err())?;
+        coranto_db::store::append_audit_log_tx(
+            &mut tx,
+            &coranto_db::NewAuditLogEntry {
+                created_at: crate::session::unix_secs_now() as i64,
+                actor: "human".into(),
+                event_type: coranto_core::AuditEventKind::HumanEdit,
+                item_id: None,
+                payload_json,
+            },
+        )
+        .await
+        .map_err(|_| audit_err())?;
+        tx.commit().await.map_err(|_| audit_err())?;
     }
     Ok(Json(result).into_response())
 }

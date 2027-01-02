@@ -459,7 +459,7 @@ pub(crate) async fn handle(
                 &sha256_hex(&format!("{repo_id}:{fingerprint}"))[..32]
             );
             let now = crate::session::unix_secs_now() as i64;
-            let mut tx = state.db.pool().begin().await.map_err(internal)?;
+            let mut tx = state.db.begin_immediate().await.map_err(internal)?;
             coranto_db::store::upsert_item_tx(
                 &mut tx,
                 &ItemRecord {

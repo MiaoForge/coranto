@@ -318,7 +318,7 @@ async fn audit_discussion_action(
             "GitHub 操作后记录失败，请刷新核对，避免重复操作",
         )
     };
-    let mut tx = state.db.begin().await.map_err(audit_error)?;
+    let mut tx = state.db.begin_immediate().await.map_err(audit_error)?;
     // Commit the state confirmed by GitHub together with its audit record,
     // even if a repository refresh is delayed or fails.
     if let coranto_core::OutboundPayloadDto::GithubReviewThread {
