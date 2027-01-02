@@ -1,6 +1,6 @@
 //! Local provider preferences and explicit, isolated ACP connection checks.
-use crate::{error::HttpError, handlers::require_mutation_auth, server::AppState};
-use axum::{extract::State, http::HeaderMap, Json};
+use crate::{error::HttpError, server::AppState};
+use axum::{extract::State, Json};
 use coranto_acp::{AcpClient, AcpError, SessionNewParams, SessionNewResult, SessionPromptParams};
 use coranto_core::{
     mcp::{ProviderPreferences, ProviderProbe, ProviderProbeResult},
@@ -52,10 +52,8 @@ pub(crate) fn valid(choice: &AgentModelSelection) -> bool {
 
 pub(crate) async fn save(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(prefs): Json<ProviderPreferences>,
 ) -> Result<Json<ProviderPreferences>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     if prefs.disabled.contains(&prefs.primary)
         || prefs.disabled.len() > 3
         || !prefs.models.values().all(valid)
@@ -230,10 +228,8 @@ async fn inspect(
 
 pub(crate) async fn probe(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<ProviderProbe>,
 ) -> Result<Json<ProviderProbeResult>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     check_enabled(&state, req.provider.as_str()).await?;
     let provider = match req.provider {
         ProviderKind::Codex => AgentProviderChoice::Codex,

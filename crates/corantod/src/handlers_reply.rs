@@ -1,7 +1,6 @@
 use std::str::FromStr;
 
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_approval::{pre_send_dry_run, ApprovalError};
 use coranto_core::{
@@ -13,7 +12,6 @@ use coranto_db::models::{DraftKind, DraftRecord, ItemRecord, MailMessageRecord};
 use serde::{Deserialize, Serialize};
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::handlers_outbound::resolve_verified_build_evidence;
 use crate::server::AppState;
 use crate::session::unix_secs_now;
@@ -461,10 +459,8 @@ async fn require_item(state: &AppState, item_id: &str) -> Result<ItemRecord, Htt
 /// Reads the persisted SQLite reply draft for `item_id` (read-only).
 pub async fn get_reply_draft_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<GetReplyDraftResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let item = require_item(&state, &item_id).await?;
     let draft = state
         .db
@@ -535,11 +531,9 @@ pub async fn get_reply_draft_handler(
 /// `human_draft_edit` entry in the append-only `audit_log` table.
 pub async fn put_reply_draft_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(req): Json<SaveReplyDraftRequest>,
 ) -> Result<Json<SaveReplyDraftResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item = require_item(&state, &item_id).await?;
     validate_draft_request(&item, &req)?;
 
@@ -626,8 +620,7 @@ pub async fn put_reply_draft_handler(
         "trim_context": dto.trim_context,
         "inline_comment_count": dto.inline_comments.len(),
         "trailer_count": dto.trailers.len(),
-        "draft": dto,
-    }))
+        "draft": dto }))
     .map_err(|err| HttpError::internal("encode_error", err.to_string()))?;
 
     let audit_id = state
@@ -649,10 +642,8 @@ pub async fn put_reply_draft_handler(
 /// entry in `audit_log` when a draft row was deleted.
 pub async fn delete_reply_draft_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<DeleteReplyDraftResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item = require_item(&state, &item_id).await?;
     let (deleted_draft_id, audit_id) = state
         .db
@@ -661,8 +652,7 @@ pub async fn delete_reply_draft_handler(
                 "action": "delete_reply_draft",
                 "draft_id": draft_id,
                 "item_id": item.id,
-                "protocol": item.protocol,
-            })
+                "protocol": item.protocol })
             .to_string()
         })
         .await
@@ -680,11 +670,9 @@ pub async fn delete_reply_draft_handler(
 /// to `audit_log`. Never invokes any outbound sending CLI or endpoint.
 pub async fn dry_run_reply_draft_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(req): Json<DraftDryRunRequest>,
 ) -> Result<Json<DraftDryRunResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item = require_item(&state, &item_id).await?;
 
     let draft_dto = match req.draft {

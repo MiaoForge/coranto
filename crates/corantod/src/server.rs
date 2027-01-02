@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::extract::{Extension, Request, State};
 use axum::http::header::{ACCEPT, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware;
@@ -42,9 +42,8 @@ use crate::handlers::{
     delete_subscription_handler, export_state_handler, get_item_checklist_handler,
     get_item_detail_handler, get_repo_handler, get_subscription_handler, list_inbox_handler,
     list_pinned_repos_handler, list_repos_handler, list_subscriptions_handler,
-    mutate_read_state_handler, mutate_triage_handler, require_mutation_auth, require_session,
-    sync_repo_handler, sync_subscription_handler, update_item_role_handler, update_repo_handler,
-    update_subscription_handler,
+    mutate_read_state_handler, mutate_triage_handler, sync_repo_handler, sync_subscription_handler,
+    update_item_role_handler, update_repo_handler, update_subscription_handler,
 };
 use crate::handlers_agent::{
     build_mcp_components, list_agent_providers_handler, list_agent_suggestions_handler,
@@ -95,7 +94,10 @@ use crate::handlers_worktree::{
 };
 use crate::logging::{resolve_log_dir, LogHub, LogHubConfig};
 use crate::pty_ws::pty_ws_handler;
-use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
+use crate::security::{
+    host_origin_guard, parse_trusted_origin, session_or_mutation_auth_middleware,
+    validate_required_origin, ws_auth_middleware, AuthenticatedSession,
+};
 use crate::session::{
     constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now, SessionStore,
 };
@@ -388,6 +390,10 @@ impl DaemonHandle {
 /// Validates configuration, opens and migrates SQLite, binds the TCP listener,
 /// and starts serving `corantod`.
 pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+    start_server_inner(config).await.map(|(handle, _)| handle)
+}
+
+async fn start_server_inner(config: DaemonConfig) -> Result<(DaemonHandle, AppState), DaemonError> {
     config.validate()?;
 
     let mut trusted_origins = HashSet::new();
@@ -636,7 +642,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let prewarm = tokio::spawn(crate::handlers_agent::review::cmake::warm::worker(
         state.clone(),
     ));
-    let router = build_router(state);
+    let router = build_router(state.clone());
     let server_shutdown = shutdown.clone();
     let shutdown_grace = config.shutdown_grace;
     let server_task = tokio::spawn(async move {
@@ -654,26 +660,29 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         result
     });
 
-    Ok(DaemonHandle {
-        addr: local_addr,
-        db_path,
-        static_assets_available,
-        bootstrap_secret,
-        require_bootstrap_secret,
-        shutdown,
-        cli_runner,
-        pty_manager,
-        db,
-        worktrees,
-        sandbox_config,
-        sync,
-        build_tasks,
-        agent_coordinator,
-        ensemble_mcp,
-        ensemble_tasks,
-        server_task,
-        _db_lock: db_lock,
-    })
+    Ok((
+        DaemonHandle {
+            addr: local_addr,
+            db_path,
+            static_assets_available,
+            bootstrap_secret,
+            require_bootstrap_secret,
+            shutdown,
+            cli_runner,
+            pty_manager,
+            db,
+            worktrees,
+            sandbox_config,
+            sync,
+            build_tasks,
+            agent_coordinator,
+            ensemble_mcp,
+            ensemble_tasks,
+            server_task,
+            _db_lock: db_lock,
+        },
+        state,
+    ))
 }
 
 async fn serve_with_tracked_connections(
@@ -735,10 +744,20 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
     )
 }
 
-/// Constructs the complete Axum router with Host/Origin guards, API routes,
-/// WebSocket upgrade, and runtime-checked static frontend serving.
+/// Constructs the complete Axum router with Host/Origin guards, router-layer
+/// session/CSRF middleware sub-trees, WebSocket upgrades, and runtime-checked
+/// static frontend serving.
 pub fn build_router(state: AppState) -> Router {
-    let api_router = Router::new()
+    let auth_layer =
+        middleware::from_fn_with_state(state.clone(), session_or_mutation_auth_middleware);
+    let update_admit_layer = middleware::from_fn_with_state(state.clone(), crate::update::admit);
+
+    // Standard authenticated API routes:
+    // - `GET`/`HEAD` require a valid `coranto_session` cookie (401).
+    // - Mutating methods require same-origin `Origin` (403), valid session (401),
+    //   and matching `X-Coranto-Csrf` header (403).
+    // - Auth runs before `update::admit` so unauthenticated callers always get 401/403.
+    let protected_api_router = Router::new()
         .route("/auth/github", get(get_github_auth_status_handler))
         .route("/auth/github/switch", post(switch_github_account_handler))
         .route("/info", get(info_handler))
@@ -910,7 +929,6 @@ pub fn build_router(state: AppState) -> Router {
             "/agent/suggestions/:suggestion_id/decision",
             post(update_agent_suggestion_decision_handler),
         )
-        .route("/mcp/rpc", post(mcp_rpc_handler))
         .route("/items/:item_id/series/prep", get(get_series_prep_handler))
         .route(
             "/items/:item_id/series/cover-letter",
@@ -985,20 +1003,50 @@ pub fn build_router(state: AppState) -> Router {
         .route("/logs", get(list_logs_handler))
         .route("/logs/frontend", post(ingest_frontend_log_handler))
         .route("/logs/export", get(export_logs_handler))
+        .route_layer(update_admit_layer.clone())
+        .route_layer(auth_layer.clone());
+
+    // WebSocket upgrades cannot carry custom CSRF headers, so they require
+    // mandatory same-origin `Origin` (403) followed by a valid session cookie (401).
+    let ws_router = Router::new()
         .route("/pty/ws", get(pty_ws_handler))
         .route("/ws", get(ws_handler))
+        .route_layer(update_admit_layer.clone())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            crate::update::admit,
-        ))
-        // Keep authentication available for cancellation after a long install.
-        .route("/health", get(health_handler))
-        .route(
-            "/auth/session",
-            get(get_session_handler).post(create_session_handler),
-        )
+            ws_auth_middleware,
+        ));
+
+    // Bearer-authenticated MCP RPC endpoint (no session cookie or CSRF header).
+    let mcp_router = Router::new()
+        .route("/mcp/rpc", post(mcp_rpc_handler))
+        .route_layer(update_admit_layer);
+
+    // Update control endpoints stay outside `update::admit` so callers can
+    // prepare or cancel an installation while updates are active, while still
+    // requiring full session + Origin/CSRF mutation auth.
+    let update_control_router = Router::new()
         .route("/updates/prepare", post(crate::update::prepare))
         .route("/updates/cancel", post(crate::update::cancel))
+        .route_layer(auth_layer.clone());
+
+    // Public endpoints:
+    // - `GET /health`: unauthenticated liveness check.
+    // - `GET /auth/session`: protected by session middleware directly on the method router.
+    // - `POST /auth/session`: session bootstrap (enforces Origin + bootstrap secret in handler).
+    let public_api_router = Router::new().route("/health", get(health_handler)).route(
+        "/auth/session",
+        get(get_session_handler)
+            .route_layer(auth_layer)
+            .post(create_session_handler),
+    );
+
+    let api_router = Router::new()
+        .merge(protected_api_router)
+        .merge(ws_router)
+        .merge(mcp_router)
+        .merge(update_control_router)
+        .merge(public_api_router)
         .fallback(api_not_found_handler);
 
     let router = Router::new()
@@ -1081,9 +1129,8 @@ async fn health_handler() -> Json<DaemonHealth> {
 
 async fn get_session_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(AuthenticatedSession(session_id)): Extension<AuthenticatedSession>,
 ) -> Result<Json<SessionInfo>, HttpError> {
-    let session_id = require_session(&state, &headers)?;
     let record = state
         .sessions
         .get(&session_id)
@@ -1159,11 +1206,7 @@ async fn resolve_local_git_identity(state: &AppState) -> Option<String> {
     }
 }
 
-async fn info_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<DaemonInfo>, HttpError> {
-    require_session(&state, &headers)?;
+async fn info_handler(State(state): State<AppState>) -> Result<Json<DaemonInfo>, HttpError> {
     let git_identity = resolve_local_git_identity(&state).await;
 
     Ok(Json(DaemonInfo {
@@ -1176,12 +1219,7 @@ async fn info_handler(
     }))
 }
 
-async fn confirm_check_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<ConfirmCheckResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
+async fn confirm_check_handler() -> Result<Json<ConfirmCheckResponse>, HttpError> {
     Ok(Json(ConfirmCheckResponse {
         ok: true,
         checked_at_unix_secs: unix_secs_now(),
@@ -1495,5 +1533,121 @@ mod tests {
             "/items/item-1",
             true
         ));
+    }
+
+    #[tokio::test]
+    async fn router_auth_middleware_protects_bare_handlers_without_handler_checks() {
+        async fn bare_get() -> &'static str {
+            "read-ok"
+        }
+        async fn bare_post() -> &'static str {
+            "write-ok"
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (handle, state) = start_server_inner(DaemonConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            db_path: Some(dir.path().join("auth-mw.db")),
+            ..DaemonConfig::default()
+        })
+        .await
+        .expect("start server");
+
+        let (session_id, info) = state
+            .sessions
+            .create(Duration::from_secs(300))
+            .expect("create session");
+        let cookie = format_session_cookie(&session_id);
+        let host = handle.addr().to_string();
+        let origin = format!("http://{host}");
+
+        let router = Router::new()
+            .route("/bare", get(bare_get).post(bare_post))
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                session_or_mutation_auth_middleware,
+            ))
+            .with_state(state);
+
+        // GET without session -> 401.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/bare")
+            .header(axum::http::header::HOST, &host)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // GET with valid session -> 200.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/bare")
+            .header(axum::http::header::HOST, &host)
+            .header(axum::http::header::COOKIE, &cookie)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // POST with valid session but missing Origin -> 403.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/bare")
+            .header(axum::http::header::HOST, &host)
+            .header(axum::http::header::COOKIE, &cookie)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // POST with valid session + Origin but missing CSRF -> 403.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/bare")
+            .header(axum::http::header::HOST, &host)
+            .header(axum::http::header::ORIGIN, &origin)
+            .header(axum::http::header::COOKIE, &cookie)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // POST with valid session + Origin + wrong CSRF -> 403.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/bare")
+            .header(axum::http::header::HOST, &host)
+            .header(axum::http::header::ORIGIN, &origin)
+            .header(axum::http::header::COOKIE, &cookie)
+            .header(crate::session::CSRF_HEADER_NAME, "wrong")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // POST with valid session + Origin + matching CSRF -> 200.
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/bare")
+            .header(axum::http::header::HOST, &host)
+            .header(axum::http::header::ORIGIN, &origin)
+            .header(axum::http::header::COOKIE, &cookie)
+            .header(crate::session::CSRF_HEADER_NAME, &info.csrf_token)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(router.oneshot(req).await.unwrap().status(), StatusCode::OK);
+
+        handle.shutdown().await.expect("shutdown");
     }
 }

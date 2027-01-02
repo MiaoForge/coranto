@@ -362,10 +362,8 @@ pub(crate) async fn remove(
 
 pub(crate) async fn details(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Route(id): Route<String>,
 ) -> Result<Json<StorageDetailsDto>, HttpError> {
-    require_session(&state, &headers)?;
     let repo = repository(&state, &id).await?;
     let root = managed_git::cache_root(&repo);
     let managed = managed_git::managed_path(&repo).is_some();
@@ -488,11 +486,9 @@ pub(crate) async fn details(
 
 pub(crate) async fn change(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Route(id): Route<String>,
     Json(action): Json<StorageAction>,
 ) -> Result<Json<Vec<CompilationStatsDto>>, HttpError> {
-    crate::handlers::require_mutation_auth(&state, &headers)?;
     let repo = repository(&state, &id).await?;
     match action {
         StorageAction::Artifacts {

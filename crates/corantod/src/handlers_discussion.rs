@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{DiscussionMessageDto, FileLineRef, ItemDiscussionResponse, ProtocolKind};
 use coranto_db::inbox::get_inbox_item_summary_tx;
@@ -11,7 +10,6 @@ use coranto_mail::{build_thread_forest, extract_file_line_refs, ParsedMessage, S
 use serde::Deserialize;
 
 use crate::error::HttpError;
-use crate::handlers::require_session;
 use crate::server::AppState;
 
 #[derive(Debug, Default, Deserialize)]
@@ -34,10 +32,8 @@ fn map_db_error(err: DbError) -> HttpError {
 /// (PR body root, top-level issue comments, and nested review threads).
 pub async fn get_item_discussion_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<ItemDiscussionResponse>, HttpError> {
-    require_session(&state, &headers)?;
     // Execute all discussion reads in a single SQLite transaction so concurrent
     // sync writes can never produce a torn snapshot (e.g., v1 body + v2 comments).
     let mut tx = state.db.begin().await.map_err(map_db_error)?;

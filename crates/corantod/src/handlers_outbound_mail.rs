@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use coranto_approval::{canonical_payload_sha256, pre_send_dry_run, ApprovalError};
@@ -21,7 +21,6 @@ use serde::Deserialize;
 use sqlx::Row;
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::handlers_outbound::resolve_verified_build_evidence;
 use crate::server::AppState;
 use crate::session::unix_secs_now;
@@ -107,8 +106,7 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
                     report.errors.len()
                 ),
                 "errors": report.errors,
-                "warnings": report.warnings,
-            });
+                "warnings": report.warnings });
             (StatusCode::BAD_REQUEST, Json(body)).into_response()
         }
         OutboundMailError::FlagInjection { field, reason } => HttpError::bad_request(
@@ -125,8 +123,7 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
         OutboundMailError::DuplicateOrPartialDelivery {
             payload_sha256,
             existing,
-            messages,
-        } => {
+            messages } => {
             let existing_dto = delivery_to_dto(*existing, messages);
             let body = serde_json::json!({
                 "code": "duplicate_or_partial_delivery_blocked",
@@ -137,8 +134,7 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
                     existing_dto.sent_count,
                     existing_dto.failed_count
                 ),
-                "existing_delivery": existing_dto,
-            });
+                "existing_delivery": existing_dto });
             (StatusCode::CONFLICT, Json(body)).into_response()
         }
         OutboundMailError::Approval(approval_err) => match approval_err {
@@ -169,8 +165,7 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
             ApprovalError::ValidationFailed(_) => {
                 HttpError::bad_request("pre_send_validation_failed", approval_err.to_string())
             }
-            other => HttpError::internal("approval_error", other.to_string()),
-        }
+            other => HttpError::internal("approval_error", other.to_string()) }
         .into_response(),
         OutboundMailError::DeliveryNotFound(delivery_id) => HttpError::not_found(
             "delivery_not_found",
@@ -179,8 +174,7 @@ fn map_outbound_mail_error(err: OutboundMailError) -> Response {
         .into_response(),
         OutboundMailError::DeliveryNotResumable {
             delivery_id,
-            status,
-        } => HttpError::conflict(
+            status } => HttpError::conflict(
             "delivery_not_resumable",
             format!(
                 "outbound mail delivery `{delivery_id}` has status `{status}` and cannot be resumed (expected `partial_failure`)"
@@ -268,13 +262,8 @@ async fn acquire_b4_worktree_guard(
 /// `approval_token` and partial-failure ledger protection.
 pub async fn send_outbound_mail_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SendOutboundMailRequest>,
 ) -> Response {
-    if let Err(err) = require_mutation_auth(&state, &headers) {
-        return err.into_response();
-    }
-
     let item_id = req.payload.item_id();
     let item = match state.db.get_item(item_id).await {
         Ok(Some(item)) => item,
@@ -399,14 +388,9 @@ async fn load_original_payload_from_audit(
 /// remaining messages and SHA-256 before requesting a fresh approval token.
 pub async fn resume_outbound_mail_preflight_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(delivery_id): AxumPath<String>,
     Json(req): Json<ResumeOutboundMailPreflightRequest>,
 ) -> Response {
-    if let Err(err) = require_mutation_auth(&state, &headers) {
-        return err.into_response();
-    }
-
     let (existing, prev_messages) =
         match get_delivery_with_messages(state.db.pool(), &delivery_id).await {
             Ok(Some(pair)) => pair,
@@ -520,14 +504,9 @@ pub async fn resume_outbound_mail_preflight_handler(
 /// bound strictly to the reduced unsent-subset payload.
 pub async fn resume_outbound_mail_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(delivery_id): AxumPath<String>,
     Json(req): Json<ResumeOutboundMailRequest>,
 ) -> Response {
-    if let Err(err) = require_mutation_auth(&state, &headers) {
-        return err.into_response();
-    }
-
     let item_id = req.payload.item_id();
     let item = match state.db.get_item(item_id).await {
         Ok(Some(item)) => item,
@@ -604,11 +583,8 @@ pub async fn resume_outbound_mail_handler(
 /// per-message statuses for `item_id`.
 pub async fn list_item_outbound_mail_deliveries_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
 ) -> Result<Json<Vec<OutboundMailDeliveryDto>>, HttpError> {
-    require_session(&state, &headers)?;
-
     let item_exists = state
         .db
         .get_item(&item_id)

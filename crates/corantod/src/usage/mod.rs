@@ -3,8 +3,8 @@
 mod history;
 mod limits;
 
-use crate::{error::HttpError, handlers::require_mutation_auth, server::AppState};
-use axum::{extract::State, http::HeaderMap, Json};
+use crate::{error::HttpError, server::AppState};
+use axum::{extract::State, Json};
 use coranto_core::usage::{QuotaWindow, SessionUsage, TokenCounts, TokenSample, UsageReport};
 use serde::Deserialize;
 use serde_json::Value;
@@ -166,10 +166,8 @@ const HISTORY: i64 = 91 * 86400;
 
 pub(crate) async fn report(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<Request>,
 ) -> Result<Json<UsageReport>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let now = crate::session::unix_secs_now() as i64;
     let provider = req.source.as_str();
     let pool = state.db.pool();

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{
     ContextExpandDirection, DiffContextResponse, DiffContextSide, DiffFileDto, DiffFileStatus,
@@ -20,7 +19,6 @@ use crate::git_read::{
     ensure_local_git_repo, read_git_blob_lines, resolve_merge_base, run_git_range_diff,
     validate_git_ref, validate_repo_relative_path,
 };
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -247,11 +245,9 @@ async fn load_item_diff_files(
 /// `GET /api/v1/items/:item_id/diff`
 pub async fn get_item_diff_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<DiffQuery>,
 ) -> Result<Json<ItemDiffResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let item = state
         .db
         .get_item(&item_id)
@@ -331,12 +327,9 @@ fn unavailable_context(
 /// `GET /api/v1/items/:item_id/diff/context`
 pub async fn get_diff_context_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<DiffContextQuery>,
 ) -> Result<Json<DiffContextResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let file_path = validate_repo_relative_path(&query.file_path)
         .map_err(|msg| HttpError::bad_request("invalid_file_path", msg))?;
     let side = match query.side.as_deref() {
@@ -926,12 +919,9 @@ fn ref_is_allowed(candidate: &str, allowed_lower: &HashSet<String>) -> bool {
 /// `GET /api/v1/items/:item_id/range-diff`
 pub async fn get_range_diff_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Query(query): Query<RangeDiffQuery>,
 ) -> Result<Json<RangeDiffResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let from_rev_opt = validate_opt_ref(query.from_revision.as_deref(), "invalid_revision")?;
     let to_rev_opt = validate_opt_ref(query.to_revision.as_deref(), "invalid_revision")?;
     if matches!(query.from_revision.as_deref(), Some(""))
@@ -1350,12 +1340,9 @@ fn validate_opt_ref(raw: Option<&str>, code: &'static str) -> Result<Option<Stri
 /// diff before persisting so ghost `Viewed` entries cannot be created.
 pub async fn set_file_viewed_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(req): Json<SetFileViewedRequest>,
 ) -> Result<Json<SetFileViewedResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     if req.revision.is_empty() || req.revision.contains('\0') {
         return Err(HttpError::bad_request(
             "invalid_revision",

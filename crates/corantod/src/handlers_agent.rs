@@ -35,7 +35,6 @@ use sqlx::Row;
 use crate::broadcast::EventBus;
 use crate::ensemble_acp::EnsembleMcpRegistry;
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::revision::{extract_mail_series_versions, resolve_item_revision, resolve_mail_version};
 use crate::security::extract_single_header;
 use crate::server::AppState;
@@ -952,12 +951,9 @@ async fn agent_history(
 /// `POST /api/v1/items/:item_id/agent/runs`
 pub async fn start_agent_run_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<StartAgentRunRequest>,
 ) -> Result<(StatusCode, Json<AgentRunDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     if item_id.starts_with("workspace-") {
         return Err(HttpError::bad_request(
             "workspace_required",
@@ -1212,9 +1208,7 @@ pub(crate) async fn start_run(
 /// configured `generic_acp` status.
 pub async fn list_agent_providers_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<AgentProvidersResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let cfg = DiscoveryConfig {
         drivers: crate::agent_acp::build_discovery_drivers(state.generic_acp_bin.as_deref()),
         runner: state.cli_runner.clone(),
@@ -1231,10 +1225,8 @@ pub async fn list_agent_providers_handler(
 /// `POST /api/v1/agent/runs/:run_id/stop`
 pub async fn stop_agent_run_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(run_id): AxumPath<String>,
 ) -> Result<Json<AgentRunDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let run = state
         .agent_coordinator
         .stop_run(&run_id)
@@ -1252,12 +1244,9 @@ pub async fn stop_agent_run_handler(
 /// `GET /api/v1/items/:item_id/agent/suggestions`
 pub async fn list_agent_suggestions_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Query(query): Query<AgentSuggestionsQuery>,
 ) -> Result<Json<AgentSuggestionsResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let item = state
         .db
         .get_item(&item_id)
@@ -1362,12 +1351,9 @@ pub async fn list_agent_suggestions_handler(
 /// `POST /api/v1/agent/suggestions/:suggestion_id/decision`
 pub async fn update_agent_suggestion_decision_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(suggestion_id): AxumPath<String>,
     Json(req): Json<UpdateAgentSuggestionRequest>,
 ) -> Result<Json<UpdateAgentSuggestionResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let matched = state
         .db
         .find_latest_ai_suggestion_by_id(&suggestion_id)
@@ -1441,12 +1427,9 @@ pub async fn update_agent_suggestion_decision_handler(
 /// `POST /api/v1/items/:item_id/agent/translate`
 pub async fn translate_draft_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<TranslateDraftRequest>,
 ) -> Result<Json<TranslateDraftResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let item = state
         .db
         .get_item(&item_id)
