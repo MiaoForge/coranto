@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{
     DiagnosticLogBundleDto, FrontendLogEventRequest, FrontendLogEventResponse, LogEntryDto,
@@ -11,7 +10,6 @@ use coranto_core::{
 use serde::Deserialize;
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::logging::{unix_ms_now, FRONTEND_TRACING_TARGET};
 use crate::server::AppState;
 
@@ -40,11 +38,8 @@ pub struct LogsQuery {
 /// Requires an active authenticated session and returns filtered redacted entries.
 pub async fn list_logs_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<LogsQuery>,
 ) -> Result<Json<LogListResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let min_level = match query
         .level
         .as_deref()
@@ -59,7 +54,7 @@ pub async fn list_logs_handler(
         None => None,
     };
 
-    let response = state.log_hub.query(
+    let response = state.runtime.log_hub.query(
         min_level,
         query.component.as_deref(),
         query.q.as_deref(),
@@ -75,11 +70,8 @@ pub async fn list_logs_handler(
 /// entry in `LogHub`, and emits a structured `tracing` event with `source = "frontend"`.
 pub async fn ingest_frontend_log_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<FrontendLogEventRequest>,
 ) -> Result<Json<FrontendLogEventResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let component = req.component.trim();
     if component.is_empty() || component.len() > MAX_FRONTEND_COMPONENT_BYTES {
         return Err(HttpError::bad_request(
@@ -141,7 +133,7 @@ pub async fn ingest_frontend_log_handler(
         fields,
     };
 
-    let redacted = state.log_hub.record(entry);
+    let redacted = state.runtime.log_hub.record(entry);
     emit_frontend_tracing_event(&redacted);
 
     Ok(Json(FrontendLogEventResponse { accepted: true }))
@@ -211,11 +203,10 @@ fn emit_frontend_tracing_event(entry: &LogEntryDto) {
 /// Requires an active authenticated session and returns a redacted diagnostic bundle.
 pub async fn export_logs_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<DiagnosticLogBundleDto>, HttpError> {
-    require_session(&state, &headers)?;
     Ok(Json(
         state
+            .runtime
             .log_hub
             .export_bundle(env!("CARGO_PKG_VERSION"), API_VERSION),
     ))

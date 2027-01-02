@@ -1510,3 +1510,136 @@ async fn update_holds_admission_until_matching_install_failure() {
     );
     daemon.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn router_middleware_rejects_before_handler_and_preserves_public_and_ws_routes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = start_server(DaemonConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        db_path: Some(dir.path().join("router-mw.db")),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start server");
+    let addr = handle.addr();
+    let host = addr.to_string();
+    let origin = format!("http://{host}");
+
+    // Public liveness check remains unauthenticated.
+    let health = send_http(addr, "GET", "/api/v1/health", &[("Host", &host)], None).await;
+    assert_eq!(health.status, 200);
+
+    // Bearer-authenticated MCP RPC is not intercepted by session/CSRF middleware.
+    let mcp = send_http(
+        addr,
+        "POST",
+        "/api/v1/mcp/rpc",
+        &[("Host", &host)],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(mcp.status, 401);
+    let mcp_err: ApiErrorBody = serde_json::from_str(&mcp.body).expect("mcp error json");
+    assert_eq!(mcp_err.code, "mcp_token_required");
+
+    // Protected read routes return 401 without session cookie.
+    for path in ["/api/v1/inbox", "/api/v1/repos", "/api/v1/auth/session"] {
+        let res = send_http(addr, "GET", path, &[("Host", &host)], None).await;
+        assert_eq!(res.status, 401, "{path}: {}", res.body);
+        let err: ApiErrorBody = serde_json::from_str(&res.body).expect("err json");
+        assert_eq!(err.code, "unauthorized");
+    }
+
+    // WebSocket upgrade preserves Origin-before-session ordering (403 then 401).
+    let ws_no_origin = send_http(addr, "GET", "/api/v1/ws", &[("Host", &host)], None).await;
+    assert_eq!(ws_no_origin.status, 403);
+    assert_eq!(
+        serde_json::from_str::<ApiErrorBody>(&ws_no_origin.body)
+            .unwrap()
+            .code,
+        "origin_required"
+    );
+    let ws_no_cookie = send_http(
+        addr,
+        "GET",
+        "/api/v1/ws",
+        &[("Host", &host), ("Origin", &origin)],
+        None,
+    )
+    .await;
+    assert_eq!(ws_no_cookie.status, 401);
+    assert_eq!(
+        serde_json::from_str::<ApiErrorBody>(&ws_no_cookie.body)
+            .unwrap()
+            .code,
+        "unauthorized"
+    );
+
+    // Public session creation works with Origin + bootstrap secret.
+    let create_body = serde_json::to_string(&CreateSessionRequest {
+        bootstrap_secret: Some(handle.bootstrap_secret().to_owned()),
+    })
+    .unwrap();
+    let created = send_http(
+        addr,
+        "POST",
+        "/api/v1/auth/session",
+        &[("Host", &host), ("Origin", &origin)],
+        Some(&create_body),
+    )
+    .await;
+    assert_eq!(created.status, 200, "{}", created.body);
+    let cookie = created.cookie_pair().expect("session cookie");
+
+    // Mutating route sharing a path with GET (`POST /api/v1/repos`) rejects missing
+    // Origin or CSRF BEFORE Axum JSON body parsing (malformed `{` yields 403, not 400).
+    let no_origin = send_http(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        &[("Host", &host), ("Cookie", &cookie)],
+        Some("{"),
+    )
+    .await;
+    assert_eq!(no_origin.status, 403);
+    assert_eq!(
+        serde_json::from_str::<ApiErrorBody>(&no_origin.body)
+            .unwrap()
+            .code,
+        "origin_required"
+    );
+
+    let bad_csrf = send_http(
+        addr,
+        "POST",
+        "/api/v1/repos",
+        &[
+            ("Host", &host),
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-Coranto-Csrf", "wrong"),
+        ],
+        Some("{"),
+    )
+    .await;
+    assert_eq!(bad_csrf.status, 403);
+    assert_eq!(
+        serde_json::from_str::<ApiErrorBody>(&bad_csrf.body)
+            .unwrap()
+            .code,
+        "invalid_csrf"
+    );
+
+    // GET on the same shared path succeeds with only the session cookie (no Origin/CSRF).
+    let list = send_http(
+        addr,
+        "GET",
+        "/api/v1/repos",
+        &[("Host", &host), ("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(list.status, 200, "{}", list.body);
+
+    handle.shutdown().await.expect("shutdown");
+}

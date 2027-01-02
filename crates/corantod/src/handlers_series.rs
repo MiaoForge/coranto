@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{
     strip_patch_subject_prefix, AuditEventKind, CoverLetterDraftDto, MailTrailer, ProtocolKind,
@@ -22,7 +21,6 @@ use coranto_worktree::verify_leaf_worktree_path;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -52,11 +50,11 @@ fn cover_letter_draft_id(item_id: &str) -> String {
 
 pub(crate) fn series_config(state: &AppState) -> SeriesConfig {
     SeriesConfig {
-        git_bin: state.git_bin.clone(),
-        b4_bin: state.b4_bin.clone(),
-        timeout: state.cli_timeout,
-        wt_root: Some(state.worktrees.root().to_path_buf()),
-        sandbox: state.sandbox_config.clone(),
+        git_bin: state.runtime.git_bin.clone(),
+        b4_bin: state.runtime.b4_bin.clone(),
+        timeout: state.runtime.cli_timeout,
+        wt_root: Some(state.review.worktrees.root().to_path_buf()),
+        sandbox: state.runtime.sandbox_config.clone(),
         ..SeriesConfig::default()
     }
 }
@@ -213,10 +211,10 @@ async fn resolve_verified_worktree(
     }
 
     let wt_path = PathBuf::from(&wt.path);
-    verify_leaf_worktree_path(state.worktrees.root(), &wt_path)
+    verify_leaf_worktree_path(state.review.worktrees.root(), &wt_path)
         .map_err(|err| HttpError::bad_request("worktree_path_escape", err.to_string()))?;
-    let canon =
-        verify_worktree_dir(&wt_path, Some(state.worktrees.root())).map_err(map_series_err)?;
+    let canon = verify_worktree_dir(&wt_path, Some(state.review.worktrees.root()))
+        .map_err(map_series_err)?;
     Ok((wt, canon))
 }
 
@@ -242,10 +240,8 @@ fn select_base_ref(
 /// `GET /api/v1/items/:item_id/series/prep`
 pub async fn get_series_prep_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
 ) -> Result<Json<SeriesPrepResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
     let cfg = series_config(&state);
@@ -257,7 +253,7 @@ pub async fn get_series_prep_handler(
         .map_err(map_db_err)?;
 
     let Some(wt) = wt_opt else {
-        let tools = probe_tools(&state.cli_runner, &cfg, None).await;
+        let tools = probe_tools(&state.runtime.cli_runner, &cfg, None).await;
         return Ok(Json(SeriesPrepResponse {
             item_id: item.id,
             worktree_available: false,
@@ -271,7 +267,7 @@ pub async fn get_series_prep_handler(
     };
 
     if wt.status != WorktreeStatus::Ready {
-        let tools = probe_tools(&state.cli_runner, &cfg, None).await;
+        let tools = probe_tools(&state.runtime.cli_runner, &cfg, None).await;
         return Ok(Json(SeriesPrepResponse {
             item_id: item.id,
             worktree_available: false,
@@ -285,13 +281,13 @@ pub async fn get_series_prep_handler(
     }
 
     let wt_path = PathBuf::from(&wt.path);
-    let canon = match verify_leaf_worktree_path(state.worktrees.root(), &wt_path)
+    let canon = match verify_leaf_worktree_path(state.review.worktrees.root(), &wt_path)
         .ok()
-        .and_then(|_| verify_worktree_dir(&wt_path, Some(state.worktrees.root())).ok())
+        .and_then(|_| verify_worktree_dir(&wt_path, Some(state.review.worktrees.root())).ok())
     {
         Some(path) => path,
         None => {
-            let tools = probe_tools(&state.cli_runner, &cfg, None).await;
+            let tools = probe_tools(&state.runtime.cli_runner, &cfg, None).await;
             return Ok(Json(SeriesPrepResponse {
                 item_id: item.id,
                 worktree_available: false,
@@ -306,16 +302,17 @@ pub async fn get_series_prep_handler(
     };
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
         .map_err(|err| HttpError::conflict("worktree_busy", err.to_string()))?;
 
     let base_ref = select_base_ref(None, &cover_letter, &wt);
-    let commits = list_series_commits(&state.cli_runner, &cfg, &canon, &base_ref)
+    let commits = list_series_commits(&state.runtime.cli_runner, &cfg, &canon, &base_ref)
         .await
         .map_err(map_series_err)?;
-    let tools = probe_tools(&state.cli_runner, &cfg, Some(&canon)).await;
+    let tools = probe_tools(&state.runtime.cli_runner, &cfg, Some(&canon)).await;
 
     Ok(Json(SeriesPrepResponse {
         item_id: item.id,
@@ -332,11 +329,9 @@ pub async fn get_series_prep_handler(
 /// `PUT /api/v1/items/:item_id/series/cover-letter`
 pub async fn save_cover_letter_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<SaveCoverLetterRequest>,
 ) -> Result<Json<SaveCoverLetterResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let now = now_i64();
 
@@ -389,8 +384,7 @@ pub async fn save_cover_letter_handler(
         "to_count": draft_dto.to.len(),
         "cc_count": draft_dto.cc.len(),
         "changelog_entries": draft_dto.changelog.len(),
-        "line_warnings": line_warnings.len(),
-    }))
+        "line_warnings": line_warnings.len() }))
     .map_err(|err| HttpError::internal("serialize_error", err.to_string()))?;
 
     let audit_id = state
@@ -410,11 +404,9 @@ pub async fn save_cover_letter_handler(
 /// `POST /api/v1/items/:item_id/series/reorder`
 pub async fn reorder_series_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<SeriesReorderRequest>,
 ) -> Result<Json<SeriesReorderResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
@@ -422,6 +414,7 @@ pub async fn reorder_series_handler(
     // Hold an exclusive worktree guard across the entire reorder so neither
     // deletion nor concurrent PTY/build/reorder operations can race.
     let _guard = state
+        .review
         .worktrees
         .try_begin_exclusive(&wt.id, &canon)
         .map_err(|err| HttpError::conflict("worktree_busy", err.to_string()))?;
@@ -458,7 +451,7 @@ pub async fn reorder_series_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &rechecked);
     let outcome = reorder_series_commits(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &canon,
         &base_ref,
@@ -474,8 +467,7 @@ pub async fn reorder_series_handler(
         "b4_prep_detected": outcome.b4_prep_detected,
         "previous_oids": outcome.previous_oids,
         "new_oids": new_oids,
-        "base_ref": base_ref,
-    }))
+        "base_ref": base_ref }))
     .map_err(|err| HttpError::internal("serialize_error", err.to_string()))?;
 
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
@@ -506,17 +498,16 @@ pub async fn reorder_series_handler(
 /// `POST /api/v1/items/:item_id/series/maintainers`
 pub async fn run_series_maintainers_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<SeriesMaintainersResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let req: SeriesMaintainersRequest = parse_optional_json(&body)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
@@ -525,7 +516,7 @@ pub async fn run_series_maintainers_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &wt);
     let (_temp_dir, patch_files) = format_patches_to_dir(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &canon,
         &base_ref,
@@ -533,7 +524,7 @@ pub async fn run_series_maintainers_handler(
     )
     .await
     .map_err(map_series_err)?;
-    let result = run_get_maintainer(&state.cli_runner, &cfg, &canon, &patch_files)
+    let result = run_get_maintainer(&state.runtime.cli_runner, &cfg, &canon, &patch_files)
         .await
         .map_err(map_series_err)?;
 
@@ -543,17 +534,16 @@ pub async fn run_series_maintainers_handler(
 /// `POST /api/v1/items/:item_id/series/checkpatch`
 pub async fn run_series_checkpatch_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<SeriesCheckpatchResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let req: SeriesCheckpatchRequest = parse_optional_json(&body)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
@@ -562,7 +552,7 @@ pub async fn run_series_checkpatch_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &wt);
     let (_temp_dir, patch_files) = format_patches_to_dir(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &canon,
         &base_ref,
@@ -570,7 +560,7 @@ pub async fn run_series_checkpatch_handler(
     )
     .await
     .map_err(map_series_err)?;
-    let result = run_checkpatch(&state.cli_runner, &cfg, &canon, &patch_files)
+    let result = run_checkpatch(&state.runtime.cli_runner, &cfg, &canon, &patch_files)
         .await
         .map_err(map_series_err)?;
 
@@ -580,17 +570,16 @@ pub async fn run_series_checkpatch_handler(
 /// `POST /api/v1/items/:item_id/series/preflight`
 pub async fn run_series_preflight_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<SeriesPreflightResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let req: SeriesPreflightRequest = parse_optional_json(&body)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
@@ -599,7 +588,7 @@ pub async fn run_series_preflight_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &wt);
     let result = run_series_preflight(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &state.db,
         SeriesPreflightInput {

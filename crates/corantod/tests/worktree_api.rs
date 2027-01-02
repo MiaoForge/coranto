@@ -2595,6 +2595,123 @@ async fn workbench_source_edits_are_scoped_and_versioned() {
 }
 
 #[tokio::test]
+async fn workbench_source_write_runs_file_io_outside_sqlite_write_lock() {
+    use serde_json::{json, Value};
+    let tmp = tempfile::tempdir().unwrap();
+    let (handle, repo, _, _, _) = seeded_review_items(&tmp).await;
+    let (origin, cookie, csrf) = login(&handle).await;
+    let addr = handle.addr();
+
+    let read_body = json!({
+        "checkout": null,
+        "path": "app.c",
+        "operation": {"action": "read", "known_version": null}
+    })
+    .to_string();
+    let read_resp = send_http(
+        addr,
+        "POST",
+        "/api/v1/repos/repo-gh/workbench/source",
+        &[
+            ("Origin", origin.as_str()),
+            ("Cookie", cookie.as_str()),
+            ("X-Coranto-Csrf", csrf.as_str()),
+        ],
+        Some(&read_body),
+    )
+    .await;
+    assert_eq!(read_resp.status, 200, "{}", read_resp.body);
+    let version = serde_json::from_str::<Value>(&read_resp.body).unwrap()["version"].clone();
+
+    // Acquire the SQLite write lock before triggering the source save.
+    let mut lock_tx = handle
+        .db()
+        .begin_immediate()
+        .await
+        .expect("begin_immediate");
+    coranto_db::store::append_audit_log_tx(
+        &mut lock_tx,
+        &coranto_db::NewAuditLogEntry {
+            created_at: 1_700_000_001,
+            actor: "test".to_owned(),
+            event_type: coranto_core::AuditEventKind::HumanDraftEdit,
+            item_id: None,
+            payload_json: r#"{"operation":"lock_holder"}"#.to_owned(),
+        },
+    )
+    .await
+    .expect("hold write lock");
+
+    let write_body = json!({
+        "checkout": null,
+        "path": "app.c",
+        "operation": {"action": "write", "version": version, "content": "int saved_outside_tx;\n"}
+    })
+    .to_string();
+    let origin_owned = origin.clone();
+    let cookie_owned = cookie.clone();
+    let csrf_owned = csrf.clone();
+    let write_task = tokio::spawn(async move {
+        send_http(
+            addr,
+            "POST",
+            "/api/v1/repos/repo-gh/workbench/source",
+            &[
+                ("Origin", origin_owned.as_str()),
+                ("Cookie", cookie_owned.as_str()),
+                ("X-Coranto-Csrf", csrf_owned.as_str()),
+            ],
+            Some(&write_body),
+        )
+        .await
+    });
+
+    // The atomic file replace must complete even while `lock_tx` holds SQLite's
+    // write lock, proving blocking file I/O runs outside the write transaction.
+    let app_path = repo.join("app.c");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if fs::read_to_string(&app_path).ok().as_deref() == Some("int saved_outside_tx;\n") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("file write should not wait on the SQLite write lock");
+
+    // Audit row is not committed yet because the write lock is still held.
+    let pending_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE json_extract(payload_json, '$.operation')='source_save'",
+    )
+    .fetch_one(handle.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(pending_audits, 0);
+
+    lock_tx.commit().await.expect("release write lock");
+
+    let write_resp = write_task.await.expect("join write task");
+    assert_eq!(write_resp.status, 200, "{}", write_resp.body);
+
+    let saved_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE json_extract(payload_json, '$.operation')='source_save'",
+    )
+    .fetch_one(handle.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(saved_audits, 1);
+    let holder_audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_log WHERE json_extract(payload_json, '$.operation')='lock_holder'",
+    )
+    .fetch_one(handle.db().pool())
+    .await
+    .unwrap();
+    assert_eq!(holder_audits, 1);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn workbench_live_chat_binds_checkout_and_branch() {
     use serde_json::{json, Value};
     let tmp = tempfile::tempdir().unwrap();

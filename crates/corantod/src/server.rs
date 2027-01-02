@@ -1,24 +1,23 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
-use axum::http::header::{ACCEPT, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::extract::{Extension, Request, State};
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use coranto_approval::ApprovalTokenStore;
-use coranto_build::ActiveBuildRegistry;
 use coranto_cli::{CliRunner, CliSpec};
 use coranto_core::{
     ConfirmCheckResponse, CreateSessionRequest, DaemonHealth, DaemonInfo, SessionInfo, API_VERSION,
 };
 use coranto_db::{default_db_path, Database};
-use coranto_mcp::{AgentSessionCoordinator, McpServer};
+use coranto_mcp::AgentSessionCoordinator;
 use coranto_outbound_github::{GithubReviewSubmitConfig, GithubReviewSubmitter};
 use coranto_outbound_mail::{OutboundMailConfig, OutboundMailSender};
 use coranto_pty::{PtyConfig, PtyManager};
@@ -30,8 +29,6 @@ use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tower::ServiceExt;
-use tower_http::services::{ServeDir, ServeFile};
 
 use crate::broadcast::EventBus;
 use crate::build_orchestrator::{build_registry, BuildOrchestrator, BuildTaskTracker};
@@ -42,18 +39,15 @@ use crate::handlers::{
     delete_subscription_handler, export_state_handler, get_item_checklist_handler,
     get_item_detail_handler, get_repo_handler, get_subscription_handler, list_inbox_handler,
     list_pinned_repos_handler, list_repos_handler, list_subscriptions_handler,
-    mutate_read_state_handler, mutate_triage_handler, require_mutation_auth, require_session,
-    sync_repo_handler, sync_subscription_handler, update_item_role_handler, update_repo_handler,
-    update_subscription_handler,
+    mutate_read_state_handler, mutate_triage_handler, sync_repo_handler, sync_subscription_handler,
+    update_item_role_handler, update_repo_handler, update_subscription_handler,
 };
 use crate::handlers_agent::{
     build_mcp_components, list_agent_providers_handler, list_agent_suggestions_handler,
     mcp_rpc_handler, start_agent_run_handler, stop_agent_run_handler, translate_draft_handler,
     update_agent_suggestion_decision_handler,
 };
-use crate::handlers_author::{
-    author_iterate_handler, b4_trailers_update_handler, AuthorAgentFactory,
-};
+use crate::handlers_author::{author_iterate_handler, b4_trailers_update_handler};
 use crate::handlers_build::{
     cancel_build_handler, create_recipe_handler, delete_recipe_handler, get_build_run_handler,
     list_item_builds_handler, list_recipes_handler, start_build_handler, update_recipe_handler,
@@ -95,7 +89,10 @@ use crate::handlers_worktree::{
 };
 use crate::logging::{resolve_log_dir, LogHub, LogHubConfig};
 use crate::pty_ws::pty_ws_handler;
-use crate::security::{host_origin_guard, parse_trusted_origin, validate_required_origin};
+use crate::security::{
+    host_origin_guard, parse_trusted_origin, session_or_mutation_auth_middleware,
+    validate_required_origin, ws_auth_middleware, AuthenticatedSession,
+};
 use crate::session::{
     constant_time_eq, format_session_cookie, generate_random_hex_token, unix_secs_now, SessionStore,
 };
@@ -128,73 +125,7 @@ pub fn derive_state_dir(db_path: &std::path::Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-/// Shared runtime state injected into all Axum handlers and middleware.
-#[derive(Clone)]
-pub struct AppState {
-    pub bind_addr: SocketAddr,
-    pub allowed_bind_ip: Option<IpAddr>,
-    pub trusted_origins: Arc<HashSet<crate::security::NormalizedOrigin>>,
-    pub static_dir: PathBuf,
-    pub static_assets_available: bool,
-    pub session_ttl: Duration,
-    bootstrap_secret: Arc<String>,
-    require_bootstrap_secret: bool,
-    pub sessions: SessionStore,
-    pub shutdown: CancellationToken,
-    pub cli_runner: CliRunner,
-    pub(crate) clangd: crate::workbench::clangd::Service,
-    pub(crate) workbench_watcher: crate::workbench::watch::WorkbenchWatcher,
-    pub(crate) updates: Arc<crate::update::Updates>,
-    pub(crate) icons: crate::repo_icons::Cache,
-    pub(crate) quota: Arc<crate::usage::Quota>,
-    pub(crate) translation_settings: crate::translation::TranslationSettingsStore,
-    pub b4_bin: PathBuf,
-    pub git_bin: PathBuf,
-    pub gh_bin: PathBuf,
-    pub generic_acp_bin: Option<PathBuf>,
-    pub cli_timeout: Duration,
-    pub sandbox_config: coranto_sandbox::SandboxConfig,
-    pub author_verify_hook: coranto_author::VerifyHook,
-    pub author_agent_factory: Arc<dyn AuthorAgentFactory>,
-    pub db: Database,
-    pub approval_tokens: ApprovalTokenStore,
-    pub outbound_mail: OutboundMailSender,
-    pub events: EventBus,
-    pub sync: SyncManager,
-    pub worktrees: WorktreeManager,
-    pub(crate) storage: crate::storage::StorageCache,
-    pub pty_manager: PtyManager,
-    pub builds: ActiveBuildRegistry,
-    pub build_tasks: BuildTaskTracker,
-    pub github_review_submitter: GithubReviewSubmitter,
-    pub mcp_server: Arc<McpServer>,
-    pub(crate) provider_transport: Arc<dyn coranto_mcp::AgentTransportFactory>,
-    pub agent_coordinator: Arc<AgentSessionCoordinator>,
-    pub ensemble_mcp: Arc<crate::ensemble_acp::EnsembleMcpRegistry>,
-    pub ensemble_providers: EnsembleProviderRegistry,
-    pub active_ensemble_runs: ActiveEnsembleRuns,
-    pub ensemble_tasks: EnsembleTaskTracker,
-    pub log_hub: LogHub,
-}
-
-impl AppState {
-    /// Returns an HTTP-independent build orchestrator bound to the daemon's
-    /// shared registries, event bus, worktree manager, and SQLite pool.
-    pub fn build_orchestrator(&self) -> BuildOrchestrator {
-        BuildOrchestrator::new(
-            self.db.clone(),
-            self.worktrees.clone(),
-            self.cli_runner.clone(),
-            self.git_bin.clone(),
-            self.cli_timeout,
-            self.sandbox_config.clone(),
-            self.events.clone(),
-            self.builds.clone(),
-            self.build_tasks.clone(),
-            self.shutdown.child_token(),
-        )
-    }
-}
+pub use crate::state::AppState;
 
 /// Exclusive non-blocking advisory lock held for the lifetime of a running
 /// `corantod` instance so a duplicate startup targeting the same database fails
@@ -388,6 +319,10 @@ impl DaemonHandle {
 /// Validates configuration, opens and migrates SQLite, binds the TCP listener,
 /// and starts serving `corantod`.
 pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
+    start_server_inner(config).await.map(|(handle, _)| handle)
+}
+
+async fn start_server_inner(config: DaemonConfig) -> Result<(DaemonHandle, AppState), DaemonError> {
     config.validate()?;
 
     let mut trusted_origins = HashSet::new();
@@ -582,51 +517,65 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             })?
         }
     };
+    let translation_settings = crate::translation::TranslationSettingsStore::new()
+        .map_err(|err| DaemonError::HttpClient(err.to_string()))?;
     let state = AppState {
-        clangd: Default::default(),
-        workbench_watcher: Default::default(),
-        updates: Arc::new(crate::update::Updates::new(db_path.clone())),
-        bind_addr: local_addr,
-        allowed_bind_ip,
-        trusted_origins: Arc::new(trusted_origins),
-        static_dir: config.static_dir,
-        static_assets_available,
-        session_ttl: config.session_ttl,
-        bootstrap_secret: Arc::new(bootstrap_secret.clone()),
-        require_bootstrap_secret,
-        sessions: SessionStore::new(),
-        shutdown: shutdown.clone(),
-        cli_runner: cli_runner.clone(),
-        icons: Default::default(),
-        quota: Arc::default(),
-        translation_settings: Default::default(),
-        b4_bin: config.b4_bin,
-        git_bin: config.git_bin,
-        gh_bin: config.gh_bin,
-        generic_acp_bin,
-        cli_timeout: config.cli_timeout,
-        sandbox_config: sandbox_config.clone(),
-        author_verify_hook: config.author_verify_hook,
-        author_agent_factory,
         db: db.clone(),
-        approval_tokens: ApprovalTokenStore::new(db.clone()),
-        outbound_mail,
         events,
-        sync: sync.clone(),
-        worktrees: worktrees.clone(),
-        storage: Default::default(),
-        pty_manager: pty_manager.clone(),
-        builds,
-        build_tasks: build_tasks.clone(),
-        github_review_submitter,
-        mcp_server,
-        provider_transport: agent_transport_factory,
-        agent_coordinator: Arc::clone(&agent_coordinator),
-        ensemble_mcp: Arc::clone(&ensemble_mcp),
-        ensemble_providers,
-        active_ensemble_runs: ActiveEnsembleRuns::new(),
-        ensemble_tasks: ensemble_tasks.clone(),
-        log_hub,
+        shutdown: shutdown.clone(),
+        http: crate::state::HttpState {
+            bind_addr: local_addr,
+            allowed_bind_ip,
+            trusted_origins: Arc::new(trusted_origins),
+            static_dir: config.static_dir,
+            static_assets_available,
+            session_ttl: config.session_ttl,
+            bootstrap_secret: Arc::new(bootstrap_secret.clone()),
+            require_bootstrap_secret,
+            sessions: SessionStore::new(),
+        },
+        runtime: crate::state::RuntimeState {
+            cli_runner: cli_runner.clone(),
+            b4_bin: config.b4_bin,
+            git_bin: config.git_bin,
+            gh_bin: config.gh_bin,
+            generic_acp_bin,
+            cli_timeout: config.cli_timeout,
+            sandbox_config: sandbox_config.clone(),
+            updates: Arc::new(crate::update::Updates::new(db_path.clone())),
+            log_hub,
+        },
+        review: crate::state::ReviewState {
+            worktrees: worktrees.clone(),
+            pty_manager: pty_manager.clone(),
+            builds,
+            build_tasks: build_tasks.clone(),
+            author_verify_hook: config.author_verify_hook,
+            author_agent_factory,
+            approval_tokens: ApprovalTokenStore::new(db.clone()),
+            outbound_mail,
+            github_review_submitter,
+        },
+        agent: crate::state::AgentState {
+            mcp_server,
+            provider_transport: agent_transport_factory,
+            agent_coordinator: Arc::clone(&agent_coordinator),
+            ensemble_mcp: Arc::clone(&ensemble_mcp),
+            ensemble_providers,
+            active_ensemble_runs: ActiveEnsembleRuns::new(),
+            ensemble_tasks: ensemble_tasks.clone(),
+            quota: Arc::default(),
+        },
+        workbench: crate::state::WorkbenchState {
+            clangd: Default::default(),
+            watcher: Default::default(),
+        },
+        services: crate::state::ServiceState {
+            sync: sync.clone(),
+            storage: Default::default(),
+            icons: Default::default(),
+            translation_settings,
+        },
     };
 
     let maintenance = tokio::spawn(crate::storage::manage::worker(state.clone()));
@@ -634,7 +583,7 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let prewarm = tokio::spawn(crate::handlers_agent::review::cmake::warm::worker(
         state.clone(),
     ));
-    let router = build_router(state);
+    let router = build_router(state.clone());
     let server_shutdown = shutdown.clone();
     let shutdown_grace = config.shutdown_grace;
     let server_task = tokio::spawn(async move {
@@ -652,26 +601,29 @@ pub async fn start_server(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         result
     });
 
-    Ok(DaemonHandle {
-        addr: local_addr,
-        db_path,
-        static_assets_available,
-        bootstrap_secret,
-        require_bootstrap_secret,
-        shutdown,
-        cli_runner,
-        pty_manager,
-        db,
-        worktrees,
-        sandbox_config,
-        sync,
-        build_tasks,
-        agent_coordinator,
-        ensemble_mcp,
-        ensemble_tasks,
-        server_task,
-        _db_lock: db_lock,
-    })
+    Ok((
+        DaemonHandle {
+            addr: local_addr,
+            db_path,
+            static_assets_available,
+            bootstrap_secret,
+            require_bootstrap_secret,
+            shutdown,
+            cli_runner,
+            pty_manager,
+            db,
+            worktrees,
+            sandbox_config,
+            sync,
+            build_tasks,
+            agent_coordinator,
+            ensemble_mcp,
+            ensemble_tasks,
+            server_task,
+            _db_lock: db_lock,
+        },
+        state,
+    ))
 }
 
 async fn serve_with_tracked_connections(
@@ -733,10 +685,20 @@ fn is_transient_accept_error(err: &std::io::Error) -> bool {
     )
 }
 
-/// Constructs the complete Axum router with Host/Origin guards, API routes,
-/// WebSocket upgrade, and runtime-checked static frontend serving.
+/// Constructs the complete Axum router with Host/Origin guards, router-layer
+/// session/CSRF middleware sub-trees, WebSocket upgrades, and runtime-checked
+/// static frontend serving.
 pub fn build_router(state: AppState) -> Router {
-    let api_router = Router::new()
+    let auth_layer =
+        middleware::from_fn_with_state(state.clone(), session_or_mutation_auth_middleware);
+    let update_admit_layer = middleware::from_fn_with_state(state.clone(), crate::update::admit);
+
+    // Standard authenticated API routes:
+    // - `GET`/`HEAD` require a valid `coranto_session` cookie (401).
+    // - Mutating methods require same-origin `Origin` (403), valid session (401),
+    //   and matching `X-Coranto-Csrf` header (403).
+    // - Auth runs before `update::admit` so unauthenticated callers always get 401/403.
+    let protected_api_router = Router::new()
         .route("/auth/github", get(get_github_auth_status_handler))
         .route("/auth/github/switch", post(switch_github_account_handler))
         .route("/info", get(info_handler))
@@ -908,7 +870,6 @@ pub fn build_router(state: AppState) -> Router {
             "/agent/suggestions/:suggestion_id/decision",
             post(update_agent_suggestion_decision_handler),
         )
-        .route("/mcp/rpc", post(mcp_rpc_handler))
         .route("/items/:item_id/series/prep", get(get_series_prep_handler))
         .route(
             "/items/:item_id/series/cover-letter",
@@ -983,20 +944,50 @@ pub fn build_router(state: AppState) -> Router {
         .route("/logs", get(list_logs_handler))
         .route("/logs/frontend", post(ingest_frontend_log_handler))
         .route("/logs/export", get(export_logs_handler))
+        .route_layer(update_admit_layer.clone())
+        .route_layer(auth_layer.clone());
+
+    // WebSocket upgrades cannot carry custom CSRF headers, so they require
+    // mandatory same-origin `Origin` (403) followed by a valid session cookie (401).
+    let ws_router = Router::new()
         .route("/pty/ws", get(pty_ws_handler))
         .route("/ws", get(ws_handler))
+        .route_layer(update_admit_layer.clone())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
-            crate::update::admit,
-        ))
-        // Keep authentication available for cancellation after a long install.
-        .route("/health", get(health_handler))
-        .route(
-            "/auth/session",
-            get(get_session_handler).post(create_session_handler),
-        )
+            ws_auth_middleware,
+        ));
+
+    // Bearer-authenticated MCP RPC endpoint (no session cookie or CSRF header).
+    let mcp_router = Router::new()
+        .route("/mcp/rpc", post(mcp_rpc_handler))
+        .route_layer(update_admit_layer);
+
+    // Update control endpoints stay outside `update::admit` so callers can
+    // prepare or cancel an installation while updates are active, while still
+    // requiring full session + Origin/CSRF mutation auth.
+    let update_control_router = Router::new()
         .route("/updates/prepare", post(crate::update::prepare))
         .route("/updates/cancel", post(crate::update::cancel))
+        .route_layer(auth_layer.clone());
+
+    // Public endpoints:
+    // - `GET /health`: unauthenticated liveness check.
+    // - `GET /auth/session`: protected by session middleware directly on the method router.
+    // - `POST /auth/session`: session bootstrap (enforces Origin + bootstrap secret in handler).
+    let public_api_router = Router::new().route("/health", get(health_handler)).route(
+        "/auth/session",
+        get(get_session_handler)
+            .route_layer(auth_layer)
+            .post(create_session_handler),
+    );
+
+    let api_router = Router::new()
+        .merge(protected_api_router)
+        .merge(ws_router)
+        .merge(mcp_router)
+        .merge(update_control_router)
+        .merge(public_api_router)
         .fallback(api_not_found_handler);
 
     let router = Router::new()
@@ -1004,7 +995,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api", any(api_not_found_handler))
         .route("/api/*path", any(api_not_found_handler));
 
-    let router = if state.static_assets_available {
+    let router = if state.http.static_assets_available {
         router.fallback(static_assets_handler)
     } else {
         router.fallback(missing_static_assets_handler)
@@ -1079,13 +1070,12 @@ async fn health_handler() -> Json<DaemonHealth> {
 
 async fn get_session_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(AuthenticatedSession(session_id)): Extension<AuthenticatedSession>,
 ) -> Result<Json<SessionInfo>, HttpError> {
-    let session_id = require_session(&state, &headers)?;
-    let record = state
-        .sessions
-        .get(&session_id)
-        .ok_or_else(|| HttpError::unauthorized("unauthorized", "session is invalid or expired"))?;
+    let record =
+        state.http.sessions.get(&session_id).ok_or_else(|| {
+            HttpError::unauthorized("unauthorized", "session is invalid or expired")
+        })?;
     Ok(Json(SessionInfo {
         csrf_token: record.csrf_token,
         expires_at_unix_secs: record.expires_at_unix_secs,
@@ -1097,7 +1087,7 @@ async fn create_session_handler(
     headers: HeaderMap,
     Json(payload): Json<CreateSessionRequest>,
 ) -> Result<Response, HttpError> {
-    validate_required_origin(&headers, &state.trusted_origins)?;
+    validate_required_origin(&headers, &state.http.trusted_origins)?;
 
     let provided_secret = payload
         .bootstrap_secret
@@ -1107,9 +1097,9 @@ async fn create_session_handler(
     // Always enforce constant-time verification when secret mode is enabled or
     // when a caller explicitly supplies a non-empty secret. Default loopback
     // launches allow same-origin callers to omit the secret.
-    if state.require_bootstrap_secret || provided_secret.is_some() {
+    if state.http.require_bootstrap_secret || provided_secret.is_some() {
         let candidate = provided_secret.unwrap_or("");
-        if !constant_time_eq(candidate.as_bytes(), state.bootstrap_secret.as_bytes()) {
+        if !constant_time_eq(candidate.as_bytes(), state.http.bootstrap_secret.as_bytes()) {
             return Err(HttpError::unauthorized(
                 "invalid_bootstrap_secret",
                 "invalid bootstrap secret",
@@ -1118,8 +1108,9 @@ async fn create_session_handler(
     }
 
     let (session_id, info): (String, SessionInfo) = state
+        .http
         .sessions
-        .create(state.session_ttl)
+        .create(state.http.session_ttl)
         .map_err(|err| HttpError::internal("session_error", err.to_string()))?;
 
     let cookie_value = HeaderValue::from_str(&format_session_cookie(&session_id))
@@ -1131,11 +1122,11 @@ async fn create_session_handler(
 }
 
 async fn read_git_config_value(state: &AppState, key: &str) -> Option<String> {
-    let spec = CliSpec::new(&state.git_bin)
+    let spec = CliSpec::new(&state.runtime.git_bin)
         .args(["config", "--get", key])
-        .timeout(state.cli_timeout.min(Duration::from_secs(3)))
+        .timeout(state.runtime.cli_timeout.min(Duration::from_secs(3)))
         .max_output_bytes(1024);
-    let output = state.cli_runner.run(&spec).await.ok()?;
+    let output = state.runtime.cli_runner.run(&spec).await.ok()?;
     if !output.success() {
         return None;
     }
@@ -1157,29 +1148,20 @@ async fn resolve_local_git_identity(state: &AppState) -> Option<String> {
     }
 }
 
-async fn info_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<DaemonInfo>, HttpError> {
-    require_session(&state, &headers)?;
+async fn info_handler(State(state): State<AppState>) -> Result<Json<DaemonInfo>, HttpError> {
     let git_identity = resolve_local_git_identity(&state).await;
 
     Ok(Json(DaemonInfo {
         name: "corantod".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
         api_version: API_VERSION.to_owned(),
-        bind_addr: state.bind_addr.to_string(),
-        static_assets_available: state.static_assets_available,
+        bind_addr: state.http.bind_addr.to_string(),
+        static_assets_available: state.http.static_assets_available,
         git_identity,
     }))
 }
 
-async fn confirm_check_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<ConfirmCheckResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
+async fn confirm_check_handler() -> Result<Json<ConfirmCheckResponse>, HttpError> {
     Ok(Json(ConfirmCheckResponse {
         ok: true,
         checked_at_unix_secs: unix_secs_now(),
@@ -1190,308 +1172,10 @@ async fn api_not_found_handler() -> HttpError {
     HttpError::not_found("not_found", "API route not found")
 }
 
-async fn static_assets_handler(State(state): State<AppState>, req: Request) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let wants_html = req
-        .headers()
-        .get(ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|accept| accept.contains("text/html"));
-
-    let index_path = state.static_dir.join("index.html");
-    let serve_dir = ServeDir::new(&state.static_dir);
-    let is_spa_fallback = is_spa_navigation_request(&method, &path, wants_html);
-
-    let fallback_req = if is_spa_fallback {
-        Request::builder()
-            .method(method)
-            .uri("/index.html")
-            .body(axum::body::Body::empty())
-            .ok()
-    } else {
-        None
-    };
-
-    match serve_dir.oneshot(req).await {
-        Ok(resp) if resp.status() != StatusCode::NOT_FOUND => resp.into_response(),
-        Ok(_) if is_spa_fallback => {
-            if let Some(index_req) = fallback_req {
-                match ServeFile::new(index_path).oneshot(index_req).await {
-                    Ok(resp) => resp.into_response(),
-                    Err(_) => {
-                        HttpError::not_found("not_found", "static asset not found").into_response()
-                    }
-                }
-            } else {
-                HttpError::not_found("not_found", "static asset not found").into_response()
-            }
-        }
-        Ok(_) => HttpError::not_found("not_found", "static asset not found").into_response(),
-        Err(_) => {
-            HttpError::internal("static_error", "failed to serve static asset").into_response()
-        }
-    }
-}
-
-/// Only `GET`/`HEAD` requests explicitly accepting `text/html` without a
-/// non-HTML asset file extension fall back to the SPA `index.html`.
-/// Known SPA application route prefixes (`/items/`, `/settings`, `/workbench`)
-/// always fall back even when a dynamic segment (such as an item ID) contains
-/// a dot.
-fn is_spa_navigation_request(method: &Method, path: &str, wants_html: bool) -> bool {
-    if !wants_html || !matches!(*method, Method::GET | Method::HEAD) {
-        return false;
-    }
-    if path.starts_with("/items/")
-        || path == "/settings"
-        || path.starts_with("/settings/")
-        || path == "/workbench"
-    {
-        return true;
-    }
-    let last_segment = path.rsplit('/').next().unwrap_or("");
-    if let Some((_stem, ext)) = last_segment.rsplit_once('.') {
-        if !ext.is_empty() && !ext.eq_ignore_ascii_case("html") {
-            return false;
-        }
-    }
-    true
-}
-
-async fn missing_static_assets_handler(req: Request) -> Response {
-    let message =
-        "Coranto frontend assets are not built yet. Run the frontend build or pass --static-dir.";
-    let wants_json = req
-        .headers()
-        .get(ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|accept| accept.contains("application/json"));
-
-    if wants_json {
-        HttpError::service_unavailable("frontend_not_built", message).into_response()
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
-    }
-}
+mod static_assets;
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::DaemonConfig;
-
-    #[test]
-    fn derive_state_dir_handles_custom_relative_memory_and_system_roots() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let custom_state = dir.path().join("custom-state");
-        std::fs::create_dir_all(&custom_state).expect("mkdir custom state");
-        let canon = std::fs::canonicalize(&custom_state).expect("canon");
-
-        assert_eq!(
-            derive_state_dir(&custom_state.join("coranto.db")),
-            Some(canon)
-        );
-        assert_eq!(derive_state_dir(std::path::Path::new(":memory:")), None);
-        assert_eq!(derive_state_dir(std::path::Path::new("/coranto.db")), None);
-        assert_eq!(
-            derive_state_dir(std::path::Path::new("/tmp/coranto.db")),
-            None
-        );
-        if std::path::Path::new("/var/tmp").is_dir() {
-            assert_eq!(
-                derive_state_dir(std::path::Path::new("/var/tmp/coranto.db")),
-                None
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn start_server_propagates_custom_db_state_dir_to_sandbox_and_default_ensemble() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let custom_state = dir.path().join("custom-state");
-        let independent_wt = dir.path().join("independent-wt");
-        std::fs::create_dir_all(&independent_wt).expect("mkdir wt");
-        let db_path = custom_state.join("coranto.db");
-
-        let config = DaemonConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            db_path: Some(db_path),
-            worktree_root: Some(independent_wt),
-            ..DaemonConfig::default()
-        };
-
-        let handle = start_server(config).await.expect("start server");
-        assert!(
-            handle.agent_coordinator().transport_factory().is_some(),
-            "default daemon must wire sandboxed local ACP transport factory"
-        );
-        let expected_state_dir = std::fs::canonicalize(&custom_state).expect("canon state");
-        assert_eq!(
-            handle.sandbox_config().coranto_home.as_deref(),
-            Some(expected_state_dir.as_path())
-        );
-
-        let providers = crate::ensemble_acp::build_default_acp_providers(
-            handle.db().clone(),
-            handle.worktrees().root().to_path_buf(),
-            handle.worktrees().leases().clone(),
-            handle.sandbox_config().clone(),
-            None,
-            handle.agent_coordinator().mcp_bridge(),
-            Arc::new(crate::ensemble_acp::EnsembleMcpRegistry::new()),
-        );
-        assert_eq!(providers.len(), 4);
-        for provider in &providers {
-            assert_eq!(
-                provider.sandbox_config().coranto_home.as_deref(),
-                Some(expected_state_dir.as_path())
-            );
-        }
-
-        handle.shutdown().await.expect("shutdown");
-    }
-
-    #[tokio::test]
-    async fn duplicate_startup_cannot_reconcile_active_daemons_running_jobs() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("coranto.db");
-
-        let handle1 = start_server(DaemonConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            db_path: Some(db_path.clone()),
-            ..DaemonConfig::default()
-        })
-        .await
-        .expect("start primary daemon");
-
-        // Seed an active running build and an active running ensemble run on the live daemon.
-        let mut tx = handle1.db().begin_immediate().await.expect("begin tx");
-        sqlx::query(
-            "INSERT INTO repositories (id, slug, display_name, protocol, created_at, updated_at) \
-             VALUES ('repo-lock', 'o/r', 'o/r', 'github_pr', 100, 100)",
-        )
-        .execute(&mut *tx)
-        .await
-        .expect("insert repo");
-        sqlx::query(
-            "INSERT INTO items (id, repo_id, protocol, external_id, title, author_name, status, role, triage_state, latest_revision, created_at, updated_at) \
-             VALUES ('item-lock', 'repo-lock', 'github_pr', 'pr#1', 'Lock test', 'Alice', 'open', 'to_review', 'inbox', 'rev1', 100, 100)",
-        )
-        .execute(&mut *tx)
-        .await
-        .expect("insert item");
-        sqlx::query(
-            "INSERT INTO verification_runs \
-             (id, item_id, repo_id, recipe_name, worktree_path, revision, git_head_sha, worktree_tree_digest, status, source, started_at) \
-             VALUES ('run-live', 'item-lock', 'repo-lock', 'check', '/tmp/wt', 'rev1', 'abc123', 'digest1', 'running', 'daemon_recipe_runner', 100)",
-        )
-        .execute(&mut *tx)
-        .await
-        .expect("insert build run");
-        sqlx::query(
-            "INSERT INTO ensemble_runs (id, item_id, revision, status, providers_json, created_at) \
-             VALUES ('ens-live', 'item-lock', 'rev1', 'running', '[\"codex\"]', 100)",
-        )
-        .execute(&mut *tx)
-        .await
-        .expect("insert ensemble run");
-        tx.commit().await.expect("commit seed");
-
-        // Duplicate startup on the same occupied address fails at bind before touching DB.
-        let same_addr_err = start_server(DaemonConfig {
-            bind_addr: handle1.addr(),
-            db_path: Some(db_path.clone()),
-            ..DaemonConfig::default()
-        })
-        .await
-        .err()
-        .expect("same-address duplicate startup must fail");
-        assert!(matches!(same_addr_err, DaemonError::Bind { .. }));
-
-        // Duplicate startup on a different port targeting the same DB fails on exclusive lock.
-        let diff_addr_err = start_server(DaemonConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            db_path: Some(db_path.clone()),
-            ..DaemonConfig::default()
-        })
-        .await
-        .err()
-        .expect("same-db duplicate startup must fail");
-        assert!(matches!(diff_addr_err, DaemonError::InvalidConfig(_)));
-
-        // Both active runs remain `running` untouched.
-        let build_status: String =
-            sqlx::query_scalar("SELECT status FROM verification_runs WHERE id = 'run-live'")
-                .fetch_one(handle1.db().pool())
-                .await
-                .expect("query build status");
-        let ens_status: String =
-            sqlx::query_scalar("SELECT status FROM ensemble_runs WHERE id = 'ens-live'")
-                .fetch_one(handle1.db().pool())
-                .await
-                .expect("query ensemble status");
-        assert_eq!(build_status, "running");
-        assert_eq!(ens_status, "running");
-
-        // After shutting down the primary daemon, a restarted daemon acquires ownership and reconciles both.
-        handle1.shutdown().await.expect("shutdown primary");
-        let handle2 = start_server(DaemonConfig {
-            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
-            db_path: Some(db_path),
-            ..DaemonConfig::default()
-        })
-        .await
-        .expect("start restarted daemon");
-
-        let build_after: String =
-            sqlx::query_scalar("SELECT status FROM verification_runs WHERE id = 'run-live'")
-                .fetch_one(handle2.db().pool())
-                .await
-                .expect("query build after restart");
-        let ens_after: String =
-            sqlx::query_scalar("SELECT status FROM ensemble_runs WHERE id = 'ens-live'")
-                .fetch_one(handle2.db().pool())
-                .await
-                .expect("query ensemble after restart");
-        assert_eq!(build_after, "error");
-        assert_eq!(ens_after, "failed");
-
-        handle2.shutdown().await.expect("shutdown restarted");
-    }
-
-    #[test]
-    fn spa_navigation_allows_app_routes_with_dots_and_rejects_missing_assets() {
-        assert!(is_spa_navigation_request(&Method::GET, "/", true));
-        assert!(is_spa_navigation_request(
-            &Method::GET,
-            "/settings/translation",
-            true
-        ));
-        assert!(is_spa_navigation_request(&Method::GET, "/workbench", true));
-        assert!(is_spa_navigation_request(
-            &Method::GET,
-            "/items/ml%3Afoo.bar/diff",
-            true
-        ));
-        assert!(is_spa_navigation_request(
-            &Method::GET,
-            "/items/gh%3Aowner%2Frepo.rs%2342",
-            true
-        ));
-        assert!(!is_spa_navigation_request(
-            &Method::GET,
-            "/assets/index.js",
-            true
-        ));
-        assert!(!is_spa_navigation_request(
-            &Method::GET,
-            "/items/item-1",
-            false
-        ));
-        assert!(!is_spa_navigation_request(
-            &Method::POST,
-            "/items/item-1",
-            true
-        ));
-    }
-}
+use self::static_assets::is_spa_navigation_request;
+use self::static_assets::{missing_static_assets_handler, static_assets_handler};

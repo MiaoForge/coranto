@@ -1,13 +1,8 @@
 //! Local, project-scoped logical usage. Never accept paths from HTTP clients.
 pub(crate) mod manage;
 mod outputs;
-use crate::{
-    error::HttpError,
-    handlers::{map_db_error, require_session},
-    managed_git,
-    server::AppState,
-};
-use axum::{extract::State, http::HeaderMap, Json};
+use crate::{error::HttpError, handlers::map_db_error, managed_git, server::AppState};
+use axum::{extract::State, Json};
 use coranto_core::inbox::ProjectStorageDto;
 use coranto_db::DbError;
 use coranto_worktree::{build_worktree_path, verify_leaf_worktree_path};
@@ -54,12 +49,10 @@ SELECT repo_id, sum(bytes) FROM (
 
 pub(crate) async fn get_storage(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<Vec<ProjectStorageDto>>, HttpError> {
-    require_session(&state, &headers)?;
     // Move the guard into the blocking task: a disconnected browser must
     // not let another request start a second walk of a large checkout.
-    let mut cache = state.storage.0.clone().lock_owned().await;
+    let mut cache = state.services.storage.0.clone().lock_owned().await;
     let repos = state.db.list_repositories().await.map_err(map_db_error)?;
     let ids: Vec<_> = repos.iter().map(|r| r.id.clone()).collect();
     if let Some(snapshot) = cache
@@ -84,7 +77,7 @@ pub(crate) async fn get_storage(
     {
         trees.entry(repo).or_default().push(item);
     }
-    let root = state.worktrees.root().to_owned();
+    let root = state.review.worktrees.root().to_owned();
     tokio::task::spawn_blocking(move || {
         let mut rows = Vec::new();
         let mut scan = Scan::default();

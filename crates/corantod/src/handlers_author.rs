@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_acp::AcpClient;
 use coranto_author::{
@@ -25,7 +24,7 @@ use serde_json::json;
 use crate::build_orchestrator::parse_steps_json;
 use crate::checklist::build_author_checklist;
 use crate::error::HttpError;
-use crate::handlers::{inbox_row_to_item_record, require_mutation_auth};
+use crate::handlers::inbox_row_to_item_record;
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -111,8 +110,7 @@ fn map_author_err(err: AuthorError) -> HttpError {
         AuthorError::ForbiddenTrailerDetected {
             trailer,
             context,
-            line,
-        } => HttpError::forbidden(
+            line } => HttpError::forbidden(
             "forbidden_trailer_detected",
             format!("blocked agent-written trailer `{trailer}` in {context}: {line}"),
         ),
@@ -129,8 +127,7 @@ fn map_author_err(err: AuthorError) -> HttpError {
         AuthorError::Acp(e) => HttpError::internal("acp_error", e.to_string()),
         AuthorError::Cli(e) => HttpError::internal("cli_error", e.to_string()),
         AuthorError::GitFailed(e) => HttpError::internal("git_error", e),
-        AuthorError::Io(e) => HttpError::internal("io_error", e.to_string()),
-    }
+        AuthorError::Io(e) => HttpError::internal("io_error", e.to_string()) }
 }
 
 fn derive_mail_series_patch_count(messages: &[MailMessageRecord], revision: &str) -> u32 {
@@ -178,8 +175,7 @@ async fn audit_author_block(state: &AppState, item_id: &str, err: &AuthorError) 
         "kind": reason_kind,
         "item_id": item_id,
         "outcome": "blocked",
-        "detail": detail,
-    });
+        "detail": detail });
     redact_json_secrets(&mut payload);
     if let Ok(mut tx) = state.db.begin_immediate().await {
         let _ = append_audit_log_tx(
@@ -264,8 +260,8 @@ async fn resolve_author_verify_hook(
         return recipe_to_verify_hook(&recipe.name, &recipe.steps_json);
     }
 
-    if !matches!(state.author_verify_hook, VerifyHook::None) {
-        return Ok(state.author_verify_hook.clone());
+    if !matches!(state.review.author_verify_hook, VerifyHook::None) {
+        return Ok(state.review.author_verify_hook.clone());
     }
 
     let recipes = state
@@ -290,12 +286,9 @@ async fn resolve_author_verify_hook(
 /// without ever pushing or sending.
 pub async fn author_iterate_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<AuthorIterationRequest>,
 ) -> Result<Json<AuthorIterationResultDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let mut tx = state.db.begin().await.map_err(map_db_err)?;
     let item = get_inbox_item_summary_tx(&mut tx, &item_id)
         .await
@@ -413,7 +406,7 @@ pub async fn author_iterate_handler(
         resolve_author_verify_hook(&state, &item.repo_id, req.recipe_id.as_deref()).await?;
 
     let wt_path = PathBuf::from(&wt.path);
-    let wt_root = state.worktrees.root().to_path_buf();
+    let wt_root = state.review.worktrees.root().to_path_buf();
     let cancel = state.shutdown.child_token();
 
     // Validate containment, acquire exclusive guard, verify `.git` integrity,
@@ -422,10 +415,10 @@ pub async fn author_iterate_handler(
         &wt.id,
         &wt_root,
         &wt_path,
-        &state.git_bin,
-        state.cli_timeout,
-        state.worktrees.leases(),
-        &state.cli_runner,
+        &state.runtime.git_bin,
+        state.runtime.cli_timeout,
+        state.review.worktrees.leases(),
+        &state.runtime.cli_runner,
         cancel.clone(),
     )
     .await
@@ -434,12 +427,13 @@ pub async fn author_iterate_handler(
     let canon_wt_path = prepared.worktree_path().to_path_buf();
     let guard = AuthorPermissionGuard::new(&canon_wt_path).map_err(map_author_err)?;
     let mut client = state
+        .review
         .author_agent_factory
         .open_client_async(&canon_wt_path, guard.clone(), &cancel)
         .await
         .map_err(map_author_err)?;
 
-    let sandbox = state.sandbox_config.clone();
+    let sandbox = state.runtime.sandbox_config.clone();
 
     let input = AuthorIterationInput {
         item_id: item.id.clone(),
@@ -451,10 +445,10 @@ pub async fn author_iterate_handler(
         worktree_path: canon_wt_path,
         selected_feedback,
         extra_instruction: req.extra_instruction,
-        git_bin: state.git_bin.clone(),
+        git_bin: state.runtime.git_bin.clone(),
         verify_hook,
         sandbox,
-        cli_timeout: state.cli_timeout,
+        cli_timeout: state.runtime.cli_timeout,
     };
 
     let output = match run_author_iteration_with_prepared(
@@ -462,7 +456,7 @@ pub async fn author_iterate_handler(
         &input,
         &mut client,
         &guard,
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         cancel,
     )
     .await
@@ -511,8 +505,7 @@ pub async fn author_iterate_handler(
         "verification": output.verification,
         "agent_summary": output.agent_summary,
         "changelog_text": output.changelog_text,
-        "never_pushed_or_sent": true,
-    });
+        "never_pushed_or_sent": true });
     redact_json_secrets(&mut ai_payload);
     let mut run_payload = json!({
         "kind": "author_iteration_draft_prefill",
@@ -521,8 +514,7 @@ pub async fn author_iterate_handler(
         "target_revision": output.version_bump.next_revision,
         "addressed_feedback_count": output.addressed_feedback_count,
         "outcome": "succeeded",
-        "never_pushed_or_sent": true,
-    });
+        "never_pushed_or_sent": true });
     redact_json_secrets(&mut run_payload);
 
     // Non-destructive draft merge inside a single SQLite transaction.
@@ -639,12 +631,9 @@ pub async fn author_iterate_handler(
 /// `CommunityCollectedViaB4` provenance distinct from `LocalDaemonVerified`.
 pub async fn b4_trailers_update_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<B4TrailersUpdateRequest>,
 ) -> Result<Json<B4TrailersUpdateResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let item = state
         .db
         .get_item(&item_id)
@@ -698,17 +687,17 @@ pub async fn b4_trailers_update_handler(
     let series_commit_count = derive_mail_series_patch_count(&messages, &item.latest_revision);
 
     let cfg = B4TrailersConfig::new(
-        state.b4_bin.clone(),
-        state.git_bin.clone(),
-        state.cli_timeout,
+        state.runtime.b4_bin.clone(),
+        state.runtime.git_bin.clone(),
+        state.runtime.cli_timeout,
     );
     let wt_path = PathBuf::from(&wt.path);
     let collection = collect_b4_trailers(
         &cfg,
-        &state.cli_runner,
-        state.worktrees.leases(),
+        &state.runtime.cli_runner,
+        state.review.worktrees.leases(),
         &wt.id,
-        state.worktrees.root(),
+        state.review.worktrees.root(),
         &wt_path,
         req.since_commit.as_deref(),
         Some(series_commit_count),
@@ -752,8 +741,7 @@ pub async fn b4_trailers_update_handler(
         "trailers": collection.trailers,
         "community_count": community_count,
         "local_verified_count": local_verified_count,
-        "human_manual_count": human_manual_count,
-    });
+        "human_manual_count": human_manual_count });
     redact_json_secrets(&mut audit_payload);
 
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;

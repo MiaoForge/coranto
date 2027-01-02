@@ -129,6 +129,7 @@ async fn clean(
 ) -> Result<(), HttpError> {
     let root = managed_git::cache_root(repo).ok_or_else(|| blocked("仅支持托管仓库"))?;
     let guard = state
+        .services
         .storage
         .1
         .clone()
@@ -150,7 +151,7 @@ async fn clean(
     })
     .await
     .map_err(unavailable)?;
-    state.storage.invalidate().await;
+    state.services.storage.invalidate().await;
     result.map_err(unavailable)
 }
 async fn limit(state: &AppState, id: &str) -> Result<u32, HttpError> {
@@ -177,7 +178,7 @@ pub(crate) async fn expire_closed_pr_caches(
     now: i64,
 ) -> Result<u64, sqlx::Error> {
     let cutoff = now.saturating_sub(CLOSED_PR_CACHE_TTL_SECS);
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let expired: Vec<(String, String)> = sqlx::query_as(
         "SELECT i.id, i.latest_revision
          FROM items i
@@ -233,7 +234,7 @@ pub(crate) async fn worker(state: AppState) {
         .await
         {
             for id in ids {
-                let Ok(_permit) = state.updates.admit() else {
+                let Ok(_permit) = state.runtime.updates.admit() else {
                     break;
                 };
                 if state.shutdown.is_cancelled() {
@@ -255,7 +256,7 @@ pub(crate) async fn worker(state: AppState) {
             continue;
         };
         for (id, mb) in rows {
-            let Ok(_permit) = state.updates.admit() else {
+            let Ok(_permit) = state.runtime.updates.admit() else {
                 break;
             };
             if state.shutdown.is_cancelled() {
@@ -280,7 +281,7 @@ pub(crate) async fn pinned(state: &AppState, id: &str) -> Result<bool, HttpError
         .map_err(db)
 }
 pub(super) async fn git(state: &AppState, path: &Path, args: &[&str]) -> Result<String, HttpError> {
-    let spec = CliSpec::new(&state.git_bin)
+    let spec = CliSpec::new(&state.runtime.git_bin)
         .cwd(path)
         .args([
             "-c",
@@ -296,8 +297,9 @@ pub(super) async fn git(state: &AppState, path: &Path, args: &[&str]) -> Result<
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .args(args.iter().copied())
-        .timeout(state.cli_timeout);
+        .timeout(state.runtime.cli_timeout);
     let out = state
+        .runtime
         .cli_runner
         .run_with_cancel(&spec, state.shutdown.child_token())
         .await
@@ -362,10 +364,8 @@ pub(crate) async fn remove(
 
 pub(crate) async fn details(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Route(id): Route<String>,
 ) -> Result<Json<StorageDetailsDto>, HttpError> {
-    require_session(&state, &headers)?;
     let repo = repository(&state, &id).await?;
     let root = managed_git::cache_root(&repo);
     let managed = managed_git::managed_path(&repo).is_some();
@@ -385,16 +385,17 @@ pub(crate) async fn details(
             .map_err(map_db_error)?
             .unwrap_or_else(|| row.item_id.clone());
         let path = state
+            .review
             .worktrees
             .planned_path(&repo.slug, &origin)
             .ok()
-            .and_then(|p| verify_leaf_worktree_path(state.worktrees.root(), &p).ok())
+            .and_then(|p| verify_leaf_worktree_path(state.review.worktrees.root(), &p).ok())
             .filter(|p| p == Path::new(&row.path) && p.is_dir());
         let mut bytes = 0;
         let mut artifact_bytes = 0;
         let mut active = false;
         let protection = if let Some(path) = path {
-            active = state.worktrees.leases().lease_count(&row.id, &path) > 0;
+            active = state.review.worktrees.leases().lease_count(&row.id, &path) > 0;
             let (size, partial) = tokio::task::spawn_blocking(move || {
                 let mut partial = false;
                 (Scan::default().checkout(&path, &mut partial), partial)
@@ -452,7 +453,7 @@ pub(crate) async fn details(
         });
     }
     let caches = if let Some(root) = root {
-        let guard = state.storage.1.clone().read_owned().await;
+        let guard = state.services.storage.1.clone().read_owned().await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             inventory(&root)
@@ -480,7 +481,7 @@ pub(crate) async fn details(
         artifact_limit_mb: outputs::limit(&state, &id).await?,
         limit_mb: limit(&state, &id).await?,
         managed,
-        busy: state.storage.1.try_write().is_err(),
+        busy: state.services.storage.1.try_write().is_err(),
         trees,
         caches,
     }))
@@ -488,11 +489,9 @@ pub(crate) async fn details(
 
 pub(crate) async fn change(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Route(id): Route<String>,
     Json(action): Json<StorageAction>,
 ) -> Result<Json<Vec<CompilationStatsDto>>, HttpError> {
-    crate::handlers::require_mutation_auth(&state, &headers)?;
     let repo = repository(&state, &id).await?;
     match action {
         StorageAction::Artifacts {
@@ -517,6 +516,7 @@ pub(crate) async fn change(
                 .filter(|w| w.repo_id == id)
                 .ok_or_else(|| blocked("工作树不存在"))?;
             let _guard = state
+                .review
                 .worktrees
                 .try_begin_exclusive(&tree, Path::new(&row.path))
                 .map_err(|_| blocked("工作树使用中"))?;
@@ -543,8 +543,13 @@ async fn probe(
     id: &str,
     key: &str,
 ) -> Result<Vec<CompilationStatsDto>, HttpError> {
-    if !repo.slug.eq_ignore_ascii_case("llvm/llvm-project") || !key.starts_with("cmake/") {
-        return Err(blocked("仅支持 LLVM CMake 基线"));
+    let Some(preset) = crate::handlers_agent::review::presets::for_repo_slug(&repo.slug)
+        .filter(|p| p.supports_prewarm)
+    else {
+        return Err(blocked("仅支持预设 CMake 基线"));
+    };
+    if !key.starts_with("cmake/") {
+        return Err(blocked("仅支持预设 CMake 基线"));
     }
     let row = state
         .db
@@ -554,12 +559,13 @@ async fn probe(
         .filter(|r| r.repo_id == repo.id)
         .ok_or_else(|| blocked("工作树不存在"))?;
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(id, Path::new(&row.path))
         .map_err(|_| blocked("工作树不可用"))?;
     let root = outputs::verified_path(state, repo, &row).await?;
-    let _cache = state.storage.1.read().await;
+    let _cache = state.services.storage.1.read().await;
     let parent = managed_git::managed_path(repo)
         .and_then(|p| p.parent().map(Path::to_owned))
         .ok_or_else(|| blocked("非托管仓库"))?;
@@ -585,8 +591,8 @@ async fn probe(
                 spec = spec.env(k, v)
             }
             let sandbox = coranto_sandbox::SandboxSpec::new(
-                state.sandbox_config.clone(),
-                state.worktrees.root(),
+                state.runtime.sandbox_config.clone(),
+                state.review.worktrees.root(),
                 &root,
             )
             .isolated_build_layout()
@@ -595,6 +601,7 @@ async fn probe(
             .wrap_cli_spec(&spec)
             .map_err(|_| blocked("无法建立隔离构建环境"))?;
             let result = state
+                .runtime
                 .cli_runner
                 .run_checked_with_cancel(&sandbox.cli_spec, state.shutdown.child_token())
                 .await
@@ -602,7 +609,7 @@ async fn probe(
             Ok::<_, HttpError>(result.stdout_lossy().to_string())
         }
     };
-    run(&seed, cmake::tool("cmake"), cmake::configure(true)).await?;
+    run(&seed, cmake::tool("cmake"), cmake::configure(Some(preset))).await?;
     let mut rows = vec![];
     let next = tempfile::tempdir().map_err(unavailable)?;
     let mut phases = vec!["共享基线试编", "本地热缓存复编"];
@@ -815,5 +822,116 @@ mod tests {
             .await
             .expect("second expire");
         assert_eq!(second_pass, 0);
+    }
+
+    #[tokio::test]
+    async fn expire_closed_pr_caches_serializes_concurrent_writers_without_sqlite_busy() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = coranto_db::Database::open(&tmp.path().join("expire-concurrent.db"))
+            .await
+            .expect("open wal db");
+        let pool = db.pool();
+        let now: i64 = 2_000_000_000;
+        let old = now - CLOSED_PR_CACHE_TTL_SECS - 60;
+
+        sqlx::query(
+            "INSERT INTO repositories(id, slug, display_name, protocol, created_at, updated_at)
+             VALUES('r1', 'org/repo', 'repo', 'github_pr', 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        const EXPIRED_COUNT: usize = 24;
+        for idx in 0..EXPIRED_COUNT {
+            let id = format!("pr-closed-{idx}");
+            sqlx::query(
+                "INSERT INTO items(id, repo_id, protocol, external_id, role, title, author_name, latest_revision, status, triage_state, created_at, updated_at)
+                 VALUES(?1, 'r1', 'github_pr', ?1, 'authored', ?1, 'alice', 'sha1', 'closed', 'inbox', 1, ?2)",
+            )
+            .bind(&id)
+            .bind(old)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_list_cache(item_id, fingerprint, paths_json, checks_state, comment_count, detail_pending)
+                 VALUES(?1, 'fp', '[]', 'none', 0, 0)",
+            )
+            .bind(&id)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_diffs(item_id, head_sha, base_sha, base_ref, raw_diff, updated_at)
+                 VALUES(?1, 'sha1', 'base', 'main', 'diff --git a/a b/a\n', ?2)",
+            )
+            .bind(&id)
+            .bind(old)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        const EXPIRE_WORKERS: usize = 6;
+        const AUDIT_WORKERS: usize = 2;
+        let barrier = Arc::new(Barrier::new(EXPIRE_WORKERS + AUDIT_WORKERS));
+        let mut expire_tasks = Vec::with_capacity(EXPIRE_WORKERS);
+        let mut writer_tasks = Vec::with_capacity(AUDIT_WORKERS);
+
+        for _ in 0..EXPIRE_WORKERS {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            expire_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                expire_closed_pr_caches(&pool, now).await
+            }));
+        }
+
+        for worker in 0..AUDIT_WORKERS {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            writer_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let mut tx = db.begin_immediate().await.expect("begin_immediate");
+                coranto_db::store::append_audit_log_tx(
+                    &mut tx,
+                    &coranto_db::NewAuditLogEntry {
+                        created_at: now + worker as i64,
+                        actor: "test".to_owned(),
+                        event_type: coranto_core::AuditEventKind::HumanDraftEdit,
+                        item_id: None,
+                        payload_json: format!(r#"{{"worker":{worker}}}"#),
+                    },
+                )
+                .await
+                .expect("append audit log");
+                tx.commit().await.expect("commit audit log");
+            }));
+        }
+
+        let mut total_expired = 0u64;
+        for task in expire_tasks {
+            let count = task.await.expect("join expire task").expect(
+                "expire_closed_pr_caches must wait on BEGIN IMMEDIATE instead of SQLITE_BUSY",
+            );
+            total_expired += count;
+        }
+        for task in writer_tasks {
+            task.await.expect("join writer task");
+        }
+
+        assert_eq!(total_expired, EXPIRED_COUNT as u64);
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pr_diffs WHERE head_sha = 'sha1'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(db.list_audit_logs().await.unwrap().len(), AUDIT_WORKERS);
+        db.close().await;
     }
 }

@@ -2,7 +2,7 @@
 //! PR record or branch ref is created for a snapshot.
 use crate::{
     diff_parser::parse_unified_diff, error::HttpError, git_read::read_only_git_spec,
-    handlers::require_mutation_auth, server::AppState,
+    server::AppState,
 };
 use axum::{
     extract::{Path, State},
@@ -177,8 +177,8 @@ fn check(expected: &str, actual: &str) -> Result<(), HttpError> {
 
 fn git<'a>(state: &'a AppState, path: &FsPath) -> Git<'a> {
     Git {
-        runner: &state.cli_runner,
-        spec: read_only_git_spec(&state.git_bin, path, state.cli_timeout)
+        runner: &state.runtime.cli_runner,
+        spec: read_only_git_spec(&state.runtime.git_bin, path, state.runtime.cli_timeout)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -198,10 +198,11 @@ async fn checkouts(state: &AppState, root: &FsPath) -> Result<Vec<LocalCheckout>
         .run(&["worktree", "list", "--porcelain", "-z"])
         .await?;
     let review_root = state
+        .review
         .worktrees
         .root()
         .canonicalize()
-        .unwrap_or_else(|_| state.worktrees.root().to_owned());
+        .unwrap_or_else(|_| state.review.worktrees.root().to_owned());
     let mut result = Vec::new();
     for entry in output.split("\0\0") {
         let mut fields = entry.split('\0');
@@ -227,11 +228,9 @@ async fn checkouts(state: &AppState, root: &FsPath) -> Result<Vec<LocalCheckout>
 
 pub(crate) async fn handle(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Json(mut req): Json<WorkbenchRequest>,
 ) -> Result<Json<WorkbenchResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let (repo, mut available, mut path) =
         checkout_root(&state, &repo_id, req.checkout.as_ref()).await?;
     if let LocalAction::Create { name } | LocalAction::OpenBranch { name } = &req.operation {
@@ -241,6 +240,7 @@ pub(crate) async fn handle(
             .await?;
 
         let parent = state
+            .review
             .worktrees
             .root()
             .parent()
@@ -459,7 +459,7 @@ pub(crate) async fn handle(
                 &sha256_hex(&format!("{repo_id}:{fingerprint}"))[..32]
             );
             let now = crate::session::unix_secs_now() as i64;
-            let mut tx = state.db.pool().begin().await.map_err(internal)?;
+            let mut tx = state.db.begin_immediate().await.map_err(internal)?;
             coranto_db::store::upsert_item_tx(
                 &mut tx,
                 &ItemRecord {

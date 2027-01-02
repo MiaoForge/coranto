@@ -1,15 +1,9 @@
 import { FileIcon } from "./FileIcon";
-import { tr, currentLocale } from "../i18n";
-import { GithubAvatar } from "./GithubAvatar";
+import { tr } from "../i18n";
 import { groupReviews } from "../utils/githubReview";
 import { GithubReviewGroup } from "./GithubReviewGroup";
-import {
-  ImmersiveTranslatedBody,
-  TranslateActionButton,
-  useInlineTranslation,
-} from "./InlineTranslation";
 import { ReviewText } from "./ReviewText";
-import { Fragment, type ReactNode, useLayoutEffect, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -17,31 +11,24 @@ import {
   ArrowRight,
   ArrowUp,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Clock,
-  GitPullRequest,
   ListTree,
   ListChecks,
   X,
   MessageSquare,
   RefreshCw,
-  Reply,
   RotateCw,
   Save,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import type {
-  AuthorChecklistEntryDto,
   B4TrailersUpdateResponse,
-  CollectedTrailerDto,
   DiscussionMessageDto,
   ItemDetailResponse,
   ItemDiscussionResponse,
   ProtocolKind,
   SaveReplyDraftRequest,
-  TrailerProvenance,
 } from "../generated";
 import { apiClient } from "../api/client";
 import { queryKeys } from "../api/ws";
@@ -52,12 +39,24 @@ import {
 } from "../store/uiStore";
 import { enqueueDraftOperation } from "../utils/draftQueue";
 import {
-  buildReplyTargetFromMessage,
   computeHiddenDescendantCounts,
   formatFileRefLabel,
   normalizeDiffSide,
   splitBodyWithFileLinks,
 } from "../utils/discussion";
+import { ChecklistSurface } from "./discussion/ChecklistSurface";
+import { DiscussionMessageCard } from "./discussion/DiscussionMessageCard";
+import { PrDescriptionCard } from "./discussion/PrDescriptionCard";
+import {
+  checklistKindLabel,
+  computeVisibleTreeMessages,
+  firstSnippetLine,
+  formatDiffAnchorLabel,
+  llvmSummaryMarker,
+  mergeDistinctTrailers,
+  premergeReportTitle,
+  provenanceBadge,
+} from "./discussion/discussionHelpers";
 
 interface DiscussionTabProps {
   protocol: ProtocolKind;
@@ -73,458 +72,6 @@ interface DiscussionTabProps {
   onReplyToFloor: (target: ReplyTarget) => void;
 }
 
-function PrDescriptionCard({
-  description,
-  itemId,
-  latestRevision,
-  onCommentReply,
-  onJumpToCode,
-}: {
-  description: DiscussionMessageDto;
-  itemId: string;
-  latestRevision: string;
-  onCommentReply?: (message: DiscussionMessageDto, source: HTMLElement) => void;
-  onJumpToCode: (anchor: CodeAnchor) => void;
-}) {
-  const translation = useInlineTranslation(description.body);
-  return (
-    <article aria-label={tr("PR 描述")} className="space-y-2">
-      <header className="flex items-center gap-2 text-ui-sm text-[#62626B]">
-        <GithubAvatar name={description.author_login || description.author_name} />
-        <strong className="text-[#1D1D1F]">@{description.author_login || description.author_name}</strong>
-        <span>{formatDate(description.sent_at)}</span>
-        <div className="ml-auto flex items-center gap-1.5">
-          {description.body.trim() && (
-            <TranslateActionButton state={translation} />
-          )}
-          <button type="button" className="inline-flex items-center gap-1 hover:text-[#0062C4]"
-            onClick={(event) => onCommentReply?.(description, event.currentTarget)}>
-            <Reply size={14} />{tr("回复")}
-          </button>
-        </div>
-      </header>
-      <div className="text-ui leading-[1.7] [overflow-wrap:anywhere]">
-        {description.body.trim() ? (
-          <ImmersiveTranslatedBody state={translation} markdown>
-            <ReviewText text={description.body} />
-          </ImmersiveTranslatedBody>
-        ) : (
-          tr("暂无 PR 描述")
-        )}
-      </div>
-      {description.file_refs.length > 0 && (
-        <div className="flex flex-wrap gap-2">
-          {description.file_refs.map((ref) => (
-            <button key={formatFileRefLabel(ref)} type="button"
-              className="font-mono-code text-ui-sm text-[#0062C4] hover:underline"
-              onClick={() => onJumpToCode({
-                itemId, revision: latestRevision, sourceRevision: description.revision,
-                filePath: ref.path, startLine: ref.start_line, endLine: ref.end_line,
-              })}>
-              {formatFileRefLabel(ref)}
-            </button>
-          ))}
-        </div>
-      )}
-    </article>
-  );
-}
-
-function DiscussionMessageCard({
-  msg,
-  protocol,
-  itemId,
-  latestRevision,
-  isNew,
-  isCollapsed,
-  hiddenReplies,
-  visualDepth,
-  indentPx,
-  displayAuthor,
-  reviewAnchor,
-  statusTitle,
-  defaultSummary,
-  bodySegments,
-  onToggleCollapse,
-  onCommentReply,
-  onReplyToFloor,
-  onJumpToCode,
-}: {
-  msg: DiscussionMessageDto;
-  protocol: ProtocolKind;
-  itemId: string;
-  latestRevision: string;
-  isNew: boolean;
-  isCollapsed: boolean;
-  hiddenReplies: number;
-  visualDepth: number;
-  indentPx: number;
-  displayAuthor: string;
-  reviewAnchor: CodeAnchor | null;
-  statusTitle: string | null;
-  defaultSummary?: string;
-  bodySegments: ReturnType<typeof splitBodyWithFileLinks>;
-  onToggleCollapse: () => void;
-  onCommentReply?: (message: DiscussionMessageDto, source: HTMLElement) => void;
-  onReplyToFloor: (target: ReplyTarget) => void;
-  onJumpToCode: (anchor: CodeAnchor) => void;
-}) {
-  const isMarkdown = protocol === "github_pr";
-  const translation = useInlineTranslation(msg.body, isMarkdown);
-  return (
-    <li
-      data-depth={msg.depth}
-      style={{ marginLeft: `${indentPx}px` }}
-      className={
-        visualDepth > 0
-          ? "pl-3 border-l-2 border-black/[0.07]"
-          : ""
-      }
-    >
-      <article className={`rounded-[10px] bg-white border shadow-[0_1px_2px_rgba(15,23,42,0.03)] overflow-hidden ${isNew ? "border-[#0071E3]/30 border-l-[3px] border-l-[#0071E3]" : "border-black/[0.07]"}`}>
-        <header className={`px-4 py-2.5 hairline-b flex flex-wrap items-center justify-between gap-3 ${isNew ? "bg-[#0071E3]/[0.035]" : "bg-[#FAFAFC]"}`}>
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            <button
-              type="button"
-              aria-expanded={!isCollapsed}
-              aria-label={
-                isCollapsed
-                  ? tr("展开 {0} 的发言", displayAuthor)
-                  : tr("折叠 {0} 的发言", displayAuthor)
-              }
-              className="p-0.5 rounded text-[#86868B] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer shrink-0"
-              onClick={onToggleCollapse}
-            >
-              {isCollapsed ? (
-                <ChevronRight className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
-
-            {protocol === "github_pr" && msg.author_login && <GithubAvatar name={msg.author_login}/>}
-            <span className="text-ui-sm font-semibold text-[#1D1D1F] truncate">
-              {displayAuthor}
-            </span>
-            {isNew && (
-              <span className="rounded-full px-1.5 py-px text-[10.5px] font-semibold bg-[#0071E3]/[0.10] ring-1 ring-inset ring-[#0071E3]/20 text-[#0058B3] shrink-0">
-                {tr("新")}
-              </span>
-            )}
-            {msg.author_address && (
-              <span className="hidden sm:inline font-mono-code text-[11px] text-[#86868B] truncate">
-                &lt;{msg.author_address}&gt;
-              </span>
-            )}
-            {msg.revision && (
-              <span title={msg.revision} className="font-mono-code text-[11px] text-[#606067] bg-black/[0.04] px-1.5 py-0.5 rounded-[4px] truncate">
-                {protocol === "github_pr" && /^[a-f0-9]{40}$/i.test(msg.revision)
-                  ? msg.revision.slice(0, 10)
-                  : msg.revision}
-                {msg.patch_index !== undefined
-                  ? ` · #${msg.patch_index}`
-                  : ""}
-              </span>
-            )}
-            {msg.is_resolved && (
-              <span className="text-[10.5px] text-[#1A7F37] shrink-0">
-                {tr("已解决")}
-              </span>
-            )}
-            {msg.is_outdated && (
-              <span className="text-[10.5px] text-[#86868B] shrink-0">
-                {tr("已过时")}
-              </span>
-            )}
-            <span className="text-[11px] text-[#86868B] shrink-0">
-              {formatDate(msg.sent_at)}
-            </span>
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            {isCollapsed && hiddenReplies > 0 && (
-              <span className="text-[11px] text-[#86868B]">
-                {tr("已隐藏")} {hiddenReplies} {tr("条回复")}
-              </span>
-            )}
-            {!isCollapsed && msg.body.trim() && (
-              <TranslateActionButton state={translation} />
-            )}
-            <button
-              type="button"
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[6px] text-[11.5px] font-medium text-[#6E6E73] hover:text-[#1D1D1F] hover:bg-black/[0.05] cursor-pointer"
-              onClick={(event) =>
-                protocol === "github_pr" && onCommentReply && !msg.thread_id
-                  ? onCommentReply(msg, event.currentTarget)
-                  : onReplyToFloor(
-                  buildReplyTargetFromMessage(
-                    protocol,
-                    itemId,
-                    latestRevision,
-                    msg,
-                  ),
-                )
-              }
-            >
-              <Reply className="w-3 h-3" />
-              {tr("回复")}
-            </button>
-          </div>
-        </header>
-
-        {isCollapsed ? (
-          <div className="px-4 py-2 text-[12px] text-[#6E6E73] truncate">
-            {statusTitle ?? defaultSummary ?? firstSnippetLine(msg.body)}
-          </div>
-        ) : (
-          <div className="px-4 py-2.5 space-y-2">
-            {msg.subject && msg.depth === 0 && (
-              <div className="text-[12px] font-medium text-[#6E6E73]">
-                {msg.subject}
-              </div>
-            )}
-
-            {reviewAnchor && (
-              <button
-                type="button"
-                className="inline-flex items-center gap-1.5 font-mono-code text-[11.5px] text-[#0071E3] hover:underline bg-[#0071E3]/[0.07] px-2 py-0.5 rounded-[5px] cursor-pointer"
-                onClick={() => onJumpToCode(reviewAnchor)}
-              >
-                <GitPullRequest className="w-3 h-3" />
-                {formatDiffAnchorLabel(
-                  reviewAnchor.filePath,
-                  reviewAnchor.startLine,
-                  reviewAnchor.endLine,
-                )}
-              </button>
-            )}
-
-            <div className={`max-w-[96ch] text-ui text-[#1D1D1F] leading-[1.7] [overflow-wrap:anywhere] ${protocol === "github_pr" ? "" : "whitespace-pre-wrap"}`}>
-              <ImmersiveTranslatedBody state={translation} markdown={isMarkdown}>
-                {statusTitle ? (
-                  <details className="whitespace-normal">
-                    <summary className="cursor-pointer font-medium">{statusTitle}</summary>
-                    <ReviewText text={msg.body
-                      .replace(/<!--[\s\S]*?-->/g, "")
-                      .replace(/<summary>.*?<\/summary>/gi, "")
-                      .replace(/<\/?details>|<br\s*\/?>/gi, "").trim()} />
-                  </details>
-                ) : bodySegments.map((seg, idx) =>
-                  seg.kind === "text" ? (
-                    <Fragment key={idx}>
-                      {protocol === "github_pr"
-                        ? <ReviewText text={seg.text} />
-                        : seg.text}
-                    </Fragment>
-                  ) : (
-                    <button
-                      key={idx}
-                      type="button"
-                      className="font-mono-code text-[12px] text-[#0071E3] hover:underline bg-[#0071E3]/[0.07] px-1 rounded-[4px] cursor-pointer"
-                      onClick={() =>
-                        onJumpToCode({
-                          itemId,
-                          revision: latestRevision,
-                          sourceRevision: msg.revision,
-                          filePath: seg.ref.path,
-                          startLine: seg.ref.start_line,
-                          endLine: seg.ref.end_line,
-                          messageId: msg.message_id,
-                          threadId: msg.thread_id,
-                          patchIndex: msg.patch_index,
-                        })
-                      }
-                    >
-                      {seg.text}
-                    </button>
-                  ),
-                )}
-              </ImmersiveTranslatedBody>
-            </div>
-
-            {msg.file_refs.length > 0 && (
-              <div className="pt-1 flex flex-wrap items-center gap-1.5">
-                {msg.file_refs.map((ref) => {
-                  const label = formatFileRefLabel(ref);
-                  return (
-                    <button
-                      key={`${msg.id}-chip-${label}`}
-                      type="button"
-                      className="inline-flex items-center gap-1 font-mono-code text-[11px] text-[#6E6E73] hover:text-[#0071E3] bg-black/[0.035] hover:bg-[#0071E3]/[0.08] px-1.5 py-0.5 rounded-[5px] transition-colors cursor-pointer"
-                      onClick={() =>
-                        onJumpToCode({
-                          itemId,
-                          revision: latestRevision,
-                          sourceRevision: msg.revision,
-                          filePath: ref.path,
-                          startLine: ref.start_line,
-                          endLine: ref.end_line,
-                          messageId: msg.message_id,
-                          threadId: msg.thread_id,
-                          patchIndex: msg.patch_index,
-                        })
-                      }
-                    >
-                      <FileIcon path={ref.path} size={14} />
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </article>
-    </li>
-  );
-}
-
-function formatDate(unixSecs: number): string {
-  return new Date(unixSecs * 1000).toLocaleString(currentLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-
-function formatDiffAnchorLabel(
-  filePath: string,
-  startLine: number,
-  endLine?: number,
-): string {
-  return endLine !== undefined && endLine !== startLine
-    ? `${filePath}:${startLine}-${endLine}`
-    : `${filePath}:${startLine}`;
-}
-
-const llvmSummaryMarker = "<!--LLVM PR SUMMARY COMMENT-->";
-
-function premergeReportTitle(login: string | null | undefined, body: string) {
-  if (!/^github-actions(?:\[bot\])?$/i.test(login ?? "")) return undefined;
-  const title = body.trimStart().match(
-    /^<!--PREMERGE ADVISOR COMMENT:[^\n]*?-->\s*#+[ \t]+(?::[\w-]+:[ \t]+)?([^\r\n]+Test Results)/i,
-  )?.[1];
-  if (!title) return undefined;
-  // Only read the summary bullets, since the log can contain unrelated test counts.
-  const summary = body.split(/^##\s/m, 1)[0] ?? "";
-  const count = summary.match(/^\* (\d+ tests? failed)/im)?.[1]
-    ?? summary.match(/^\* (\d+ tests? passed)/im)?.[1];
-  return count ? `${title} · ${count}` : title;
-}
-
-function firstSnippetLine(body: string): string {
-  const line = body
-    .split("\n")
-    .map((l) => l.trim())
-    .find((l) => l.length > 0 && !l.startsWith(">") && l !== llvmSummaryMarker);
-  return line ?? body.trim().slice(0, 80);
-}
-
-function computeVisibleTreeMessages(
-  messages: ReadonlyArray<DiscussionMessageDto>,
-  collapsedIds: ReadonlySet<string>,
-): DiscussionMessageDto[] {
-  const byId = new Map<string, DiscussionMessageDto>();
-  for (const m of messages) {
-    byId.set(m.id, m);
-  }
-  return messages.filter((msg) => {
-    let cursor = msg.parent_id;
-    const seen = new Set<string>();
-    while (cursor && !seen.has(cursor)) {
-      seen.add(cursor);
-      if (collapsedIds.has(cursor)) {
-        return false;
-      }
-      cursor = byId.get(cursor)?.parent_id;
-    }
-    return true;
-  });
-}
-
-function checklistKindLabel(kind: AuthorChecklistEntryDto["kind"]): string {
-  switch (kind) {
-    case "failing_check":
-      return tr("CI 失败");
-    case "reviewer_comment":
-      return tr("审稿意见");
-    case "reviewer_reply":
-      return tr("审稿回复");
-  }
-}
-
-function provenanceBadge(provenance: TrailerProvenance): {
-  label: string;
-  className: string;
-} {
-  switch (provenance) {
-    case "community_collected_via_b4":
-      return {
-        label: tr("社区回填"),
-        className:
-          "bg-[#0071E3]/[0.09] text-[#0058B0] border border-[#0071E3]/20",
-      };
-    case "local_daemon_verified":
-      return {
-        label: tr("本地验证"),
-        className:
-          "bg-[#1A7F37]/[0.10] text-[#116329] border border-[#1A7F37]/20",
-      };
-    case "human_manual":
-      return {
-        label: tr("人工填写"),
-        className: "bg-black/[0.05] text-[#4B4B50] border border-black/[0.08]",
-      };
-  }
-}
-
-function mergeDistinctTrailers(
-  a: ReadonlyArray<CollectedTrailerDto>,
-  b: ReadonlyArray<CollectedTrailerDto>,
-): CollectedTrailerDto[] {
-  const seen = new Set<string>();
-  const out: CollectedTrailerDto[] = [];
-  for (const t of [...a, ...b]) {
-    const key = `${t.key.toLowerCase()}|${t.value.trim()}|${t.provenance}|${t.commit_sha ?? ""}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      out.push(t);
-    }
-  }
-  return out;
-}
-
-function ChecklistSurface({ modal, dismiss, children }: {
-  modal: boolean;
-  dismiss: () => void;
-  children: ReactNode;
-}) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current;
-    if (!dialog) return;
-    const trigger = document.activeElement;
-    if (typeof dialog.showModal === "function") dialog.showModal();
-    else dialog.open = true;
-    return () => {
-      dialog.close?.();
-      if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
-    };
-  }, [modal]);
-
-  const surface = "rounded-[10px] bg-[#F7F7F9] border border-black/[0.06]";
-  if (!modal) return (
-    <section aria-label={tr("作者迭代清单")} className={surface + " overflow-hidden"}>{children}</section>
-  );
-  return (
-    <dialog ref={ref} aria-label={tr("作者迭代清单")} aria-modal="true"
-      onCancel={dismiss} onClick={event => { if (event.target === event.currentTarget) dismiss(); }}
-      className={surface + " m-auto w-[min(800px,92vw)] max-h-[80vh] overflow-y-auto overscroll-contain p-0 shadow-xl backdrop:bg-black/20 [&>div:first-child]:sticky [&>div:first-child]:top-0 [&>div:first-child]:z-10 [&>div:first-child]:bg-[#F7F7F9]"}>
-      {children}
-    </dialog>
-  );
-}
 
 export function DiscussionTab({
   protocol,

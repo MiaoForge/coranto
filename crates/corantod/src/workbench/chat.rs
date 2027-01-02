@@ -43,11 +43,9 @@ async fn resolve(
 
 pub(crate) async fn open(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Json(chat): Json<WorkspaceChat>,
 ) -> Result<Json<WorkspaceSession>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let (session, _) = resolve(&state, &repo_id, &chat).await?;
     // Agent history has an item FK. Use the existing local-only namespace
     // (excluded from inbox/sync), without storing a patch or creating a worktree.
@@ -59,7 +57,7 @@ pub(crate) async fn open(
         .is_none()
     {
         let now = crate::session::unix_secs_now() as i64;
-        let mut tx = state.db.pool().begin().await.map_err(internal)?;
+        let mut tx = state.db.begin_immediate().await.map_err(internal)?;
         coranto_db::store::upsert_item_tx(
             &mut tx,
             &ItemRecord {
@@ -88,11 +86,9 @@ pub(crate) async fn open(
 
 pub(crate) async fn run(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Json(turn): Json<WorkspaceTurn>,
 ) -> Result<(StatusCode, Json<AgentRunDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let (session, checkout) = resolve(&state, &repo_id, &turn.workspace).await?;
     if turn.run.revision.as_ref() != Some(&session.revision) {
         return Err(HttpError::conflict(

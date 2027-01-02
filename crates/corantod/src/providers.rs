@@ -1,6 +1,6 @@
 //! Local provider preferences and explicit, isolated ACP connection checks.
-use crate::{error::HttpError, handlers::require_mutation_auth, server::AppState};
-use axum::{extract::State, http::HeaderMap, Json};
+use crate::{error::HttpError, server::AppState};
+use axum::{extract::State, Json};
 use coranto_acp::{AcpClient, AcpError, SessionNewParams, SessionNewResult, SessionPromptParams};
 use coranto_core::{
     mcp::{ProviderPreferences, ProviderProbe, ProviderProbeResult},
@@ -25,7 +25,7 @@ pub(crate) async fn load(config: &SandboxConfig) -> Result<ProviderPreferences, 
 }
 
 pub(crate) async fn check_enabled(state: &AppState, id: &str) -> Result<(), HttpError> {
-    if load(&state.sandbox_config)
+    if load(&state.runtime.sandbox_config)
         .await?
         .disabled
         .iter()
@@ -52,10 +52,8 @@ pub(crate) fn valid(choice: &AgentModelSelection) -> bool {
 
 pub(crate) async fn save(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(prefs): Json<ProviderPreferences>,
 ) -> Result<Json<ProviderPreferences>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     if prefs.disabled.contains(&prefs.primary)
         || prefs.disabled.len() > 3
         || !prefs.models.values().all(valid)
@@ -66,6 +64,7 @@ pub(crate) async fn save(
         ));
     }
     let dir = state
+        .runtime
         .sandbox_config
         .coranto_home
         .as_ref()
@@ -230,10 +229,8 @@ async fn inspect(
 
 pub(crate) async fn probe(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<ProviderProbe>,
 ) -> Result<Json<ProviderProbeResult>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     check_enabled(&state, req.provider.as_str()).await?;
     let provider = match req.provider {
         ProviderKind::Codex => AgentProviderChoice::Codex,
@@ -247,6 +244,7 @@ pub(crate) async fn probe(
         .await
         .map_err(|_| storage_error())?;
     let mut conn = state
+        .agent
         .provider_transport
         .connect_workspace(provider, &path, "provider-probe", true, &state.shutdown)
         .await

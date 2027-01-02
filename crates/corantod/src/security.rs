@@ -2,13 +2,64 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, Method};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::error::HttpError;
+use crate::handlers::{require_mutation_auth, require_session};
 use crate::server::AppState;
 use crate::session::SESSION_COOKIE_NAME;
+
+/// Authenticated session ID attached by router-level auth middleware.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedSession(pub String);
+
+/// Router-level authentication and CSRF middleware for protected `/api/v1` routes.
+///
+/// - `GET` and `HEAD` require a valid `coranto_session` cookie (`401`).
+/// - All other HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`, etc.) require a
+///   same-origin `Origin` header (`403`), a valid `coranto_session` cookie (`401`),
+///   and a matching `X-Coranto-Csrf` header (`403`).
+pub async fn session_or_mutation_auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let result = match *req.method() {
+        Method::GET | Method::HEAD => require_session(&state, req.headers()),
+        _ => require_mutation_auth(&state, req.headers()),
+    };
+    let session_id = match result {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    req.extensions_mut()
+        .insert(AuthenticatedSession(session_id));
+    next.run(req).await
+}
+
+/// Router-level authentication middleware for WebSocket upgrade endpoints.
+///
+/// Browsers cannot send custom CSRF headers on `new WebSocket(...)`, so WebSocket
+/// upgrades require a valid same-origin `Origin` header (`403`) first, followed by
+/// a valid `coranto_session` cookie (`401`).
+pub async fn ws_auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    if let Err(err) = validate_required_origin(req.headers(), &state.http.trusted_origins) {
+        return err.into_response();
+    }
+    let session_id = match require_session(&state, req.headers()) {
+        Ok(id) => id,
+        Err(err) => return err.into_response(),
+    };
+    req.extensions_mut()
+        .insert(AuthenticatedSession(session_id));
+    next.run(req).await
+}
 
 /// Normalized `(scheme, lowercase_host, effective_port)` representation used for
 /// strict same-origin comparison and explicit trusted-origin allowlisting.
@@ -44,11 +95,11 @@ pub async fn host_origin_guard(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Err(err) = validate_host_header(req.headers(), state.allowed_bind_ip) {
+    if let Err(err) = validate_host_header(req.headers(), state.http.allowed_bind_ip) {
         return err.into_response();
     }
     if req.headers().contains_key(header::ORIGIN) {
-        if let Err(err) = validate_required_origin(req.headers(), &state.trusted_origins) {
+        if let Err(err) = validate_required_origin(req.headers(), &state.http.trusted_origins) {
             return err.into_response();
         }
     }

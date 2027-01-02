@@ -338,6 +338,7 @@ async fn publish(
         return prune(dir, false).map_err(err);
     }
     let version = state
+        .runtime
         .cli_runner
         .run_checked(
             &CliSpec::new(&clangd_bin)
@@ -358,7 +359,12 @@ async fn publish(
         .env("GIT_INDEX_FILE", checkout.path().join("git-index"))
         .env("GIT_WORK_TREE", &tree)
         .args(["checkout", "--force", &revision, "--", "."]);
-    state.cli_runner.run_checked(&spec).await.map_err(err)?;
+    state
+        .runtime
+        .cli_runner
+        .run_checked(&spec)
+        .await
+        .map_err(err)?;
     p.root = tree;
     p.database = "shared";
     let inherited = seed.map_or(0, |s| s.failed);
@@ -383,7 +389,7 @@ async fn publish(
     let checkpoint = FailureCheckpoint(&path, &monitor);
     let stats = collect(
         p,
-        state.sandbox_config.clone(),
+        state.runtime.sandbox_config.clone(),
         clangd_bin.clone(),
         path.join("index"),
         monitor.clone(),
@@ -492,14 +498,14 @@ fn launch(
     fresh: bool,
     scheduled: bool,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let permit = state.updates.admit().ok()?;
+    let permit = state.runtime.updates.admit().ok()?;
     let monitor = Monitor::new(IndexProgress {
         phase: "preparing".into(),
         ..Default::default()
     });
     let stop = state.shutdown.child_token();
     {
-        let mut registry = state.clangd.jobs.registry();
+        let mut registry = state.workbench.clangd.jobs.registry();
         let job = registry.jobs.entry(id.clone()).or_default();
         if job.cancel.is_some() {
             return None;
@@ -526,8 +532,9 @@ fn launch(
                 transport::log(p, reason)
             }
         });
-        state.storage.invalidate().await;
+        state.services.storage.invalidate().await;
         state
+            .workbench
             .clangd
             .jobs
             .registry()
@@ -570,11 +577,9 @@ pub(crate) async fn worker(state: AppState) {
 
 pub(crate) async fn handle(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(action): Json<IndexAction>,
 ) -> Result<Json<IndexStatus>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let dir = directory(&id).ok_or_else(|| invalid("Invalid repository"))?;
     let repo = state
         .db
@@ -585,7 +590,7 @@ pub(crate) async fn handle(
     if repo.local_git_path.is_none() || crate::managed_git::managed_path(&repo).is_some() {
         return Err(invalid("Attach a local checkout first"));
     }
-    let jobs = &state.clangd.jobs;
+    let jobs = &state.workbench.clangd.jobs;
     match action {
         IndexAction::Check | IndexAction::Rebuild => {
             launch(
@@ -607,7 +612,7 @@ pub(crate) async fn handle(
             }
         }
         IndexAction::Restart => {
-            let mut active = state.clangd.active.lock().await;
+            let mut active = state.workbench.clangd.active.lock().await;
             let mut r = jobs.registry();
             if r.editor.as_ref().is_some_and(|e| e.0 == id) {
                 active.take();
@@ -623,7 +628,7 @@ pub(crate) async fn handle(
             .await
             .map_err(internal)?
             .map_err(internal)?;
-            state.storage.invalidate().await;
+            state.services.storage.invalidate().await;
         }
         _ => {}
     }

@@ -22,6 +22,8 @@ pub enum DaemonError {
     LocalAddr(std::io::Error),
     #[error("random number generator failed: {0}")]
     Rng(String),
+    #[error("failed to initialize HTTP client: {0}")]
+    HttpClient(String),
     #[error("server task failed: {0}")]
     ServerJoin(tokio::task::JoinError),
     #[error("database error: {0}")]

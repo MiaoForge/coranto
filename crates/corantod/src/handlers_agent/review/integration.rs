@@ -9,7 +9,7 @@ fn diagnostic(out: &CliOutput) -> String {
 
 impl Review {
     fn git_spec(&self) -> CliSpec {
-        CliSpec::new(&self.state.git_bin)
+        CliSpec::new(&self.state.runtime.git_bin)
             .cwd(&self.path)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
@@ -22,7 +22,7 @@ impl Review {
                 "-c",
                 "protocol.allow=never",
             ])
-            .timeout(self.state.cli_timeout)
+            .timeout(self.state.runtime.cli_timeout)
     }
     pub(super) async fn checkout(
         &self,
@@ -34,7 +34,7 @@ impl Review {
         // A disposable index and checkout leave HEAD, refs and the user's dirty files alone.
         let tmp = tempfile::Builder::new()
             .prefix("integration-")
-            .tempdir_in(state.worktrees.root())
+            .tempdir_in(state.review.worktrees.root())
             .map_err(|e| e.to_string())?;
         let path = tmp.path().join("source");
         std::fs::create_dir(&path).map_err(|e| e.to_string())?;
@@ -62,6 +62,7 @@ impl Review {
     ) -> Result<CliOutput, String> {
         let out = self
             .state
+            .runtime
             .cli_runner
             .run_with_cancel(
                 &spec.clone().args(args.iter().copied()),
@@ -104,9 +105,9 @@ impl Review {
             }
             let managed = ManagedGit::for_repo(
                 &repo,
-                &state.cli_runner,
-                &state.git_bin,
-                state.cli_timeout,
+                &state.runtime.cli_runner,
+                &state.runtime.git_bin,
+                state.runtime.cli_timeout,
                 cancel.child_token(),
             )
             .map_err(|e| e.to_string())?;
@@ -193,15 +194,20 @@ impl Review {
             None
         };
         coranto_build::validate_recipe_steps(&steps).map_err(|e| e.to_string())?;
-        let mut cfg = state.sandbox_config.clone();
+        let mut cfg = state.runtime.sandbox_config.clone();
         cfg.unshare_net = true;
         let mut failures = Vec::new();
         for step in &steps {
             let spec = coranto_build::build_step_spec(&path, step);
-            let sb = coranto_sandbox::SandboxSpec::new(cfg.clone(), state.worktrees.root(), &path)
-                .wrap_cli_spec(&spec)
-                .map_err(|e| e.to_string())?;
+            let sb = coranto_sandbox::SandboxSpec::new(
+                cfg.clone(),
+                state.review.worktrees.root(),
+                &path,
+            )
+            .wrap_cli_spec(&spec)
+            .map_err(|e| e.to_string())?;
             let out = state
+                .runtime
                 .cli_runner
                 .run_with_cancel(&sb.cli_spec, cancel.child_token())
                 .await

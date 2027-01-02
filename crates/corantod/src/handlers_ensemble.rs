@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use coranto_core::{
     AuditEventKind, CancelEnsembleRunResponse, EnsembleClusterDecisionKind,
@@ -27,7 +27,6 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::revision::{
     collect_pr_known_revisions, resolve_mail_version, select_pr_revision, validate_revision_syntax,
 };
@@ -241,7 +240,7 @@ fn validate_and_resolve_providers(
                 ),
             ));
         }
-        match state.ensemble_providers.get(&normalized) {
+        match state.agent.ensemble_providers.get(&normalized) {
             Some(provider) => {
                 canonical_names.push(normalized);
                 resolved.push(provider);
@@ -631,12 +630,9 @@ async fn execute_ensemble_background(
 /// returns `202 Accepted` immediately with the newly created run record.
 pub async fn start_ensemble_run_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<StartEnsembleRunRequest>,
 ) -> Result<(StatusCode, Json<EnsembleRunRecordDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let item = state
         .db
         .get_item(&item_id)
@@ -666,6 +662,7 @@ pub async fn start_ensemble_run_handler(
     // never observe a committed `'running'` row without its cancellation handle.
     let cancel_token = state.shutdown.child_token();
     let active_guard = state
+        .agent
         .active_ensemble_runs
         .register(run_id.clone(), cancel_token.clone());
 
@@ -716,14 +713,17 @@ pub async fn start_ensemble_run_handler(
     );
 
     let bg_state = state.clone();
-    state.ensemble_tasks.spawn(execute_ensemble_background(
-        bg_state,
-        active_guard,
-        cancel_token,
-        selected_providers,
-        default_timeout,
-        review_request,
-    ));
+    state
+        .agent
+        .ensemble_tasks
+        .spawn(execute_ensemble_background(
+            bg_state,
+            active_guard,
+            cancel_token,
+            selected_providers,
+            default_timeout,
+            review_request,
+        ));
 
     Ok((
         StatusCode::ACCEPTED,
@@ -744,12 +744,9 @@ pub async fn start_ensemble_run_handler(
 /// `GET /api/v1/items/:item_id/ensemble/runs`
 pub async fn list_ensemble_runs_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Query(query): Query<ListEnsembleRunsQuery>,
 ) -> Result<Json<EnsembleRunListResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let item = state
         .db
         .get_item(&item_id)
@@ -785,11 +782,8 @@ pub async fn list_ensemble_runs_handler(
 /// `POST /api/v1/ensemble/runs/:run_id/cancel`
 pub async fn cancel_ensemble_run_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(run_id): AxumPath<String>,
 ) -> Result<Json<CancelEnsembleRunResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let existing = state
         .db
         .get_ensemble_run(&run_id)
@@ -811,7 +805,11 @@ pub async fn cancel_ensemble_run_handler(
         }));
     }
 
-    if let Some(mut status_rx) = state.active_ensemble_runs.cancel_and_subscribe(&run_id) {
+    if let Some(mut status_rx) = state
+        .agent
+        .active_ensemble_runs
+        .cancel_and_subscribe(&run_id)
+    {
         let _ = tokio::time::timeout(CANCEL_WAIT_TIMEOUT, async {
             while status_rx.borrow().is_none() {
                 if status_rx.changed().await.is_err() {
@@ -935,12 +933,9 @@ pub async fn cancel_ensemble_run_handler(
 /// SQLite `audit_log` via `record_ensemble_adoption_tx` / `record_ensemble_return_tx`.
 pub async fn record_ensemble_cluster_decision_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath((run_id, cluster_id)): AxumPath<(String, String)>,
     Json(req): Json<EnsembleClusterDecisionRequest>,
 ) -> Result<Json<EnsembleClusterDecisionResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let run = state
         .db
         .get_ensemble_run(&run_id)

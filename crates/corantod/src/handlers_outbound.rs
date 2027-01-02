@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
 use axum::Json;
 use coranto_approval::{
     canonical_payload_sha256, pre_send_dry_run, validate_outbound_payload, ApprovalError,
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use sqlx::Row;
 
 use crate::error::HttpError;
-use crate::handlers::require_mutation_auth;
+use crate::security::AuthenticatedSession;
 use crate::server::AppState;
 use crate::session::{constant_time_eq, unix_secs_now};
 
@@ -72,11 +72,11 @@ pub(crate) async fn check_review_author(
         // Legacy items can lack PR metadata. Never infer identity from display names.
         return Ok(());
     };
-    let spec = coranto_cli::CliSpec::new(&state.gh_bin)
+    let spec = coranto_cli::CliSpec::new(&state.runtime.gh_bin)
         .args(["api", "user", "--jq", ".login"])
-        .timeout(state.cli_timeout)
+        .timeout(state.runtime.cli_timeout)
         .max_output_bytes(1024);
-    let output = state.cli_runner.run(&spec).await.map_err(|_| {
+    let output = state.runtime.cli_runner.run(&spec).await.map_err(|_| {
         HttpError::service_unavailable(
             "github_identity_unavailable",
             "无法确认当前 GitHub 账号，请检查登录状态和网络后重试。",
@@ -310,12 +310,12 @@ pub(crate) async fn resolve_verified_build_evidence(
             cached.clone()
         } else {
             let wt_path = Path::new(&run.worktree_path);
-            let computed = match verify_leaf_worktree_path(state.worktrees.root(), wt_path) {
+            let computed = match verify_leaf_worktree_path(state.review.worktrees.root(), wt_path) {
                 Ok(verified_path) if verified_path.is_dir() => compute_worktree_fingerprint(
-                    &state.cli_runner,
-                    &state.git_bin,
+                    &state.runtime.cli_runner,
+                    &state.runtime.git_bin,
                     &verified_path,
-                    state.cli_timeout,
+                    state.runtime.cli_timeout,
                     state.shutdown.child_token(),
                 )
                 .await
@@ -352,10 +352,8 @@ pub(crate) async fn resolve_verified_build_evidence(
 /// and persists an immutable `dry_run_snapshot` row in SQLite `audit_log`.
 pub async fn outbound_dry_run_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<PreSendCheckRequest>,
 ) -> Result<Json<PreSendCheckResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item_id = require_matching_item(&state, &req.payload).await?;
 
     let verified_build_evidence = resolve_verified_build_evidence(&state, &req.payload).await?;
@@ -389,10 +387,9 @@ pub async fn outbound_dry_run_handler(
 /// header, and explicit `human_confirmed: true`.
 pub async fn outbound_approve_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(AuthenticatedSession(session_id)): Extension<AuthenticatedSession>,
     Json(req): Json<IssueApprovalTokenRequest>,
 ) -> Result<(StatusCode, Json<IssueApprovalTokenResponse>), HttpError> {
-    let session_id = require_mutation_auth(&state, &headers)?;
     if !req.human_confirmed {
         return Err(HttpError::forbidden(
             "human_confirmation_required",
@@ -431,6 +428,7 @@ pub async fn outbound_approve_handler(
     // Store only SHA-256 of the session ID so active cookie secrets never rest in SQLite.
     let session_id_hash = sha256_hex(&session_id);
     let issued = state
+        .review
         .approval_tokens
         .issue_token(IssueTokenInput {
             payload: &req.payload,

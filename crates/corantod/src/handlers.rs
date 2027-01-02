@@ -4,24 +4,18 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::Json;
 use coranto_core::{
-    format_recipe_command_summary, is_sensitive_cli_flag, redact_cli_arg_secrets,
-    redact_recipe_env, AuditEventKind, AuthorFeedbackChecklistDto, BuildRecipeStepDto,
-    CreateRepositoryRequest, CreateSubscriptionRequest, ExportBuildRecipeDto, ExportDraftDto,
-    ExportRepositoryDto, ExportRoleOverrideDto, ExportSubscriptionDto, ExportTriageOverrideDto,
-    ExportViewedFileDto, InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView,
-    ItemDetailResponse, ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse,
-    ProtocolKind, RepositoryDto, StateExportDto, SubscriptionDto, SubscriptionKind,
-    SyncRunResultDto, SyncStatus, TriageAction, TriageActionRequest, TriageMutationResponse,
-    TriageState, UpdateItemRoleRequest, UpdateRepositoryRequest, UpdateSubscriptionRequest,
-    WsServerEvent, REDACTED_VALUE,
+    AuditEventKind, AuthorFeedbackChecklistDto, CreateRepositoryRequest, CreateSubscriptionRequest,
+    InboxItemSummaryDto, InboxListResponse, InboxTriageFilter, InboxView, ItemDetailResponse,
+    ItemRole, NavigationTargetDto, PinnedRepoTileDto, PinnedRepoTilesResponse, ProtocolKind,
+    RepositoryDto, SubscriptionDto, SubscriptionKind, SyncRunResultDto, SyncStatus, TriageAction,
+    TriageActionRequest, TriageMutationResponse, TriageState, UpdateItemRoleRequest,
+    UpdateRepositoryRequest, UpdateSubscriptionRequest, WsServerEvent,
 };
-use coranto_db::build::list_all_build_recipes_tx;
 use coranto_db::inbox::{
     delete_repository_tx, delete_subscription_tx, get_inbox_item_summary_tx, get_subscription_tx,
-    insert_repository_tx, insert_subscription_tx, list_all_drafts_tx, list_all_subscriptions_tx,
-    list_all_viewed_files_tx, list_repositories_tx, list_role_overrides_tx,
-    list_triage_overrides_tx, list_worktree_refs_for_repo_tx, repo_has_local_user_state_tx,
-    update_repository_tx, update_subscription_tx, InboxItemRow, InboxQueryParams,
+    insert_repository_tx, insert_subscription_tx, list_worktree_refs_for_repo_tx,
+    repo_has_local_user_state_tx, update_repository_tx, update_subscription_tx, InboxItemRow,
+    InboxQueryParams,
 };
 use coranto_db::store::{
     append_audit_log_tx, get_repository_tx, update_item_role_tx, update_item_triage_tx,
@@ -84,7 +78,7 @@ struct StoredMailMetaPartial {
 pub fn require_session(state: &AppState, headers: &HeaderMap) -> Result<String, HttpError> {
     let session_id = extract_session_cookie(headers)
         .ok_or_else(|| HttpError::unauthorized("unauthorized", "valid session cookie required"))?;
-    if state.sessions.get(&session_id).is_none() {
+    if state.http.sessions.get(&session_id).is_none() {
         return Err(HttpError::unauthorized(
             "unauthorized",
             "session is invalid or expired",
@@ -94,13 +88,13 @@ pub fn require_session(state: &AppState, headers: &HeaderMap) -> Result<String, 
 }
 
 pub fn require_mutation_auth(state: &AppState, headers: &HeaderMap) -> Result<String, HttpError> {
-    validate_required_origin(headers, &state.trusted_origins)?;
+    validate_required_origin(headers, &state.http.trusted_origins)?;
     let session_id = require_session(state, headers)?;
     let csrf_header_name = HeaderName::from_static(CSRF_HEADER_NAME);
     let csrf_token = extract_single_header(headers, csrf_header_name).ok_or_else(|| {
         HttpError::forbidden("csrf_required", "missing or invalid X-Coranto-Csrf header")
     })?;
-    if !state.sessions.verify_csrf(&session_id, csrf_token) {
+    if !state.http.sessions.verify_csrf(&session_id, csrf_token) {
         return Err(HttpError::forbidden(
             "invalid_csrf",
             "CSRF token does not match active session",
@@ -223,302 +217,12 @@ fn validate_display_name(raw: &str) -> Result<String, HttpError> {
     Ok(trimmed.to_owned())
 }
 
-/// Validates `local_git_path` strictly as a local filesystem path, rejecting URL
-/// schemes (`://`), scp-style credential prefixes, and embedded NUL bytes.
-pub(crate) fn validate_local_git_path(raw: Option<String>) -> Result<Option<String>, HttpError> {
-    let Some(path) = raw else {
-        return Ok(None);
-    };
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(HttpError::bad_request(
-            "invalid_local_git_path",
-            "local_git_path must not be empty or contain NUL bytes",
-        ));
-    }
-    if trimmed.contains("://") || has_scp_userinfo(trimmed) || has_url_userinfo(trimmed) {
-        return Err(HttpError::bad_request(
-            "invalid_local_git_path",
-            "local_git_path must be a local filesystem path, not a URL or credential-bearing remote",
-        ));
-    }
-    // Resolve the daemon user's home before inspection or persistence. A path
-    // component match leaves literal names like "~project" untouched.
-    if let Ok(rest) = std::path::Path::new(trimmed).strip_prefix("~") {
-        let mut home = std::env::home_dir()
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| {
-                HttpError::bad_request(
-                    "invalid_local_git_path",
-                    "cannot resolve home directory; use an absolute path",
-                )
-            })?;
-        if !rest.as_os_str().is_empty() {
-            home.push(rest);
-        }
-        return home.into_os_string().into_string().map(Some).map_err(|_| {
-            HttpError::bad_request(
-                "invalid_local_git_path",
-                "home directory must be valid UTF-8",
-            )
-        });
-    }
-    Ok(Some(trimmed.to_owned()))
-}
+mod export;
+mod url;
 
-fn has_scp_userinfo(raw: &str) -> bool {
-    if raw.starts_with('/') || raw.starts_with('.') {
-        return false;
-    }
-    if let Some((prefix, _rest)) = raw.split_once(':') {
-        return prefix.contains('@') && !prefix.contains('/');
-    }
-    false
-}
-
-/// Detects URL userinfo (`scheme://user[:pass]@host`) anywhere in `raw`.
-fn has_url_userinfo(raw: &str) -> bool {
-    for token in raw.split_whitespace() {
-        let mut cursor = token;
-        while let Some(pos) = cursor.find("://") {
-            let after_scheme = &cursor[pos + 3..];
-            let authority_end = after_scheme
-                .find(['/', '?', '#'])
-                .unwrap_or(after_scheme.len());
-            let authority = &after_scheme[..authority_end];
-            if authority.contains('@') {
-                return true;
-            }
-            cursor = &after_scheme[authority_end..];
-        }
-    }
-    false
-}
-
-/// Percent-decodes `%XX` hex escapes and `+` inside URL query parameter names.
-fn percent_decode_query_key(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn is_sensitive_query_param(raw_key: &str) -> bool {
-    let decoded = percent_decode_query_key(raw_key);
-    let normalized: String = decoded
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| !matches!(c, '-' | '_' | '.'))
-        .collect();
-    if matches!(
-        normalized.as_str(),
-        "token"
-            | "accesstoken"
-            | "auth"
-            | "authtoken"
-            | "apikey"
-            | "key"
-            | "secret"
-            | "password"
-            | "passwd"
-            | "pwd"
-            | "credential"
-            | "credentials"
-            | "privatetoken"
-            | "signature"
-            | "sig"
-            | "session"
-            | "cookie"
-            | "jwt"
-            | "bearer"
-            | "csrf"
-            | "xsrf"
-    ) {
-        return true;
-    }
-    normalized.contains("token")
-        || normalized.contains("secret")
-        || normalized.contains("password")
-        || normalized.contains("passwd")
-        || normalized.contains("apikey")
-        || normalized.contains("credential")
-        || normalized.contains("csrf")
-        || normalized.contains("xsrf")
-}
-
-/// Detects sensitive query parameters (case-insensitive, percent-decoded) in any URL inside `raw`.
-fn has_sensitive_url_query(raw: &str) -> bool {
-    for token in raw.split_whitespace() {
-        let mut cursor = token;
-        while let Some(pos) = cursor.find("://") {
-            let after_scheme = &cursor[pos + 3..];
-            if let Some(q_start) = after_scheme.find('?') {
-                let after_q = &after_scheme[q_start + 1..];
-                let q_end = after_q.find('#').unwrap_or(after_q.len());
-                let query = &after_q[..q_end];
-                for pair in query.split('&') {
-                    let key = pair.split('=').next().unwrap_or(pair);
-                    if !key.is_empty() && is_sensitive_query_param(key) {
-                        return true;
-                    }
-                }
-                cursor = &after_q[q_end..];
-            } else {
-                break;
-            }
-        }
-    }
-    false
-}
-
-/// Defensively redacts credential userinfo and sensitive query parameter values
-/// inside URLs when exporting legacy DB rows.
-pub(crate) fn redact_sensitive_url_parts(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    while let Some(pos) = rest.find("://") {
-        out.push_str(&rest[..pos + 3]);
-        let after_scheme = &rest[pos + 3..];
-        let authority_end = after_scheme
-            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_whitespace())
-            .unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..authority_end];
-        if let Some(at_pos) = authority.rfind('@') {
-            out.push_str("[REDACTED]@");
-            out.push_str(&authority[at_pos + 1..]);
-        } else {
-            out.push_str(authority);
-        }
-        let after_auth = &after_scheme[authority_end..];
-        let url_end = after_auth
-            .find(char::is_whitespace)
-            .unwrap_or(after_auth.len());
-        let tail = &after_auth[..url_end];
-        if let Some(q_pos) = tail.find('?') {
-            out.push_str(&tail[..q_pos + 1]);
-            let after_q = &tail[q_pos + 1..];
-            let (query, frag) = match after_q.find('#') {
-                Some(h) => (&after_q[..h], &after_q[h..]),
-                None => (after_q, ""),
-            };
-            for (idx, pair) in query.split('&').enumerate() {
-                if idx > 0 {
-                    out.push('&');
-                }
-                if let Some((key, _val)) = pair.split_once('=') {
-                    if is_sensitive_query_param(key) {
-                        out.push_str(key);
-                        out.push_str("=[REDACTED]");
-                    } else {
-                        out.push_str(pair);
-                    }
-                } else {
-                    out.push_str(pair);
-                }
-            }
-            out.push_str(frag);
-        } else {
-            out.push_str(tail);
-        }
-        rest = &after_auth[url_end..];
-    }
-    out.push_str(rest);
-    out
-}
-
-fn validate_subscription_query(
-    repo_protocol: ProtocolKind,
-    kind: SubscriptionKind,
-    raw_query: &str,
-) -> Result<String, HttpError> {
-    if kind.protocol() != repo_protocol {
-        return Err(HttpError::bad_request(
-            "subscription_protocol_mismatch",
-            format!(
-                "subscription kind `{kind}` is incompatible with repository protocol `{repo_protocol}`"
-            ),
-        ));
-    }
-    let trimmed = raw_query.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err(HttpError::bad_request(
-            "invalid_subscription_query",
-            "subscription query must not be empty or contain NUL bytes",
-        ));
-    }
-    if kind == SubscriptionKind::GithubPrQuery {
-        // Leading negation qualifiers (e.g. `-is:draft -label:wip`) are valid
-        // GitHub search syntax and are passed safely as `--search=<query>`.
-        if trimmed.len() > coranto_github::MAX_PR_SEARCH_QUERY_LEN
-            || trimmed.chars().any(char::is_control)
-        {
-            return Err(HttpError::bad_request(
-                "invalid_subscription_query",
-                format!(
-                    "github_pr_query must be at most {} bytes and must not contain control characters",
-                    coranto_github::MAX_PR_SEARCH_QUERY_LEN
-                ),
-            ));
-        }
-    } else if trimmed.starts_with('-') {
-        return Err(HttpError::bad_request(
-            "invalid_subscription_query",
-            "subscription query must not start with '-'",
-        ));
-    }
-    if has_url_userinfo(trimmed) || has_sensitive_url_query(trimmed) {
-        return Err(HttpError::bad_request(
-            "credentials_not_allowed",
-            "subscription query must not contain credentials or sensitive token parameters in a URL",
-        ));
-    }
-    if kind == SubscriptionKind::GithubPrNumber {
-        let num: u64 = trimmed.parse().map_err(|_| {
-            HttpError::bad_request(
-                "invalid_pr_number",
-                format!("github_pr_number query `{trimmed}` must be a positive integer"),
-            )
-        })?;
-        if num == 0 {
-            return Err(HttpError::bad_request(
-                "invalid_pr_number",
-                "github_pr_number must be > 0",
-            ));
-        }
-    }
-    Ok(trimmed.to_owned())
-}
+pub use self::export::export_state_handler;
+use self::url::validate_subscription_query;
+pub(crate) use self::url::{redact_sensitive_url_parts, validate_local_git_path};
 
 pub(crate) fn inbox_row_to_item_record(row: &InboxItemRow) -> ItemRecord {
     ItemRecord {
@@ -542,11 +246,8 @@ pub(crate) fn inbox_row_to_item_record(row: &InboxItemRow) -> ItemRecord {
 /// `GET /api/v1/inbox`
 pub async fn list_inbox_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<InboxQuery>,
 ) -> Result<Json<InboxListResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let view = match query.view.as_deref() {
         Some(raw) => {
             InboxView::from_str(raw).map_err(|err| HttpError::bad_request("invalid_view", err))?
@@ -673,9 +374,7 @@ pub async fn list_inbox_handler(
 /// `GET /api/v1/repos/pinned`
 pub async fn list_pinned_repos_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<PinnedRepoTilesResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let rows = state
         .db
         .list_pinned_repo_tiles(now_i64())
@@ -685,7 +384,7 @@ pub async fn list_pinned_repos_handler(
     let tiles = rows
         .into_iter()
         .map(|row| {
-            let sync_status = state.sync.status_for(&row.repo_id);
+            let sync_status = state.services.sync.status_for(&row.repo_id);
             PinnedRepoTileDto {
                 slot: row.slot,
                 repo_id: row.repo_id,
@@ -711,19 +410,17 @@ pub async fn list_pinned_repos_handler(
 /// Only the explicit open action can fetch a missing snapshot. GETs stay local.
 pub async fn open_item_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<ItemDetailResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     ensure_pr_detail(&state, &item_id).await?;
-    get_item_detail_handler(State(state), headers, Path(item_id)).await
+    get_item_detail_handler(State(state), Path(item_id)).await
 }
 
 pub(crate) async fn ensure_pr_detail(state: &AppState, item_id: &str) -> Result<(), HttpError> {
     refresh_pr_detail(
         state,
         item_id,
-        &state.sync.github(&state.cli_runner),
+        &state.services.sync.github(&state.runtime.cli_runner),
         false,
         state.shutdown.child_token(),
     )
@@ -738,7 +435,7 @@ pub(crate) async fn refresh_pr_detail(
     cancel: tokio_util::sync::CancellationToken,
 ) -> Result<(), HttpError> {
     use coranto_github::{GithubIngestRequest, GithubIngestor, GithubRepoSlug};
-    let lock = state.sync.detail_lock(item_id);
+    let lock = state.services.sync.detail_lock(item_id);
     let _guard = lock.lock().await;
     let role = sqlx::query_scalar::<_, String>(
         "SELECT coalesce(i.synced_role,i.role) FROM items i
@@ -817,10 +514,8 @@ pub(crate) async fn refresh_pr_detail(
 /// `GET /api/v1/items/:item_id`
 pub async fn get_item_detail_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<ItemDetailResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let item = state
         .db
         .get_inbox_item_summary(&item_id)
@@ -983,10 +678,8 @@ pub async fn get_item_detail_handler(
 /// populated only for `authored` items (returning an empty checklist otherwise).
 pub async fn get_item_checklist_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<AuthorFeedbackChecklistDto>, HttpError> {
-    require_session(&state, &headers)?;
     let item = state
         .db
         .get_inbox_item_summary(&item_id)
@@ -1014,11 +707,9 @@ pub async fn get_item_checklist_handler(
 /// `POST /api/v1/items/:item_id/read`
 pub async fn mutate_read_state_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(payload): Json<coranto_core::UpdateItemReadStateRequest>,
 ) -> Result<Json<coranto_core::UpdateItemReadStateResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let Some((has_unread_updates, last_seen_updated_at)) =
         coranto_db::inbox::set_item_read_state_tx(&mut tx, &item_id, payload.read, now_i64())
@@ -1041,12 +732,9 @@ pub async fn mutate_read_state_handler(
 /// `POST /api/v1/items/:item_id/triage`
 pub async fn mutate_triage_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(req): Json<TriageActionRequest>,
 ) -> Result<Json<TriageMutationResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let (new_state, snooze_until) = match req.action {
         TriageAction::Snooze => {
             let Some(until) = req.snooze_until.filter(|ts| *ts > 0) else {
@@ -1121,11 +809,9 @@ pub async fn mutate_triage_handler(
 /// `PATCH /api/v1/items/:item_id/role`
 pub async fn update_item_role_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(req): Json<UpdateItemRoleRequest>,
 ) -> Result<Json<TriageMutationResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let updated_at = now_i64();
 
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
@@ -1181,9 +867,7 @@ pub async fn update_item_role_handler(
 /// `GET /api/v1/repos`
 pub async fn list_repos_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<Vec<RepositoryDto>>, HttpError> {
-    require_session(&state, &headers)?;
     let repos = state.db.list_repositories().await.map_err(map_db_error)?;
     Ok(Json(repos.into_iter().map(repo_to_dto).collect()))
 }
@@ -1191,10 +875,8 @@ pub async fn list_repos_handler(
 /// `GET /api/v1/repos/:repo_id`
 pub async fn get_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
 ) -> Result<Json<RepositoryDto>, HttpError> {
-    require_session(&state, &headers)?;
     Ok(Json(repo_to_dto(load_repo(&state, &repo_id).await?)))
 }
 
@@ -1218,10 +900,8 @@ pub(crate) async fn load_repo(
 /// `POST /api/v1/repos`
 pub async fn create_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<CreateRepositoryRequest>,
 ) -> Result<(StatusCode, Json<RepositoryDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let slug = validate_repo_slug(req.protocol, &req.slug)?;
     let display_name = validate_display_name(&req.display_name)?;
     let local_git_path = validate_local_git_path(req.local_git_path)?;
@@ -1241,6 +921,7 @@ pub async fn create_repo_handler(
             HttpError::internal("managed_path_unavailable", "无法确定用户数据目录")
         })?;
         if state
+            .runtime
             .sandbox_config
             .coranto_home
             .as_ref()
@@ -1292,11 +973,9 @@ pub async fn create_repo_handler(
 /// `PATCH /api/v1/repos/:repo_id`
 pub async fn update_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Json(req): Json<UpdateRepositoryRequest>,
 ) -> Result<Json<RepositoryDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let mut existing = get_repository_tx(&mut tx, &repo_id)
         .await
@@ -1351,10 +1030,8 @@ pub async fn update_repo_handler(
 /// local user state (`drafts`, `file_viewed_states`, or non-default triage overrides).
 pub async fn delete_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     if get_repository_tx(&mut tx, &repo_id)
         .await
@@ -1366,13 +1043,13 @@ pub async fn delete_repo_handler(
             format!("repository `{repo_id}` not found"),
         ));
     }
-    if state.builds.has_active_for_repo(&repo_id) {
+    if state.review.builds.has_active_for_repo(&repo_id) {
         return Err(HttpError::conflict(
             "repo_has_active_build",
             format!("refusing to delete repository `{repo_id}` while a build is running"),
         ));
     }
-    if state.sync.status_for(&repo_id) == SyncStatus::Running {
+    if state.services.sync.status_for(&repo_id) == SyncStatus::Running {
         return Err(HttpError::conflict(
             "repo_sync_in_progress",
             format!("refusing to delete repository `{repo_id}` while a sync is running"),
@@ -1383,6 +1060,7 @@ pub async fn delete_repo_handler(
         .map_err(map_db_error)?;
     for (wt_id, wt_path) in &worktree_refs {
         if state
+            .review
             .worktrees
             .leases()
             .is_busy(wt_id, std::path::Path::new(wt_path))
@@ -1431,10 +1109,8 @@ pub async fn delete_repo_handler(
 /// `GET /api/v1/subscriptions`
 pub async fn list_subscriptions_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<SubscriptionsQuery>,
 ) -> Result<Json<Vec<SubscriptionDto>>, HttpError> {
-    require_session(&state, &headers)?;
     let subs = match query.repo_id.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(repo_id) => state
             .db
@@ -1457,10 +1133,8 @@ pub async fn list_subscriptions_handler(
 /// `GET /api/v1/subscriptions/:sub_id`
 pub async fn get_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
 ) -> Result<Json<SubscriptionDto>, HttpError> {
-    require_session(&state, &headers)?;
     let sub = state
         .db
         .get_subscription(&sub_id)
@@ -1478,10 +1152,8 @@ pub async fn get_subscription_handler(
 /// `POST /api/v1/subscriptions`
 pub async fn create_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<CreateSubscriptionRequest>,
 ) -> Result<(StatusCode, Json<SubscriptionDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let repo = get_repository_tx(&mut tx, &req.repo_id)
         .await
@@ -1528,11 +1200,9 @@ pub async fn create_subscription_handler(
 /// `PATCH /api/v1/subscriptions/:sub_id`
 pub async fn update_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
     Json(req): Json<UpdateSubscriptionRequest>,
 ) -> Result<Json<SubscriptionDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let mut existing = get_subscription_tx(&mut tx, &sub_id)
         .await
@@ -1594,10 +1264,8 @@ pub async fn update_subscription_handler(
 /// `DELETE /api/v1/subscriptions/:sub_id`
 pub async fn delete_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let existing = get_subscription_tx(&mut tx, &sub_id)
         .await
@@ -1627,11 +1295,9 @@ pub async fn delete_subscription_handler(
 /// `POST /api/v1/repos/:repo_id/sync`
 pub async fn sync_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Query(query): Query<SyncQuery>,
 ) -> Result<(StatusCode, Json<SyncRunResultDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let repo = state
         .db
         .get_repository(&repo_id)
@@ -1648,9 +1314,9 @@ pub async fn sync_repo_handler(
         .list_subscriptions(&repo_id)
         .await
         .map_err(map_db_error)?;
-    let (initial, rx) = state.sync.spawn_repository_sync(
+    let (initial, rx) = state.services.sync.spawn_repository_sync(
         state.db.clone(),
-        state.cli_runner.clone(),
+        state.runtime.cli_runner.clone(),
         state.events.clone(),
         state.shutdown.child_token(),
         repo,
@@ -1671,11 +1337,9 @@ pub async fn sync_repo_handler(
 /// `POST /api/v1/subscriptions/:sub_id/sync`
 pub async fn sync_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
     Query(query): Query<SyncQuery>,
 ) -> Result<(StatusCode, Json<SyncRunResultDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let sub = state
         .db
         .get_subscription(&sub_id)
@@ -1698,9 +1362,9 @@ pub async fn sync_subscription_handler(
                 format!("repository `{}` not found", sub.repo_id),
             )
         })?;
-    let (initial, rx) = state.sync.spawn_subscription_sync(
+    let (initial, rx) = state.services.sync.spawn_subscription_sync(
         state.db.clone(),
-        state.cli_runner.clone(),
+        state.runtime.cli_runner.clone(),
         state.events.clone(),
         state.shutdown.child_token(),
         repo,
@@ -1718,200 +1382,11 @@ pub async fn sync_subscription_handler(
     Ok((StatusCode::OK, Json(result)))
 }
 
-/// `GET /api/v1/export`
-///
-/// Produces a deterministic, single-snapshot JSON backup of local configuration
-/// and user state. Strictly excludes bootstrap secrets, session cookies, CSRF
-/// tokens, `GH_TOKEN`, and redacts any credential userinfo inside legacy URLs.
-pub async fn export_state_handler(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<StateExportDto>, HttpError> {
-    require_session(&state, &headers)?;
-
-    let mut tx = state.db.begin().await.map_err(map_db_error)?;
-    let repositories = list_repositories_tx(&mut tx)
-        .await
-        .map_err(map_db_error)?
-        .into_iter()
-        .map(|r| ExportRepositoryDto {
-            id: r.id,
-            slug: r.slug,
-            display_name: r.display_name,
-            protocol: r.protocol,
-            local_git_path: r.local_git_path.map(|p| redact_sensitive_url_parts(&p)),
-            pinned_slot: r.pinned_slot,
-        })
-        .collect();
-
-    let subs = list_all_subscriptions_tx(&mut tx)
-        .await
-        .map_err(map_db_error)?;
-    let mut subscriptions = Vec::with_capacity(subs.len());
-    for s in subs {
-        let kind = SubscriptionKind::from_str(&s.kind)
-            .map_err(|err| HttpError::internal("invalid_subscription_kind", err))?;
-        subscriptions.push(ExportSubscriptionDto {
-            id: s.id,
-            repo_id: s.repo_id,
-            kind,
-            query: redact_sensitive_url_parts(&s.query),
-            enabled: s.enabled,
-            last_synced_at: s.last_synced_at,
-        });
-    }
-
-    let drafts = list_all_drafts_tx(&mut tx)
-        .await
-        .map_err(map_db_error)?
-        .into_iter()
-        .map(|d| {
-            let (quote_block, manual_body, closing_note, dismissed_inline_ids) = if d.draft_kind
-                == coranto_db::DraftKind::Reply
-            {
-                crate::handlers_reply::extract_reply_draft_export_extras(&d.inline_comments_json)
-            } else {
-                (String::new(), String::new(), String::new(), Vec::new())
-            };
-            ExportDraftDto {
-                id: d.id,
-                item_id: d.item_id,
-                protocol: d.protocol,
-                target_revision: d.target_revision,
-                target_message_id: d.target_message_id,
-                reply_to_addr: d.reply_to_addr,
-                subject: d.subject,
-                to_json: d.to_json,
-                cc_json: d.cc_json,
-                review_decision: d.review_decision,
-                body_text: d.body_text,
-                quote_block,
-                manual_body,
-                closing_note,
-                inline_comments_json: d.inline_comments_json,
-                dismissed_inline_ids,
-                trim_context: d.trim_context,
-                trailers_json: d.trailers_json,
-                updated_at: d.updated_at,
-            }
-        })
-        .collect();
-
-    let viewed_files = list_all_viewed_files_tx(&mut tx)
-        .await
-        .map_err(map_db_error)?
-        .into_iter()
-        .map(|v| ExportViewedFileDto {
-            item_id: v.item_id,
-            revision: v.revision,
-            file_path: v.file_path,
-            viewed: v.viewed,
-            updated_at: v.updated_at,
-        })
-        .collect();
-
-    let triage_overrides = list_triage_overrides_tx(&mut tx)
-        .await
-        .map_err(map_db_error)?
-        .into_iter()
-        .map(|item| ExportTriageOverrideDto {
-            item_id: item.id,
-            repo_id: item.repo_id,
-            external_id: item.external_id,
-            triage_state: item.triage_state,
-            snooze_until: item.snooze_until,
-            updated_at: item.updated_at,
-        })
-        .collect();
-
-    let role_overrides = list_role_overrides_tx(&mut tx)
-        .await
-        .map_err(map_db_error)?
-        .into_iter()
-        .map(|item| ExportRoleOverrideDto {
-            item_id: item.id,
-            repo_id: item.repo_id,
-            external_id: item.external_id,
-            role: item.role,
-            updated_at: item.updated_at,
-        })
-        .collect();
-
-    let raw_recipes = list_all_build_recipes_tx(&mut tx)
-        .await
-        .map_err(map_db_error)?;
-    let mut build_recipes = Vec::with_capacity(raw_recipes.len());
-    for recipe in raw_recipes {
-        let parsed_steps: Vec<BuildRecipeStepDto> = serde_json::from_str(&recipe.steps_json)
-            .map_err(|err| {
-                HttpError::internal(
-                    "invalid_recipe_steps",
-                    format!("corrupt recipe steps_json: {err}"),
-                )
-            })?;
-        let redacted_steps: Vec<BuildRecipeStepDto> = parsed_steps
-            .into_iter()
-            .map(|step| {
-                let mut redacted_args = Vec::with_capacity(step.args.len());
-                let mut redact_next = false;
-                for arg in step.args {
-                    if redact_next {
-                        redacted_args.push(REDACTED_VALUE.to_owned());
-                        redact_next = false;
-                        continue;
-                    }
-                    let cleaned = redact_cli_arg_secrets(&redact_sensitive_url_parts(&arg));
-                    if arg.starts_with('-') && !arg.contains('=') && is_sensitive_cli_flag(&arg) {
-                        redact_next = true;
-                    }
-                    redacted_args.push(cleaned);
-                }
-                BuildRecipeStepDto {
-                    id: step.id,
-                    name: step.name,
-                    program: redact_sensitive_url_parts(&step.program),
-                    args: redacted_args,
-                    env: redact_recipe_env(&step.env),
-                    timeout_secs: step.timeout_secs,
-                    continue_on_error: step.continue_on_error,
-                }
-            })
-            .collect();
-        let command = format_recipe_command_summary(&redacted_steps);
-        build_recipes.push(ExportBuildRecipeDto {
-            id: recipe.id,
-            repo_id: recipe.repo_id,
-            name: recipe.name,
-            kind: recipe.kind,
-            command,
-            steps: redacted_steps,
-            enabled: recipe.enabled,
-        });
-    }
-
-    tx.commit()
-        .await
-        .map_err(|e| map_db_error(DbError::from(e)))?;
-
-    Ok(Json(StateExportDto {
-        schema_version: EXPORT_SCHEMA_VERSION,
-        repositories,
-        subscriptions,
-        drafts,
-        viewed_files,
-        triage_overrides,
-        role_overrides,
-        build_recipes,
-    }))
-}
-
 pub async fn stop_sync_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<bool>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-    state.sync.stop(&id)?;
+    state.services.sync.stop(&id)?;
     Ok(Json(true))
 }
 
@@ -1927,13 +1402,12 @@ async fn github_repo(state: &AppState, id: &str) -> Result<RepositoryRecord, Htt
 
 pub async fn pr_refresh_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<coranto_core::inbox::PrRefreshRequest>,
 ) -> Result<Json<coranto_core::inbox::PrRefreshStatus>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
     state
+        .services
         .sync
         .refresh_active(&state, &repo, req)
         .await
@@ -1948,12 +1422,10 @@ pub struct CacheQuery {
 
 pub async fn pr_page_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<CacheQuery>,
     Json(req): Json<coranto_core::inbox::PrPageRequest>,
 ) -> Result<Json<Option<coranto_core::inbox::PrPageResponse>>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
     if query.local {
         let key =
@@ -1971,10 +1443,11 @@ pub async fn pr_page_handler(
     let cancel = state.shutdown.child_token();
     let _guard = cancel.clone().drop_guard();
     let load = state
+        .services
         .sync
         .load_page(
             &state.db,
-            &state.sync.github(&state.cli_runner),
+            &state.services.sync.github(&state.runtime.cli_runner),
             &repo,
             req,
             max_age,
@@ -1996,11 +1469,9 @@ pub struct LabelQuery {
 
 pub async fn labels_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<LabelQuery>,
 ) -> Result<Json<Vec<coranto_core::inbox::PrLabelDto>>, HttpError> {
-    require_session(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
     if q.term.len() > 256 || q.term.chars().any(char::is_control) {
         return Err(HttpError::bad_request("labels", "invalid label query"));
@@ -2013,10 +1484,11 @@ pub async fn labels_handler(
             .unwrap_or_default()
     } else {
         state
+            .services
             .sync
             .label_catalog(
                 &state.db,
-                &state.sync.github(&state.cli_runner),
+                &state.services.sync.github(&state.runtime.cli_runner),
                 &repo,
                 state.shutdown.child_token(),
             )

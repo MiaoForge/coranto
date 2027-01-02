@@ -72,7 +72,13 @@ pub(crate) async fn context(
     let uri = Url::from_file_path(p.mount.join(&path)).ok()?.to_string();
     let monitor = Monitor::new(IndexProgress::default());
     let mut status = monitor.subscribe();
-    let mut c = Client::start(p, state.sandbox_config.clone(), None, uri.clone(), monitor)
+    let mut c = Client::start(
+        p,
+        state.runtime.sandbox_config.clone(),
+        None,
+        uri.clone(),
+        monitor,
+    )
         .await
         .ok()?;
     c.sync(
