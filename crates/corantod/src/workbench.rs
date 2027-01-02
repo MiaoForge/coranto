@@ -177,8 +177,8 @@ fn check(expected: &str, actual: &str) -> Result<(), HttpError> {
 
 fn git<'a>(state: &'a AppState, path: &FsPath) -> Git<'a> {
     Git {
-        runner: &state.cli_runner,
-        spec: read_only_git_spec(&state.git_bin, path, state.cli_timeout)
+        runner: &state.runtime.cli_runner,
+        spec: read_only_git_spec(&state.runtime.git_bin, path, state.runtime.cli_timeout)
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
@@ -198,10 +198,11 @@ async fn checkouts(state: &AppState, root: &FsPath) -> Result<Vec<LocalCheckout>
         .run(&["worktree", "list", "--porcelain", "-z"])
         .await?;
     let review_root = state
+        .review
         .worktrees
         .root()
         .canonicalize()
-        .unwrap_or_else(|_| state.worktrees.root().to_owned());
+        .unwrap_or_else(|_| state.review.worktrees.root().to_owned());
     let mut result = Vec::new();
     for entry in output.split("\0\0") {
         let mut fields = entry.split('\0');
@@ -239,6 +240,7 @@ pub(crate) async fn handle(
             .await?;
 
         let parent = state
+            .review
             .worktrees
             .root()
             .parent()

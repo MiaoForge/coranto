@@ -31,9 +31,14 @@ type Gate = Arc<Mutex<Option<Instant>>>;
 pub(crate) struct Cache(Arc<Mutex<HashMap<String, Gate>>>);
 
 fn home(state: &AppState) -> Result<&Path, HttpError> {
-    state.sandbox_config.coranto_home.as_deref().ok_or_else(|| {
-        HttpError::service_unavailable("no_state_dir", "No persistent state directory")
-    })
+    state
+        .runtime
+        .sandbox_config
+        .coranto_home
+        .as_deref()
+        .ok_or_else(|| {
+            HttpError::service_unavailable("no_state_dir", "No persistent state directory")
+        })
 }
 
 fn custom(home: &Path, id: &str) -> PathBuf {
@@ -217,6 +222,7 @@ pub(crate) async fn get(
         let login = owner.clone();
         let shutdown = state.shutdown.clone();
         let (bytes, refreshing) = state
+            .services
             .icons
             .resolve(home, &owner, async move {
                 tokio::select! {

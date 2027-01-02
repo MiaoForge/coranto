@@ -17,7 +17,7 @@ pub(crate) async fn admit(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<axum::response::Response, HttpError> {
-    let _permit = state.updates.admit()?;
+    let _permit = state.runtime.updates.admit()?;
     Ok(next.run(req).await)
 }
 
@@ -153,6 +153,7 @@ pub(crate) async fn check(
 ) -> Result<Json<UpdateStatus>, HttpError> {
     let now = crate::session::unix_secs_now() as u32;
     state
+        .runtime
         .updates
         .refresh(now, req.force, discover(now))
         .await
@@ -163,16 +164,17 @@ pub(crate) async fn prepare(State(state): State<AppState>) -> Result<Json<String
     // Exclude new requests before inspecting detached tasks. Any early return
     // drops the guard, but a successful backup transfers it to the daemon.
     let guard = state
+        .runtime
         .updates
         .admission
         .clone()
         .try_write_owned()
         .map_err(|_| busy())?;
-    if state.pty_manager.active_count() > 0
-        || state.sync.has_active_tasks()
-        || !state.build_tasks.is_empty()
-        || state.agent_coordinator.has_active_runs()
-        || state.cli_runner.active_count() > 0
+    if state.review.pty_manager.active_count() > 0
+        || state.services.sync.has_active_tasks()
+        || !state.review.build_tasks.is_empty()
+        || state.agent.agent_coordinator.has_active_runs()
+        || state.runtime.cli_runner.active_count() > 0
     {
         return Err(busy());
     }
@@ -192,7 +194,11 @@ pub(crate) async fn prepare(State(state): State<AppState>) -> Result<Json<String
         return Err(busy());
     }
     // VACUUM INTO gives a self-contained snapshot even when the live database uses WAL.
-    let path = state.updates.db.with_extension("before-update.sqlite");
+    let path = state
+        .runtime
+        .updates
+        .db
+        .with_extension("before-update.sqlite");
     let temp =
         tempfile::NamedTempFile::new_in(path.parent().ok_or_else(error)?).map_err(|_| error())?;
     sqlx::query("VACUUM INTO ?")
@@ -202,7 +208,7 @@ pub(crate) async fn prepare(State(state): State<AppState>) -> Result<Json<String
         .map_err(|_| error())?;
     temp.persist(&path).map_err(|_| error())?;
     let ticket = crate::session::generate_random_hex_token().map_err(|_| error())?;
-    *state.updates.installation.lock().await = Some((ticket.clone(), guard));
+    *state.runtime.updates.installation.lock().await = Some((ticket.clone(), guard));
     Ok(Json(ticket))
 }
 
@@ -211,7 +217,7 @@ pub(crate) async fn cancel(
     State(state): State<AppState>,
     Json(ticket): Json<String>,
 ) -> Result<Json<bool>, HttpError> {
-    let mut pending = state.updates.installation.lock().await;
+    let mut pending = state.runtime.updates.installation.lock().await;
     if !pending.as_ref().is_some_and(|(id, _)| id == &ticket) {
         return Err(busy());
     }

@@ -129,6 +129,7 @@ async fn clean(
 ) -> Result<(), HttpError> {
     let root = managed_git::cache_root(repo).ok_or_else(|| blocked("仅支持托管仓库"))?;
     let guard = state
+        .services
         .storage
         .1
         .clone()
@@ -150,7 +151,7 @@ async fn clean(
     })
     .await
     .map_err(unavailable)?;
-    state.storage.invalidate().await;
+    state.services.storage.invalidate().await;
     result.map_err(unavailable)
 }
 async fn limit(state: &AppState, id: &str) -> Result<u32, HttpError> {
@@ -233,7 +234,7 @@ pub(crate) async fn worker(state: AppState) {
         .await
         {
             for id in ids {
-                let Ok(_permit) = state.updates.admit() else {
+                let Ok(_permit) = state.runtime.updates.admit() else {
                     break;
                 };
                 if state.shutdown.is_cancelled() {
@@ -255,7 +256,7 @@ pub(crate) async fn worker(state: AppState) {
             continue;
         };
         for (id, mb) in rows {
-            let Ok(_permit) = state.updates.admit() else {
+            let Ok(_permit) = state.runtime.updates.admit() else {
                 break;
             };
             if state.shutdown.is_cancelled() {
@@ -280,7 +281,7 @@ pub(crate) async fn pinned(state: &AppState, id: &str) -> Result<bool, HttpError
         .map_err(db)
 }
 pub(super) async fn git(state: &AppState, path: &Path, args: &[&str]) -> Result<String, HttpError> {
-    let spec = CliSpec::new(&state.git_bin)
+    let spec = CliSpec::new(&state.runtime.git_bin)
         .cwd(path)
         .args([
             "-c",
@@ -296,8 +297,9 @@ pub(super) async fn git(state: &AppState, path: &Path, args: &[&str]) -> Result<
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .args(args.iter().copied())
-        .timeout(state.cli_timeout);
+        .timeout(state.runtime.cli_timeout);
     let out = state
+        .runtime
         .cli_runner
         .run_with_cancel(&spec, state.shutdown.child_token())
         .await
@@ -383,16 +385,17 @@ pub(crate) async fn details(
             .map_err(map_db_error)?
             .unwrap_or_else(|| row.item_id.clone());
         let path = state
+            .review
             .worktrees
             .planned_path(&repo.slug, &origin)
             .ok()
-            .and_then(|p| verify_leaf_worktree_path(state.worktrees.root(), &p).ok())
+            .and_then(|p| verify_leaf_worktree_path(state.review.worktrees.root(), &p).ok())
             .filter(|p| p == Path::new(&row.path) && p.is_dir());
         let mut bytes = 0;
         let mut artifact_bytes = 0;
         let mut active = false;
         let protection = if let Some(path) = path {
-            active = state.worktrees.leases().lease_count(&row.id, &path) > 0;
+            active = state.review.worktrees.leases().lease_count(&row.id, &path) > 0;
             let (size, partial) = tokio::task::spawn_blocking(move || {
                 let mut partial = false;
                 (Scan::default().checkout(&path, &mut partial), partial)
@@ -450,7 +453,7 @@ pub(crate) async fn details(
         });
     }
     let caches = if let Some(root) = root {
-        let guard = state.storage.1.clone().read_owned().await;
+        let guard = state.services.storage.1.clone().read_owned().await;
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
             inventory(&root)
@@ -478,7 +481,7 @@ pub(crate) async fn details(
         artifact_limit_mb: outputs::limit(&state, &id).await?,
         limit_mb: limit(&state, &id).await?,
         managed,
-        busy: state.storage.1.try_write().is_err(),
+        busy: state.services.storage.1.try_write().is_err(),
         trees,
         caches,
     }))
@@ -513,6 +516,7 @@ pub(crate) async fn change(
                 .filter(|w| w.repo_id == id)
                 .ok_or_else(|| blocked("工作树不存在"))?;
             let _guard = state
+                .review
                 .worktrees
                 .try_begin_exclusive(&tree, Path::new(&row.path))
                 .map_err(|_| blocked("工作树使用中"))?;
@@ -555,12 +559,13 @@ async fn probe(
         .filter(|r| r.repo_id == repo.id)
         .ok_or_else(|| blocked("工作树不存在"))?;
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(id, Path::new(&row.path))
         .map_err(|_| blocked("工作树不可用"))?;
     let root = outputs::verified_path(state, repo, &row).await?;
-    let _cache = state.storage.1.read().await;
+    let _cache = state.services.storage.1.read().await;
     let parent = managed_git::managed_path(repo)
         .and_then(|p| p.parent().map(Path::to_owned))
         .ok_or_else(|| blocked("非托管仓库"))?;
@@ -586,8 +591,8 @@ async fn probe(
                 spec = spec.env(k, v)
             }
             let sandbox = coranto_sandbox::SandboxSpec::new(
-                state.sandbox_config.clone(),
-                state.worktrees.root(),
+                state.runtime.sandbox_config.clone(),
+                state.review.worktrees.root(),
                 &root,
             )
             .isolated_build_layout()
@@ -596,6 +601,7 @@ async fn probe(
             .wrap_cli_spec(&spec)
             .map_err(|_| blocked("无法建立隔离构建环境"))?;
             let result = state
+                .runtime
                 .cli_runner
                 .run_checked_with_cancel(&sandbox.cli_spec, state.shutdown.child_token())
                 .await

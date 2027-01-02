@@ -106,6 +106,7 @@ async fn read_git_remote(
         .args(["remote", "get-url", remote])
         .timeout(Duration::from_secs(10));
     state
+        .runtime
         .cli_runner
         .run_checked_with_cancel(&spec, cancel.child_token())
         .await
@@ -272,7 +273,7 @@ pub(crate) async fn worker(state: AppState) {
             _ = state.shutdown.cancelled() => return,
             _ = timer.tick() => {}
         }
-        let Ok(_permit) = state.updates.admit() else {
+        let Ok(_permit) = state.runtime.updates.admit() else {
             continue;
         };
         let Ok(repos) = state.db.list_repositories().await else {
@@ -294,7 +295,7 @@ pub(crate) async fn worker(state: AppState) {
             if !fresh(&dir.join("main-current"), now, DAY)
                 && !fresh(&dir.join("main-attempt"), now, Duration::from_secs(3600))
             {
-                let _use = state.storage.1.read().await;
+                let _use = state.services.storage.1.read().await;
                 if let Err(reason) = warm(&state, &repo, preset, &dir, &state.shutdown, None).await
                 {
                     tracing::warn!(
@@ -304,7 +305,7 @@ pub(crate) async fn worker(state: AppState) {
                 }
             }
             // Retry deferred cleanup even when main has not changed or is offline.
-            if let Ok(guard) = state.storage.1.clone().try_write_owned() {
+            if let Ok(guard) = state.services.storage.1.clone().try_write_owned() {
                 let cleanup = tokio::task::spawn_blocking(move || {
                     let _guard = guard;
                     collect_old(&dir, SystemTime::now())
@@ -314,7 +315,7 @@ pub(crate) async fn worker(state: AppState) {
                     tracing::warn!("LLVM cache cleanup deferred");
                 }
             }
-            state.storage.invalidate().await;
+            state.services.storage.invalidate().await;
         }
     }
 }
@@ -351,7 +352,7 @@ async fn warm(
     progress: Option<&ReviewProgress>,
 ) -> Result<PathBuf, String> {
     let pointer = dir.join("main-current");
-    let lock = state.build_tasks.prewarm_lock(&pointer);
+    let lock = state.review.build_tasks.prewarm_lock(&pointer);
     let _publisher = tokio::select! {
         _ = cancel.cancelled() => return Err("预编译已取消".into()),
         guard = lock.lock() => guard,
@@ -368,7 +369,7 @@ async fn warm(
     let name = key(&sha, Some(preset), &targets)?;
     let seed = dir.join(&name);
     if !fs::symlink_metadata(&seed).is_ok_and(|m| m.is_dir()) {
-        let root = coranto_worktree::path::ensure_worktree_root(state.worktrees.root())
+        let root = coranto_worktree::path::ensure_worktree_root(state.review.worktrees.root())
             .map_err(|e| e.to_string())?;
         let source = tempfile::Builder::new()
             .prefix("prewarm-main-")
@@ -383,6 +384,7 @@ async fn warm(
             .env("GIT_WORK_TREE", source.path())
             .args(["checkout", "--force", &sha, "--", "."]);
         state
+            .runtime
             .cli_runner
             .run_checked_with_cancel(&spec, cancel.child_token())
             .await
@@ -419,8 +421,8 @@ async fn warm(
                 spec = spec.env(k, v);
             }
             let mut sandbox = coranto_sandbox::SandboxSpec::new(
-                state.sandbox_config.clone(),
-                state.worktrees.root(),
+                state.runtime.sandbox_config.clone(),
+                state.review.worktrees.root(),
                 source.path(),
             )
             .isolated_build_layout()
@@ -430,6 +432,7 @@ async fn warm(
             }
             let wrapped = sandbox.wrap_cli_spec(&spec).map_err(|e| e.to_string())?;
             let output = state
+                .runtime
                 .cli_runner
                 .run_checked_with_cancel(&wrapped.cli_spec, cancel.child_token())
                 .await
@@ -460,7 +463,7 @@ async fn warm(
 }
 
 pub(crate) fn git_spec(state: &AppState, path: &Path) -> CliSpec {
-    CliSpec::new(&state.git_bin)
+    CliSpec::new(&state.runtime.git_bin)
         .cwd(path)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -487,9 +490,9 @@ async fn fetch_main(
 ) -> Result<(PathBuf, String), String> {
     if let Some(managed) = managed_git::ManagedGit::for_repo(
         repo,
-        &state.cli_runner,
-        &state.git_bin,
-        state.cli_timeout,
+        &state.runtime.cli_runner,
+        &state.runtime.git_bin,
+        state.runtime.cli_timeout,
         cancel.child_token(),
     )
     .map_err(|e| e.to_string())?
@@ -527,6 +530,7 @@ async fn fetch_main(
     ] {
         let spec = git_spec(state, &git).args(args);
         tip = state
+            .runtime
             .cli_runner
             .run_checked_with_cancel(&spec, cancel.child_token())
             .await

@@ -181,16 +181,16 @@ pub(crate) async fn report(
         ));
     }
     let slot = if provider == "codex" {
-        &state.quota.codex
+        &state.agent.quota.codex
     } else {
-        &state.quota.agy
+        &state.agent.quota.agy
     };
     slot.read(
         pool,
         provider,
         req.mode,
         || crate::session::unix_secs_now() as i64,
-        limits::read(&state.cli_runner, provider),
+        limits::read(&state.runtime.cli_runner, provider),
     )
     .await
     .map(Json)

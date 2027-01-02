@@ -100,6 +100,7 @@ fn map_worktree_err(err: WorktreeError) -> HttpError {
 
 fn record_to_dto(state: &AppState, row: WorktreeRecord) -> WorktreeDto {
     let active_leases = state
+        .review
         .worktrees
         .leases()
         .lease_count(&row.id, Path::new(&row.path));
@@ -387,6 +388,7 @@ pub(crate) async fn prepare_worktree(
     let repo_path = PathBuf::from(local_git_path);
 
     let planned_path = state
+        .review
         .worktrees
         .planned_path(&repo.slug, &item.id)
         .map_err(map_worktree_err)?;
@@ -412,6 +414,7 @@ pub(crate) async fn prepare_worktree(
         }
     };
     let mut guard = state
+        .review
         .worktrees
         .try_begin_exclusive(&worktree_id, &planned_path)
         .map_err(map_worktree_err)?;
@@ -476,9 +479,9 @@ pub(crate) async fn prepare_worktree(
                 })?;
             if let Some(store) = crate::managed_git::ManagedGit::for_repo(
                 &repo,
-                &state.cli_runner,
-                &state.git_bin,
-                state.cli_timeout,
+                &state.runtime.cli_runner,
+                &state.runtime.git_bin,
+                state.runtime.cli_timeout,
                 cancel.child_token(),
             )
             .map_err(|e| HttpError::bad_request("invalid_managed_repo", e.to_string()))?
@@ -512,6 +515,7 @@ pub(crate) async fn prepare_worktree(
                 })?;
             }
             state
+                .review
                 .worktrees
                 .prepare_github_pr_with_guard(
                     &guard,
@@ -542,6 +546,7 @@ pub(crate) async fn prepare_worktree(
                 req.revision.as_deref(),
             )?;
             state
+                .review
                 .worktrees
                 .prepare_mailing_list_with_guard(
                     &guard,
@@ -592,7 +597,7 @@ pub(crate) async fn prepare_worktree(
         .map_err(|err| map_db_err(DbError::from(err)))?;
     // Explicitly keep `guard` alive until after the SQLite commit completes.
     drop(guard);
-    state.storage.invalidate().await;
+    state.services.storage.invalidate().await;
 
     Ok(record_to_dto(state, persisted))
 }
@@ -615,7 +620,7 @@ pub async fn delete_worktree_handler(
         })?;
 
     let target_path = PathBuf::from(&existing.path);
-    let verified_target = verify_leaf_worktree_path(state.worktrees.root(), &target_path)
+    let verified_target = verify_leaf_worktree_path(state.review.worktrees.root(), &target_path)
         .map_err(map_worktree_err)?;
 
     let repo = state
@@ -631,6 +636,7 @@ pub async fn delete_worktree_handler(
         .unwrap_or_else(|| existing.item_id.clone());
     if let Some(repo_row) = &repo {
         let planned = state
+            .review
             .worktrees
             .planned_path(&repo_row.slug, &origin_item_id)
             .map_err(map_worktree_err)?;
@@ -644,6 +650,7 @@ pub async fn delete_worktree_handler(
 
     // Hold the exclusive guard across BOTH filesystem removal AND DB delete.
     let guard = state
+        .review
         .worktrees
         .try_begin_exclusive(&existing.id, &verified_target)
         .map_err(map_worktree_err)?;
@@ -681,6 +688,7 @@ pub async fn delete_worktree_handler(
             .map(PathBuf::from);
 
         state
+            .review
             .worktrees
             .remove_worktree_with_guard(
                 &guard,
@@ -718,7 +726,7 @@ pub async fn delete_worktree_handler(
         .map_err(|err| map_db_err(DbError::from(err)))?;
     // Keep `guard` alive until after the SQLite commit completes.
     drop(guard);
-    state.storage.invalidate().await;
+    state.services.storage.invalidate().await;
 
     Ok(StatusCode::NO_CONTENT)
 }

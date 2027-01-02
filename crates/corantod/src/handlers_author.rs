@@ -260,8 +260,8 @@ async fn resolve_author_verify_hook(
         return recipe_to_verify_hook(&recipe.name, &recipe.steps_json);
     }
 
-    if !matches!(state.author_verify_hook, VerifyHook::None) {
-        return Ok(state.author_verify_hook.clone());
+    if !matches!(state.review.author_verify_hook, VerifyHook::None) {
+        return Ok(state.review.author_verify_hook.clone());
     }
 
     let recipes = state
@@ -406,7 +406,7 @@ pub async fn author_iterate_handler(
         resolve_author_verify_hook(&state, &item.repo_id, req.recipe_id.as_deref()).await?;
 
     let wt_path = PathBuf::from(&wt.path);
-    let wt_root = state.worktrees.root().to_path_buf();
+    let wt_root = state.review.worktrees.root().to_path_buf();
     let cancel = state.shutdown.child_token();
 
     // Validate containment, acquire exclusive guard, verify `.git` integrity,
@@ -415,10 +415,10 @@ pub async fn author_iterate_handler(
         &wt.id,
         &wt_root,
         &wt_path,
-        &state.git_bin,
-        state.cli_timeout,
-        state.worktrees.leases(),
-        &state.cli_runner,
+        &state.runtime.git_bin,
+        state.runtime.cli_timeout,
+        state.review.worktrees.leases(),
+        &state.runtime.cli_runner,
         cancel.clone(),
     )
     .await
@@ -427,12 +427,13 @@ pub async fn author_iterate_handler(
     let canon_wt_path = prepared.worktree_path().to_path_buf();
     let guard = AuthorPermissionGuard::new(&canon_wt_path).map_err(map_author_err)?;
     let mut client = state
+        .review
         .author_agent_factory
         .open_client_async(&canon_wt_path, guard.clone(), &cancel)
         .await
         .map_err(map_author_err)?;
 
-    let sandbox = state.sandbox_config.clone();
+    let sandbox = state.runtime.sandbox_config.clone();
 
     let input = AuthorIterationInput {
         item_id: item.id.clone(),
@@ -444,10 +445,10 @@ pub async fn author_iterate_handler(
         worktree_path: canon_wt_path,
         selected_feedback,
         extra_instruction: req.extra_instruction,
-        git_bin: state.git_bin.clone(),
+        git_bin: state.runtime.git_bin.clone(),
         verify_hook,
         sandbox,
-        cli_timeout: state.cli_timeout,
+        cli_timeout: state.runtime.cli_timeout,
     };
 
     let output = match run_author_iteration_with_prepared(
@@ -455,7 +456,7 @@ pub async fn author_iterate_handler(
         &input,
         &mut client,
         &guard,
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         cancel,
     )
     .await
@@ -686,17 +687,17 @@ pub async fn b4_trailers_update_handler(
     let series_commit_count = derive_mail_series_patch_count(&messages, &item.latest_revision);
 
     let cfg = B4TrailersConfig::new(
-        state.b4_bin.clone(),
-        state.git_bin.clone(),
-        state.cli_timeout,
+        state.runtime.b4_bin.clone(),
+        state.runtime.git_bin.clone(),
+        state.runtime.cli_timeout,
     );
     let wt_path = PathBuf::from(&wt.path);
     let collection = collect_b4_trailers(
         &cfg,
-        &state.cli_runner,
-        state.worktrees.leases(),
+        &state.runtime.cli_runner,
+        state.review.worktrees.leases(),
         &wt.id,
-        state.worktrees.root(),
+        state.review.worktrees.root(),
         &wt_path,
         req.since_commit.as_deref(),
         Some(series_commit_count),

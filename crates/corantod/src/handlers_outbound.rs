@@ -72,11 +72,11 @@ pub(crate) async fn check_review_author(
         // Legacy items can lack PR metadata. Never infer identity from display names.
         return Ok(());
     };
-    let spec = coranto_cli::CliSpec::new(&state.gh_bin)
+    let spec = coranto_cli::CliSpec::new(&state.runtime.gh_bin)
         .args(["api", "user", "--jq", ".login"])
-        .timeout(state.cli_timeout)
+        .timeout(state.runtime.cli_timeout)
         .max_output_bytes(1024);
-    let output = state.cli_runner.run(&spec).await.map_err(|_| {
+    let output = state.runtime.cli_runner.run(&spec).await.map_err(|_| {
         HttpError::service_unavailable(
             "github_identity_unavailable",
             "无法确认当前 GitHub 账号，请检查登录状态和网络后重试。",
@@ -310,12 +310,12 @@ pub(crate) async fn resolve_verified_build_evidence(
             cached.clone()
         } else {
             let wt_path = Path::new(&run.worktree_path);
-            let computed = match verify_leaf_worktree_path(state.worktrees.root(), wt_path) {
+            let computed = match verify_leaf_worktree_path(state.review.worktrees.root(), wt_path) {
                 Ok(verified_path) if verified_path.is_dir() => compute_worktree_fingerprint(
-                    &state.cli_runner,
-                    &state.git_bin,
+                    &state.runtime.cli_runner,
+                    &state.runtime.git_bin,
                     &verified_path,
-                    state.cli_timeout,
+                    state.runtime.cli_timeout,
                     state.shutdown.child_token(),
                 )
                 .await
@@ -428,6 +428,7 @@ pub async fn outbound_approve_handler(
     // Store only SHA-256 of the session ID so active cookie secrets never rest in SQLite.
     let session_id_hash = sha256_hex(&session_id);
     let issued = state
+        .review
         .approval_tokens
         .issue_token(IssueTokenInput {
             payload: &req.payload,

@@ -50,11 +50,11 @@ fn cover_letter_draft_id(item_id: &str) -> String {
 
 pub(crate) fn series_config(state: &AppState) -> SeriesConfig {
     SeriesConfig {
-        git_bin: state.git_bin.clone(),
-        b4_bin: state.b4_bin.clone(),
-        timeout: state.cli_timeout,
-        wt_root: Some(state.worktrees.root().to_path_buf()),
-        sandbox: state.sandbox_config.clone(),
+        git_bin: state.runtime.git_bin.clone(),
+        b4_bin: state.runtime.b4_bin.clone(),
+        timeout: state.runtime.cli_timeout,
+        wt_root: Some(state.review.worktrees.root().to_path_buf()),
+        sandbox: state.runtime.sandbox_config.clone(),
         ..SeriesConfig::default()
     }
 }
@@ -211,10 +211,10 @@ async fn resolve_verified_worktree(
     }
 
     let wt_path = PathBuf::from(&wt.path);
-    verify_leaf_worktree_path(state.worktrees.root(), &wt_path)
+    verify_leaf_worktree_path(state.review.worktrees.root(), &wt_path)
         .map_err(|err| HttpError::bad_request("worktree_path_escape", err.to_string()))?;
-    let canon =
-        verify_worktree_dir(&wt_path, Some(state.worktrees.root())).map_err(map_series_err)?;
+    let canon = verify_worktree_dir(&wt_path, Some(state.review.worktrees.root()))
+        .map_err(map_series_err)?;
     Ok((wt, canon))
 }
 
@@ -253,7 +253,7 @@ pub async fn get_series_prep_handler(
         .map_err(map_db_err)?;
 
     let Some(wt) = wt_opt else {
-        let tools = probe_tools(&state.cli_runner, &cfg, None).await;
+        let tools = probe_tools(&state.runtime.cli_runner, &cfg, None).await;
         return Ok(Json(SeriesPrepResponse {
             item_id: item.id,
             worktree_available: false,
@@ -267,7 +267,7 @@ pub async fn get_series_prep_handler(
     };
 
     if wt.status != WorktreeStatus::Ready {
-        let tools = probe_tools(&state.cli_runner, &cfg, None).await;
+        let tools = probe_tools(&state.runtime.cli_runner, &cfg, None).await;
         return Ok(Json(SeriesPrepResponse {
             item_id: item.id,
             worktree_available: false,
@@ -281,13 +281,13 @@ pub async fn get_series_prep_handler(
     }
 
     let wt_path = PathBuf::from(&wt.path);
-    let canon = match verify_leaf_worktree_path(state.worktrees.root(), &wt_path)
+    let canon = match verify_leaf_worktree_path(state.review.worktrees.root(), &wt_path)
         .ok()
-        .and_then(|_| verify_worktree_dir(&wt_path, Some(state.worktrees.root())).ok())
+        .and_then(|_| verify_worktree_dir(&wt_path, Some(state.review.worktrees.root())).ok())
     {
         Some(path) => path,
         None => {
-            let tools = probe_tools(&state.cli_runner, &cfg, None).await;
+            let tools = probe_tools(&state.runtime.cli_runner, &cfg, None).await;
             return Ok(Json(SeriesPrepResponse {
                 item_id: item.id,
                 worktree_available: false,
@@ -302,16 +302,17 @@ pub async fn get_series_prep_handler(
     };
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
         .map_err(|err| HttpError::conflict("worktree_busy", err.to_string()))?;
 
     let base_ref = select_base_ref(None, &cover_letter, &wt);
-    let commits = list_series_commits(&state.cli_runner, &cfg, &canon, &base_ref)
+    let commits = list_series_commits(&state.runtime.cli_runner, &cfg, &canon, &base_ref)
         .await
         .map_err(map_series_err)?;
-    let tools = probe_tools(&state.cli_runner, &cfg, Some(&canon)).await;
+    let tools = probe_tools(&state.runtime.cli_runner, &cfg, Some(&canon)).await;
 
     Ok(Json(SeriesPrepResponse {
         item_id: item.id,
@@ -413,6 +414,7 @@ pub async fn reorder_series_handler(
     // Hold an exclusive worktree guard across the entire reorder so neither
     // deletion nor concurrent PTY/build/reorder operations can race.
     let _guard = state
+        .review
         .worktrees
         .try_begin_exclusive(&wt.id, &canon)
         .map_err(|err| HttpError::conflict("worktree_busy", err.to_string()))?;
@@ -449,7 +451,7 @@ pub async fn reorder_series_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &rechecked);
     let outcome = reorder_series_commits(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &canon,
         &base_ref,
@@ -505,6 +507,7 @@ pub async fn run_series_maintainers_handler(
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
@@ -513,7 +516,7 @@ pub async fn run_series_maintainers_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &wt);
     let (_temp_dir, patch_files) = format_patches_to_dir(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &canon,
         &base_ref,
@@ -521,7 +524,7 @@ pub async fn run_series_maintainers_handler(
     )
     .await
     .map_err(map_series_err)?;
-    let result = run_get_maintainer(&state.cli_runner, &cfg, &canon, &patch_files)
+    let result = run_get_maintainer(&state.runtime.cli_runner, &cfg, &canon, &patch_files)
         .await
         .map_err(map_series_err)?;
 
@@ -540,6 +543,7 @@ pub async fn run_series_checkpatch_handler(
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
@@ -548,7 +552,7 @@ pub async fn run_series_checkpatch_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &wt);
     let (_temp_dir, patch_files) = format_patches_to_dir(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &canon,
         &base_ref,
@@ -556,7 +560,7 @@ pub async fn run_series_checkpatch_handler(
     )
     .await
     .map_err(map_series_err)?;
-    let result = run_checkpatch(&state.cli_runner, &cfg, &canon, &patch_files)
+    let result = run_checkpatch(&state.runtime.cli_runner, &cfg, &canon, &patch_files)
         .await
         .map_err(map_series_err)?;
 
@@ -575,6 +579,7 @@ pub async fn run_series_preflight_handler(
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
 
     let _lease = state
+        .review
         .worktrees
         .leases()
         .acquire(&wt.id, &canon)
@@ -583,7 +588,7 @@ pub async fn run_series_preflight_handler(
     let cfg = series_config(&state);
     let base_ref = select_base_ref(req.base_commit.as_deref(), &cover_letter, &wt);
     let result = run_series_preflight(
-        &state.cli_runner,
+        &state.runtime.cli_runner,
         &cfg,
         &state.db,
         SeriesPreflightInput {

@@ -172,7 +172,7 @@ impl SyncManager {
             state,
             repo,
             client: self
-                .github(&state.cli_runner)
+                .github(&state.runtime.cli_runner)
                 .automatic(self.refresh.budget.clone()),
             cancel,
             now,
@@ -219,7 +219,7 @@ impl RefreshJob<'_> {
         due: Due,
     ) -> Result<bool, String> {
         let now = self.now;
-        let sync = &self.state.sync;
+        let sync = &self.state.services.sync;
         let db = &self.state.db;
         let mut probe = Ok(false);
         clock
@@ -449,6 +449,7 @@ impl RefreshJob<'_> {
                 .map_err(|e| e.to_string())?;
             let mut tx = db.begin_immediate().await.map_err(|e| e.to_string())?;
             self.state
+                .services
                 .sync
                 .store_listings(
                     &mut tx,

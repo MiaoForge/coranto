@@ -49,7 +49,7 @@ pub async fn ws_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    if let Err(err) = validate_required_origin(req.headers(), &state.trusted_origins) {
+    if let Err(err) = validate_required_origin(req.headers(), &state.http.trusted_origins) {
         return err.into_response();
     }
     let session_id = match require_session(&state, req.headers()) {
@@ -95,11 +95,11 @@ pub async fn host_origin_guard(
     req: Request,
     next: Next,
 ) -> Response {
-    if let Err(err) = validate_host_header(req.headers(), state.allowed_bind_ip) {
+    if let Err(err) = validate_host_header(req.headers(), state.http.allowed_bind_ip) {
         return err.into_response();
     }
     if req.headers().contains_key(header::ORIGIN) {
-        if let Err(err) = validate_required_origin(req.headers(), &state.trusted_origins) {
+        if let Err(err) = validate_required_origin(req.headers(), &state.http.trusted_origins) {
             return err.into_response();
         }
     }
