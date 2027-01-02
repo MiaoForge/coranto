@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::str::FromStr;
 
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{
     DiagnosticLogBundleDto, FrontendLogEventRequest, FrontendLogEventResponse, LogEntryDto,
@@ -11,7 +10,6 @@ use coranto_core::{
 use serde::Deserialize;
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::logging::{unix_ms_now, FRONTEND_TRACING_TARGET};
 use crate::server::AppState;
 
@@ -40,11 +38,8 @@ pub struct LogsQuery {
 /// Requires an active authenticated session and returns filtered redacted entries.
 pub async fn list_logs_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<LogsQuery>,
 ) -> Result<Json<LogListResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let min_level = match query
         .level
         .as_deref()
@@ -75,11 +70,8 @@ pub async fn list_logs_handler(
 /// entry in `LogHub`, and emits a structured `tracing` event with `source = "frontend"`.
 pub async fn ingest_frontend_log_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<FrontendLogEventRequest>,
 ) -> Result<Json<FrontendLogEventResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let component = req.component.trim();
     if component.is_empty() || component.len() > MAX_FRONTEND_COMPONENT_BYTES {
         return Err(HttpError::bad_request(
@@ -211,9 +203,7 @@ fn emit_frontend_tracing_event(entry: &LogEntryDto) {
 /// Requires an active authenticated session and returns a redacted diagnostic bundle.
 pub async fn export_logs_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<DiagnosticLogBundleDto>, HttpError> {
-    require_session(&state, &headers)?;
     Ok(Json(
         state
             .log_hub

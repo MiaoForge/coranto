@@ -1,7 +1,7 @@
 use std::path::Path;
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Extension, State};
+use axum::http::StatusCode;
 use axum::Json;
 use coranto_approval::{
     canonical_payload_sha256, pre_send_dry_run, validate_outbound_payload, ApprovalError,
@@ -18,7 +18,7 @@ use serde::Deserialize;
 use sqlx::Row;
 
 use crate::error::HttpError;
-use crate::handlers::require_mutation_auth;
+use crate::security::AuthenticatedSession;
 use crate::server::AppState;
 use crate::session::{constant_time_eq, unix_secs_now};
 
@@ -352,10 +352,8 @@ pub(crate) async fn resolve_verified_build_evidence(
 /// and persists an immutable `dry_run_snapshot` row in SQLite `audit_log`.
 pub async fn outbound_dry_run_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<PreSendCheckRequest>,
 ) -> Result<Json<PreSendCheckResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item_id = require_matching_item(&state, &req.payload).await?;
 
     let verified_build_evidence = resolve_verified_build_evidence(&state, &req.payload).await?;
@@ -389,10 +387,9 @@ pub async fn outbound_dry_run_handler(
 /// header, and explicit `human_confirmed: true`.
 pub async fn outbound_approve_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(AuthenticatedSession(session_id)): Extension<AuthenticatedSession>,
     Json(req): Json<IssueApprovalTokenRequest>,
 ) -> Result<(StatusCode, Json<IssueApprovalTokenResponse>), HttpError> {
-    let session_id = require_mutation_auth(&state, &headers)?;
     if !req.human_confirmed {
         return Err(HttpError::forbidden(
             "human_confirmation_required",

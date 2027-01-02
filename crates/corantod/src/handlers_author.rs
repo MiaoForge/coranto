@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_acp::AcpClient;
 use coranto_author::{
@@ -25,7 +24,7 @@ use serde_json::json;
 use crate::build_orchestrator::parse_steps_json;
 use crate::checklist::build_author_checklist;
 use crate::error::HttpError;
-use crate::handlers::{inbox_row_to_item_record, require_mutation_auth};
+use crate::handlers::inbox_row_to_item_record;
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -111,8 +110,7 @@ fn map_author_err(err: AuthorError) -> HttpError {
         AuthorError::ForbiddenTrailerDetected {
             trailer,
             context,
-            line,
-        } => HttpError::forbidden(
+            line } => HttpError::forbidden(
             "forbidden_trailer_detected",
             format!("blocked agent-written trailer `{trailer}` in {context}: {line}"),
         ),
@@ -129,8 +127,7 @@ fn map_author_err(err: AuthorError) -> HttpError {
         AuthorError::Acp(e) => HttpError::internal("acp_error", e.to_string()),
         AuthorError::Cli(e) => HttpError::internal("cli_error", e.to_string()),
         AuthorError::GitFailed(e) => HttpError::internal("git_error", e),
-        AuthorError::Io(e) => HttpError::internal("io_error", e.to_string()),
-    }
+        AuthorError::Io(e) => HttpError::internal("io_error", e.to_string()) }
 }
 
 fn derive_mail_series_patch_count(messages: &[MailMessageRecord], revision: &str) -> u32 {
@@ -178,8 +175,7 @@ async fn audit_author_block(state: &AppState, item_id: &str, err: &AuthorError) 
         "kind": reason_kind,
         "item_id": item_id,
         "outcome": "blocked",
-        "detail": detail,
-    });
+        "detail": detail });
     redact_json_secrets(&mut payload);
     if let Ok(mut tx) = state.db.begin_immediate().await {
         let _ = append_audit_log_tx(
@@ -290,12 +286,9 @@ async fn resolve_author_verify_hook(
 /// without ever pushing or sending.
 pub async fn author_iterate_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<AuthorIterationRequest>,
 ) -> Result<Json<AuthorIterationResultDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let mut tx = state.db.begin().await.map_err(map_db_err)?;
     let item = get_inbox_item_summary_tx(&mut tx, &item_id)
         .await
@@ -511,8 +504,7 @@ pub async fn author_iterate_handler(
         "verification": output.verification,
         "agent_summary": output.agent_summary,
         "changelog_text": output.changelog_text,
-        "never_pushed_or_sent": true,
-    });
+        "never_pushed_or_sent": true });
     redact_json_secrets(&mut ai_payload);
     let mut run_payload = json!({
         "kind": "author_iteration_draft_prefill",
@@ -521,8 +513,7 @@ pub async fn author_iterate_handler(
         "target_revision": output.version_bump.next_revision,
         "addressed_feedback_count": output.addressed_feedback_count,
         "outcome": "succeeded",
-        "never_pushed_or_sent": true,
-    });
+        "never_pushed_or_sent": true });
     redact_json_secrets(&mut run_payload);
 
     // Non-destructive draft merge inside a single SQLite transaction.
@@ -639,12 +630,9 @@ pub async fn author_iterate_handler(
 /// `CommunityCollectedViaB4` provenance distinct from `LocalDaemonVerified`.
 pub async fn b4_trailers_update_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<B4TrailersUpdateRequest>,
 ) -> Result<Json<B4TrailersUpdateResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let item = state
         .db
         .get_item(&item_id)
@@ -752,8 +740,7 @@ pub async fn b4_trailers_update_handler(
         "trailers": collection.trailers,
         "community_count": community_count,
         "local_verified_count": local_verified_count,
-        "human_manual_count": human_manual_count,
-    });
+        "human_manual_count": human_manual_count });
     redact_json_secrets(&mut audit_payload);
 
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;

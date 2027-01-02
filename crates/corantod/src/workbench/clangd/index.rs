@@ -485,11 +485,9 @@ pub(crate) async fn worker(state: AppState) {
 
 pub(crate) async fn handle(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(action): Json<IndexAction>,
 ) -> Result<Json<IndexStatus>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let dir = directory(&id).ok_or_else(|| invalid("Invalid repository"))?;
     let repo = state
         .db

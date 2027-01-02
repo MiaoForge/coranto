@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::HeaderMap;
 use axum::Json;
 use coranto_core::{
     strip_patch_subject_prefix, AuditEventKind, CoverLetterDraftDto, MailTrailer, ProtocolKind,
@@ -22,7 +21,6 @@ use coranto_worktree::verify_leaf_worktree_path;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -242,10 +240,8 @@ fn select_base_ref(
 /// `GET /api/v1/items/:item_id/series/prep`
 pub async fn get_series_prep_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
 ) -> Result<Json<SeriesPrepResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
     let cfg = series_config(&state);
@@ -332,11 +328,9 @@ pub async fn get_series_prep_handler(
 /// `PUT /api/v1/items/:item_id/series/cover-letter`
 pub async fn save_cover_letter_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<SaveCoverLetterRequest>,
 ) -> Result<Json<SaveCoverLetterResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let now = now_i64();
 
@@ -389,8 +383,7 @@ pub async fn save_cover_letter_handler(
         "to_count": draft_dto.to.len(),
         "cc_count": draft_dto.cc.len(),
         "changelog_entries": draft_dto.changelog.len(),
-        "line_warnings": line_warnings.len(),
-    }))
+        "line_warnings": line_warnings.len() }))
     .map_err(|err| HttpError::internal("serialize_error", err.to_string()))?;
 
     let audit_id = state
@@ -410,11 +403,9 @@ pub async fn save_cover_letter_handler(
 /// `POST /api/v1/items/:item_id/series/reorder`
 pub async fn reorder_series_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     Json(req): Json<SeriesReorderRequest>,
 ) -> Result<Json<SeriesReorderResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
     let (wt, canon) = resolve_verified_worktree(&state, &item.id).await?;
@@ -474,8 +465,7 @@ pub async fn reorder_series_handler(
         "b4_prep_detected": outcome.b4_prep_detected,
         "previous_oids": outcome.previous_oids,
         "new_oids": new_oids,
-        "base_ref": base_ref,
-    }))
+        "base_ref": base_ref }))
     .map_err(|err| HttpError::internal("serialize_error", err.to_string()))?;
 
     let mut tx = state.db.begin_immediate().await.map_err(map_db_err)?;
@@ -506,11 +496,9 @@ pub async fn reorder_series_handler(
 /// `POST /api/v1/items/:item_id/series/maintainers`
 pub async fn run_series_maintainers_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<SeriesMaintainersResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let req: SeriesMaintainersRequest = parse_optional_json(&body)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
@@ -543,11 +531,9 @@ pub async fn run_series_maintainers_handler(
 /// `POST /api/v1/items/:item_id/series/checkpatch`
 pub async fn run_series_checkpatch_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<SeriesCheckpatchResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let req: SeriesCheckpatchRequest = parse_optional_json(&body)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;
@@ -580,11 +566,9 @@ pub async fn run_series_checkpatch_handler(
 /// `POST /api/v1/items/:item_id/series/preflight`
 pub async fn run_series_preflight_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(item_id): AxumPath<String>,
     body: Bytes,
 ) -> Result<Json<SeriesPreflightResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let req: SeriesPreflightRequest = parse_optional_json(&body)?;
     let item = require_mailing_list_item(&state, &item_id).await?;
     let cover_letter = load_cover_letter_draft(&state, &item).await?;

@@ -1,6 +1,6 @@
 //! Only the daemon discovers releases. No request can supply a URL, executable or path.
-use crate::{error::HttpError, handlers::require_mutation_auth, server::AppState};
-use axum::{extract::State, http::HeaderMap, Json};
+use crate::{error::HttpError, server::AppState};
+use axum::{extract::State, Json};
 use coranto_core::update::{UpdateCheck, UpdateStatus};
 use semver::Version;
 use serde::Deserialize;
@@ -149,10 +149,8 @@ async fn discover(now: u32) -> Option<UpdateStatus> {
 }
 pub(crate) async fn check(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<UpdateCheck>,
 ) -> Result<Json<UpdateStatus>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let now = crate::session::unix_secs_now() as u32;
     state
         .updates
@@ -161,11 +159,7 @@ pub(crate) async fn check(
         .map(Json)
 }
 
-pub(crate) async fn prepare(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<String>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
+pub(crate) async fn prepare(State(state): State<AppState>) -> Result<Json<String>, HttpError> {
     // Exclude new requests before inspecting detached tasks. Any early return
     // drops the guard, but a successful backup transfers it to the daemon.
     let guard = state
@@ -215,10 +209,8 @@ pub(crate) async fn prepare(
 // A delayed failure from an earlier attempt must never unlock a later install.
 pub(crate) async fn cancel(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(ticket): Json<String>,
 ) -> Result<Json<bool>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut pending = state.updates.installation.lock().await;
     if !pending.as_ref().is_some_and(|(id, _)| id == &ticket) {
         return Err(busy());

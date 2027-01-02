@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use coranto_cli::{CliError, CliSpec};
 use coranto_core::{
@@ -19,10 +19,7 @@ use coranto_github::GithubRepoSlug;
 use serde::Deserialize;
 
 use crate::error::HttpError;
-use crate::handlers::{
-    map_db_error, redact_sensitive_url_parts, require_mutation_auth, require_session,
-    validate_local_git_path,
-};
+use crate::handlers::{map_db_error, redact_sensitive_url_parts, validate_local_git_path};
 use crate::server::AppState;
 
 const MAX_SEARCH_QUERY_LEN: usize = 200;
@@ -266,10 +263,8 @@ const CURATED_LISTS: &[CatalogEntry] = &[
 /// `GET /api/v1/onboarding/github-repos?q=<query>`
 pub async fn search_github_repos_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<GithubRepoSearchQuery>,
 ) -> Result<Json<GithubRepoSearchResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let search_q = validate_search_query(query.q.as_deref())?;
 
     // Always place `--` before the user query so leading `-` characters
@@ -327,10 +322,8 @@ pub async fn search_github_repos_handler(
 /// `POST /api/v1/onboarding/inspect-local-repo`
 pub async fn inspect_local_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<InspectLocalRepoRequest>,
 ) -> Result<Json<InspectLocalRepoResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let canonical_path = validate_existing_local_dir(&req.local_git_path)?;
     let canonical_str = canonical_path.to_string_lossy().into_owned();
 
@@ -432,11 +425,8 @@ pub async fn inspect_local_repo_handler(
 /// `GET /api/v1/onboarding/mailing-lists?slug=...&local_git_path=...`
 pub async fn discover_onboarding_mailing_lists_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<OnboardingMailingListsQuery>,
 ) -> Result<Json<DiscoveredMailingListsResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let slug = match query
         .slug
         .as_deref()
@@ -479,10 +469,8 @@ pub async fn discover_onboarding_mailing_lists_handler(
 /// `GET /api/v1/repos/:repo_id/mailing-lists`
 pub async fn list_repo_mailing_lists_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     AxumPath(repo_id): AxumPath<String>,
 ) -> Result<Json<DiscoveredMailingListsResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let repo = state
         .db
         .get_repository(&repo_id)
@@ -1173,8 +1161,7 @@ fn map_gh_search_error(err: CliError) -> HttpError {
             StatusCode::BAD_GATEWAY,
             "gh_io_error",
             format!("I/O error running GitHub CLI: {source}"),
-        ),
-    }
+        ) }
 }
 
 fn validate_github_username(raw: &str) -> Result<String, HttpError> {
@@ -1392,9 +1379,7 @@ async fn query_github_auth_status(state: &AppState) -> GithubAuthStatusResponse 
 /// GitHub accounts (with active status, protocol, and scopes, never tokens).
 pub async fn get_github_auth_status_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<GithubAuthStatusResponse>, HttpError> {
-    require_session(&state, &headers)?;
     Ok(Json(query_github_auth_status(&state).await))
 }
 
@@ -1404,11 +1389,8 @@ pub async fn get_github_auth_status_handler(
 /// and returns the refreshed authentication status.
 pub async fn switch_github_account_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SwitchGithubAccountRequest>,
 ) -> Result<Json<GithubAuthStatusResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let username = validate_github_username(&req.username)?;
     let host = match req.host.as_deref() {
         Some(raw) if !raw.trim().is_empty() => validate_github_host(raw)?,

@@ -11,28 +11,23 @@ use tokio::time::{Instant, Sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::HttpError;
-use crate::security::{extract_session_cookie, validate_required_origin};
+use crate::security::AuthenticatedSession;
 use crate::server::AppState;
 
 const CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Authenticated WebSocket upgrade endpoint (`GET /api/v1/ws`).
 ///
-/// Browsers cannot attach custom CSRF headers to `new WebSocket(...)`, so WebSocket
-/// security relies on:
+/// Router-level `ws_auth_middleware` enforces:
 /// 1. Mandatory `Origin` matching `Host` (host + effective port) or explicit trusted origins.
-/// 2. Valid `HttpOnly; SameSite=Strict` `coranto_session` cookie, continuously enforced
-///    until the session expires.
+/// 2. Valid `HttpOnly; SameSite=Strict` `coranto_session` cookie (attached as `AuthenticatedSession`).
 pub async fn ws_handler(State(state): State<AppState>, mut parts: Parts) -> Response {
-    if let Err(err) = validate_required_origin(&parts.headers, &state.trusted_origins) {
-        return err.into_response();
-    }
-
-    let Some(session_id) = extract_session_cookie(&parts.headers) else {
+    let Some(AuthenticatedSession(session_id)) = parts.extensions.get::<AuthenticatedSession>()
+    else {
         return HttpError::unauthorized("unauthorized", "valid session cookie required")
             .into_response();
     };
-    let Some(session) = state.sessions.get(&session_id) else {
+    let Some(session) = state.sessions.get(session_id) else {
         return HttpError::unauthorized("unauthorized", "session is invalid or expired")
             .into_response();
     };

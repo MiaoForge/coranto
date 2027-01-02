@@ -2,7 +2,7 @@
 //! PR record or branch ref is created for a snapshot.
 use crate::{
     diff_parser::parse_unified_diff, error::HttpError, git_read::read_only_git_spec,
-    handlers::require_mutation_auth, server::AppState,
+    server::AppState,
 };
 use axum::{
     extract::{Path, State},
@@ -227,11 +227,9 @@ async fn checkouts(state: &AppState, root: &FsPath) -> Result<Vec<LocalCheckout>
 
 pub(crate) async fn handle(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Json(mut req): Json<WorkbenchRequest>,
 ) -> Result<Json<WorkbenchResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let (repo, mut available, mut path) =
         checkout_root(&state, &repo_id, req.checkout.as_ref()).await?;
     if let LocalAction::Create { name } | LocalAction::OpenBranch { name } = &req.operation {

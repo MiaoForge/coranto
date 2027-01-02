@@ -542,11 +542,8 @@ pub(crate) fn inbox_row_to_item_record(row: &InboxItemRow) -> ItemRecord {
 /// `GET /api/v1/inbox`
 pub async fn list_inbox_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<InboxQuery>,
 ) -> Result<Json<InboxListResponse>, HttpError> {
-    require_session(&state, &headers)?;
-
     let view = match query.view.as_deref() {
         Some(raw) => {
             InboxView::from_str(raw).map_err(|err| HttpError::bad_request("invalid_view", err))?
@@ -673,9 +670,7 @@ pub async fn list_inbox_handler(
 /// `GET /api/v1/repos/pinned`
 pub async fn list_pinned_repos_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<PinnedRepoTilesResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let rows = state
         .db
         .list_pinned_repo_tiles(now_i64())
@@ -711,12 +706,10 @@ pub async fn list_pinned_repos_handler(
 /// Only the explicit open action can fetch a missing snapshot. GETs stay local.
 pub async fn open_item_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<ItemDetailResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     ensure_pr_detail(&state, &item_id).await?;
-    get_item_detail_handler(State(state), headers, Path(item_id)).await
+    get_item_detail_handler(State(state), Path(item_id)).await
 }
 
 pub(crate) async fn ensure_pr_detail(state: &AppState, item_id: &str) -> Result<(), HttpError> {
@@ -817,10 +810,8 @@ pub(crate) async fn refresh_pr_detail(
 /// `GET /api/v1/items/:item_id`
 pub async fn get_item_detail_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<ItemDetailResponse>, HttpError> {
-    require_session(&state, &headers)?;
     let item = state
         .db
         .get_inbox_item_summary(&item_id)
@@ -983,10 +974,8 @@ pub async fn get_item_detail_handler(
 /// populated only for `authored` items (returning an empty checklist otherwise).
 pub async fn get_item_checklist_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<AuthorFeedbackChecklistDto>, HttpError> {
-    require_session(&state, &headers)?;
     let item = state
         .db
         .get_inbox_item_summary(&item_id)
@@ -1014,11 +1003,9 @@ pub async fn get_item_checklist_handler(
 /// `POST /api/v1/items/:item_id/read`
 pub async fn mutate_read_state_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(payload): Json<coranto_core::UpdateItemReadStateRequest>,
 ) -> Result<Json<coranto_core::UpdateItemReadStateResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let Some((has_unread_updates, last_seen_updated_at)) =
         coranto_db::inbox::set_item_read_state_tx(&mut tx, &item_id, payload.read, now_i64())
@@ -1041,12 +1028,9 @@ pub async fn mutate_read_state_handler(
 /// `POST /api/v1/items/:item_id/triage`
 pub async fn mutate_triage_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(req): Json<TriageActionRequest>,
 ) -> Result<Json<TriageMutationResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let (new_state, snooze_until) = match req.action {
         TriageAction::Snooze => {
             let Some(until) = req.snooze_until.filter(|ts| *ts > 0) else {
@@ -1121,11 +1105,9 @@ pub async fn mutate_triage_handler(
 /// `PATCH /api/v1/items/:item_id/role`
 pub async fn update_item_role_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
     Json(req): Json<UpdateItemRoleRequest>,
 ) -> Result<Json<TriageMutationResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let updated_at = now_i64();
 
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
@@ -1181,9 +1163,7 @@ pub async fn update_item_role_handler(
 /// `GET /api/v1/repos`
 pub async fn list_repos_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<Vec<RepositoryDto>>, HttpError> {
-    require_session(&state, &headers)?;
     let repos = state.db.list_repositories().await.map_err(map_db_error)?;
     Ok(Json(repos.into_iter().map(repo_to_dto).collect()))
 }
@@ -1191,10 +1171,8 @@ pub async fn list_repos_handler(
 /// `GET /api/v1/repos/:repo_id`
 pub async fn get_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
 ) -> Result<Json<RepositoryDto>, HttpError> {
-    require_session(&state, &headers)?;
     Ok(Json(repo_to_dto(load_repo(&state, &repo_id).await?)))
 }
 
@@ -1218,10 +1196,8 @@ pub(crate) async fn load_repo(
 /// `POST /api/v1/repos`
 pub async fn create_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<CreateRepositoryRequest>,
 ) -> Result<(StatusCode, Json<RepositoryDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let slug = validate_repo_slug(req.protocol, &req.slug)?;
     let display_name = validate_display_name(&req.display_name)?;
     let local_git_path = validate_local_git_path(req.local_git_path)?;
@@ -1292,11 +1268,9 @@ pub async fn create_repo_handler(
 /// `PATCH /api/v1/repos/:repo_id`
 pub async fn update_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Json(req): Json<UpdateRepositoryRequest>,
 ) -> Result<Json<RepositoryDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let mut existing = get_repository_tx(&mut tx, &repo_id)
         .await
@@ -1351,10 +1325,8 @@ pub async fn update_repo_handler(
 /// local user state (`drafts`, `file_viewed_states`, or non-default triage overrides).
 pub async fn delete_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     if get_repository_tx(&mut tx, &repo_id)
         .await
@@ -1431,10 +1403,8 @@ pub async fn delete_repo_handler(
 /// `GET /api/v1/subscriptions`
 pub async fn list_subscriptions_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<SubscriptionsQuery>,
 ) -> Result<Json<Vec<SubscriptionDto>>, HttpError> {
-    require_session(&state, &headers)?;
     let subs = match query.repo_id.as_deref().filter(|s| !s.trim().is_empty()) {
         Some(repo_id) => state
             .db
@@ -1457,10 +1427,8 @@ pub async fn list_subscriptions_handler(
 /// `GET /api/v1/subscriptions/:sub_id`
 pub async fn get_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
 ) -> Result<Json<SubscriptionDto>, HttpError> {
-    require_session(&state, &headers)?;
     let sub = state
         .db
         .get_subscription(&sub_id)
@@ -1478,10 +1446,8 @@ pub async fn get_subscription_handler(
 /// `POST /api/v1/subscriptions`
 pub async fn create_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<CreateSubscriptionRequest>,
 ) -> Result<(StatusCode, Json<SubscriptionDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let repo = get_repository_tx(&mut tx, &req.repo_id)
         .await
@@ -1528,11 +1494,9 @@ pub async fn create_subscription_handler(
 /// `PATCH /api/v1/subscriptions/:sub_id`
 pub async fn update_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
     Json(req): Json<UpdateSubscriptionRequest>,
 ) -> Result<Json<SubscriptionDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let mut existing = get_subscription_tx(&mut tx, &sub_id)
         .await
@@ -1594,10 +1558,8 @@ pub async fn update_subscription_handler(
 /// `DELETE /api/v1/subscriptions/:sub_id`
 pub async fn delete_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let mut tx = state.db.begin_immediate().await.map_err(map_db_error)?;
     let existing = get_subscription_tx(&mut tx, &sub_id)
         .await
@@ -1627,11 +1589,9 @@ pub async fn delete_subscription_handler(
 /// `POST /api/v1/repos/:repo_id/sync`
 pub async fn sync_repo_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(repo_id): Path<String>,
     Query(query): Query<SyncQuery>,
 ) -> Result<(StatusCode, Json<SyncRunResultDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let repo = state
         .db
         .get_repository(&repo_id)
@@ -1671,11 +1631,9 @@ pub async fn sync_repo_handler(
 /// `POST /api/v1/subscriptions/:sub_id/sync`
 pub async fn sync_subscription_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(sub_id): Path<String>,
     Query(query): Query<SyncQuery>,
 ) -> Result<(StatusCode, Json<SyncRunResultDto>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let sub = state
         .db
         .get_subscription(&sub_id)
@@ -1725,10 +1683,7 @@ pub async fn sync_subscription_handler(
 /// tokens, `GH_TOKEN`, and redacts any credential userinfo inside legacy URLs.
 pub async fn export_state_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<StateExportDto>, HttpError> {
-    require_session(&state, &headers)?;
-
     let mut tx = state.db.begin().await.map_err(map_db_error)?;
     let repositories = list_repositories_tx(&mut tx)
         .await
@@ -1907,10 +1862,8 @@ pub async fn export_state_handler(
 
 pub async fn stop_sync_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<bool>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     state.sync.stop(&id)?;
     Ok(Json(true))
 }
@@ -1927,11 +1880,9 @@ async fn github_repo(state: &AppState, id: &str) -> Result<RepositoryRecord, Htt
 
 pub async fn pr_refresh_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<coranto_core::inbox::PrRefreshRequest>,
 ) -> Result<Json<coranto_core::inbox::PrRefreshStatus>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
     state
         .sync
@@ -1948,12 +1899,10 @@ pub struct CacheQuery {
 
 pub async fn pr_page_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(query): Query<CacheQuery>,
     Json(req): Json<coranto_core::inbox::PrPageRequest>,
 ) -> Result<Json<Option<coranto_core::inbox::PrPageResponse>>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
     if query.local {
         let key =
@@ -1996,11 +1945,9 @@ pub struct LabelQuery {
 
 pub async fn labels_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<LabelQuery>,
 ) -> Result<Json<Vec<coranto_core::inbox::PrLabelDto>>, HttpError> {
-    require_session(&state, &headers)?;
     let repo = github_repo(&state, &id).await?;
     if q.term.len() > 256 || q.term.chars().any(char::is_control) {
         return Err(HttpError::bad_request("labels", "invalid label query"));

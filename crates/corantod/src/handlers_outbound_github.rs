@@ -1,5 +1,5 @@
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use coranto_approval::ApprovalError;
 use coranto_core::{
@@ -9,7 +9,6 @@ use coranto_core::{
 use coranto_outbound_github::{record_to_dto, GithubOutboundError, SubmitGithubReviewParams};
 
 use crate::error::HttpError;
-use crate::handlers::{require_mutation_auth, require_session};
 use crate::server::AppState;
 use crate::session::unix_secs_now;
 
@@ -121,11 +120,8 @@ fn map_github_outbound_error(err: GithubOutboundError) -> HttpError {
 /// non-duplication invariant.
 pub async fn submit_github_pr_review_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SubmitGithubPrReviewRequest>,
 ) -> Result<(StatusCode, Json<SubmitGithubPrReviewResponse>), HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     crate::handlers_outbound::check_review_author(&state, &req.payload).await?;
     let response = state
         .github_review_submitter
@@ -160,11 +156,8 @@ pub async fn submit_github_pr_review_handler(
 /// newest-first.
 pub async fn list_github_review_submissions_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Path(item_id): Path<String>,
 ) -> Result<Json<Vec<GithubReviewSubmissionDto>>, HttpError> {
-    require_session(&state, &headers)?;
-
     let exists = state
         .db
         .get_item(&item_id)
@@ -219,12 +212,10 @@ async fn thread_graphql(
 
 pub async fn submit_github_thread_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SubmitGithubPrReviewRequest>,
 ) -> Result<Json<bool>, HttpError> {
     use coranto_core::{GithubThreadOperation as Op, OutboundPayloadDto};
     use serde_json::json;
-    require_mutation_auth(&state, &headers)?;
     let OutboundPayloadDto::GithubReviewThread {
         thread_id,
         operation,
@@ -371,11 +362,9 @@ async fn audit_discussion_action(
 
 pub async fn submit_github_comment_handler(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SubmitGithubPrReviewRequest>,
 ) -> Result<Json<bool>, HttpError> {
     use serde_json::json;
-    require_mutation_auth(&state, &headers)?;
     let coranto_core::OutboundPayloadDto::GithubPrComment {
         repo_slug,
         pr_number,

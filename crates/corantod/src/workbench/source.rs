@@ -199,7 +199,6 @@ pub(crate) async fn handle(
     Path(repo_id): Path<String>,
     Json(req): Json<SourceRequest>,
 ) -> Result<Response, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     let (_, available, root) = checkout_root(&state, &repo_id, req.checkout.as_ref()).await?;
     let g = git(&state, &root);
     match &req.operation {

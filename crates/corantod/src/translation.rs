@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::{extract::State, http::HeaderMap, Json};
+use axum::{extract::State, Json};
 use coranto_acp::{AcpError, SessionNewParams, SessionPromptParams};
 use coranto_core::{
     usage::TokenCounts, AcpSessionEvent, AgentModelSelection, AgentProviderChoice,
@@ -22,13 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
-use crate::{
-    error::HttpError,
-    handlers::{require_mutation_auth, require_session},
-    providers,
-    secret_file::write_secret_file,
-    server::AppState,
-};
+use crate::{error::HttpError, providers, secret_file::write_secret_file, server::AppState};
 
 const TRANSLATION_SETTINGS_FILE: &str = "translation.json";
 const MAX_SOURCE_TEXT_BYTES: usize = 64 * 1024;
@@ -439,9 +433,7 @@ async fn persist_stored(
 /// `GET /api/v1/translation/settings`
 pub(crate) async fn get_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
 ) -> Result<Json<TranslationSettingsDto>, HttpError> {
-    require_session(&state, &headers)?;
     let stored = load_stored(&state).await?;
     Ok(Json(stored.to_dto()))
 }
@@ -449,10 +441,8 @@ pub(crate) async fn get_settings(
 /// `PUT /api/v1/translation/settings`
 pub(crate) async fn save_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<SaveTranslationSettingsRequest>,
 ) -> Result<Json<TranslationSettingsDto>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     validate_agent_config(&req.agent)?;
     let reading_target_language = validate_language_tag(&req.reading_target_language)?;
 
@@ -1023,11 +1013,8 @@ async fn fetch_vendor_models_live(
 /// `POST /api/v1/translation/models`
 pub(crate) async fn list_models(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<ListTranslationModelsRequest>,
 ) -> Result<Json<ListTranslationModelsResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     if req.vendor == TranslationVendor::Agent {
         return Err(HttpError::bad_request(
             "invalid_translation_settings",
@@ -1271,10 +1258,8 @@ async fn fetch_model_efforts_live(
 /// persisted locally with a 7-day stale-while-revalidate window.
 pub(crate) async fn model_info(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TranslationModelInfoRequest>,
 ) -> Result<Json<TranslationModelInfoResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     if req.vendor == TranslationVendor::Agent {
         return Err(HttpError::bad_request(
             "invalid_translation_settings",
@@ -1893,15 +1878,13 @@ where
     let mut rx_open = true;
     let prompt_result = loop {
         tokio::select! {
-            biased;
-            maybe_event = rx.recv(), if rx_open => {
-                match maybe_event {
-                    Some(event) => record_event(event),
-                    None => rx_open = false,
-                }
-            }
-            res = &mut prompt_fut => break res,
+        biased;
+        maybe_event = rx.recv(), if rx_open => {
+            match maybe_event {
+                Some(event) => record_event(event),
+                None => rx_open = false }
         }
+        res = &mut prompt_fut => break res }
     };
     let output = prompt_result?;
 
@@ -1998,11 +1981,10 @@ async fn translate_via_agent(
     };
 
     let outcome = tokio::select! {
-        _ = state.shutdown.cancelled() => Err(HttpError::service_unavailable("translation_stop", "Shutting down")),
-        res = tokio::time::timeout(timeout, run) => res.unwrap_or_else(|_| {
-            Err(HttpError::service_unavailable("translation_timeout", "Agent translation timed out"))
-        }),
-    };
+    _ = state.shutdown.cancelled() => Err(HttpError::service_unavailable("translation_stop", "Shutting down")),
+    res = tokio::time::timeout(timeout, run) => res.unwrap_or_else(|_| {
+        Err(HttpError::service_unavailable("translation_timeout", "Agent translation timed out"))
+    }) };
     conn.client.shutdown().await;
 
     let label = match &selection {
@@ -2109,11 +2091,8 @@ async fn execute_translation(
 /// `POST /api/v1/translate`
 pub(crate) async fn translate_text(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TranslateTextRequest>,
 ) -> Result<Json<TranslateTextResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let source = req.source_text.trim();
     if source.is_empty() {
         return Err(HttpError::bad_request(
@@ -2165,11 +2144,8 @@ pub(crate) async fn translate_text(
 /// `POST /api/v1/translation/probe`
 pub(crate) async fn probe_settings(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Json(req): Json<TranslationProbeRequest>,
 ) -> Result<Json<TranslationProbeResponse>, HttpError> {
-    require_mutation_auth(&state, &headers)?;
-
     let existing = load_stored(&state).await?;
     let mut providers_map = existing.providers.clone();
     if req.vendor != TranslationVendor::Agent {

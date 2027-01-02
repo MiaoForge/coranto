@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::HttpError;
-use crate::security::{extract_session_cookie, validate_required_origin};
+use crate::security::AuthenticatedSession;
 use crate::server::AppState;
 use crate::ws::{close_with_timeout, send_message_interruptible, SendOutcome};
 
@@ -43,15 +43,12 @@ pub struct PtyWsQuery {
 ///
 /// Never expose this endpoint or `PtyManager` as an MCP tool or agent-callable API.
 pub async fn pty_ws_handler(State(state): State<AppState>, mut parts: Parts) -> Response {
-    if let Err(err) = validate_required_origin(&parts.headers, &state.trusted_origins) {
-        return err.into_response();
-    }
-
-    let Some(session_id) = extract_session_cookie(&parts.headers) else {
+    let Some(AuthenticatedSession(session_id)) = parts.extensions.get::<AuthenticatedSession>()
+    else {
         return HttpError::unauthorized("unauthorized", "valid session cookie required")
             .into_response();
     };
-    let Some(session) = state.sessions.get(&session_id) else {
+    let Some(session) = state.sessions.get(session_id) else {
         return HttpError::unauthorized("unauthorized", "session is invalid or expired")
             .into_response();
     };

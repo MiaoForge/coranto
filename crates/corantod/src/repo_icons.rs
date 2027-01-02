@@ -9,15 +9,11 @@ use std::{
     time::Duration,
 };
 
-use crate::{
-    error::HttpError,
-    handlers::{load_repo, require_mutation_auth, require_session},
-    server::AppState,
-};
+use crate::{error::HttpError, handlers::load_repo, server::AppState};
 use axum::{
     body::Bytes,
     extract::{Path as Param, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use coranto_core::ProtocolKind;
@@ -211,10 +207,8 @@ impl Cache {
 
 pub(crate) async fn get(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Param(id): Param<String>,
 ) -> Result<Response, HttpError> {
-    require_session(&state, &headers)?;
     let repo = load_repo(&state, &id).await?;
     let home = home(&state)?;
     let (data, source) = if let Some((bytes, _)) = read(&custom(home, &id)).await {
@@ -226,9 +220,8 @@ pub(crate) async fn get(
             .icons
             .resolve(home, &owner, async move {
                 tokio::select! {
-                    _ = shutdown.cancelled() => None,
-                    bytes = download(&login) => bytes,
-                }
+                _ = shutdown.cancelled() => None,
+                bytes = download(&login) => bytes }
             })
             .await;
         let Some(bytes) = bytes else {
@@ -252,11 +245,9 @@ pub(crate) async fn get(
 
 pub(crate) async fn upload(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Param(id): Param<String>,
     body: Bytes,
 ) -> Result<StatusCode, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     load_repo(&state, &id).await?;
     let bytes = tokio::task::spawn_blocking(move || png(&body))
         .await
@@ -276,10 +267,8 @@ pub(crate) async fn upload(
 
 pub(crate) async fn reset(
     State(state): State<AppState>,
-    headers: HeaderMap,
     Param(id): Param<String>,
 ) -> Result<StatusCode, HttpError> {
-    require_mutation_auth(&state, &headers)?;
     load_repo(&state, &id).await?;
     match fs::remove_file(custom(home(&state)?, &id)).await {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(HttpError::internal(
@@ -378,9 +367,8 @@ mod tests {
                 std::future::pending().await
             });
             tokio::select! {
-                _ = wait => {},
-                _ = request => panic!("request should still be pending"),
-            }
+            _ = wait => {},
+            _ = request => panic!("request should still be pending") }
         }
         let result = cache
             .resolve(tmp.path(), "llvm", async { Some(sample(1)) })
