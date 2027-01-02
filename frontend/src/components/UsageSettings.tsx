@@ -117,7 +117,8 @@ export function UsageButton({ provider, active }: { provider: string; active: bo
   useReset(enabled ? provider : undefined, data);
   const now = useClock();
   const windows = data?.windows.filter((w) => w.resets_at == null || w.resets_at > now) ?? [];
-  const fresh = !isError && !data?.partial && data?.checked_at && now - data.checked_at < 300;
+  // Allow a small buffer beyond the 300s background refresh cadence so the percentage does not flicker.
+  const fresh = !isError && !data?.partial && data?.checked_at && now - data.checked_at < 360;
   return (
     <button
       type="button"
@@ -130,6 +131,15 @@ export function UsageButton({ provider, active }: { provider: string; active: bo
       {fresh && windows.length > 0 ? Math.floor(Math.min(...windows.map((w) => w.remaining))) + "%" : null}
     </button>
   );
+}
+
+/** Keeps all quota-capable providers warm and periodically refreshed in the background. */
+export function QuotaBackgroundSync() {
+  const client = useQueryClient();
+  useQueries({
+    queries: quotaProviders.map((id) => quotaQuery(client, id)),
+  });
+  return null;
 }
 
 function Segments<T extends string | number>({
@@ -904,6 +914,8 @@ export function UsageSettings() {
       queryFn: () => apiClient.agentUsage("coranto", "tokens"),
       retry: false,
       staleTime: 30000,
+      refetchInterval: 60_000,
+      refetchIntervalInBackground: false,
       gcTime: 1800000,
     }),
   });

@@ -1,4 +1,10 @@
-import { Cable, Layers, Orbit, Terminal, Triangle, type LucideIcon } from "lucide-react";
+import { Cable, Layers } from "lucide-react";
+import {
+  AgyIcon,
+  CodexIcon,
+  OmpIcon,
+  type ProviderIconComponent,
+} from "../components/AgentProviderIcons";
 import type { AgentContextAttachment, AgentProviderChoice, ProviderStatusDto } from "../generated";
 import { tr } from "../i18n";
 
@@ -15,11 +21,11 @@ export const CONTEXT_OPTIONS: ReadonlyArray<{
 export const PROVIDER_OPTIONS: ReadonlyArray<{
   id: AgentProviderChoice;
   label: string;
-  icon: LucideIcon;
+  icon: ProviderIconComponent;
 }> = [
-  { id: "codex", label: "Codex", icon: Orbit },
-  { id: "omp", label: "OMP", icon: Terminal },
-  { id: "agy", label: "AGY", icon: Triangle },
+  { id: "codex", label: "Codex", icon: CodexIcon },
+  { id: "omp", label: "OMP", icon: OmpIcon },
+  { id: "agy", label: "AGY", icon: AgyIcon },
   { id: "generic_acp", label: "Generic ACP", icon: Cable },
   { id: "ensemble", label: "Ensemble", icon: Layers },
 ];

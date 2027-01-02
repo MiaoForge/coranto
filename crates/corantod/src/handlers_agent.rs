@@ -534,10 +534,12 @@ pub async fn list_agent_providers_handler(
         runner: state.runtime.cli_runner.clone(),
         ..DiscoveryConfig::default()
     };
-    let providers = discover_providers(&cfg).await;
+    let mut providers = discover_providers(&cfg).await;
+    let preferences = crate::providers::load(&state.runtime.sandbox_config).await?;
+    crate::providers::enrich_discovered_providers(&state, &mut providers, &preferences).await;
     Ok(Json(AgentProvidersResponse {
         providers,
-        preferences: Some(crate::providers::load(&state.runtime.sandbox_config).await?),
+        preferences: Some(preferences),
         codex_models: crate::agent_models::catalog().await,
     }))
 }

@@ -481,6 +481,8 @@ describe("Dual Build UI (Issue #17)", () => {
     expect(postCalls.map(([url, init]) => [String(url), JSON.parse(String(init?.body))])).toEqual([
       ["/api/v1/agent/usage", { source: "codex", scope: "limits", mode: "cached" }],
       ["/api/v1/agent/usage", { source: "agy", scope: "limits", mode: "cached" }],
+      ["/api/v1/agent/usage", { source: "codex", scope: "limits", mode: "auto" }],
+      ["/api/v1/agent/usage", { source: "agy", scope: "limits", mode: "auto" }],
       ["/api/v1/updates/check", { force: false }],
     ]);
   });

@@ -426,6 +426,7 @@ export interface UiState {
     string,
     { runId: string; revision: string; stage: string; message: string }
   >;
+  visibleAgentItemCounts: Record<string, number>;
 
   setSelectedView: (view: InboxView) => void;
   setTriageFilter: (filter: QueueTriageFilter) => void;
@@ -493,6 +494,8 @@ export interface UiState {
     } | null,
   ) => void;
   clearAgentLiveProgress: (itemId: string, runId?: string) => void;
+  registerVisibleAgent: (itemId: string) => void;
+  unregisterVisibleAgent: (itemId: string) => void;
   closeAllOverlays: () => void;
 }
 
@@ -559,6 +562,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   authPromptOpen: false,
   agentSelections: {},
   agentLiveProgress: {},
+  visibleAgentItemCounts: {},
 
   setSelectedView: (view) =>
     set({
@@ -887,6 +891,22 @@ export const useUiStore = create<UiState>((set, get) => ({
       const next = { ...state.agentLiveProgress };
       delete next[itemId];
       return { agentLiveProgress: next };
+    }),
+  registerVisibleAgent: (itemId) =>
+    set((state) => ({
+      visibleAgentItemCounts: {
+        ...state.visibleAgentItemCounts,
+        [itemId]: (state.visibleAgentItemCounts[itemId] ?? 0) + 1,
+      },
+    })),
+  unregisterVisibleAgent: (itemId) =>
+    set((state) => {
+      const current = state.visibleAgentItemCounts[itemId] ?? 0;
+      if (current <= 0) return state;
+      const next = { ...state.visibleAgentItemCounts };
+      if (current <= 1) delete next[itemId];
+      else next[itemId] = current - 1;
+      return { visibleAgentItemCounts: next };
     }),
   closeAllOverlays: () =>
     set({

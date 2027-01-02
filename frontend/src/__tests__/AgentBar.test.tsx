@@ -941,4 +941,75 @@ describe("AgentBar", () => {
       await screen.findByText(/就绪 · custom-acp 2.0.0/),
     ).toBeInTheDocument();
   });
+
+  it("chains Agent selection directly into model selection when the chosen Agent supports models", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/agent/providers") && method === "GET") {
+        return jsonResponse({
+          codex_models: [
+            { id: "codex-a", name: "Codex A", efforts: ["medium"], default_effort: "medium" },
+          ],
+          providers: [
+            {
+              kind: "codex",
+              display_name: "Codex",
+              executable: "codex",
+              installed: true,
+              resolved_path: "/usr/bin/codex",
+              version: "codex 1.0",
+              auth_state: "authenticated",
+              acp_capable: true,
+            },
+            {
+              kind: "agy",
+              display_name: "AGY",
+              executable: "agy",
+              installed: true,
+              resolved_path: "/usr/bin/agy",
+              version: "agy 1.0",
+              auth_state: "authenticated",
+              acp_capable: true,
+            },
+          ],
+        });
+      }
+      if (url.endsWith("/agent/providers/probe") && method === "POST") {
+        return jsonResponse({
+          models: [
+            { id: "gemini-neon", name: "Gemini Neon", efforts: ["medium", "high"], default_effort: "medium" },
+          ],
+          current: null,
+          reply: null,
+        });
+      }
+      if (url.includes("/agent/suggestions") && method === "GET") {
+        return jsonResponse({
+          item_id: "item-1",
+          revision: "v3",
+          comments: [],
+          build_notes: [],
+          active_runs: [],
+        });
+      }
+      return jsonResponse({ code: "not_found", message: url }, 404);
+    });
+
+    const user = userEvent.setup();
+    renderAgentBar();
+
+    const trigger = screen.getByRole("button", { name: "选择 Coding Agent Provider" });
+    await user.click(trigger);
+    await user.click(await screen.findByRole("button", { name: "Agent" }));
+    await user.click(await screen.findByRole("option", { name: /AGY/ }));
+
+    // Picker stays open and transitions straight into AGY's model list.
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(await screen.findByRole("option", { name: "Gemini Neon" })).toBeVisible();
+    await user.click(screen.getByRole("option", { name: "Gemini Neon" }));
+    await user.click(screen.getByRole("button", { name: "High" }));
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveTextContent("Gemini Neon · High");
+  });
 });

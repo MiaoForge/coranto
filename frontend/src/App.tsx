@@ -19,7 +19,7 @@ import type {
   UpdateBuildRecipeRequest,
   UpdateRepositoryRequest,
 } from "./generated";
-import { quotaProviders, refreshQuota, seedQuota } from "./api/quota";
+import { refreshQuota } from "./api/quota";
 import { apiClient, CorantoApiError } from "./api/client";
 import {
   CorantoWsClient,
@@ -39,6 +39,7 @@ import { SeriesPrepModal } from "./components/SeriesPrepModal";
 import { SettingsPage } from "./components/SettingsPage";
 import { ShortcutsModal } from "./components/ShortcutsModal";
 import { TaskProgress } from "./components/TaskProgress";
+import { QuotaBackgroundSync } from "./components/UsageSettings";
 import { Toast } from "./components/Toast";
 import { UnreadUpdatesToast } from "./components/UnreadUpdatesToast";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
@@ -82,12 +83,6 @@ export function App() {
   const queueSort = useUiStore((s) => s.queueSort);
   const queueFilters = useUiStore((s) => s.queueFilters);
   const authenticated = useUiStore((s) => s.authenticated);
-  useEffect(() => {
-    if (!authenticated) return;
-    for (const provider of quotaProviders) {
-      void seedQuota(queryClient, provider).catch(() => undefined);
-    }
-  }, [authenticated, queryClient]);
   const deliverRefresh = useRefreshDelivery(authenticated);
   const authPromptOpen = useUiStore((s) => s.authPromptOpen);
   const workbenchOpen = useUiStore((s) => s.workbenchOpen);
@@ -1692,6 +1687,7 @@ export function App() {
             }}
           />
         )}
+        {authenticated && <QuotaBackgroundSync />}
         {authenticated && <TaskProgress repos={repos} items={orderedItems} opening={openQuery.isFetching ? selectedItem : undefined} />}
       </Toast>
     </div>
