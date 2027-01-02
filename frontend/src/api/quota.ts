@@ -3,6 +3,8 @@ import { apiClient } from "./client";
 import type { UsageReport } from "../generated";
 
 export const quotaProviders = ["codex", "agy"];
+/** Periodic background refresh cadence matching the daemon's 300s auto-probe TTL. */
+export const QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000;
 const key = (provider: string) => ["agent-usage", provider, "limits"];
 
 // Keep the SQLite read separate so a cold start and a simultaneous page open
@@ -29,6 +31,8 @@ export function quotaQuery(client: QueryClient, provider: string) {
       return apiClient.agentUsage(provider, "limits", "auto");
     },
     refetchOnWindowFocus: true,
+    refetchInterval: QUOTA_REFRESH_INTERVAL_MS,
+    refetchIntervalInBackground: false,
     staleTime: 0,
     retry: false,
     gcTime: 1800000,

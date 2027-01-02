@@ -10816,5 +10816,23 @@
     "ja": "進む",
     "zh-TW": "前進",
     "zh-HK": "前進"
+  },
+  "正在加载模型…": {
+    "en": "Loading models…",
+    "ja": "モデルを読み込み中…",
+    "zh-TW": "正在載入模型…",
+    "zh-HK": "正在載入模型…"
+  },
+  "该 Agent 暂无可选模型": {
+    "en": "No selectable models for this Agent",
+    "ja": "この Agent で選択可能なモデルはありません",
+    "zh-TW": "該 Agent 暫無可選模型",
+    "zh-HK": "該 Agent 暫無可選模型"
+  },
+  "使用默认模型继续": {
+    "en": "Continue with default model",
+    "ja": "デフォルトモデルで続行",
+    "zh-TW": "使用預設模型繼續",
+    "zh-HK": "使用預設模型繼續"
   }
 }

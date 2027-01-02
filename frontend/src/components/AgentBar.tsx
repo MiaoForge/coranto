@@ -137,6 +137,12 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
   const picker = useRef<HTMLButtonElement>(null);
   const [ctxMenuOpen, setCtxMenuOpen] = useState(false);
   const expanded = !minimized && !collapsed;
+  useEffect(() => {
+    if (!expanded) return;
+    const store = useUiStore.getState();
+    store.registerVisibleAgent(itemId);
+    return () => store.unregisterVisibleAgent(itemId);
+  }, [expanded, itemId]);
   const [translateOpen, setTranslateOpen] = useState(false);
   const [translateSource, setTranslateSource] = useState("");
   const [translateTarget, setTranslateTarget] = useState<TranslateTargetKind>(
@@ -505,6 +511,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
         statuses={providerStatusById}
         disabled={prefs?.disabled}
         models={provider === "codex" ? providersQuery.data?.codex_models ?? [] : catalog.data?.models ?? []}
+        modelsLoading={provider !== "ensemble" && provider !== "codex" && catalog.isFetching && !catalog.data}
         selection={modelSelection}
         onModel={setModel}
         contexts={contexts}
@@ -986,7 +993,7 @@ export function AgentBar({ ref, buildRuns = [], itemId, revision, protocol, mini
       )}
 
       {!minimized && (
-        <section data-agent-prompt aria-label={tr("Agent 指令")} className={`relative shrink-0 px-3 py-2 ${workspace ? "mx-3 mb-3 border border-slate-200 rounded-2xl shadow-sm focus-within:border-blue-300" : collapsed ? "raycast-glass discussion-composer rounded-[18px]" : "border-t border-black/[0.08] rounded-b-[18px] bg-white"}`}>
+        <section data-agent-prompt aria-label={tr("Agent 指令")} className={`relative shrink-0 px-3 py-2 ${workspace ? "mx-3 mb-3 border border-slate-200 rounded-2xl shadow-sm focus-within:border-blue-300" : collapsed ? "w-full raycast-glass discussion-composer rounded-[18px]" : "w-full border-t border-black/[0.08] rounded-b-[18px] bg-white"}`}>
           {workspace && <div className="flex items-center gap-2 text-xs mb-2 text-slate-500">
             {workspace.file && <button className="truncate text-left hover:text-blue-600" title={workspace.file} onClick={()=>{setPrompt([prompt,"@"+workspace.file+" "].filter(Boolean).join(" "));focusPrompt();}}>{workspace.file.split("/").pop()}</button>}
             <span className="ml-auto flex items-center gap-1 whitespace-nowrap" title={workspace.fullAccess?tr("可访问仓库外文件和本机登录的工具"):workspace.chat.checkout}><ShieldCheck size={13}/>{workspace.fullAccess?tr("完全访问"):tr("工作区")}</span>

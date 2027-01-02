@@ -13,7 +13,7 @@ export function useProviderCatalog(
       return apiClient.probeProvider({ provider, test: false });
     },
     enabled: enabled && provider !== "ensemble" && provider !== "codex",
-    staleTime: 10 * 60_000,
+    staleTime: 60 * 60_000,
     retry: false,
   });
 }

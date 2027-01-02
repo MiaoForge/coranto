@@ -92,6 +92,7 @@ export function TaskProgress({
   const pending = useRepoSync((s) => s.pending);
   const counts = useRepoSync((s) => s.counts);
   const agents = useUiStore((s) => s.agentLiveProgress);
+  const visibleAgents = useUiStore((s) => s.visibleAgentItemCounts);
   const [collapsed, setCollapsed] = useState(false);
   const tasks: Task[] = [];
   for (const repo of repos) {
@@ -123,6 +124,7 @@ export function TaskProgress({
       phase: tr("正在加载讨论和 Diff…"),
     });
   for (const [id, run] of Object.entries(agents)) {
+    if ((visibleAgents[id] ?? 0) > 0) continue;
     const item = items.find((i) => i.id === id);
     const phase = agentPhase(run, id.startsWith("workspace-"));
     const build = run.stage === "review_test" && / · (\d+)\/(\d+)$/.exec(phase);

@@ -1,7 +1,8 @@
 import { type Ref, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CONTEXT_OPTIONS, PROVIDER_OPTIONS, providerDisplayName, providerStatusBadge } from "../utils/agentProviders";
 import { Command } from "cmdk";
-import { Check, ChevronUp, Orbit, Search, Terminal } from "lucide-react";
+import { Check, ChevronRight, ChevronUp, Loader2, Search, Terminal } from "lucide-react";
+import type { ProviderIconComponent } from "./AgentProviderIcons";
 import type { AgentContextAttachment, AgentModelDto, AgentModelSelection, AgentProviderChoice, ProviderStatusDto } from "../generated";
 import { tr } from "../i18n";
 
@@ -10,6 +11,7 @@ interface Props {
   focusPrompt: () => void;
   provider: AgentProviderChoice;
   models: readonly AgentModelDto[];
+  modelsLoading?: boolean;
   selection: AgentModelSelection | undefined;
   onModel: (choice: AgentModelSelection | null) => void;
   disabled?: readonly AgentProviderChoice[];
@@ -25,7 +27,7 @@ function effortName(value: string) {
   return value === "xhigh" ? "Extra High" : value.charAt(0).toUpperCase() + value.slice(1);
 }
 
-export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models, selection, onModel, statuses, disabled, live, contexts, onToggleContext, onOpen, onSelect }: Props) {
+export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models, modelsLoading = false, selection, onModel, statuses, disabled, live, contexts, onToggleContext, onOpen, onSelect }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
@@ -33,7 +35,13 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
   const [modelView, setModelView] = useState(false);
   const selected = models.find(m => m.id === selection?.model);
   const hasModels = models.length > 0 || !!selection;
-  const showModels = hasModels && modelView;
+  function canPickModels(id: AgentProviderChoice): boolean {
+    if (id === "ensemble") return false;
+    if (id === provider && hasModels) return true;
+    return Boolean(statuses.get(id)?.acp_capable);
+  }
+  const supportsModels = hasModels || modelsLoading || canPickModels(provider);
+  const showModels = supportsModels && modelView;
   const active = PROVIDER_OPTIONS.find(option => option.id === highlight);
   const status = active && statuses.get(active.id);
   const badge = providerStatusBadge(status, true);
@@ -104,7 +112,7 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
       {open && (
         <div ref={panel} role="dialog" aria-label={tr("选择 Coding Agent Provider")}
           className="absolute right-2 z-10 w-[468px] max-w-[calc(100%-16px)] overflow-y-auto max-h-[55vh] rounded-xl border border-black/10 bg-white text-ui-sm text-[#27364D] shadow-[0_10px_38px_#23345428,0_1px_4px_#23345414]">
-          {hasModels && <div className="flex items-center gap-1 border-b border-black/[0.07] p-1.5">
+          {supportsModels && <div className="flex items-center gap-1 border-b border-black/[0.07] p-1.5">
             {[false, true].map(view => (
               <button key={String(view)} type="button" aria-pressed={view === modelView}
                 className="cursor-pointer rounded-md px-3 py-1 text-slate-500 hover:bg-black/5 aria-pressed:bg-blue-50 aria-pressed:text-[#0058B3]"
@@ -114,7 +122,17 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
             ))}
             <span className="ml-auto mr-2 text-xs text-slate-500">{providerDisplayName(provider)}</span>
           </div>}
-          {showModels ? <ModelOptions models={models} selection={selection} onModel={onModel} close={close} /> :
+          {showModels ? (
+            <ModelOptions
+              key={provider}
+              icon={Icon}
+              models={models}
+              modelsLoading={modelsLoading}
+              selection={selection}
+              onModel={onModel}
+              close={close}
+            />
+          ) :
           <div className={live ? "" : "grid grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]"}>
             <Command label={tr("选择 Coding Agent Provider")} value={highlight} onValueChange={setHighlight} loop
               className="min-w-0 px-1.5 pb-1.5">
@@ -127,13 +145,25 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
                 <Command.Empty className="py-5 text-center text-slate-500">{tr("没有匹配的 Agent")}</Command.Empty>
                 {PROVIDER_OPTIONS.filter(p => (!live || p.id !== "ensemble") && !disabled?.includes(p.id)).map(({id, label, icon: Glyph}) => {
                   const info = providerStatusBadge(statuses.get(id), true);
+                  const nextHasModels = canPickModels(id);
                   return (
                     <Command.Item key={id} value={id} keywords={[label]} title={info?.title}
-                      onSelect={() => { onSelect(id); close(); }}>
+                      onSelect={() => {
+                        onSelect(id);
+                        setHighlight(id);
+                        if (nextHasModels) {
+                          setModelView(true);
+                        } else {
+                          close();
+                        }
+                      }}>
                       <Glyph size={16} className="shrink-0" />
                       <span className="truncate">{label}</span>
                       {provider === id && <Check size={14} className="shrink-0 text-[#0071E3]" />}
-                      <span className="ml-auto truncate text-xs text-slate-500">{info?.label}</span>
+                      <span className="ml-auto flex items-center gap-1 truncate text-xs text-slate-500">
+                        <span className="truncate">{info?.label}</span>
+                        {nextHasModels && <ChevronRight size={13} className="shrink-0 text-slate-400" />}
+                      </span>
                     </Command.Item>
                   );
                 })}
@@ -167,13 +197,33 @@ export function AgentProviderPicker({ triggerRef, focusPrompt, provider, models,
   );
 }
 
-function ModelOptions({ models, selection, onModel, close }: Pick<Props, "models" | "selection" | "onModel"> & { close: () => void }) {
+function ModelOptions({ icon: ModelIcon, models, modelsLoading, selection, onModel, close }: Pick<Props, "models" | "selection" | "onModel"> & { icon: ProviderIconComponent; modelsLoading: boolean; close: () => void }) {
   const [id, setId] = useState(selection?.model ?? models[0]?.id ?? "");
-  const model = models.find(m => m.id === id);
-  const effort = selection?.model === id ? selection.reasoning_effort : model?.default_effort;
+  const activeId = models.some(m => m.id === id) ? id : (selection?.model ?? models[0]?.id ?? "");
+  const model = models.find(m => m.id === activeId);
+  const effort = selection?.model === activeId ? selection.reasoning_effort : model?.default_effort;
+  if (modelsLoading && models.length === 0) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-10 text-slate-500">
+        <Loader2 size={15} className="animate-spin text-[#0071E3]" />
+        <span>{tr("正在加载模型…")}</span>
+      </div>
+    );
+  }
+  if (models.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-2 px-4 py-8 text-center text-slate-500">
+        <span>{tr("该 Agent 暂无可选模型")}</span>
+        <button type="button" onClick={() => { onModel(null); close(); }}
+          className="cursor-pointer rounded-md bg-black/[0.04] px-3 py-1.5 text-xs text-[#27364D] hover:bg-black/[0.08]">
+          {tr("使用默认模型继续")}
+        </button>
+      </div>
+    );
+  }
   return (
     <div className="grid grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
-      <Command disablePointerSelection value={id} onValueChange={setId} label={tr("模型")} loop className="min-w-0 px-1.5 pb-1.5">
+      <Command disablePointerSelection value={activeId} onValueChange={setId} label={tr("模型")} loop className="min-w-0 px-1.5 pb-1.5">
         <div className="mx-1.5 mb-1 flex h-10 items-center gap-1.5 border-b border-black/10 text-slate-500 focus-within:border-[#0071E3]">
           <Search size={15} />
           <Command.Input autoFocus aria-label={tr("搜索模型…")} placeholder={tr("搜索模型…")}
@@ -185,9 +235,11 @@ function ModelOptions({ models, selection, onModel, close }: Pick<Props, "models
             <Command.Item key={m.id} value={m.id} keywords={[m.name]}
               onSelect={() => {
                 setId(m.id);
-                onModel({model: m.id, reasoning_effort: selection?.model === m.id ? selection.reasoning_effort : m.default_effort});
+                const nextEffort = selection?.model === m.id ? selection.reasoning_effort : m.default_effort;
+                onModel({model: m.id, reasoning_effort: nextEffort});
+                if (m.efforts.length === 0) close();
               }}>
-              <Orbit size={15} className="shrink-0 text-slate-500" />
+              <ModelIcon size={15} className="shrink-0 text-slate-500" />
               <span className="mr-auto truncate">{m.name}</span>
               {selection?.model === m.id && <Check size={14} className="text-[#0071E3]" />}
             </Command.Item>

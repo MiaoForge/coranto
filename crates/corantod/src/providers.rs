@@ -4,10 +4,192 @@ use axum::{extract::State, Json};
 use coranto_acp::{AcpClient, AcpError, SessionNewParams, SessionNewResult, SessionPromptParams};
 use coranto_core::{
     mcp::{ProviderPreferences, ProviderProbe, ProviderProbeResult},
-    AcpSessionEvent, AgentModelDto, AgentModelSelection, AgentProviderChoice, ProviderKind,
+    AcpSessionEvent, AgentModelDto, AgentModelSelection, AgentProviderChoice, ProviderAuthState,
+    ProviderKind, ProviderStatusDto,
 };
 use coranto_sandbox::SandboxConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+const MODEL_CACHE_FILE: &str = "provider_models_cache.json";
+/// Refresh cached ACP provider model catalogs once per week (stale-while-revalidate).
+const MODEL_CACHE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+/// Short TTL for cached unauthenticated probe results so newly logged-in CLIs recover quickly.
+const UNAUTH_CACHE_TTL_SECS: i64 = 60;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct ProviderModelCache {
+    #[serde(default)]
+    entries: HashMap<String, CachedProviderCatalog>,
+}
+
+fn default_cached_auth_state() -> ProviderAuthState {
+    ProviderAuthState::Authenticated
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedProviderCatalog {
+    fetched_at: i64,
+    #[serde(default = "default_cached_auth_state")]
+    auth_state: ProviderAuthState,
+    models: Vec<AgentModelDto>,
+    #[serde(default)]
+    current: Option<AgentModelSelection>,
+}
+
+fn is_cache_stale(fetched_at: i64, now: i64) -> bool {
+    now.saturating_sub(fetched_at) >= MODEL_CACHE_TTL_SECS
+}
+
+fn is_entry_stale(entry: &CachedProviderCatalog, now: i64) -> bool {
+    let ttl = match entry.auth_state {
+        ProviderAuthState::Unauthenticated => UNAUTH_CACHE_TTL_SECS,
+        _ => MODEL_CACHE_TTL_SECS,
+    };
+    now.saturating_sub(entry.fetched_at) >= ttl
+}
+
+fn in_flight_refreshes() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+async fn load_model_cache(dir: &Path) -> ProviderModelCache {
+    match tokio::fs::read(dir.join(MODEL_CACHE_FILE)).await {
+        Ok(data) => serde_json::from_slice(&data).unwrap_or_default(),
+        Err(_) => ProviderModelCache::default(),
+    }
+}
+
+async fn save_model_cache_entry(
+    dir: &Path,
+    provider_key: &str,
+    auth_state: ProviderAuthState,
+    result: &ProviderProbeResult,
+    now: i64,
+) {
+    if auth_state == ProviderAuthState::Authenticated && result.models.is_empty() {
+        return;
+    }
+    let mut cache = load_model_cache(dir).await;
+    cache.entries.insert(
+        provider_key.to_owned(),
+        CachedProviderCatalog {
+            fetched_at: now,
+            auth_state,
+            models: result.models.clone(),
+            current: result.current.clone(),
+        },
+    );
+    let Ok(bytes) = serde_json::to_vec(&cache) else {
+        return;
+    };
+    let dir = dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(file) = tempfile::NamedTempFile::new_in(&dir) else {
+            return;
+        };
+        if std::io::Write::write_all(&mut file.as_file(), &bytes).is_ok() {
+            let _ = file.persist(dir.join(MODEL_CACHE_FILE));
+        }
+    })
+    .await;
+}
+
+fn spawn_background_probe(state: &AppState, dir: &Path, kind: ProviderKind) {
+    let key = kind.as_str().to_owned();
+    let should_spawn = in_flight_refreshes()
+        .lock()
+        .map(|mut set| set.insert(key.clone()))
+        .unwrap_or(false);
+    if !should_spawn {
+        return;
+    }
+    let bg_state = state.clone();
+    let bg_dir = dir.to_path_buf();
+    let bg_req = ProviderProbe {
+        provider: kind,
+        test: false,
+        selection: None,
+    };
+    tokio::spawn(async move {
+        let refreshed_at = crate::session::unix_secs_now() as i64;
+        match probe_live(&bg_state, bg_req).await {
+            Ok(fresh) => {
+                save_model_cache_entry(
+                    &bg_dir,
+                    &key,
+                    ProviderAuthState::Authenticated,
+                    &fresh,
+                    refreshed_at,
+                )
+                .await;
+            }
+            Err(err) if err.message.contains("authentication required") => {
+                save_model_cache_entry(
+                    &bg_dir,
+                    &key,
+                    ProviderAuthState::Unauthenticated,
+                    &ProviderProbeResult {
+                        models: Vec::new(),
+                        current: None,
+                        reply: None,
+                    },
+                    refreshed_at,
+                )
+                .await;
+            }
+            Err(_) => {}
+        }
+        if let Ok(mut set) = in_flight_refreshes().lock() {
+            set.remove(&key);
+        }
+    });
+}
+
+/// Applies cached ACP probe auth status to discovered providers whose CLI lacks
+/// an `auth status` subcommand (such as AGY and OMP) and triggers a background
+/// probe when no fresh cached entry exists.
+pub(crate) async fn enrich_discovered_providers(
+    state: &AppState,
+    providers: &mut [ProviderStatusDto],
+    prefs: &ProviderPreferences,
+) {
+    let Some(dir) = state.runtime.sandbox_config.coranto_home.as_deref() else {
+        return;
+    };
+    let cache = load_model_cache(dir).await;
+    let now = crate::session::unix_secs_now() as i64;
+    for status in providers.iter_mut() {
+        if !status.installed
+            || !status.acp_capable
+            || status.auth_state != ProviderAuthState::Unknown
+        {
+            continue;
+        }
+        let key = status.kind.as_str();
+        let entry = cache.entries.get(key);
+        if let Some(cached) = entry {
+            if cached.auth_state != ProviderAuthState::Unknown && !is_entry_stale(cached, now) {
+                status.auth_state = cached.auth_state;
+                status.auth_hint = None;
+                continue;
+            }
+            if cached.auth_state == ProviderAuthState::Authenticated && !cached.models.is_empty() {
+                status.auth_state = ProviderAuthState::Authenticated;
+                status.auth_hint = None;
+            }
+        }
+        if !prefs.disabled.contains(&status.kind)
+            && matches!(status.kind, ProviderKind::Agy | ProviderKind::Omp)
+        {
+            spawn_background_probe(state, dir, status.kind);
+        }
+    }
+}
 
 fn storage_error() -> HttpError {
     HttpError::internal("provider_settings", "Cannot access provider preferences")
@@ -227,11 +409,10 @@ async fn inspect(
     Ok(result)
 }
 
-pub(crate) async fn probe(
-    State(state): State<AppState>,
-    Json(req): Json<ProviderProbe>,
-) -> Result<Json<ProviderProbeResult>, HttpError> {
-    check_enabled(&state, req.provider.as_str()).await?;
+async fn probe_live(
+    state: &AppState,
+    req: ProviderProbe,
+) -> Result<ProviderProbeResult, HttpError> {
     let provider = match req.provider {
         ProviderKind::Codex => AgentProviderChoice::Codex,
         ProviderKind::Agy => AgentProviderChoice::Agy,
@@ -256,7 +437,71 @@ pub(crate) async fn probe(
         res=tokio::time::timeout(Duration::from_secs(60),inspect(&mut conn.client,path.display().to_string(),req))=>res.unwrap_or_else(|_|Err(HttpError::service_unavailable("provider_timeout","ACP timeout"))),
     };
     conn.client.shutdown().await;
-    result.map(Json)
+    result
+}
+
+pub(crate) async fn probe(
+    State(state): State<AppState>,
+    Json(req): Json<ProviderProbe>,
+) -> Result<Json<ProviderProbeResult>, HttpError> {
+    check_enabled(&state, req.provider.as_str()).await?;
+    let cache_dir = state.runtime.sandbox_config.coranto_home.clone();
+    let provider_key = req.provider.as_str().to_owned();
+    let now = crate::session::unix_secs_now() as i64;
+
+    if !req.test {
+        if let Some(dir) = cache_dir.as_deref() {
+            let cache = load_model_cache(dir).await;
+            if let Some(entry) = cache
+                .entries
+                .get(&provider_key)
+                .filter(|e| !e.models.is_empty())
+            {
+                if is_cache_stale(entry.fetched_at, now) {
+                    spawn_background_probe(&state, dir, req.provider);
+                }
+                return Ok(Json(ProviderProbeResult {
+                    models: entry.models.clone(),
+                    current: entry.current.clone(),
+                    reply: None,
+                }));
+            }
+        }
+    }
+
+    let result = match probe_live(&state, req).await {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(dir) = cache_dir.as_deref() {
+                if err.message.contains("authentication required") {
+                    save_model_cache_entry(
+                        dir,
+                        &provider_key,
+                        ProviderAuthState::Unauthenticated,
+                        &ProviderProbeResult {
+                            models: Vec::new(),
+                            current: None,
+                            reply: None,
+                        },
+                        now,
+                    )
+                    .await;
+                }
+            }
+            return Err(err);
+        }
+    };
+    if let Some(dir) = cache_dir.as_deref() {
+        save_model_cache_entry(
+            dir,
+            &provider_key,
+            ProviderAuthState::Authenticated,
+            &result,
+            now,
+        )
+        .await;
+    }
+    Ok(Json(result))
 }
 
 #[cfg(test)]
@@ -323,5 +568,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn model_cache_persists_entries_and_expires_after_seven_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let now: i64 = 1_800_000_000;
+        let sample = ProviderProbeResult {
+            models: vec![AgentModelDto {
+                id: "gemini-neon".into(),
+                name: "Gemini Neon".into(),
+                efforts: vec!["medium".into(), "high".into()],
+                default_effort: "medium".into(),
+            }],
+            current: Some(AgentModelSelection {
+                model: "gemini-neon".into(),
+                reasoning_effort: "medium".into(),
+            }),
+            reply: None,
+        };
+        save_model_cache_entry(
+            dir.path(),
+            "agy",
+            ProviderAuthState::Authenticated,
+            &sample,
+            now,
+        )
+        .await;
+
+        let loaded = load_model_cache(dir.path()).await;
+        let entry = loaded.entries.get("agy").expect("cached agy entry");
+        assert_eq!(entry.auth_state, ProviderAuthState::Authenticated);
+        assert_eq!(entry.models.len(), 1);
+        assert_eq!(entry.models[0].id, "gemini-neon");
+        assert!(!is_cache_stale(
+            entry.fetched_at,
+            now + MODEL_CACHE_TTL_SECS - 1
+        ));
+        assert!(is_cache_stale(entry.fetched_at, now + MODEL_CACHE_TTL_SECS));
     }
 }

@@ -87,7 +87,7 @@ it("seeds without probing and revalidates only the expanded chat provider", asyn
   expect(request).toHaveBeenLastCalledWith("codex", "limits", { completed: at });
 });
 
-it("updates the visible quota at reset without polling past resets", async () => {
+it("updates the visible quota at reset and polls periodically in the background", async () => {
   vi.useFakeTimers();
   try {
     vi.setSystemTime(now * 1000);
@@ -106,7 +106,7 @@ it("updates the visible quota at reset without polling past resets", async () =>
     await act(() => vi.advanceTimersByTimeAsync(1));
     expect(request).toHaveBeenCalledTimes(2);
     await act(() => vi.advanceTimersByTimeAsync(300000));
-    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenCalledTimes(3);
     view.unmount();
     client.clear();
   } finally {

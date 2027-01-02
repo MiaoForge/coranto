@@ -853,6 +853,12 @@ describe("Coranto frontend shell (M1.5a)", () => {
       log();
     });
     expect(bar).not.toHaveAttribute("value");
+    // Suppress the background task card while the user is actively viewing that Agent panel.
+    act(() => useUiStore.getState().registerVisibleAgent("test-item"));
+    expect(screen.queryByLabelText("后台任务")).not.toBeInTheDocument();
+    // Show it again once the user closes or collapses the Agent panel.
+    act(() => useUiStore.getState().unregisterVisibleAgent("test-item"));
+    expect(screen.getByLabelText("后台任务")).toBeInTheDocument();
     act(() => useUiStore.getState().clearAgentLiveProgress("test-item"));
   });
 
