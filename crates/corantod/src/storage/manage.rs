@@ -177,7 +177,7 @@ pub(crate) async fn expire_closed_pr_caches(
     now: i64,
 ) -> Result<u64, sqlx::Error> {
     let cutoff = now.saturating_sub(CLOSED_PR_CACHE_TTL_SECS);
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let expired: Vec<(String, String)> = sqlx::query_as(
         "SELECT i.id, i.latest_revision
          FROM items i
@@ -815,5 +815,116 @@ mod tests {
             .await
             .expect("second expire");
         assert_eq!(second_pass, 0);
+    }
+
+    #[tokio::test]
+    async fn expire_closed_pr_caches_serializes_concurrent_writers_without_sqlite_busy() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = coranto_db::Database::open(&tmp.path().join("expire-concurrent.db"))
+            .await
+            .expect("open wal db");
+        let pool = db.pool();
+        let now: i64 = 2_000_000_000;
+        let old = now - CLOSED_PR_CACHE_TTL_SECS - 60;
+
+        sqlx::query(
+            "INSERT INTO repositories(id, slug, display_name, protocol, created_at, updated_at)
+             VALUES('r1', 'org/repo', 'repo', 'github_pr', 1, 1)",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        const EXPIRED_COUNT: usize = 24;
+        for idx in 0..EXPIRED_COUNT {
+            let id = format!("pr-closed-{idx}");
+            sqlx::query(
+                "INSERT INTO items(id, repo_id, protocol, external_id, role, title, author_name, latest_revision, status, triage_state, created_at, updated_at)
+                 VALUES(?1, 'r1', 'github_pr', ?1, 'authored', ?1, 'alice', 'sha1', 'closed', 'inbox', 1, ?2)",
+            )
+            .bind(&id)
+            .bind(old)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_list_cache(item_id, fingerprint, paths_json, checks_state, comment_count, detail_pending)
+                 VALUES(?1, 'fp', '[]', 'none', 0, 0)",
+            )
+            .bind(&id)
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO pr_diffs(item_id, head_sha, base_sha, base_ref, raw_diff, updated_at)
+                 VALUES(?1, 'sha1', 'base', 'main', 'diff --git a/a b/a\n', ?2)",
+            )
+            .bind(&id)
+            .bind(old)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+
+        const EXPIRE_WORKERS: usize = 6;
+        const AUDIT_WORKERS: usize = 2;
+        let barrier = Arc::new(Barrier::new(EXPIRE_WORKERS + AUDIT_WORKERS));
+        let mut expire_tasks = Vec::with_capacity(EXPIRE_WORKERS);
+        let mut writer_tasks = Vec::with_capacity(AUDIT_WORKERS);
+
+        for _ in 0..EXPIRE_WORKERS {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            expire_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                expire_closed_pr_caches(&pool, now).await
+            }));
+        }
+
+        for worker in 0..AUDIT_WORKERS {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            writer_tasks.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let mut tx = db.begin_immediate().await.expect("begin_immediate");
+                coranto_db::store::append_audit_log_tx(
+                    &mut tx,
+                    &coranto_db::NewAuditLogEntry {
+                        created_at: now + worker as i64,
+                        actor: "test".to_owned(),
+                        event_type: coranto_core::AuditEventKind::HumanDraftEdit,
+                        item_id: None,
+                        payload_json: format!(r#"{{"worker":{worker}}}"#),
+                    },
+                )
+                .await
+                .expect("append audit log");
+                tx.commit().await.expect("commit audit log");
+            }));
+        }
+
+        let mut total_expired = 0u64;
+        for task in expire_tasks {
+            let count = task.await.expect("join expire task").expect(
+                "expire_closed_pr_caches must wait on BEGIN IMMEDIATE instead of SQLITE_BUSY",
+            );
+            total_expired += count;
+        }
+        for task in writer_tasks {
+            task.await.expect("join writer task");
+        }
+
+        assert_eq!(total_expired, EXPIRED_COUNT as u64);
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM pr_diffs WHERE head_sha = 'sha1'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(db.list_audit_logs().await.unwrap().len(), AUDIT_WORKERS);
+        db.close().await;
     }
 }
