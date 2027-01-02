@@ -178,6 +178,17 @@ fn bwrap_remediation(detail: &str) -> Vec<String> {
     hints
 }
 
+/// Read-only overlay mount mapping `src` onto a tmpfs rooted at `dst` inside
+/// `bwrap`, while keeping each directory in `preserved_dirs` bound read-only
+/// from its original path even when it does not exist inside `src`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoOverlayBind {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub preserved_dirs: Vec<PathBuf>,
+    pub excluded_names: Vec<String>,
+}
+
 /// Inputs required to construct a Bubblewrap (`bwrap`) [`CliSpec`].
 #[derive(Debug, Clone, Copy)]
 pub struct BwrapInvocation<'a> {
@@ -188,11 +199,79 @@ pub struct BwrapInvocation<'a> {
     pub sanitized_env: &'a SanitizedEnv,
     pub unshare_net: bool,
     pub read_only_worktree: bool,
+    pub minimal_ro_root: bool,
+    pub worktree_excluded_names: &'a [String],
     pub build_layout: bool,
     pub read_only_dirs: &'a [PathBuf],
     pub extra_ro_binds: &'a [PathBuf],
+    pub extra_ro_bind_maps: &'a [(PathBuf, PathBuf)],
+    pub extra_ro_overlays: &'a [RoOverlayBind],
     pub program: &'a OsString,
     pub args: &'a [OsString],
+}
+
+fn emit_ro_overlay_tree(
+    args: &mut Vec<OsString>,
+    src_dir: &Path,
+    dst_dir: &Path,
+    preserved_dirs: &[PathBuf],
+    excluded_top_level: &[String],
+    is_top_level: bool,
+) {
+    let Ok(read_dir) = std::fs::read_dir(src_dir) else {
+        return;
+    };
+    let mut entries: Vec<(OsString, PathBuf, std::fs::FileType)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        // Skip symlinks and special files (FIFOs, sockets, devices).
+        if !(file_type.is_dir() || file_type.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if is_top_level
+            && name
+                .to_str()
+                .is_some_and(|s| excluded_top_level.iter().any(|ex| ex == s))
+        {
+            continue;
+        }
+        entries.push((name, entry.path(), file_type));
+    }
+    // Sort for deterministic bwrap argv ordering across filesystems.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, entry_src, file_type) in entries {
+        let entry_dst = dst_dir.join(&name);
+        if preserved_dirs.iter().any(|p| p == &entry_dst) {
+            continue;
+        }
+        let is_ancestor = preserved_dirs
+            .iter()
+            .any(|p| p.starts_with(&entry_dst) && p != &entry_dst);
+        if is_ancestor {
+            if file_type.is_dir() {
+                emit_ro_overlay_tree(
+                    args,
+                    &entry_src,
+                    &entry_dst,
+                    preserved_dirs,
+                    excluded_top_level,
+                    false,
+                );
+            }
+            // If a regular file collides with a preserved directory's ancestor,
+            // omit it so the preserved directory can mount cleanly.
+            continue;
+        }
+        args.extend([
+            OsString::from("--ro-bind"),
+            entry_src.into_os_string(),
+            entry_dst.into_os_string(),
+        ]);
+    }
 }
 
 /// Builds a [`CliSpec`] wrapping `inv.program` and `inv.args` inside a `bwrap`
@@ -209,8 +288,12 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         sanitized_env,
         unshare_net,
         read_only_worktree,
+        minimal_ro_root,
+        worktree_excluded_names,
         read_only_dirs,
         extra_ro_binds,
+        extra_ro_bind_maps,
+        extra_ro_overlays,
         build_layout,
         program,
         args,
@@ -222,20 +305,58 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
     }
     spec.cwd = Some(paths.cwd.clone());
 
-    spec.args.extend([
-        OsString::from("--ro-bind"),
-        OsString::from("/"),
-        OsString::from("/"),
-        OsString::from("--dev"),
-        OsString::from("/dev"),
-        OsString::from("--proc"),
-        OsString::from("/proc"),
-        OsString::from("--unshare-pid"),
-        OsString::from("--unshare-ipc"),
-        OsString::from("--unshare-uts"),
-        OsString::from("--new-session"),
-        OsString::from("--die-with-parent"),
-    ]);
+    let mut mounted_system_roots: Vec<PathBuf> = Vec::new();
+    if minimal_ro_root {
+        for raw in crate::MINIMAL_SYSTEM_RO_PATHS {
+            let p = Path::new(raw);
+            let Ok(meta) = std::fs::symlink_metadata(p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                if let Ok(target) = std::fs::read_link(p) {
+                    spec.args.extend([
+                        OsString::from("--symlink"),
+                        target.into_os_string(),
+                        OsString::from(*raw),
+                    ]);
+                    mounted_system_roots.push(p.to_path_buf());
+                }
+            } else if meta.file_type().is_dir() || meta.file_type().is_file() {
+                spec.args.extend([
+                    OsString::from("--ro-bind"),
+                    OsString::from(*raw),
+                    OsString::from(*raw),
+                ]);
+                mounted_system_roots.push(p.to_path_buf());
+            }
+        }
+        spec.args.extend([
+            OsString::from("--dev"),
+            OsString::from("/dev"),
+            OsString::from("--proc"),
+            OsString::from("/proc"),
+            OsString::from("--unshare-pid"),
+            OsString::from("--unshare-ipc"),
+            OsString::from("--unshare-uts"),
+            OsString::from("--new-session"),
+            OsString::from("--die-with-parent"),
+        ]);
+    } else {
+        spec.args.extend([
+            OsString::from("--ro-bind"),
+            OsString::from("/"),
+            OsString::from("/"),
+            OsString::from("--dev"),
+            OsString::from("/dev"),
+            OsString::from("--proc"),
+            OsString::from("/proc"),
+            OsString::from("--unshare-pid"),
+            OsString::from("--unshare-ipc"),
+            OsString::from("--unshare-uts"),
+            OsString::from("--new-session"),
+            OsString::from("--die-with-parent"),
+        ]);
+    }
 
     if unshare_net {
         spec.args.push(OsString::from("--unshare-net"));
@@ -255,7 +376,13 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
             || paths.worktree_dir.starts_with(&canon_tmp)
             || paths.temp_dir.starts_with(&canon_tmp)
             || read_only_dirs.iter().any(|d| d.starts_with(&canon_tmp))
-            || extra_ro_binds.iter().any(|r| r.starts_with(&canon_tmp));
+            || extra_ro_binds.iter().any(|r| r.starts_with(&canon_tmp))
+            || extra_ro_bind_maps
+                .iter()
+                .any(|(_, dst)| dst.starts_with(&canon_tmp))
+            || extra_ro_overlays
+                .iter()
+                .any(|o| o.dst.starts_with(&canon_tmp));
         spec.args.extend([
             OsString::from("--tmpfs"),
             canon_tmp.as_os_str().to_os_string(),
@@ -271,7 +398,22 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         masked_dirs.push(canon_tmp);
     }
 
+    let is_exposed_in_minimal_root = |target: &Path| -> bool {
+        mounted_system_roots.iter().any(|r| target.starts_with(r))
+            || target.starts_with(&paths.worktree_dir)
+            || target.starts_with(&paths.temp_dir)
+            || read_only_dirs.iter().any(|d| target.starts_with(d))
+            || extra_ro_binds.iter().any(|d| target.starts_with(d))
+            || extra_ro_bind_maps
+                .iter()
+                .any(|(_, d)| target.starts_with(d))
+            || extra_ro_overlays.iter().any(|o| target.starts_with(&o.dst))
+    };
+
     for dir in &sensitive.dirs {
+        if minimal_ro_root && !is_exposed_in_minimal_root(dir) {
+            continue;
+        }
         if masked_dirs.iter().any(|m| dir.starts_with(m)) {
             continue;
         }
@@ -293,6 +435,9 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
     // until after the item worktree is bound back on top so `coranto.db` and
     // sibling worktrees remain hidden and non-writable.
     for coranto in &sensitive.coranto_homes {
+        if minimal_ro_root && !is_exposed_in_minimal_root(coranto) {
+            continue;
+        }
         if masked_dirs.iter().any(|m| coranto.starts_with(m)) {
             continue;
         }
@@ -313,18 +458,34 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         masked_dirs.push(coranto.clone());
     }
 
-    // Grant access to the validated item worktree (read-only when requested)
-    // and read-write strictly to the isolated temp dir.
-    let wt_bind_flag = if read_only_worktree {
-        "--ro-bind"
+    // Grant access to the validated item worktree (read-only and optionally
+    // filtered when requested) and read-write strictly to the isolated temp dir.
+    if read_only_worktree && (!worktree_excluded_names.is_empty() || minimal_ro_root) {
+        spec.args.extend([
+            OsString::from("--tmpfs"),
+            paths.worktree_dir.as_os_str().to_os_string(),
+        ]);
+        emit_ro_overlay_tree(
+            &mut spec.args,
+            &paths.worktree_dir,
+            &paths.worktree_dir,
+            &[],
+            worktree_excluded_names,
+            true,
+        );
+        deferred_remount_ro.push(paths.worktree_dir.clone());
     } else {
-        "--bind"
-    };
-    spec.args.extend([
-        OsString::from(wt_bind_flag),
-        paths.worktree_dir.as_os_str().to_os_string(),
-        paths.worktree_dir.as_os_str().to_os_string(),
-    ]);
+        let wt_bind_flag = if read_only_worktree {
+            "--ro-bind"
+        } else {
+            "--bind"
+        };
+        spec.args.extend([
+            OsString::from(wt_bind_flag),
+            paths.worktree_dir.as_os_str().to_os_string(),
+            paths.worktree_dir.as_os_str().to_os_string(),
+        ]);
+    }
 
     if read_only_worktree || !paths.temp_dir.starts_with(&paths.worktree_dir) {
         spec.args.extend([
@@ -345,6 +506,37 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
             ro_dir.as_os_str().to_os_string(),
             ro_dir.as_os_str().to_os_string(),
         ]);
+    }
+
+    for (src, dst) in extra_ro_bind_maps {
+        spec.args.extend([
+            OsString::from("--ro-bind"),
+            src.as_os_str().to_os_string(),
+            dst.as_os_str().to_os_string(),
+        ]);
+    }
+
+    for overlay in extra_ro_overlays {
+        spec.args.extend([
+            OsString::from("--tmpfs"),
+            overlay.dst.as_os_str().to_os_string(),
+        ]);
+        emit_ro_overlay_tree(
+            &mut spec.args,
+            &overlay.src,
+            &overlay.dst,
+            &overlay.preserved_dirs,
+            &overlay.excluded_names,
+            true,
+        );
+        for preserved in &overlay.preserved_dirs {
+            spec.args.extend([
+                OsString::from("--ro-bind"),
+                preserved.as_os_str().to_os_string(),
+                preserved.as_os_str().to_os_string(),
+            ]);
+        }
+        deferred_remount_ro.push(overlay.dst.clone());
     }
 
     if build_layout {
@@ -368,6 +560,9 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
     // can ever unmask a sensitive file (paths.rs also rejects any overlap).
     let file_mask_source = mask_file.unwrap_or_else(|| Path::new("/dev/null"));
     for file in &sensitive.files {
+        if minimal_ro_root && !is_exposed_in_minimal_root(file) {
+            continue;
+        }
         if masked_dirs.iter().any(|dir| file.starts_with(dir)) {
             continue;
         }

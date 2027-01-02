@@ -89,12 +89,45 @@ fn atomic(dir: &FsPath, name: &str, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn fingerprint(project: &Project) -> io::Result<String> {
+pub(super) fn copy_idx_shards(src: &FsPath, dst: &FsPath, atomic_write: bool) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    let entries = match fs::read_dir(src) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let name = FsPath::new(&file_name);
+        if name.extension().and_then(|s| s.to_str()) != Some("idx")
+            || name.components().count() != 1
+        {
+            continue;
+        }
+        let src_path = entry.path();
+        if !fs::symlink_metadata(&src_path)?.file_type().is_file() {
+            continue;
+        }
+        let dst_path = dst.join(&file_name);
+        if atomic_write {
+            let mut input = fs::File::open(&src_path)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dst)?;
+            io::copy(&mut input, &mut tmp)?;
+            tmp.persist(&dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn fingerprint(project: &Project, clangd_bin: &FsPath) -> io::Result<String> {
     // Don't hash a multi-megabyte compilation database on every completion.
     let mut key = format!("{:?}", project.directory);
     for path in [
         project.directory.join("compile_commands.json"),
-        PathBuf::from("/usr/bin/clangd"),
+        clangd_bin.to_path_buf(),
     ] {
         let meta = fs::metadata(path)?;
         key.push_str(&format!("{}:{:?}", meta.len(), meta.modified()?));
@@ -118,7 +151,8 @@ pub(super) fn select(p: &mut Project, id: &str, base: Option<&str>) -> Option<St
     }
     let dir = directory(id)?;
     let key = current(&dir)?;
-    let config = fingerprint(p).ok()?;
+    let clangd_bin = resolve_clangd_bin().ok()?;
+    let config = fingerprint(p, &clangd_bin).ok()?;
     let candidates = snapshots(&dir);
     let s = candidates
         .iter()
@@ -187,12 +221,50 @@ fn stage(dir: &FsPath, seed: Option<PathBuf>, fresh: bool) -> io::Result<PathBuf
     Ok(path)
 }
 
-async fn collect(p: Project, monitor: Monitor) -> io::Result<IndexProgress> {
+struct ShardSyncGuard {
+    src: PathBuf,
+    dst: PathBuf,
+}
+impl Drop for ShardSyncGuard {
+    fn drop(&mut self) {
+        let _ = copy_idx_shards(&self.src, &self.dst, true);
+    }
+}
+
+async fn collect(
+    p: Project,
+    sandbox_config: SandboxConfig,
+    clangd_bin: PathBuf,
+    stage_index: PathBuf,
+    monitor: Monitor,
+) -> io::Result<IndexProgress> {
     let mut status = monitor.subscribe();
     let uri = Url::from_file_path(p.mount.join("coranto-index.cpp"))
         .map_err(|_| malformed())?
         .to_string();
-    let mut client = Client::start(p, uri.clone(), monitor).await?;
+    let scratch = tempfile::Builder::new()
+        .prefix("coranto-clangd-")
+        .tempdir()?;
+    let scratch_index = scratch
+        .path()
+        .join("cdb")
+        .join(".cache")
+        .join("clangd")
+        .join("index");
+    let mut client = Client::start_with_scratch(
+        p,
+        sandbox_config,
+        Some(clangd_bin),
+        scratch,
+        uri.clone(),
+        monitor,
+    )
+    .await?;
+    // Declared after `client` so shards sync back before `client._scratch` is dropped.
+    let sync_guard = ShardSyncGuard {
+        src: scratch_index,
+        dst: stage_index,
+    };
     client.sync(uri, "cpp", String::new(), true).await?;
     wait_for_index(&mut status).await?;
     client
@@ -203,6 +275,8 @@ async fn collect(p: Project, monitor: Monitor) -> io::Result<IndexProgress> {
     if !client._child.wait().await?.success() {
         return Err(malformed());
     }
+    copy_idx_shards(&sync_guard.src, &sync_guard.dst, true)?;
+    std::mem::forget(sync_guard);
     let stats = status.borrow().clone();
     if stats.queued == 0 {
         return Err(malformed());
@@ -243,7 +317,8 @@ async fn publish(
     if p.database == "fallback" {
         return Err("Missing compile_commands.json".into());
     }
-    let config = fingerprint(&p).map_err(err)?;
+    let clangd_bin = resolve_clangd_bin().map_err(err)?;
+    let config = fingerprint(&p, &clangd_bin).map_err(err)?;
     let mirror = dir.with_file_name("main.git");
     let upstream = scheduled && mirror.join("HEAD").is_file();
     let repo = if upstream { &mirror } else { &root };
@@ -266,7 +341,7 @@ async fn publish(
         .runtime
         .cli_runner
         .run_checked(
-            &CliSpec::new("/usr/bin/clangd")
+            &CliSpec::new(&clangd_bin)
                 .args(["--version"])
                 .timeout(Duration::from_secs(5)),
         )
@@ -308,13 +383,23 @@ async fn publish(
     .map_err(err)?;
     atomic(dir, "pending-key", stamp.as_bytes()).map_err(err)?;
     p.mode = Mode::Publish(path.clone());
-    let before = fingerprint(&p).map_err(err)?;
+    let before = fingerprint(&p, &clangd_bin).map_err(err)?;
     // A failed TU can still leave an idx shard. Do not silently drop the
     // coverage warning if a cancelled warmup resumes from those shards.
     let checkpoint = FailureCheckpoint(&path, &monitor);
-    let stats = collect(p, monitor.clone()).await.map_err(err)?;
+    let stats = collect(
+        p,
+        state.runtime.sandbox_config.clone(),
+        clangd_bin.clone(),
+        path.join("index"),
+        monitor.clone(),
+    )
+    .await
+    .map_err(err)?;
     drop(checkpoint);
-    if before != config || fingerprint(&Project::new(root.clone(), root)).map_err(err)? != config {
+    if before != config
+        || fingerprint(&Project::new(root.clone(), root), &clangd_bin).map_err(err)? != config
+    {
         return Err("Compilation database changed".into());
     }
     let resumed = fs::read_to_string(path.join("failures"))
@@ -627,5 +712,36 @@ mod tests {
         prune_at(dir, true, (monday + 9) * DAY).unwrap();
         assert_eq!(snapshots(dir).len(), 1);
         assert!(dir.join(live).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_idx_shards_copies_regular_idx_files_and_skips_symlinks_and_non_idx() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst_direct = tmp.path().join("dst-direct");
+        let dst_atomic = tmp.path().join("dst-atomic");
+        let outside = tmp.path().join("outside.idx");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("valid.idx"), b"idx-bytes").unwrap();
+        fs::write(src.join("ignore.txt"), b"nope").unwrap();
+        fs::write(&outside, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("linked.idx")).unwrap();
+
+        copy_idx_shards(&src, &dst_direct, false).unwrap();
+        assert_eq!(
+            fs::read(dst_direct.join("valid.idx")).unwrap(),
+            b"idx-bytes"
+        );
+        assert!(!dst_direct.join("ignore.txt").exists());
+        assert!(!dst_direct.join("linked.idx").exists());
+
+        copy_idx_shards(&src, &dst_atomic, true).unwrap();
+        assert_eq!(
+            fs::read(dst_atomic.join("valid.idx")).unwrap(),
+            b"idx-bytes"
+        );
+        assert!(!dst_atomic.join("ignore.txt").exists());
+        assert!(!dst_atomic.join("linked.idx").exists());
     }
 }

@@ -1702,3 +1702,462 @@ async fn native_sandbox_confines_agent_and_offline_build_children() {
         );
     }
 }
+
+#[test]
+fn ro_bind_as_validates_paths_and_emits_bwrap_mapping() {
+    use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+    use coranto_sandbox::{SandboxBackend, SandboxProbe};
+
+    let fx = TestFixture::new();
+    let probe = SandboxProbe {
+        backend: Some(SandboxBackend::Bwrap {
+            bwrap_bin: PathBuf::from("/opt/custom/bin/bwrap"),
+            version: Some("0.9.0".to_owned()),
+        }),
+        diagnostics: SandboxDiagnosticsDto {
+            backend: SandboxBackendKind::Bwrap,
+            enforced: true,
+            credential_dir_masking: true,
+            env_stripping: true,
+            bwrap_path: Some("/opt/custom/bin/bwrap".to_owned()),
+            bwrap_version: Some("0.9.0".to_owned()),
+            bwrap_error: None,
+            landlock_abi: None,
+            landlock_error: None,
+            unavailable_reason: None,
+            notes: Vec::new(),
+            remediation: Vec::new(),
+        },
+    };
+    let cfg = fx.base_config(BackendPreference::BwrapOnly);
+    let mapped_dst = fx.parent_repo.parent().unwrap().join("mapped-primary");
+    fs::create_dir_all(&mapped_dst).unwrap();
+
+    // Valid: mapping `worktree_dir` (even when inside `coranto_home/wt/...`) to a non-sensitive dst.
+    let prepared = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_as(&fx.worktree, &mapped_dst)
+        .prepare("/bin/true", Vec::<&str>::new())
+        .expect("ro_bind_as should allow remapping worktree_dir");
+    let args: Vec<&str> = prepared
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    let canon_wt = fs::canonicalize(&fx.worktree).unwrap();
+    assert!(
+        args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == canon_wt.to_str().unwrap()
+                && w[2] == mapped_dst.to_str().unwrap()
+        }),
+        "expected remapped --ro-bind in {args:?}"
+    );
+
+    // Reject relative destination.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_as(&fx.worktree, "relative/dst")
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject parent traversal.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_as(&fx.worktree, fx.parent_repo.join("../escape"))
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject destination inside coranto_home.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_as(&fx.worktree, fx.coranto_home.join("hijack"))
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject sensitive source directory.
+    assert!(SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+        .with_probe(probe)
+        .ro_bind_as(fx.home.join(".ssh"), &mapped_dst)
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+}
+
+#[test]
+fn ro_bind_overlay_validates_paths_and_emits_bwrap_sequence() {
+    use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+    use coranto_sandbox::{SandboxBackend, SandboxProbe};
+
+    let fx = TestFixture::new();
+    let probe = SandboxProbe {
+        backend: Some(SandboxBackend::Bwrap {
+            bwrap_bin: PathBuf::from("/opt/custom/bin/bwrap"),
+            version: Some("0.9.0".to_owned()),
+        }),
+        diagnostics: SandboxDiagnosticsDto {
+            backend: SandboxBackendKind::Bwrap,
+            enforced: true,
+            credential_dir_masking: true,
+            env_stripping: true,
+            bwrap_path: Some("/opt/custom/bin/bwrap".to_owned()),
+            bwrap_version: Some("0.9.0".to_owned()),
+            bwrap_error: None,
+            landlock_abi: None,
+            landlock_error: None,
+            unavailable_reason: None,
+            notes: Vec::new(),
+            remediation: Vec::new(),
+        },
+    };
+    let cfg = fx.base_config(BackendPreference::BwrapOnly);
+    let primary = fx.parent_repo.parent().unwrap().join("overlay-primary");
+    let primary_build = primary.join("build");
+    let nested_build = primary.join("out").join("cmake-build");
+    fs::create_dir_all(&primary_build).unwrap();
+    fs::create_dir_all(&nested_build).unwrap();
+    fs::create_dir_all(fx.worktree.join("src")).unwrap();
+    fs::write(fx.worktree.join("src/main.c"), "int main() {}\n").unwrap();
+    fs::write(fx.worktree.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(fx.worktree.join("compile_commands.json"), "[]").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/etc/passwd", fx.worktree.join("link")).unwrap();
+
+    // Valid overlay: worktree lacks `build/`, so bwrap must use tmpfs + top-level
+    // ro-binds + preserved build ro-bind + deferred remount-ro.
+    let prepared = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_overlay(
+            &fx.worktree,
+            &primary,
+            [primary_build.clone()],
+            [".env".to_owned(), "compile_commands.json".to_owned()],
+        )
+        .prepare("/bin/true", Vec::<&str>::new())
+        .expect("ro_bind_overlay should succeed");
+    let args: Vec<&str> = prepared
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    let canon_wt = fs::canonicalize(&fx.worktree).unwrap();
+    let tmpfs_pos = args
+        .windows(2)
+        .position(|w| w[0] == "--tmpfs" && w[1] == primary.to_str().unwrap())
+        .expect("missing --tmpfs for overlay dst");
+    let src_bind_pos = args
+        .windows(3)
+        .position(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == canon_wt.join("src").to_str().unwrap()
+                && w[2] == primary.join("src").to_str().unwrap()
+        })
+        .expect("missing top-level src ro-bind");
+    let build_bind_pos = args
+        .windows(3)
+        .position(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == primary_build.to_str().unwrap()
+                && w[2] == primary_build.to_str().unwrap()
+        })
+        .expect("missing preserved build ro-bind");
+    let remount_pos = args
+        .windows(2)
+        .position(|w| w[0] == "--remount-ro" && w[1] == primary.to_str().unwrap())
+        .expect("missing --remount-ro for overlay dst");
+    assert!(tmpfs_pos < src_bind_pos);
+    assert!(src_bind_pos < build_bind_pos);
+    assert!(build_bind_pos < remount_pos);
+    assert!(
+        !args
+            .iter()
+            .any(|a| *a == primary.join(".env").to_str().unwrap()),
+        "excluded .env must not be mounted"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| *a == primary.join("compile_commands.json").to_str().unwrap()),
+        "excluded compile_commands.json must not be mounted"
+    );
+    assert!(
+        !args
+            .iter()
+            .any(|a| *a == primary.join("link").to_str().unwrap()),
+        "symlinks must not be mounted"
+    );
+
+    // Nested preserved directory inside an existing worktree directory (`out/`).
+    fs::create_dir_all(fx.worktree.join("out/keep")).unwrap();
+    let prepared_nested = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_overlay(&fx.worktree, &primary, [nested_build.clone()], [])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .expect("nested preserved dir should succeed");
+    let nested_args: Vec<&str> = prepared_nested
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    assert!(nested_args.windows(3).any(|w| {
+        w[0] == "--ro-bind"
+            && w[1] == canon_wt.join("out/keep").to_str().unwrap()
+            && w[2] == primary.join("out/keep").to_str().unwrap()
+    }));
+    assert!(nested_args.windows(3).any(|w| {
+        w[0] == "--ro-bind"
+            && w[1] == nested_build.to_str().unwrap()
+            && w[2] == nested_build.to_str().unwrap()
+    }));
+    assert!(!nested_args.windows(3).any(|w| {
+        w[0] == "--ro-bind"
+            && w[1] == canon_wt.join("out").to_str().unwrap()
+            && w[2] == primary.join("out").to_str().unwrap()
+    }));
+
+    // Reject preserved dir outside dst or equal to dst.
+    let outside = fx.parent_repo.parent().unwrap().join("outside-build");
+    fs::create_dir_all(&outside).unwrap();
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_overlay(&fx.worktree, &primary, [outside], [])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_overlay(&fx.worktree, &primary, [primary.clone()], [])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject symlink preserved dir.
+    #[cfg(unix)]
+    {
+        let symlink_build = primary.join("sym-build");
+        std::os::unix::fs::symlink(&primary_build, &symlink_build).unwrap();
+        assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+            .with_probe(probe.clone())
+            .ro_bind_overlay(&fx.worktree, &primary, [symlink_build], [])
+            .prepare("/bin/true", Vec::<&str>::new())
+            .is_err());
+    }
+
+    // Reject invalid excluded name.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_overlay(&fx.worktree, &primary, [], ["../escape".to_owned()])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject destination overlapping coranto_home.
+    let bad_dst = fx.coranto_home.join("hijack");
+    fs::create_dir_all(&bad_dst).unwrap();
+    assert!(SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+        .with_probe(probe)
+        .ro_bind_overlay(&fx.worktree, &bad_dst, [], [])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn ro_bind_overlay_real_bwrap_reads_remapped_source_and_preserved_build_read_only() {
+    let fx = TestFixture::new();
+    let probe = probe_sandbox(&fx.base_config(BackendPreference::BwrapOnly));
+    if probe.backend.is_none() {
+        eprintln!(
+            "skipping real bwrap overlay test: {:?}",
+            probe.diagnostics.unavailable_reason
+        );
+        return;
+    }
+
+    let primary = fx.parent_repo.parent().unwrap().join("real-primary");
+    let primary_build = primary.join("build");
+    fs::create_dir_all(&primary_build).unwrap();
+    // Worktree has NO `build/` directory (clean checkout / index::publish shape).
+    assert!(!fx.worktree.join("build").exists());
+    fs::write(fx.worktree.join("src.c"), "FROM_WORKTREE\n").unwrap();
+    fs::write(fx.worktree.join("secret.env"), "NO_LEAK\n").unwrap();
+    fs::write(primary.join("src.c"), "FROM_PRIMARY\n").unwrap();
+    fs::write(primary.join("host_only.txt"), "HOST_ONLY\n").unwrap();
+    fs::write(primary_build.join("generated.h"), "GENERATED_HEADER\n").unwrap();
+
+    let script = format!(
+        "set -e; \
+         test \"$(cat '{p}/src.c')\" = 'FROM_WORKTREE'; \
+         test \"$(cat '{p}/build/generated.h')\" = 'GENERATED_HEADER'; \
+         ! test -e '{p}/host_only.txt'; \
+         ! test -e '{p}/secret.env'; \
+         ! touch '{p}/evil.txt' 2>/dev/null; \
+         ! touch '{p}/build/evil.txt' 2>/dev/null",
+        p = primary.display()
+    );
+    let prepared = SandboxSpec::new(
+        fx.base_config(BackendPreference::BwrapOnly),
+        &fx.wt_root,
+        &fx.worktree,
+    )
+    .with_probe(probe)
+    .read_only_worktree(true)
+    .ro_bind_overlay(
+        &fx.worktree,
+        &primary,
+        [primary_build],
+        ["secret.env".to_owned()],
+    )
+    .prepare("/bin/sh", ["-c", &script])
+    .expect("prepare real bwrap overlay");
+
+    let output = coranto_cli::CliRunner::new()
+        .run(&prepared.cli_spec)
+        .await
+        .expect("run real bwrap overlay");
+    assert!(
+        output.exit_code == Some(0),
+        "real bwrap overlay check failed: exit_code={:?} signal={:?} stdout={} stderr={}",
+        output.exit_code,
+        output.signal,
+        output.stdout_lossy(),
+        output.stderr_lossy()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn minimal_ro_root_real_bwrap_hides_host_and_excluded_dotenv() {
+    let fx = TestFixture::new();
+    let probe = probe_sandbox(&fx.base_config(BackendPreference::BwrapOnly));
+    if probe.backend.is_none() {
+        eprintln!(
+            "skipping real bwrap minimal_ro_root test: {:?}",
+            probe.diagnostics.unavailable_reason
+        );
+        return;
+    }
+
+    let host_secret = fx.home.join("host_secret.txt");
+    fs::write(&host_secret, "HOST_SECRET=leak\n").unwrap();
+    let wt_build = fx.worktree.join("build");
+    fs::create_dir_all(&wt_build).unwrap();
+    fs::write(fx.worktree.join("main.c"), "OK_MAIN\n").unwrap();
+    fs::write(fx.worktree.join(".env"), "SMTP_PASSWORD=top-secret\n").unwrap();
+    fs::write(wt_build.join("generated.h"), "OK_GEN\n").unwrap();
+
+    let script = format!(
+        "set -e; \
+         test \"$(cat '{wt}/main.c')\" = 'OK_MAIN'; \
+         test \"$(cat '{wt}/build/generated.h')\" = 'OK_GEN'; \
+         ! test -e '{wt}/.env'; \
+         ! test -e '{host}'",
+        wt = fx.worktree.display(),
+        host = host_secret.display(),
+    );
+    let prepared = SandboxSpec::new(
+        fx.base_config(BackendPreference::BwrapOnly),
+        &fx.wt_root,
+        &fx.worktree,
+    )
+    .with_probe(probe)
+    .read_only_worktree(true)
+    .minimal_ro_root(true)
+    .worktree_excluded_names([".env".to_owned()])
+    .prepare("/bin/sh", ["-c", &script])
+    .expect("prepare minimal_ro_root bwrap");
+
+    let args: Vec<&str> = prepared
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    assert!(
+        !args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"),
+        "minimal_ro_root must never emit --ro-bind / /"
+    );
+
+    let output = coranto_cli::CliRunner::new()
+        .run(&prepared.cli_spec)
+        .await
+        .expect("run minimal_ro_root bwrap");
+    assert!(
+        output.exit_code == Some(0),
+        "minimal_ro_root real bwrap check failed: exit_code={:?} signal={:?} stdout={} stderr={}",
+        output.exit_code,
+        output.signal,
+        output.stdout_lossy(),
+        output.stderr_lossy()
+    );
+}
+
+#[test]
+fn non_bwrap_backend_fails_closed_on_cross_path_remapping() {
+    use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+    use coranto_sandbox::{SandboxBackend, SandboxProbe};
+
+    let fx = TestFixture::new();
+    let helper = fx.parent_repo.join("coranto-landlock-exec");
+    fs::write(&helper, "#!/bin/sh\n").unwrap();
+    let landlock_probe = SandboxProbe {
+        backend: Some(SandboxBackend::Landlock {
+            abi_version: 3,
+            helper_bin: helper,
+        }),
+        diagnostics: SandboxDiagnosticsDto {
+            backend: SandboxBackendKind::Landlock,
+            enforced: true,
+            credential_dir_masking: false,
+            env_stripping: true,
+            bwrap_path: None,
+            bwrap_version: None,
+            bwrap_error: None,
+            landlock_abi: Some(3),
+            landlock_error: None,
+            unavailable_reason: None,
+            notes: Vec::new(),
+            remediation: Vec::new(),
+        },
+    };
+    let cfg = fx.base_config(BackendPreference::LandlockOnly);
+    let mapped_dst = fx.parent_repo.parent().unwrap().join("remapped-dst");
+    fs::create_dir_all(&mapped_dst).unwrap();
+
+    // Cross-path ro_bind_as must fail closed on Landlock.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(landlock_probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_as(&fx.worktree, &mapped_dst)
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Cross-path ro_bind_overlay must fail closed on Landlock.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(landlock_probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_overlay(&fx.worktree, &mapped_dst, [], [])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Same-path filtering without remapping is permitted on Landlock.
+    let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+        .with_probe(landlock_probe)
+        .read_only_worktree(true)
+        .minimal_ro_root(true)
+        .worktree_excluded_names([".env".to_owned()])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .expect("same-path filtering should succeed on Landlock");
+    let args: Vec<&str> = prepared
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    assert!(args.contains(&"--minimal-ro-root"));
+    assert!(args.windows(2).any(|w| w == ["--wt-exclude", ".env"]));
+}
