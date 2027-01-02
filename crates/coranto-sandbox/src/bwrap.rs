@@ -191,6 +191,7 @@ pub struct BwrapInvocation<'a> {
     pub build_layout: bool,
     pub read_only_dirs: &'a [PathBuf],
     pub extra_ro_binds: &'a [PathBuf],
+    pub extra_ro_bind_maps: &'a [(PathBuf, PathBuf)],
     pub program: &'a OsString,
     pub args: &'a [OsString],
 }
@@ -211,6 +212,7 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
         read_only_worktree,
         read_only_dirs,
         extra_ro_binds,
+        extra_ro_bind_maps,
         build_layout,
         program,
         args,
@@ -255,7 +257,10 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
             || paths.worktree_dir.starts_with(&canon_tmp)
             || paths.temp_dir.starts_with(&canon_tmp)
             || read_only_dirs.iter().any(|d| d.starts_with(&canon_tmp))
-            || extra_ro_binds.iter().any(|r| r.starts_with(&canon_tmp));
+            || extra_ro_binds.iter().any(|r| r.starts_with(&canon_tmp))
+            || extra_ro_bind_maps
+                .iter()
+                .any(|(_, dst)| dst.starts_with(&canon_tmp));
         spec.args.extend([
             OsString::from("--tmpfs"),
             canon_tmp.as_os_str().to_os_string(),
@@ -344,6 +349,14 @@ pub fn build_bwrap_cli_spec(inv: &BwrapInvocation<'_>) -> CliSpec {
             OsString::from("--ro-bind"),
             ro_dir.as_os_str().to_os_string(),
             ro_dir.as_os_str().to_os_string(),
+        ]);
+    }
+
+    for (src, dst) in extra_ro_bind_maps {
+        spec.args.extend([
+            OsString::from("--ro-bind"),
+            src.as_os_str().to_os_string(),
+            dst.as_os_str().to_os_string(),
         ]);
     }
 

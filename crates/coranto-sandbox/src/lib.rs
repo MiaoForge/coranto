@@ -436,6 +436,7 @@ pub struct SandboxSpec {
     read_only_worktree: bool,
     read_only_dirs: Vec<PathBuf>,
     ro_binds: Vec<PathBuf>,
+    ro_bind_maps: Vec<(PathBuf, PathBuf)>,
     build_layout: bool,
 }
 
@@ -456,6 +457,7 @@ impl SandboxSpec {
             read_only_worktree: false,
             read_only_dirs: Vec::new(),
             ro_binds: Vec::new(),
+            ro_bind_maps: Vec::new(),
             build_layout: false,
         }
     }
@@ -487,6 +489,15 @@ impl SandboxSpec {
     /// and files are rejected fail-closed.
     pub fn ro_bind(mut self, dir: impl Into<PathBuf>) -> Self {
         self.ro_binds.push(dir.into());
+        self
+    }
+
+    /// Maps a validated read-only host directory to a different target path
+    /// inside mount-namespace backends (`bwrap`). Both source and destination
+    /// must be free of `..` traversal and disjoint from sensitive credential
+    /// and Coranto state paths (except that `src` may equal `worktree_dir`).
+    pub fn ro_bind_as(mut self, src: impl Into<PathBuf>, dst: impl Into<PathBuf>) -> Self {
+        self.ro_bind_maps.push((src.into(), dst.into()));
         self
     }
 
@@ -625,6 +636,76 @@ impl SandboxSpec {
             extra_ro_binds.push(canon);
         }
 
+        let mut extra_ro_bind_maps = Vec::with_capacity(self.ro_bind_maps.len());
+        for (src, dst) in &self.ro_bind_maps {
+            if src.as_os_str().as_encoded_bytes().contains(&0)
+                || dst.as_os_str().as_encoded_bytes().contains(&0)
+                || src
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || dst
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                || !dst.is_absolute()
+                || dst == std::path::Path::new("/")
+            {
+                return Err(SandboxError::InvalidCwd {
+                    path: dst.clone(),
+                    reason: "read-only bind mapping must use clean absolute paths".to_owned(),
+                });
+            }
+            let canon_src = fs::canonicalize(src).map_err(|err| SandboxError::InvalidCwd {
+                path: src.clone(),
+                reason: format!("failed to canonicalize read-only bind source: {err}"),
+            })?;
+            if !canon_src.is_dir() {
+                return Err(SandboxError::InvalidCwd {
+                    path: canon_src,
+                    reason: "read-only bind source must be a directory".to_owned(),
+                });
+            }
+            let src_is_worktree = canon_src == validated.worktree_dir;
+            let src_overlaps_sensitive = sensitive
+                .dirs
+                .iter()
+                .any(|s| canon_src.starts_with(s) || s.starts_with(&canon_src))
+                || (!src_is_worktree
+                    && sensitive
+                        .coranto_homes
+                        .iter()
+                        .any(|s| canon_src.starts_with(s) || s.starts_with(&canon_src)))
+                || sensitive.files.iter().any(|f| f.starts_with(&canon_src));
+            if src_overlaps_sensitive {
+                return Err(SandboxError::InvalidCwd {
+                    path: canon_src,
+                    reason: "read-only bind source overlaps sensitive credential path".to_owned(),
+                });
+            }
+            let check_dst = fs::canonicalize(dst).unwrap_or_else(|_| dst.clone());
+            let dst_overlaps_sensitive = sensitive
+                .dirs
+                .iter()
+                .chain(sensitive.coranto_homes.iter())
+                .any(|s| {
+                    dst.starts_with(s)
+                        || s.starts_with(dst)
+                        || check_dst.starts_with(s)
+                        || s.starts_with(&check_dst)
+                })
+                || sensitive
+                    .files
+                    .iter()
+                    .any(|f| f.starts_with(dst) || f.starts_with(&check_dst));
+            if dst_overlaps_sensitive {
+                return Err(SandboxError::InvalidCwd {
+                    path: dst.clone(),
+                    reason: "read-only bind destination overlaps sensitive credential path"
+                        .to_owned(),
+                });
+            }
+            extra_ro_bind_maps.push((canon_src, dst.clone()));
+        }
+
         let (cli_spec, owned_mask_file) = match &backend {
             #[cfg(target_os = "macos")]
             SandboxBackend::Seatbelt => {
@@ -659,6 +740,7 @@ impl SandboxSpec {
                     read_only_worktree: self.read_only_worktree,
                     read_only_dirs: &canon_read_only_dirs,
                     extra_ro_binds: &extra_ro_binds,
+                    extra_ro_bind_maps: &extra_ro_bind_maps,
                     build_layout: self.build_layout,
                     program: &program_os,
                     args: &args_os,

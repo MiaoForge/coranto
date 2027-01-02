@@ -1702,3 +1702,85 @@ async fn native_sandbox_confines_agent_and_offline_build_children() {
         );
     }
 }
+
+#[test]
+fn ro_bind_as_validates_paths_and_emits_bwrap_mapping() {
+    use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+    use coranto_sandbox::{SandboxBackend, SandboxProbe};
+
+    let fx = TestFixture::new();
+    let probe = SandboxProbe {
+        backend: Some(SandboxBackend::Bwrap {
+            bwrap_bin: PathBuf::from("/opt/custom/bin/bwrap"),
+            version: Some("0.9.0".to_owned()),
+        }),
+        diagnostics: SandboxDiagnosticsDto {
+            backend: SandboxBackendKind::Bwrap,
+            enforced: true,
+            credential_dir_masking: true,
+            env_stripping: true,
+            bwrap_path: Some("/opt/custom/bin/bwrap".to_owned()),
+            bwrap_version: Some("0.9.0".to_owned()),
+            bwrap_error: None,
+            landlock_abi: None,
+            landlock_error: None,
+            unavailable_reason: None,
+            notes: Vec::new(),
+            remediation: Vec::new(),
+        },
+    };
+    let cfg = fx.base_config(BackendPreference::BwrapOnly);
+    let mapped_dst = fx.parent_repo.parent().unwrap().join("mapped-primary");
+    fs::create_dir_all(&mapped_dst).unwrap();
+
+    // Valid: mapping `worktree_dir` (even when inside `coranto_home/wt/...`) to a non-sensitive dst.
+    let prepared = SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_as(&fx.worktree, &mapped_dst)
+        .prepare("/bin/true", Vec::<&str>::new())
+        .expect("ro_bind_as should allow remapping worktree_dir");
+    let args: Vec<&str> = prepared
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    let canon_wt = fs::canonicalize(&fx.worktree).unwrap();
+    assert!(
+        args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == canon_wt.to_str().unwrap()
+                && w[2] == mapped_dst.to_str().unwrap()
+        }),
+        "expected remapped --ro-bind in {args:?}"
+    );
+
+    // Reject relative destination.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_as(&fx.worktree, "relative/dst")
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject parent traversal.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_as(&fx.worktree, fx.parent_repo.join("../escape"))
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject destination inside coranto_home.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(probe.clone())
+        .ro_bind_as(&fx.worktree, fx.coranto_home.join("hijack"))
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Reject sensitive source directory.
+    assert!(SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+        .with_probe(probe)
+        .ro_bind_as(fx.home.join(".ssh"), &mapped_dst)
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+}

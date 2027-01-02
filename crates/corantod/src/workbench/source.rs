@@ -291,11 +291,19 @@ pub(crate) async fn handle(
             let (tx, rx) = tokio::sync::mpsc::channel(2);
             let service = state.clangd.clone();
             let shutdown = state.shutdown.clone();
+            let sandbox_config = state.sandbox_config.clone();
             let permit = state.updates.admit()?;
             tokio::spawn(async move {
                 let _permit = permit;
                 let result = service
-                    .analyze(&shutdown, project, &repo_id, document, Some(&tx))
+                    .analyze(
+                        &shutdown,
+                        &sandbox_config,
+                        project,
+                        &repo_id,
+                        document,
+                        Some(&tx),
+                    )
                     .await;
                 let frame = match result {
                     Ok(value) => serde_json::to_vec(&value).map_err(std::io::Error::other),
@@ -314,7 +322,14 @@ pub(crate) async fn handle(
         }
         let result = state
             .clangd
-            .analyze(&state.shutdown, project, &repo_id, document, None)
+            .analyze(
+                &state.shutdown,
+                &state.sandbox_config,
+                project,
+                &repo_id,
+                document,
+                None,
+            )
             .await?;
         return Ok(Json(result).into_response());
     }

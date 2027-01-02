@@ -1,8 +1,13 @@
 //! Narrow LSP client. Browsers can submit an open document, never arbitrary
 //! JSON-RPC, server arguments, compiler paths or filesystem URIs.
 use super::*;
+use coranto_acp::{find_executable_in_path, resolve_provider_executable};
+use coranto_sandbox::{
+    probe_sandbox_cached, PreparedSandbox, SandboxConfig, SandboxProbe, SandboxSpec, SanitizedEnv,
+};
 use serde_json::{json, Value};
-use std::{io, process::Stdio, sync::Arc, time::Duration};
+use std::{ffi::OsStr, io, num::NonZeroUsize, process::Stdio, sync::Arc, time::Duration};
+use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -41,6 +46,133 @@ pub(super) struct Project {
     mode: Mode,
 }
 
+const CLANGD_BIN_ENV: &str = "CORANTO_CLANGD_BIN";
+
+#[cfg(target_os = "macos")]
+const CLANGD_FALLBACK_PATHS: &[&str] = &[
+    "/opt/homebrew/opt/llvm/bin/clangd",
+    "/opt/homebrew/bin/clangd",
+    "/usr/local/opt/llvm/bin/clangd",
+    "/usr/local/bin/clangd",
+    "/usr/bin/clangd",
+];
+
+#[cfg(not(target_os = "macos"))]
+const CLANGD_FALLBACK_PATHS: &[&str] = &["/usr/local/bin/clangd", "/usr/bin/clangd"];
+
+pub(super) fn resolve_clangd_bin() -> io::Result<PathBuf> {
+    let explicit = std::env::var_os(CLANGD_BIN_ENV);
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    resolve_clangd_bin_with(explicit.as_deref(), &path_env, CLANGD_FALLBACK_PATHS)
+}
+
+fn resolve_clangd_bin_with(
+    explicit_override: Option<&OsStr>,
+    path_env: &OsStr,
+    fallback_paths: &[&str],
+) -> io::Result<PathBuf> {
+    if let Some(raw) = explicit_override.filter(|v| !v.is_empty()) {
+        let Some(text) = raw.to_str() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{CLANGD_BIN_ENV} must be valid UTF-8"),
+            ));
+        };
+        if text.trim().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{CLANGD_BIN_ENV} must not be blank"),
+            ));
+        }
+        return resolve_provider_executable(text, path_env).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{CLANGD_BIN_ENV} does not point to an executable clangd binary"),
+            )
+        });
+    }
+    if let Some(found) = find_executable_in_path("clangd", path_env) {
+        return Ok(found);
+    }
+    for candidate in fallback_paths {
+        if let Some(found) = resolve_provider_executable(candidate, OsStr::new("")) {
+            return Ok(found);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "clangd executable not found; install clangd or set CORANTO_CLANGD_BIN",
+    ))
+}
+
+fn publish_jobs_for(cpus: Option<usize>) -> usize {
+    // Cap at 8 threads to bound per-thread C++/LLVM AST memory usage.
+    cpus.unwrap_or(2).clamp(1, 8)
+}
+
+fn interactive_jobs_for(cpus: Option<usize>) -> usize {
+    cpus.unwrap_or(2).clamp(1, 2)
+}
+
+fn concurrency_for(mode: &Mode, cpus: Option<usize>) -> usize {
+    if matches!(mode, Mode::Publish(_)) {
+        publish_jobs_for(cpus)
+    } else {
+        interactive_jobs_for(cpus)
+    }
+}
+
+fn build_tokio_command(spec: &CliSpec) -> Command {
+    let mut cmd = Command::new(&spec.program);
+    if spec.env_clear {
+        cmd.env_clear();
+    }
+    for key in &spec.env_remove {
+        cmd.env_remove(key);
+    }
+    for (key, value) in &spec.env_set {
+        cmd.env(key, value);
+    }
+    if let Some(cwd) = &spec.cwd {
+        cmd.current_dir(cwd);
+    }
+    cmd.args(&spec.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+fn is_under_tmp(path: &FsPath) -> bool {
+    ["/tmp", "/private/tmp"].iter().any(|root| {
+        let root = FsPath::new(root);
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        path.starts_with(root) || path.starts_with(&canon_root)
+    })
+}
+
+fn build_clangd_env(clangd_bin: &FsPath, scratch_dir: &FsPath) -> SanitizedEnv {
+    let mut env = SanitizedEnv::from_current_env();
+    let mut path_entries = Vec::new();
+    if let Some(parent) = clangd_bin.parent() {
+        if !parent.as_os_str().is_empty() {
+            path_entries.push(parent.to_path_buf());
+        }
+    }
+    for sys_dir in ["/usr/bin", "/bin"] {
+        let p = PathBuf::from(sys_dir);
+        if !path_entries.contains(&p) {
+            path_entries.push(p);
+        }
+    }
+    if let Ok(joined) = std::env::join_paths(path_entries) {
+        env.insert("PATH", joined);
+    }
+    env.insert("HOME", scratch_dir.as_os_str());
+    env
+}
+
 impl Project {
     pub(super) fn new(root: PathBuf, primary: PathBuf) -> Self {
         fn database(root: &FsPath) -> Option<PathBuf> {
@@ -71,120 +203,103 @@ impl Project {
         }
     }
 
-    fn spawn(&self) -> io::Result<Child> {
-        // Fail closed on hosts without bubblewrap. Compile flags and source
-        // files belong to the checkout and must not get the daemon's authority.
-        let mut cmd = Command::new("bwrap");
-        cmd.env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", "/tmp")
-            .args([
-                "--die-with-parent",
-                "--new-session",
-                "--unshare-all",
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--tmpfs",
-                "/tmp",
-            ]);
-        for path in ["/usr", "/lib", "/lib64", "/bin"] {
-            if FsPath::new(path).exists() {
-                cmd.args(["--ro-bind", path, path]);
-            }
-        }
-        // Mount siblings separately: a read-only checkout cannot acquire a
-        // missing build/ mount point. Omit private entries and symlinks.
-        cmd.arg("--dir").arg(&self.mount);
-        for entry in std::fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let kind = entry.file_type()?;
-            if name == ".cache"
-                || !source::allowed(&name)
-                || !(kind.is_dir() || kind.is_file())
-                || ((self.mount.join(&name) == self.directory || name == "compile_commands.json")
-                    && self.database == "shared")
-            {
-                continue;
-            }
-            cmd.arg("--ro-bind")
-                .arg(entry.path())
-                .arg(self.mount.join(name));
-        }
-        if self.database == "shared" && self.directory.parent() != Some(&self.mount) {
-            // Never mount the whole primary tree over the selected checkout.
-            let db = self.directory.join("compile_commands.json");
-            cmd.arg("--ro-bind")
-                .arg(&db)
-                .arg(self.mount.join("compile_commands.json"));
-        } else if self.database == "shared" {
-            cmd.arg("--ro-bind")
-                .arg(&self.directory)
-                .arg(&self.directory);
-        }
+    fn prepare_sandbox(
+        &self,
+        sandbox_config: &SandboxConfig,
+        probe: SandboxProbe,
+        clangd_bin: &FsPath,
+        scratch_dir: &FsPath,
+    ) -> io::Result<(PreparedSandbox, Command)> {
+        let wt_root = self.root.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "checkout root has no parent directory",
+            )
+        })?;
         let indexed = self.mode != Mode::Dynamic;
-        if indexed {
-            cmd.arg("--ro-bind")
-                .arg(self.directory.join("compile_commands.json"))
-                .arg("/tmp/cdb/compile_commands.json");
-            match &self.mode {
-                Mode::Publish(stage) => {
-                    cmd.arg("--bind").arg(stage).arg("/tmp/cdb/.cache/clangd");
+        let stage_cdb = indexed || self.database == "shared";
+        let cdb_dir = if stage_cdb {
+            let dir = scratch_dir.join("cdb");
+            std::fs::create_dir_all(&dir)?;
+            let src_cdb = self.directory.join("compile_commands.json");
+            if std::fs::symlink_metadata(&src_cdb)?.file_type().is_file() {
+                std::fs::copy(&src_cdb, dir.join("compile_commands.json"))?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "compile_commands.json must be a regular file",
+                ));
+            }
+            if indexed {
+                let cache_index = dir.join(".cache").join("clangd").join("index");
+                std::fs::create_dir_all(&cache_index)?;
+                match &self.mode {
+                    Mode::Publish(stage) => {
+                        index::copy_idx_shards(&stage.join("index"), &cache_index, false)?;
+                    }
+                    Mode::Shared(seed) => {
+                        index::copy_idx_shards(&seed.join("index"), &cache_index, false)?;
+                    }
+                    Mode::Dynamic => {}
                 }
-                Mode::Shared(seed) => {
-                    // Only this namespace sees new/updated shards. No worktree
-                    // or untrusted agent can write into the published snapshot.
-                    cmd.arg("--overlay-src")
-                        .arg(seed)
-                        .args(["--tmp-overlay", "/tmp/cdb/.cache/clangd"]);
+            }
+            dir
+        } else {
+            self.directory.clone()
+        };
+
+        let mut cfg = sandbox_config.clone();
+        cfg.unshare_net = true;
+        let env = build_clangd_env(clangd_bin, scratch_dir);
+        let mut spec = SandboxSpec::new(cfg, wt_root, &self.root)
+            .with_probe(probe)
+            .read_only_worktree(true)
+            .temp_dir(scratch_dir)
+            .cwd(&self.root)
+            .env(env);
+        if self.database == "shared" && self.mount != self.root {
+            spec = spec.ro_bind_as(&self.root, &self.mount);
+        }
+        // If `clangd` lives under `/tmp` (e.g. a custom toolchain or test fixture),
+        // explicitly expose its parent read-only since `bwrap`/`Seatbelt` hide `/tmp`.
+        if let Ok(canon_bin) = clangd_bin.canonicalize() {
+            if is_under_tmp(&canon_bin) {
+                if let Some(parent) = canon_bin.parent() {
+                    spec = spec.read_only_dir(parent);
                 }
-                Mode::Dynamic => {}
             }
         }
-        cmd.arg("--chdir")
-            .arg(&self.mount)
-            .arg("--")
-            .arg("/usr/bin/clangd")
-            .args([
-                if indexed {
-                    "--background-index=true"
-                } else {
-                    "--background-index=false"
-                },
-                "--background-index-priority=low",
-                "--enable-config=false",
-                "--clang-tidy=false",
-                "--header-insertion=never",
-                "--pch-storage=memory",
-                if indexed { "--log=info" } else { "--log=error" },
-                if matches!(self.mode, Mode::Publish(_)) {
-                    "-j=8"
-                } else {
-                    "-j=2"
-                },
-            ])
-            .arg(format!(
-                "--compile-commands-dir={}",
-                if indexed {
-                    FsPath::new("/tmp/cdb")
-                } else {
-                    if self.database == "shared" && self.directory.parent() != Some(&self.mount) {
-                        &self.mount
-                    } else {
-                        &self.directory
-                    }
-                }
-                .display()
-            ))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+
+        let jobs = concurrency_for(
+            &self.mode,
+            std::thread::available_parallelism()
+                .ok()
+                .map(NonZeroUsize::get),
+        );
+        let args = [
+            if indexed {
+                "--background-index=true"
+            } else {
+                "--background-index=false"
+            }
+            .to_owned(),
+            "--background-index-priority=low".to_owned(),
+            "--enable-config=false".to_owned(),
+            "--clang-tidy=false".to_owned(),
+            "--header-insertion=never".to_owned(),
+            "--pch-storage=memory".to_owned(),
+            if indexed { "--log=info" } else { "--log=error" }.to_owned(),
+            format!("-j={jobs}"),
+            format!("--compile-commands-dir={}", cdb_dir.display()),
+        ];
+
+        // Fail closed through `coranto-sandbox`. Compile flags and source files
+        // belong to the checkout and must never inherit the daemon's authority.
+        let prepared = spec
+            .prepare(clangd_bin, args)
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err))?;
+        let cmd = build_tokio_command(&prepared.cli_spec);
+        Ok((prepared, cmd))
     }
 }
 
@@ -200,6 +315,7 @@ impl Service {
     pub(super) async fn analyze(
         &self,
         shutdown: &CancellationToken,
+        sandbox_config: &SandboxConfig,
         mut project: Project,
         repo_id: &str,
         document: Document,
@@ -246,7 +362,15 @@ impl Service {
                 Some(client) => client,
                 None => {
                     let monitor = self.jobs.attach(repo_id, snapshot.clone());
-                    match Client::start(project.clone(), uri.clone(), monitor).await {
+                    match Client::start(
+                        project.clone(),
+                        sandbox_config.clone(),
+                        None,
+                        uri.clone(),
+                        monitor,
+                    )
+                    .await
+                    {
                         Ok(client) => client,
                         Err(_) if snapshot.is_some() => {
                             project.mode = Mode::Dynamic;
@@ -257,9 +381,15 @@ impl Service {
                                     "Could not mount index. Using dynamic index.".into(),
                                 )
                             });
-                            Client::start(project, uri.clone(), monitor)
-                                .await
-                                .map_err(internal)?
+                            Client::start(
+                                project,
+                                sandbox_config.clone(),
+                                None,
+                                uri.clone(),
+                                monitor,
+                            )
+                            .await
+                            .map_err(internal)?
                         }
                         Err(e) => return Err(internal(e)),
                     }
@@ -347,6 +477,8 @@ struct Client {
     project: Project,
     uri: String,
     _child: Child,
+    _sandbox: PreparedSandbox,
+    _scratch: TempDir,
     _lease: Option<index::ReadLease>,
     progress: tokio::sync::watch::Receiver<IndexProgress>,
     transport: Transport,
@@ -390,16 +522,49 @@ impl Client {
         self.transport.send(msg).await
     }
 
-    async fn start(project: Project, uri: String, monitor: Monitor) -> io::Result<Self> {
+    async fn start(
+        project: Project,
+        sandbox_config: SandboxConfig,
+        clangd_bin: Option<PathBuf>,
+        uri: String,
+        monitor: Monitor,
+    ) -> io::Result<Self> {
+        let scratch = tempfile::Builder::new()
+            .prefix("coranto-clangd-")
+            .tempdir()?;
+        Self::start_with_scratch(project, sandbox_config, clangd_bin, scratch, uri, monitor).await
+    }
+
+    async fn start_with_scratch(
+        project: Project,
+        sandbox_config: SandboxConfig,
+        clangd_bin: Option<PathBuf>,
+        scratch: TempDir,
+        uri: String,
+        monitor: Monitor,
+    ) -> io::Result<Self> {
         let lease = match &project.mode {
             Mode::Shared(path) => Some(index::ReadLease::new(path)?),
             _ => None,
         };
-        let mut child = project.spawn()?;
+        let clangd_bin = match clangd_bin {
+            Some(bin) => bin,
+            None => resolve_clangd_bin()?,
+        };
+        let mut probe_cfg = sandbox_config.clone();
+        probe_cfg.unshare_net = true;
+        let probe = tokio::task::spawn_blocking(move || probe_sandbox_cached(&probe_cfg))
+            .await
+            .map_err(io::Error::other)?;
+        let (sandbox, mut cmd) =
+            project.prepare_sandbox(&sandbox_config, probe, &clangd_bin, scratch.path())?;
+        let mut child = cmd.spawn()?;
         let mut c = Self {
             progress: monitor.subscribe(),
             transport: Transport::new(&mut child, monitor)?,
             _child: child,
+            _sandbox: sandbox,
+            _scratch: scratch,
             _lease: lease,
             project,
             uri,
@@ -585,8 +750,8 @@ fn record_diagnostics(docs: &mut [OpenDocument], params: &Value) -> io::Result<(
     Ok(())
 }
 
-// Child::id is the bubblewrap supervisor. Include its PID-namespace
-// helper and clangd itself, with bounded traversal even on unusual hosts.
+// Child::id is the sandbox supervisor (bwrap or landlock helper). Include its
+// child helper and clangd itself, with bounded traversal even on unusual hosts.
 fn resident_bytes(pid: Option<u32>) -> Option<usize> {
     let mut pending = vec![pid?];
     let mut bytes = 0usize;
@@ -824,5 +989,231 @@ mod tests {
         std::fs::write(root.join("compile_commands.json"), "[]").unwrap();
         assert_eq!(project().database, "local");
         assert_eq!(project().mount, root);
+    }
+
+    #[test]
+    fn computes_bounded_concurrency_from_cpu_count() {
+        assert_eq!(publish_jobs_for(None), 2);
+        assert_eq!(publish_jobs_for(Some(0)), 1);
+        assert_eq!(publish_jobs_for(Some(1)), 1);
+        assert_eq!(publish_jobs_for(Some(4)), 4);
+        assert_eq!(publish_jobs_for(Some(8)), 8);
+        assert_eq!(publish_jobs_for(Some(64)), 8);
+        assert_eq!(interactive_jobs_for(None), 2);
+        assert_eq!(interactive_jobs_for(Some(1)), 1);
+        assert_eq!(interactive_jobs_for(Some(16)), 2);
+        assert_eq!(
+            concurrency_for(&Mode::Publish(PathBuf::from("/tmp/stage")), Some(4)),
+            4
+        );
+        assert_eq!(concurrency_for(&Mode::Dynamic, Some(4)), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_clangd_portably_from_override_path_and_fallbacks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_exec = |rel: &str| {
+            let p = tmp.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+
+        let path_dir = tmp.path().join("custom-path");
+        let path_clangd = make_exec("custom-path/clangd");
+        let non_exec_dir = tmp.path().join("non-exec");
+        std::fs::create_dir_all(&non_exec_dir).unwrap();
+        std::fs::write(non_exec_dir.join("clangd"), "not executable").unwrap();
+        let override_clangd = make_exec("override/my-clangd");
+        let fallback_clangd = make_exec("fallback/clangd");
+
+        let path_env =
+            std::env::join_paths([FsPath::new("relative/bin"), &non_exec_dir, &path_dir]).unwrap();
+        let fallbacks = [fallback_clangd.to_str().unwrap()];
+
+        // Explicit override wins over PATH and fallbacks.
+        assert_eq!(
+            resolve_clangd_bin_with(Some(override_clangd.as_os_str()), &path_env, &fallbacks)
+                .unwrap(),
+            override_clangd
+        );
+        // Invalid explicit override fails closed rather than silently falling back.
+        assert!(resolve_clangd_bin_with(
+            Some(OsStr::new("/nonexistent/clangd")),
+            &path_env,
+            &fallbacks
+        )
+        .is_err());
+        assert!(
+            resolve_clangd_bin_with(Some(OsStr::new("../clangd")), &path_env, &fallbacks).is_err()
+        );
+        // PATH lookup skips relative entries and non-executable files.
+        assert_eq!(
+            resolve_clangd_bin_with(None, &path_env, &fallbacks).unwrap(),
+            path_clangd
+        );
+        // Falls back to known locations when PATH lacks clangd.
+        assert_eq!(
+            resolve_clangd_bin_with(None, OsStr::new(""), &fallbacks).unwrap(),
+            fallback_clangd
+        );
+        // Fails clearly when nothing is found.
+        let err = resolve_clangd_bin_with(None, OsStr::new(""), &[]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_sandbox_uses_coranto_sandbox_and_strips_secrets() {
+        use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+        use coranto_sandbox::{BackendPreference, SandboxBackend};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let coranto_home = home.join(".coranto");
+        let root = base.join("worktree");
+        let primary = base.join("primary");
+        let stage = coranto_home.join("managed/repo/clangd-v1/pending");
+        let scratch = base.join("scratch");
+        let toolchain = base.join("toolchain/bin");
+        let fake_clangd = toolchain.join("clangd");
+        for dir in [
+            &home,
+            &coranto_home,
+            &root,
+            &primary.join("build"),
+            &stage.join("index"),
+            &scratch,
+            &toolchain,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(primary.join("build/compile_commands.json"), "[]").unwrap();
+        std::fs::write(stage.join("index/a.idx"), b"shard").unwrap();
+        std::fs::write(&fake_clangd, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_clangd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let custom_bwrap = PathBuf::from("/opt/custom/bin/bwrap");
+        let sbx_cfg = SandboxConfig {
+            preference: BackendPreference::BwrapOnly,
+            bwrap_bin: custom_bwrap.clone(),
+            home_dir: Some(home),
+            coranto_home: Some(coranto_home.clone()),
+            ..SandboxConfig::default()
+        };
+        let fake_probe = SandboxProbe {
+            backend: Some(SandboxBackend::Bwrap {
+                bwrap_bin: custom_bwrap.clone(),
+                version: Some("0.9.0".to_owned()),
+            }),
+            diagnostics: SandboxDiagnosticsDto {
+                backend: SandboxBackendKind::Bwrap,
+                enforced: true,
+                credential_dir_masking: true,
+                env_stripping: true,
+                bwrap_path: Some(custom_bwrap.display().to_string()),
+                bwrap_version: Some("0.9.0".to_owned()),
+                bwrap_error: None,
+                landlock_abi: None,
+                landlock_error: None,
+                unavailable_reason: None,
+                notes: Vec::new(),
+                remediation: Vec::new(),
+            },
+        };
+
+        let mut project = Project::new(root.clone(), primary.clone());
+        project.mode = Mode::Publish(stage.clone());
+        let (prepared, _cmd) = project
+            .prepare_sandbox(&sbx_cfg, fake_probe.clone(), &fake_clangd, &scratch)
+            .expect("prepare sandbox");
+
+        assert_eq!(prepared.cli_spec.program, custom_bwrap.as_os_str());
+        assert!(prepared.cli_spec.env_clear);
+        assert_eq!(
+            prepared.cli_spec.env_set.get(OsStr::new("HOME")),
+            Some(&scratch.as_os_str().to_os_string())
+        );
+        assert_eq!(
+            prepared
+                .cli_spec
+                .env_set
+                .get(OsStr::new("GIT_CONFIG_NOSYSTEM")),
+            Some(&std::ffi::OsString::from("1"))
+        );
+        for secret in ["GH_TOKEN", "SSH_AUTH_SOCK", "GPG_AGENT_INFO"] {
+            assert!(!prepared.cli_spec.env_set.contains_key(OsStr::new(secret)));
+        }
+        let path_val = prepared
+            .cli_spec
+            .env_set
+            .get(OsStr::new("PATH"))
+            .expect("PATH set");
+        assert!(
+            std::env::split_paths(path_val).any(|p| p == toolchain),
+            "expected toolchain dir in PATH={path_val:?}"
+        );
+
+        let args: Vec<&str> = prepared
+            .cli_spec
+            .args
+            .iter()
+            .filter_map(|a| a.to_str())
+            .collect();
+        assert!(args.contains(&"--unshare-net"), "missing --unshare-net");
+        assert!(
+            args.contains(&fake_clangd.to_str().unwrap()),
+            "expected resolved clangd in {args:?}"
+        );
+        assert!(
+            !args.contains(&"/usr/bin/clangd"),
+            "must not hardcode /usr/bin/clangd"
+        );
+        let expected_cdb = scratch.join("cdb");
+        assert!(expected_cdb.join("compile_commands.json").is_file());
+        assert_eq!(
+            std::fs::read(expected_cdb.join(".cache/clangd/index/a.idx")).unwrap(),
+            b"shard"
+        );
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == root.to_str().unwrap()
+                && w[2] == primary.to_str().unwrap()
+        }));
+        assert!(
+            !args.iter().any(|a| *a == stage.to_str().unwrap()),
+            "coranto_home stage dir must not be mounted directly into clangd"
+        );
+
+        // Disabled sandbox fails closed.
+        let mut disabled_cfg = sbx_cfg;
+        disabled_cfg.preference = BackendPreference::Disabled;
+        let disabled_probe = SandboxProbe {
+            backend: None,
+            diagnostics: SandboxDiagnosticsDto {
+                backend: SandboxBackendKind::Unavailable,
+                enforced: false,
+                credential_dir_masking: false,
+                env_stripping: true,
+                bwrap_path: None,
+                bwrap_version: None,
+                bwrap_error: None,
+                landlock_abi: None,
+                landlock_error: None,
+                unavailable_reason: Some("disabled".to_owned()),
+                notes: Vec::new(),
+                remediation: Vec::new(),
+            },
+        };
+        let err = project
+            .prepare_sandbox(&disabled_cfg, disabled_probe, &fake_clangd, &scratch)
+            .expect_err("disabled sandbox must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
