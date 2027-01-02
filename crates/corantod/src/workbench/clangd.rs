@@ -152,6 +152,28 @@ fn is_under_tmp(path: &FsPath) -> bool {
     })
 }
 
+fn clangd_toolchain_ro_dir(canon_bin: &FsPath) -> Option<PathBuf> {
+    if is_under_tmp(canon_bin) {
+        return canon_bin.parent().map(PathBuf::from);
+    }
+    if coranto_sandbox::MINIMAL_SYSTEM_RO_PATHS
+        .iter()
+        .any(|sys| canon_bin.starts_with(sys))
+    {
+        return None;
+    }
+    let parent = canon_bin.parent()?;
+    if parent.file_name().is_some_and(|n| n == "bin") {
+        if let Some(prefix) = parent.parent() {
+            let broad_roots = ["/", "/opt", "/home", "/Users", "/var", "/private/var"];
+            if !broad_roots.iter().any(|r| prefix == FsPath::new(r)) {
+                return Some(prefix.to_path_buf());
+            }
+        }
+    }
+    Some(parent.to_path_buf())
+}
+
 fn build_clangd_env(clangd_bin: &FsPath, scratch_dir: &FsPath) -> SanitizedEnv {
     let mut env = SanitizedEnv::from_current_env();
     let mut path_entries = Vec::new();
@@ -248,12 +270,25 @@ impl Project {
             self.directory.clone()
         };
 
+        let mut wt_excluded = vec![".cache".to_owned()];
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !source::allowed(&name) && !wt_excluded.contains(&name) {
+                    wt_excluded.push(name);
+                }
+            }
+        }
         let mut cfg = sandbox_config.clone();
         cfg.unshare_net = true;
         let env = build_clangd_env(clangd_bin, scratch_dir);
         let mut spec = SandboxSpec::new(cfg, wt_root, &self.root)
             .with_probe(probe)
             .read_only_worktree(true)
+            .minimal_ro_root(true)
+            .worktree_excluded_names(wt_excluded.clone())
             .temp_dir(scratch_dir)
             .cwd(&self.root)
             .env(env);
@@ -268,32 +303,21 @@ impl Project {
                 // even when `self.root` has no `build/` mountpoint (e.g. clean
                 // linked checkouts and `index::publish` trees). Omit private
                 // entries and `compile_commands.json` (staged in `scratch_dir`).
-                let mut excluded = vec![".cache".to_owned(), "compile_commands.json".to_owned()];
-                if let Ok(entries) = std::fs::read_dir(&self.root) {
-                    for entry in entries.flatten() {
-                        let Ok(name) = entry.file_name().into_string() else {
-                            continue;
-                        };
-                        if !source::allowed(&name) && !excluded.contains(&name) {
-                            excluded.push(name);
-                        }
-                    }
-                }
+                let mut overlay_excluded = wt_excluded;
+                overlay_excluded.push("compile_commands.json".to_owned());
                 spec = spec.ro_bind_overlay(
                     &self.root,
                     &self.mount,
                     [self.directory.clone()],
-                    excluded,
+                    overlay_excluded,
                 );
             }
         }
-        // If `clangd` lives under `/tmp` (e.g. a custom toolchain or test fixture),
-        // explicitly expose its parent read-only since `bwrap`/`Seatbelt` hide `/tmp`.
+        // Expose custom `clangd` toolchains (under `/tmp`, `/opt/llvm`, etc.)
+        // read-only since `minimal_ro_root` only mounts standard system roots.
         if let Ok(canon_bin) = clangd_bin.canonicalize() {
-            if is_under_tmp(&canon_bin) {
-                if let Some(parent) = canon_bin.parent() {
-                    spec = spec.read_only_dir(parent);
-                }
+            if let Some(ro_dir) = clangd_toolchain_ro_dir(&canon_bin) {
+                spec = spec.read_only_dir(ro_dir);
             }
         }
 
@@ -1195,6 +1219,12 @@ mod tests {
             .iter()
             .filter_map(|a| a.to_str())
             .collect();
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"),
+            "clangd must use minimal_ro_root instead of --ro-bind / /"
+        );
         assert!(args.contains(&"--unshare-net"), "missing --unshare-net");
         assert!(
             args.contains(&fake_clangd.to_str().unwrap()),
@@ -1359,5 +1389,189 @@ mod tests {
             }),
             "must not shadow remapped worktree with primary root when directory == mount"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_sandbox_local_filters_dotenv_and_uses_minimal_root() {
+        use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+        use coranto_sandbox::{BackendPreference, SandboxBackend};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let coranto_home = home.join(".coranto");
+        let root = base.join("local-repo");
+        let build = root.join("build");
+        let scratch = base.join("scratch");
+        let toolchain = base.join("toolchain/bin");
+        let fake_clangd = toolchain.join("clangd");
+        for dir in [&home, &coranto_home, &build, &scratch, &toolchain] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join("main.c"), "int main() {}\n").unwrap();
+        std::fs::write(root.join(".env"), "SMTP_PASSWORD=top-secret\n").unwrap();
+        std::fs::write(root.join(".env.local"), "API_KEY=also-secret\n").unwrap();
+        std::fs::write(build.join("compile_commands.json"), "[]").unwrap();
+        std::fs::write(&fake_clangd, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&fake_clangd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let custom_bwrap = PathBuf::from("/opt/custom/bin/bwrap");
+        let sbx_cfg = SandboxConfig {
+            preference: BackendPreference::BwrapOnly,
+            bwrap_bin: custom_bwrap.clone(),
+            home_dir: Some(home),
+            coranto_home: Some(coranto_home),
+            ..SandboxConfig::default()
+        };
+        let bwrap_probe = SandboxProbe {
+            backend: Some(SandboxBackend::Bwrap {
+                bwrap_bin: custom_bwrap.clone(),
+                version: Some("0.9.0".to_owned()),
+            }),
+            diagnostics: SandboxDiagnosticsDto {
+                backend: SandboxBackendKind::Bwrap,
+                enforced: true,
+                credential_dir_masking: true,
+                env_stripping: true,
+                bwrap_path: Some(custom_bwrap.display().to_string()),
+                bwrap_version: Some("0.9.0".to_owned()),
+                bwrap_error: None,
+                landlock_abi: None,
+                landlock_error: None,
+                unavailable_reason: None,
+                notes: Vec::new(),
+                remediation: Vec::new(),
+            },
+        };
+
+        let project = Project::new(root.clone(), root.clone());
+        assert_eq!(project.database, "local");
+        let (prepared, _) = project
+            .prepare_sandbox(&sbx_cfg, bwrap_probe, &fake_clangd, &scratch)
+            .expect("prepare local sandbox");
+        let args: Vec<&str> = prepared
+            .cli_spec
+            .args
+            .iter()
+            .filter_map(|a| a.to_str())
+            .collect();
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"),
+            "local clangd must not expose host root via --ro-bind / /"
+        );
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == root.join("main.c").to_str().unwrap()
+                && w[2] == root.join("main.c").to_str().unwrap()
+        }));
+        assert!(args.windows(3).any(|w| {
+            w[0] == "--ro-bind"
+                && w[1] == build.to_str().unwrap()
+                && w[2] == build.to_str().unwrap()
+        }));
+        for secret in [".env", ".env.local"] {
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| *a == root.join(secret).to_str().unwrap()),
+                "{secret} must not be exposed inside local clangd sandbox"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_sandbox_rejects_shared_remapping_on_non_bwrap_but_allows_local() {
+        use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+        use coranto_sandbox::{BackendPreference, SandboxBackend};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let coranto_home = home.join(".coranto");
+        let root = base.join("worktree");
+        let primary = base.join("primary");
+        let scratch = base.join("scratch");
+        let toolchain = base.join("toolchain/bin");
+        let fake_clangd = toolchain.join("clangd");
+        let fake_helper = toolchain.join("coranto-landlock-exec");
+        for dir in [
+            &home,
+            &coranto_home,
+            &root,
+            &primary.join("build"),
+            &scratch,
+            &toolchain,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join("main.c"), "int main() {}\n").unwrap();
+        std::fs::write(root.join(".env"), "SMTP_PASSWORD=secret\n").unwrap();
+        std::fs::write(primary.join("build/compile_commands.json"), "[]").unwrap();
+        for bin in [&fake_clangd, &fake_helper] {
+            std::fs::write(bin, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let sbx_cfg = SandboxConfig {
+            preference: BackendPreference::LandlockOnly,
+            home_dir: Some(home),
+            coranto_home: Some(coranto_home),
+            ..SandboxConfig::default()
+        };
+        let landlock_probe = SandboxProbe {
+            backend: Some(SandboxBackend::Landlock {
+                abi_version: 3,
+                helper_bin: fake_helper,
+            }),
+            diagnostics: SandboxDiagnosticsDto {
+                backend: SandboxBackendKind::Landlock,
+                enforced: true,
+                credential_dir_masking: false,
+                env_stripping: true,
+                bwrap_path: None,
+                bwrap_version: None,
+                bwrap_error: None,
+                landlock_abi: Some(3),
+                landlock_error: None,
+                unavailable_reason: None,
+                notes: Vec::new(),
+                remediation: Vec::new(),
+            },
+        };
+
+        // Shared mode (mount != root) must fail closed on Landlock.
+        let shared = Project::new(root.clone(), primary.clone());
+        assert_eq!(shared.database, "shared");
+        let err = shared
+            .prepare_sandbox(&sbx_cfg, landlock_probe.clone(), &fake_clangd, &scratch)
+            .expect_err("shared remapping must fail closed on Landlock");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains("remapping"),
+            "unexpected error message: {err}"
+        );
+
+        // Local mode (mount == root) works on Landlock and passes --minimal-ro-root + --wt-exclude.
+        std::fs::create_dir_all(root.join("build")).unwrap();
+        std::fs::write(root.join("build/compile_commands.json"), "[]").unwrap();
+        let local = Project::new(root.clone(), root);
+        assert_eq!(local.database, "local");
+        let (prepared, _) = local
+            .prepare_sandbox(&sbx_cfg, landlock_probe, &fake_clangd, &scratch)
+            .expect("local mode should succeed on Landlock");
+        let args: Vec<&str> = prepared
+            .cli_spec
+            .args
+            .iter()
+            .filter_map(|a| a.to_str())
+            .collect();
+        assert!(args.contains(&"--minimal-ro-root"));
+        assert!(args.windows(2).any(|w| w == ["--wt-exclude", ".env"]));
     }
 }

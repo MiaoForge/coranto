@@ -2026,3 +2026,138 @@ async fn ro_bind_overlay_real_bwrap_reads_remapped_source_and_preserved_build_re
         output.stderr_lossy()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn minimal_ro_root_real_bwrap_hides_host_and_excluded_dotenv() {
+    let fx = TestFixture::new();
+    let probe = probe_sandbox(&fx.base_config(BackendPreference::BwrapOnly));
+    if probe.backend.is_none() {
+        eprintln!(
+            "skipping real bwrap minimal_ro_root test: {:?}",
+            probe.diagnostics.unavailable_reason
+        );
+        return;
+    }
+
+    let host_secret = fx.home.join("host_secret.txt");
+    fs::write(&host_secret, "HOST_SECRET=leak\n").unwrap();
+    let wt_build = fx.worktree.join("build");
+    fs::create_dir_all(&wt_build).unwrap();
+    fs::write(fx.worktree.join("main.c"), "OK_MAIN\n").unwrap();
+    fs::write(fx.worktree.join(".env"), "SMTP_PASSWORD=top-secret\n").unwrap();
+    fs::write(wt_build.join("generated.h"), "OK_GEN\n").unwrap();
+
+    let script = format!(
+        "set -e; \
+         test \"$(cat '{wt}/main.c')\" = 'OK_MAIN'; \
+         test \"$(cat '{wt}/build/generated.h')\" = 'OK_GEN'; \
+         ! test -e '{wt}/.env'; \
+         ! test -e '{host}'",
+        wt = fx.worktree.display(),
+        host = host_secret.display(),
+    );
+    let prepared = SandboxSpec::new(
+        fx.base_config(BackendPreference::BwrapOnly),
+        &fx.wt_root,
+        &fx.worktree,
+    )
+    .with_probe(probe)
+    .read_only_worktree(true)
+    .minimal_ro_root(true)
+    .worktree_excluded_names([".env".to_owned()])
+    .prepare("/bin/sh", ["-c", &script])
+    .expect("prepare minimal_ro_root bwrap");
+
+    let args: Vec<&str> = prepared
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    assert!(
+        !args
+            .windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"),
+        "minimal_ro_root must never emit --ro-bind / /"
+    );
+
+    let output = coranto_cli::CliRunner::new()
+        .run(&prepared.cli_spec)
+        .await
+        .expect("run minimal_ro_root bwrap");
+    assert!(
+        output.exit_code == Some(0),
+        "minimal_ro_root real bwrap check failed: exit_code={:?} signal={:?} stdout={} stderr={}",
+        output.exit_code,
+        output.signal,
+        output.stdout_lossy(),
+        output.stderr_lossy()
+    );
+}
+
+#[test]
+fn non_bwrap_backend_fails_closed_on_cross_path_remapping() {
+    use coranto_core::{SandboxBackendKind, SandboxDiagnosticsDto};
+    use coranto_sandbox::{SandboxBackend, SandboxProbe};
+
+    let fx = TestFixture::new();
+    let helper = fx.parent_repo.join("coranto-landlock-exec");
+    fs::write(&helper, "#!/bin/sh\n").unwrap();
+    let landlock_probe = SandboxProbe {
+        backend: Some(SandboxBackend::Landlock {
+            abi_version: 3,
+            helper_bin: helper,
+        }),
+        diagnostics: SandboxDiagnosticsDto {
+            backend: SandboxBackendKind::Landlock,
+            enforced: true,
+            credential_dir_masking: false,
+            env_stripping: true,
+            bwrap_path: None,
+            bwrap_version: None,
+            bwrap_error: None,
+            landlock_abi: Some(3),
+            landlock_error: None,
+            unavailable_reason: None,
+            notes: Vec::new(),
+            remediation: Vec::new(),
+        },
+    };
+    let cfg = fx.base_config(BackendPreference::LandlockOnly);
+    let mapped_dst = fx.parent_repo.parent().unwrap().join("remapped-dst");
+    fs::create_dir_all(&mapped_dst).unwrap();
+
+    // Cross-path ro_bind_as must fail closed on Landlock.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(landlock_probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_as(&fx.worktree, &mapped_dst)
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Cross-path ro_bind_overlay must fail closed on Landlock.
+    assert!(SandboxSpec::new(cfg.clone(), &fx.wt_root, &fx.worktree)
+        .with_probe(landlock_probe.clone())
+        .read_only_worktree(true)
+        .ro_bind_overlay(&fx.worktree, &mapped_dst, [], [])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .is_err());
+
+    // Same-path filtering without remapping is permitted on Landlock.
+    let prepared = SandboxSpec::new(cfg, &fx.wt_root, &fx.worktree)
+        .with_probe(landlock_probe)
+        .read_only_worktree(true)
+        .minimal_ro_root(true)
+        .worktree_excluded_names([".env".to_owned()])
+        .prepare("/bin/true", Vec::<&str>::new())
+        .expect("same-path filtering should succeed on Landlock");
+    let args: Vec<&str> = prepared
+        .cli_spec
+        .args
+        .iter()
+        .filter_map(|a| a.to_str())
+        .collect();
+    assert!(args.contains(&"--minimal-ro-root"));
+    assert!(args.windows(2).any(|w| w == ["--wt-exclude", ".env"]));
+}

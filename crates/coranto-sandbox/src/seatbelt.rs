@@ -21,6 +21,14 @@ const BASE: &str = r#"(version 1)
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-write* (literal "/dev/null") (subpath (param "OUT")))
 "#;
+const MINIMAL_BASE: &str = r#"(version 1)
+(deny default)
+(allow process-exec process-fork sysctl-read)
+(allow signal (target same-sandbox))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow file-read* (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom"))
+(allow file-write* (literal "/dev/null") (subpath (param "OUT")))
+"#;
 const NETWORK: &str = r#"(allow network-outbound (remote ip "*:*"))
 (allow mach-lookup (global-name "com.apple.mDNSResponder")
                    (global-name "com.apple.trustd.agent")
@@ -28,12 +36,20 @@ const NETWORK: &str = r#"(allow network-outbound (remote ip "*:*"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
 "#;
 
-fn policy(offline: bool) -> String {
-    let mut profile = BASE.to_owned();
+fn policy_with_mode(offline: bool, minimal_ro_root: bool) -> String {
+    let mut profile = if minimal_ro_root {
+        MINIMAL_BASE.to_owned()
+    } else {
+        BASE.to_owned()
+    };
     if !offline {
         profile.push_str(NETWORK);
     }
     profile
+}
+
+fn policy(offline: bool) -> String {
+    policy_with_mode(offline, false)
 }
 
 pub(super) fn probe(offline: bool) -> SandboxProbe {
@@ -97,6 +113,8 @@ pub(super) struct Invocation<'a> {
     pub sensitive: &'a SensitivePaths,
     pub read_only_dirs: &'a [PathBuf],
     pub read_only: bool,
+    pub minimal_ro_root: bool,
+    pub worktree_excluded_names: &'a [String],
     pub offline: bool,
     pub build_layout: bool,
 }
@@ -111,9 +129,22 @@ impl Invocation<'_> {
         } else {
             paths.cwd.clone()
         });
-        let mut profile = policy(self.offline);
+        let mut profile = policy_with_mode(self.offline, self.minimal_ro_root);
         parameter(&mut spec, "OUT", &paths.temp_dir);
         parameter(&mut spec, "WT", &paths.worktree_dir);
+        if self.minimal_ro_root {
+            let mut sys_idx = 0usize;
+            for raw in crate::MINIMAL_SYSTEM_RO_PATHS {
+                let p = Path::new(raw);
+                if p.exists() {
+                    parameter(&mut spec, &format!("SYS{sys_idx}"), p);
+                    profile.push_str(&format!(
+                        "(allow file-read* file-map-executable (subpath (param \"SYS{sys_idx}\")))\n"
+                    ));
+                    sys_idx += 1;
+                }
+            }
+        }
         for (i, path) in self.read_only_dirs.iter().enumerate() {
             parameter(&mut spec, &format!("RO{i}"), path);
             profile.push_str(&format!(
@@ -129,11 +160,12 @@ impl Invocation<'_> {
         // Darwin getcwd reads parent directories. Allow only the directory
         // nodes on the path down to this checkout, never their other contents.
         for (i, parent) in paths.worktree_dir.ancestors().skip(1).enumerate() {
-            if !self
-                .sensitive
-                .coranto_homes
-                .iter()
-                .any(|dir| parent.starts_with(dir))
+            if !self.minimal_ro_root
+                && !self
+                    .sensitive
+                    .coranto_homes
+                    .iter()
+                    .any(|dir| parent.starts_with(dir))
             {
                 break;
             }
@@ -142,7 +174,25 @@ impl Invocation<'_> {
                 "(allow file-read* (require-all (vnode-type DIRECTORY) (literal (param \"PARENT{i}\"))))\n"
             ));
         }
-        profile.push_str("(allow file-read* file-map-executable (subpath (param \"WT\")) (subpath (param \"OUT\")))\n");
+        profile.push_str("(allow file-read* file-map-executable (subpath (param \"OUT\")))\n");
+        if self.read_only && (self.minimal_ro_root || !self.worktree_excluded_names.is_empty()) {
+            profile.push_str(
+                "(allow file-read* (require-all (vnode-type DIRECTORY) (literal (param \"WT\"))))\n",
+            );
+            for (i, (entry_path, is_dir)) in
+                crate::allowed_top_level_entries(&paths.worktree_dir, self.worktree_excluded_names)
+                    .into_iter()
+                    .enumerate()
+            {
+                parameter(&mut spec, &format!("WTE{i}"), &entry_path);
+                let pred = if is_dir { "subpath" } else { "literal" };
+                profile.push_str(&format!(
+                    "(allow file-read* file-map-executable ({pred} (param \"WTE{i}\")))\n"
+                ));
+            }
+        } else {
+            profile.push_str("(allow file-read* file-map-executable (subpath (param \"WT\")))\n");
+        }
         if !self.read_only {
             profile.push_str("(allow file-write* (subpath (param \"WT\")))\n");
         } else {

@@ -84,6 +84,7 @@ mod linux_impl {
 
     const READ_ONLY_DIR_ACCESS: u64 =
         LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
+    const READ_ONLY_FILE_ACCESS: u64 = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE;
 
     const CHAR_DEV_RW_ACCESS: u64 = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
 
@@ -203,6 +204,26 @@ mod linux_impl {
         read_only_worktree: bool,
         unshare_net: bool,
     ) -> Result<u32, SandboxError> {
+        apply_landlock_policy_full(
+            worktree_dir,
+            temp_dir,
+            read_only_worktree,
+            unshare_net,
+            false,
+            &[],
+            &[],
+        )
+    }
+
+    pub fn apply_landlock_policy_full(
+        worktree_dir: &Path,
+        temp_dir: &Path,
+        read_only_worktree: bool,
+        unshare_net: bool,
+        minimal_ro_root: bool,
+        extra_ro_dirs: &[std::path::PathBuf],
+        wt_excluded_names: &[String],
+    ) -> Result<u32, SandboxError> {
         let abi = probe_kernel_abi()
             .and_then(crate::landlock::validate_abi_supported)
             .map_err(SandboxError::Landlock)?;
@@ -240,8 +261,42 @@ mod linux_impl {
         // SAFETY: `ruleset_fd_num` is a valid newly created ruleset file descriptor.
         let ruleset_fd = unsafe { OwnedFd::from_raw_fd(ruleset_fd_num) };
 
-        // Base read-only + execute policy for the entire filesystem.
-        add_path_rule(&ruleset_fd, Path::new("/"), READ_ONLY_DIR_ACCESS, true)?;
+        if minimal_ro_root || !wt_excluded_names.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            let mut grant_ro = |target: &Path| -> Result<(), SandboxError> {
+                let Ok(canon) = std::fs::canonicalize(target) else {
+                    return Ok(());
+                };
+                if !seen.insert(canon.clone()) {
+                    return Ok(());
+                }
+                let Ok(meta) = std::fs::symlink_metadata(&canon) else {
+                    return Ok(());
+                };
+                if meta.file_type().is_dir() {
+                    add_path_rule(&ruleset_fd, &canon, READ_ONLY_DIR_ACCESS, true)?;
+                } else if meta.file_type().is_file() {
+                    add_path_rule(&ruleset_fd, &canon, READ_ONLY_FILE_ACCESS, false)?;
+                }
+                Ok(())
+            };
+            for raw in crate::MINIMAL_SYSTEM_RO_PATHS {
+                grant_ro(Path::new(raw))?;
+            }
+            for dir in extra_ro_dirs {
+                grant_ro(dir)?;
+            }
+            if read_only_worktree {
+                for (entry_path, _) in
+                    crate::allowed_top_level_entries(worktree_dir, wt_excluded_names)
+                {
+                    grant_ro(&entry_path)?;
+                }
+            }
+        } else {
+            // Base read-only + execute policy for the entire filesystem.
+            add_path_rule(&ruleset_fd, Path::new("/"), READ_ONLY_DIR_ACCESS, true)?;
+        }
 
         // Allow writing to standard sink/terminal character devices without
         // granting write access to any other path under `/dev`.
@@ -557,6 +612,43 @@ pub fn apply_landlock_policy_with_options(
     )
 }
 
+#[cfg(target_os = "linux")]
+pub fn apply_landlock_policy_full(
+    worktree_dir: &Path,
+    temp_dir: &Path,
+    read_only_worktree: bool,
+    unshare_net: bool,
+    minimal_ro_root: bool,
+    extra_ro_dirs: &[PathBuf],
+    wt_excluded_names: &[String],
+) -> Result<u32, SandboxError> {
+    linux_impl::apply_landlock_policy_full(
+        worktree_dir,
+        temp_dir,
+        read_only_worktree,
+        unshare_net,
+        minimal_ro_root,
+        extra_ro_dirs,
+        wt_excluded_names,
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub fn apply_landlock_policy_full(
+    _worktree_dir: &Path,
+    _temp_dir: &Path,
+    _read_only_worktree: bool,
+    _unshare_net: bool,
+    _minimal_ro_root: bool,
+    _extra_ro_dirs: &[PathBuf],
+    _wt_excluded_names: &[String],
+) -> Result<u32, SandboxError> {
+    Err(SandboxError::Landlock(
+        "Landlock sandboxing is only supported on Linux".to_owned(),
+    ))
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn apply_landlock_policy_with_options(
     _worktree_dir: &Path,
@@ -802,15 +894,18 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Builds a [`CliSpec`] invoking `coranto-landlock-exec` to apply kernel
-/// Landlock write confinement (and optional read-only worktree / `CLONE_NEWNET`
-/// network isolation) before `execvp`-ing `program`.
-pub fn build_landlock_cli_spec_with_options(
+/// Builds a [`CliSpec`] invoking `coranto-landlock-exec` with optional
+/// minimal read-only root, extra read-only dirs, and excluded worktree entries.
+#[allow(clippy::too_many_arguments)]
+pub fn build_landlock_cli_spec_full(
     helper_bin: &Path,
     paths: &ValidatedSandboxPaths,
     sanitized_env: &SanitizedEnv,
     read_only_worktree: bool,
     unshare_net: bool,
+    minimal_ro_root: bool,
+    extra_ro_dirs: &[PathBuf],
+    wt_excluded_names: &[String],
     program: &OsString,
     args: &[OsString],
 ) -> CliSpec {
@@ -835,11 +930,48 @@ pub fn build_landlock_cli_spec_with_options(
     if unshare_net {
         spec.args.push(OsString::from("--unshare-net"));
     }
+    if minimal_ro_root {
+        spec.args.push(OsString::from("--minimal-ro-root"));
+    }
+    for dir in extra_ro_dirs {
+        spec.args
+            .extend([OsString::from("--ro-dir"), dir.as_os_str().to_os_string()]);
+    }
+    for name in wt_excluded_names {
+        spec.args
+            .extend([OsString::from("--wt-exclude"), OsString::from(name)]);
+    }
     spec.args.push(OsString::from("--"));
     spec.args.push(program.clone());
     spec.args.extend(args.iter().cloned());
 
     spec
+}
+
+/// Builds a [`CliSpec`] invoking `coranto-landlock-exec` to apply kernel
+/// Landlock write confinement (and optional read-only worktree / `CLONE_NEWNET`
+/// network isolation) before `execvp`-ing `program`.
+pub fn build_landlock_cli_spec_with_options(
+    helper_bin: &Path,
+    paths: &ValidatedSandboxPaths,
+    sanitized_env: &SanitizedEnv,
+    read_only_worktree: bool,
+    unshare_net: bool,
+    program: &OsString,
+    args: &[OsString],
+) -> CliSpec {
+    build_landlock_cli_spec_full(
+        helper_bin,
+        paths,
+        sanitized_env,
+        read_only_worktree,
+        unshare_net,
+        false,
+        &[],
+        &[],
+        program,
+        args,
+    )
 }
 
 /// Builds a [`CliSpec`] invoking `coranto-landlock-exec` without `CLONE_NEWNET`.

@@ -23,6 +23,79 @@ pub use paths::{
     SensitivePathRoots, SensitivePaths, ValidatedSandboxPaths,
 };
 
+/// Minimal read-only system and toolchain roots exposed when
+/// [`SandboxSpec::minimal_ro_root`] is enabled. Arbitrary host paths such as
+/// `$HOME`, `/var`, and `/root` are never included.
+#[cfg(target_os = "macos")]
+pub const MINIMAL_SYSTEM_RO_PATHS: &[&str] = &[
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library/Developer/CommandLineTools",
+    "/Applications/Xcode.app",
+    "/opt/homebrew",
+    "/usr/local",
+    "/private/var/db/dyld",
+    "/private/etc/localtime",
+];
+
+/// Minimal read-only system and toolchain roots exposed when
+/// [`SandboxSpec::minimal_ro_root`] is enabled. Arbitrary host paths such as
+/// `$HOME`, `/var`, and `/root` are never included.
+#[cfg(not(target_os = "macos"))]
+pub const MINIMAL_SYSTEM_RO_PATHS: &[&str] = &[
+    "/usr",
+    "/lib",
+    "/lib64",
+    "/lib32",
+    "/bin",
+    "/sbin",
+    "/etc/alternatives",
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/localtime",
+    "/nix",
+];
+
+/// Collects sorted, non-symlink top-level entries from `dir` excluding any plain
+/// filename listed in `excluded_names`. Returns `(entry_path, is_dir)`.
+pub(crate) fn allowed_top_level_entries(
+    dir: &std::path::Path,
+    excluded_names: &[String],
+) -> Vec<(PathBuf, bool)> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(std::ffi::OsString, PathBuf, bool)> = Vec::new();
+    for entry in read_dir.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !(file_type.is_dir() || file_type.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .is_some_and(|s| excluded_names.iter().any(|ex| ex == s))
+        {
+            continue;
+        }
+        entries.push((name, entry.path(), file_type.is_dir()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries
+        .into_iter()
+        .map(|(_, path, is_dir)| (path, is_dir))
+        .collect()
+}
+
+pub(crate) fn validate_plain_entry_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
 /// Escape file URL delimiters and ccache's option separator for local cache paths.
 pub fn cache_url_path(path: &std::path::Path) -> String {
     path.to_string_lossy()
@@ -435,6 +508,8 @@ pub struct SandboxSpec {
     env: Option<SanitizedEnv>,
     precomputed_probe: Option<SandboxProbe>,
     read_only_worktree: bool,
+    minimal_ro_root: bool,
+    worktree_excluded_names: Vec<String>,
     read_only_dirs: Vec<PathBuf>,
     ro_binds: Vec<PathBuf>,
     ro_bind_maps: Vec<(PathBuf, PathBuf)>,
@@ -457,6 +532,8 @@ impl SandboxSpec {
             env: None,
             precomputed_probe: None,
             read_only_worktree: false,
+            minimal_ro_root: false,
+            worktree_excluded_names: Vec::new(),
             read_only_dirs: Vec::new(),
             ro_binds: Vec::new(),
             ro_bind_maps: Vec::new(),
@@ -475,6 +552,24 @@ impl SandboxSpec {
     /// Mounts `worktree_dir` read-only while keeping `temp_dir` writable.
     pub fn read_only_worktree(mut self, read_only: bool) -> Self {
         self.read_only_worktree = read_only;
+        self
+    }
+
+    /// Restricts read visibility to [`MINIMAL_SYSTEM_RO_PATHS`], `temp_dir`,
+    /// explicit `read_only_dirs`, and allowed worktree entries instead of
+    /// exposing `/` or arbitrary host directories such as `$HOME`.
+    ///
+    /// Intended for read-only analysis tools (such as `clangd`) whose stdout/LSP
+    /// responses can disclose contents of any readable file.
+    pub fn minimal_ro_root(mut self, enabled: bool) -> Self {
+        self.minimal_ro_root = enabled;
+        self
+    }
+
+    /// Excludes named top-level entries (for example `.env`, `.env.*`, `.git`)
+    /// from the sandboxed worktree view on all backends.
+    pub fn worktree_excluded_names(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.worktree_excluded_names = names.into_iter().collect();
         self
     }
 
@@ -609,6 +704,21 @@ impl SandboxSpec {
             if !canon_read_only_dirs.contains(&canon) {
                 canon_read_only_dirs.push(canon);
             }
+        }
+
+        for name in &self.worktree_excluded_names {
+            if !validate_plain_entry_name(name) {
+                return Err(SandboxError::InvalidWorktreePath {
+                    path: canon_wt.join(name),
+                    reason: "excluded worktree entry must be a plain file name".to_owned(),
+                });
+            }
+        }
+        if !self.worktree_excluded_names.is_empty() && !self.read_only_worktree {
+            return Err(SandboxError::InvalidWorktreePath {
+                path: canon_wt.clone(),
+                reason: "worktree_excluded_names requires read_only_worktree(true)".to_owned(),
+            });
         }
 
         let canon_cwd = validate_cwd(self.cwd.as_deref(), &canon_wt, &temp_path)?;
@@ -863,12 +973,7 @@ impl SandboxSpec {
                 preserved_dirs.push(preserved.clone());
             }
             for name in &overlay.excluded_names {
-                if name.is_empty()
-                    || name == "."
-                    || name == ".."
-                    || name.contains('/')
-                    || name.contains('\0')
-                {
+                if !validate_plain_entry_name(name) {
                     return Err(SandboxError::InvalidCwd {
                         path: dst.join(name),
                         reason: "excluded overlay entry must be a plain file name".to_owned(),
@@ -880,6 +985,21 @@ impl SandboxSpec {
                 dst: dst.clone(),
                 preserved_dirs,
                 excluded_names: overlay.excluded_names.clone(),
+            });
+        }
+
+        // Cross-path remapping requires a mount-namespace backend (`bwrap`).
+        // Fail closed on backends that cannot remap paths instead of silently
+        // reading the wrong host directory.
+        let needs_path_remapping = extra_ro_bind_maps.iter().any(|(src, dst)| src != dst)
+            || extra_ro_overlays.iter().any(|o| o.src != o.dst);
+        if needs_path_remapping && !matches!(backend, SandboxBackend::Bwrap { .. }) {
+            return Err(SandboxError::Unavailable {
+                reason: format!(
+                    "sandbox backend `{}` does not support read-only path remapping",
+                    backend.kind().as_str()
+                ),
+                diagnostics: Box::new(probe.diagnostics),
             });
         }
 
@@ -901,6 +1021,8 @@ impl SandboxSpec {
                     sensitive: &sensitive,
                     read_only_dirs: &canon_read_only_dirs,
                     read_only: self.read_only_worktree,
+                    minimal_ro_root: self.minimal_ro_root,
+                    worktree_excluded_names: &self.worktree_excluded_names,
                     offline: self.config.unshare_net,
                     build_layout: self.build_layout,
                 }
@@ -924,6 +1046,8 @@ impl SandboxSpec {
                     sanitized_env: &sanitized_env,
                     unshare_net: self.config.unshare_net,
                     read_only_worktree: self.read_only_worktree,
+                    minimal_ro_root: self.minimal_ro_root,
+                    worktree_excluded_names: &self.worktree_excluded_names,
                     read_only_dirs: &canon_read_only_dirs,
                     extra_ro_binds: &extra_ro_binds,
                     extra_ro_bind_maps: &extra_ro_bind_maps,
@@ -935,12 +1059,17 @@ impl SandboxSpec {
                 (spec, mask_file)
             }
             SandboxBackend::Landlock { helper_bin, .. } => {
-                let spec = landlock::build_landlock_cli_spec_with_options(
+                let effective_minimal =
+                    self.minimal_ro_root || !self.worktree_excluded_names.is_empty();
+                let spec = landlock::build_landlock_cli_spec_full(
                     helper_bin,
                     &validated,
                     &sanitized_env,
                     self.read_only_worktree,
                     self.config.unshare_net,
+                    effective_minimal,
+                    &canon_read_only_dirs,
+                    &self.worktree_excluded_names,
                     &program_os,
                     &args_os,
                 );

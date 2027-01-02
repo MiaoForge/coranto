@@ -9,6 +9,9 @@ struct ParsedArgs {
     chdir: Option<PathBuf>,
     ro_worktree: bool,
     unshare_net: bool,
+    minimal_ro_root: bool,
+    ro_dirs: Vec<PathBuf>,
+    wt_excludes: Vec<String>,
     program: OsString,
     args: Vec<OsString>,
 }
@@ -19,6 +22,9 @@ fn parse_args() -> Result<ParsedArgs, String> {
     let mut chdir: Option<PathBuf> = None;
     let mut ro_worktree = false;
     let mut unshare_net = false;
+    let mut minimal_ro_root = false;
+    let mut ro_dirs: Vec<PathBuf> = Vec::new();
+    let mut wt_excludes: Vec<String> = Vec::new();
     let mut saw_separator = false;
     let mut iter = std::env::args_os().skip(1);
 
@@ -63,6 +69,35 @@ fn parse_args() -> Result<ParsedArgs, String> {
                 }
                 unshare_net = true;
             }
+            Some("--minimal-ro-root") => {
+                if minimal_ro_root {
+                    return Err("duplicate --minimal-ro-root option".to_owned());
+                }
+                minimal_ro_root = true;
+            }
+            Some("--ro-dir") => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --ro-dir".to_owned())?;
+                ro_dirs.push(PathBuf::from(val));
+            }
+            Some("--wt-exclude") => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --wt-exclude".to_owned())?;
+                let name = val
+                    .into_string()
+                    .map_err(|_| "--wt-exclude must be valid UTF-8".to_owned())?;
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains('/')
+                    || name.contains('\0')
+                {
+                    return Err(format!("invalid --wt-exclude name `{name}`"));
+                }
+                wt_excludes.push(name);
+            }
             Some("--") => {
                 saw_separator = true;
                 break;
@@ -91,6 +126,9 @@ fn parse_args() -> Result<ParsedArgs, String> {
         chdir,
         ro_worktree,
         unshare_net,
+        minimal_ro_root,
+        ro_dirs,
+        wt_excludes,
         program,
         args,
     })
@@ -200,12 +238,20 @@ fn exec_confined(parsed: ParsedArgs) -> Result<(), String> {
     let temp_dir = validate_confined_dir(&parsed.temp_dir, "--temp-dir")?;
     let target_cwd = validate_chdir(parsed.chdir.as_deref(), &worktree, &temp_dir)?;
 
+    let mut validated_ro_dirs = Vec::with_capacity(parsed.ro_dirs.len());
+    for dir in &parsed.ro_dirs {
+        validated_ro_dirs.push(validate_confined_dir(dir, "--ro-dir")?);
+    }
+
     // Fail closed: apply Landlock BEFORE chdir/exec; never execute if confinement fails.
-    coranto_sandbox::landlock::apply_landlock_policy_with_options(
+    coranto_sandbox::landlock::apply_landlock_policy_full(
         &worktree,
         &temp_dir,
         parsed.ro_worktree,
         parsed.unshare_net,
+        parsed.minimal_ro_root,
+        &validated_ro_dirs,
+        &parsed.wt_excludes,
     )
     .map_err(|err| err.to_string())?;
 
