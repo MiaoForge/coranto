@@ -3,6 +3,7 @@
 pub(crate) mod cmake;
 mod integration;
 mod plan;
+pub(crate) mod presets;
 mod verification;
 use super::{acquire_verified_worktree_lease, resolve_mounted_contexts};
 use crate::build_orchestrator::RecipeSource;
@@ -433,25 +434,20 @@ impl Review {
             });
         let pr = self.item.protocol == ProtocolKind::GithubPr;
         let automatic = if pr && recipes.is_empty() {
-            if self
+            let repo = self
                 .state
                 .db
                 .get_repository(&self.item.repo_id)
                 .await
-                .map_err(|e| e.to_string())?
-                .is_some_and(|repo| repo.slug.eq_ignore_ascii_case("llvm/llvm-project"))
-            {
+                .map_err(|e| e.to_string())?;
+            if let Some(preset) = repo.as_ref().and_then(|r| presets::for_repo_slug(&r.slug)) {
                 let diff = self
                     .state
                     .db
                     .get_pr_diff(&self.item.id, &self.revision)
                     .await
                     .map_err(|e| e.to_string())?;
-                let build = std::env::var_os("CORANTO_LLVM_BUILD_DIR").map(PathBuf::from);
-                diff.and_then(|diff| {
-                    plan::clang_basic(&diff.raw_diff)
-                        .or_else(|| build.and_then(|path| plan::clang_tests(&path, &diff.raw_diff)))
-                })
+                diff.and_then(|diff| plan::for_preset(preset, &diff.raw_diff))
             } else {
                 plan::detect(&self.path)
             }

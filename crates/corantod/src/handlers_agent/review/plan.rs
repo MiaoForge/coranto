@@ -1,3 +1,4 @@
+use super::presets::{LitSuite, ProjectPreset, UnittestSuite};
 use super::*;
 use coranto_core::BuildRecipeStepDto;
 use coranto_sandbox::SandboxSpec;
@@ -48,41 +49,46 @@ pub(super) fn detect(path: &Path) -> Option<BuildRecipeStepDto> {
     })
 }
 
-pub(super) fn clang_basic(diff: &str) -> Option<BuildRecipeStepDto> {
+pub(super) fn for_preset(preset: &ProjectPreset, diff: &str) -> Option<BuildRecipeStepDto> {
+    if let Some(suite) = &preset.unittest_suite {
+        if let Some(step) = preset_unittest(suite, diff) {
+            return Some(step);
+        }
+    }
+    if let Some(suite) = &preset.lit_suite {
+        let build = std::env::var_os(suite.build_dir_env).map(PathBuf::from)?;
+        return preset_lit(suite, &build, diff);
+    }
+    None
+}
+
+fn preset_unittest(suite: &UnittestSuite, diff: &str) -> Option<BuildRecipeStepDto> {
     let files = crate::diff_parser::parse_unified_diff(diff);
     if !files.iter().any(|f| {
         f.new_path
             .as_deref()
-            .is_some_and(|p| p.starts_with("clang/unittests/Basic/") && p.ends_with(".cpp"))
+            .is_some_and(|p| p.starts_with(suite.path_prefix) && p.ends_with(suite.extension))
     }) {
         return None;
     }
     Some(BuildRecipeStepDto {
-        id: "clang-basic".into(),
-        name: "从源码构建并运行 Clang BasicTests".into(),
+        id: suite.id.into(),
+        name: suite.display_name.into(),
         program: "python3".into(),
-        args: vec![
-            "-I".into(),
-            "-B".into(),
-            "-c".into(),
-            include_str!("clang_basic.py").into(),
-        ],
+        args: vec!["-I".into(), "-B".into(), "-c".into(), suite.script.into()],
         env: Default::default(),
-        timeout_secs: 1800,
+        timeout_secs: suite.timeout_secs,
         continue_on_error: false,
     })
 }
 
 // Reusing a prebuilt compiler is meaningful only for test-only PRs.
-pub(super) fn clang_tests(build: &Path, diff: &str) -> Option<BuildRecipeStepDto> {
+fn preset_lit(suite: &LitSuite, build: &Path, diff: &str) -> Option<BuildRecipeStepDto> {
     if !build.is_absolute()
-        || ![
-            "bin/clang",
-            "bin/FileCheck",
-            "tools/clang/test/lit.site.cfg.py",
-        ]
-        .iter()
-        .all(|file| build.join(file).is_file())
+        || !suite
+            .required_build_files
+            .iter()
+            .all(|file| build.join(file).is_file())
     {
         return None;
     }
@@ -94,32 +100,35 @@ pub(super) fn clang_tests(build: &Path, diff: &str) -> Option<BuildRecipeStepDto
         "-I".into(),
         "-B".into(),
         "-c".into(),
-        include_str!("clang_lit.py").into(),
+        suite.script.into(),
         build.to_str()?.to_string(),
         "-v".into(),
         "-j2".into(),
     ];
     for file in files {
         let path = file.new_path?;
-        if !path.starts_with("clang/test/")
+        if !path.starts_with(suite.path_prefix)
             || path.contains("/Inputs/")
             || crate::git_read::validate_repo_relative_path(&path).is_err()
-            || !matches!(
-                Path::new(&path).extension()?.to_str()?,
-                "c" | "cpp" | "m" | "mm" | "test" | "s" | "ll"
-            )
+            || !suite
+                .extensions
+                .contains(&Path::new(&path).extension()?.to_str()?)
         {
             return None;
         }
         args.push(path);
     }
     Some(BuildRecipeStepDto {
-        id: "clang-lit".into(),
-        name: format!("Clang lit · {} 项改动测试 · 复用本地工具链", args.len() - 7),
+        id: suite.id.into(),
+        name: format!(
+            "{} · {} 项改动测试 · 复用本地工具链",
+            suite.display_prefix,
+            args.len() - 7
+        ),
         program: "python3".into(),
         args,
         env: Default::default(),
-        timeout_secs: 300,
+        timeout_secs: suite.timeout_secs,
         continue_on_error: false,
     })
 }
@@ -211,12 +220,13 @@ fn fixed_commands_only() {
 
 #[test]
 fn clang_lit_requires_a_test_only_patch_and_a_local_build() {
+    let suite = presets::LLVM_PRESET.lit_suite.as_ref().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let patch = |path: &str| {
         format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-before\n+after\n")
     };
     let diff = patch("clang/test/Driver/flag.c");
-    assert!(clang_tests(tmp.path(), &diff).is_none());
+    assert!(preset_lit(suite, tmp.path(), &diff).is_none());
     for file in [
         "bin/clang",
         "bin/FileCheck",
@@ -226,10 +236,15 @@ fn clang_lit_requires_a_test_only_patch_and_a_local_build() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "fixture").unwrap();
     }
-    let plan = clang_tests(tmp.path(), &diff).unwrap();
+    let plan = preset_lit(suite, tmp.path(), &diff).unwrap();
     assert_eq!(plan.args.last().unwrap(), "clang/test/Driver/flag.c");
-    assert!(clang_tests(tmp.path(), &(diff + &patch("clang/lib/Driver/Driver.cpp"))).is_none());
-    assert!(clang_tests(tmp.path(), &patch("clang/test/../private.c")).is_none());
+    assert!(preset_lit(
+        suite,
+        tmp.path(),
+        &(diff + &patch("clang/lib/Driver/Driver.cpp"))
+    )
+    .is_none());
+    assert!(preset_lit(suite, tmp.path(), &patch("clang/test/../private.c")).is_none());
 }
 
 #[tokio::test]
@@ -260,6 +275,9 @@ async fn bytecode_is_reused_across_roots_but_never_imported_by_the_compiler() {
 #[test]
 fn basic_changes_require_compilation() {
     let diff="diff --git a/clang/unittests/Basic/Example.cpp b/clang/unittests/Basic/Example.cpp\n--- a/clang/unittests/Basic/Example.cpp\n+++ b/clang/unittests/Basic/Example.cpp\n@@ -1 +1 @@\n-before\n+after\n";
-    assert_eq!(clang_basic(diff).unwrap().id, "clang-basic");
-    assert!(clang_basic(&diff.replace("Basic/", "AST/")).is_none());
+    assert_eq!(
+        for_preset(&presets::LLVM_PRESET, diff).unwrap().id,
+        "clang-basic"
+    );
+    assert!(for_preset(&presets::LLVM_PRESET, &diff.replace("Basic/", "AST/")).is_none());
 }
